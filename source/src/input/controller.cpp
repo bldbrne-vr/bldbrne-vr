@@ -202,6 +202,9 @@ void GameController::ConnectController(SDL_Gamepad* pad) {
     m_sdl_gamepad = pad;
     m_gamepad_type.store(pad ? SDL_GetGamepadType(pad) : SDL_GAMEPAD_TYPE_UNKNOWN,
                          std::memory_order_relaxed);
+    if (override_colour) {
+        SetLightBarRGB({});
+    }
     m_states_queue.Clear();
     if (!m_state.connected) {
         ++m_state.connected_count;
@@ -264,6 +267,10 @@ void GameController::PushStateLocked(u64 timestamp) {
 
 void GameController::SetLightBarRGB(u8 const r, u8 const g, u8 const b) {
     if (override_colour.has_value()) {
+        if (m_sdl_gamepad) {
+            SDL_SetGamepadLED(m_sdl_gamepad, override_colour->r, override_colour->g,
+                              override_colour->b);
+        }
         return;
     }
     colour = {r, g, b};
