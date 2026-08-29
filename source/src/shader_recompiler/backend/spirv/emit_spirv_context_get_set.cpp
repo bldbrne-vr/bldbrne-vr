@@ -270,6 +270,10 @@ void EmitSetAttribute(EmitContext& ctx, IR::Attribute attr, Id value, u32 elemen
                 value = ctx.OpFma(t, ctx.hone_polish, room, value);
             }
         }
+        if (element < 3 && ctx.runtime_info.fs_info.color_buffers[index].blend_self_scale) {
+            // Emulates GCN's factor-scaled min/max blend: min/max(src*src, dst*dst).
+            value = ctx.OpFMul(ctx.F32[1], value, value);
+        }
         if (info.num_components == 1) {
             return op_store(info.id);
         } else {
