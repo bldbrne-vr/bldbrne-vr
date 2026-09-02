@@ -83,7 +83,9 @@ public:
         return m_data;
     }
 
-    u32 Size() const noexcept { return m_size; }
+    u64 Size() const noexcept {
+        return m_size;
+    }
 
 private:
     static u8* Allocate(const AvPlayerMemAllocator& memory_replacement, u32 align, u32 size) {
@@ -107,7 +109,7 @@ private:
 
     const AvPlayerMemAllocator* m_memory_replacement;
     u8* m_data = nullptr;
-    u32 m_size{};
+    u64 m_size = 0;
     bool m_is_texture = false;
 };
 
