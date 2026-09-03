@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Fetch launcher dependencies
-        run: git submodule update --init source/externals/dear_imgui source/externals/json source/externals/miniz source/externals/pugixml source/externals/vulkan-headers source/externals/xxhash
+        run: git submodule update --init source/externals/imgui source/externals/json source/externals/miniz source/externals/pugixml source/externals/vulkan-headers source/externals/xxhash
       - name: Configure
         run: cmake -S source/launcher -B build/launcher -A x64 -DBBVR_RELEASES_URL=https://github.com/bldbrne-vr/bldbrne-vr/releases
       - name: Build

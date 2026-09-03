@@ -28,7 +28,7 @@ if(NOT VELOPACK_SDK)
     set(VELOPACK_SDK "${velopack_SOURCE_DIR}")
 endif()
 set(REPO "${CMAKE_CURRENT_SOURCE_DIR}/..")
-set(IMGUI "${REPO}/externals/dear_imgui")
+set(IMGUI "${REPO}/externals/imgui")
 add_subdirectory("${REPO}/externals/miniz" miniz EXCLUDE_FROM_ALL)
 include(7zip.cmake)
 add_library(launcher_ui STATIC
