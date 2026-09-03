@@ -912,6 +912,12 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     const u32 mirror_index = VR::DesktopMirror::EyeOf(mirror_view);
     const bool mirror_eye = vr_warp && openxr_presenter && !frame->is_hdr &&
                             !VR::LagTestEnabled() && mirror_view != VR::DesktopMirror::View::Game;
+    // Vulkan has no sRGB variant of the 10-bit format, so an A2R10G10B10Srgb buffer reaches the
+    // post-process pass still sRGB encoded and is decoded there (upstream #4957; the flag rides in
+    // ritual_view's spare w, as the settings block is full at 128 bytes).
+    pp_settings.ritual_view[3] =
+        attribute.attrib.pixel_format == Libraries::VideoOut::PixelFormat::A2R10G10B10Srgb ? 1.0f
+                                                                                            : 0.0f;
     auto frame_settings = pp_settings;
     if (vr_tag.immersive && !frame->is_hdr) {
         frame_settings.color_adjust = VR::Color::Get().Push();
