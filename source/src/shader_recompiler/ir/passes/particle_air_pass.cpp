@@ -184,8 +184,8 @@ void ParticleAirPass(IR::Program& program, const RuntimeInfo& runtime_info) {
     if (std::ranges::find(info.buffers, BufferType::VrParticleLights,
                           &BufferResource::buffer_type) == info.buffers.end()) {
         info.buffers.push_back({
+            .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(ParticleAir::BufferDwords * sizeof(u32))),
             .used_types = IR::Type::U32,
-            .inline_cbuf = AmdGpu::Buffer::Placeholder(ParticleAir::BufferDwords * sizeof(u32)),
             .buffer_type = BufferType::VrParticleLights,
         });
     }

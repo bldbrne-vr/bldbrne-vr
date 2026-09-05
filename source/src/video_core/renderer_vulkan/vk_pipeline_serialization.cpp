@@ -662,8 +662,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
              return buffer.buffer_type == Shader::BufferType::VrMoonShafts;
          }) ||
          std::ranges::none_of(program->info.images, [](const Shader::ImageResource& image) {
-             return image.sharp_idx ==
-                    Shader::VrHostImageBase + static_cast<u32>(Shader::VrHostImage::MoonAtlas);
+             return image.vr_host == static_cast<u32>(Shader::VrHostImage::MoonAtlas);
          }) ||
          std::ranges::none_of(program->info.buffers, [](const Shader::BufferResource& buffer) {
              return buffer.IsVrHost();

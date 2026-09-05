@@ -99,16 +99,8 @@ inline bool AppendPreparedBindings(const Shader::Info& stage, std::vector<std::b
     out += image_bytes;
     for (size_t i = 0; i < stage.samplers.size(); ++i) {
         const auto& desc = stage.samplers[i];
-        auto sharp = desc.GetSharp(stage);
-        if (desc.disable_aniso) {
-            if (desc.associated_image >= images.size()) {
-                blob.resize(start);
-                return false; // PreparedResources::Build asserts: leave it to that path
-            }
-            const auto& image = images[desc.associated_image].sharp;
-            if (image.base_level == 0 && image.last_level == 0)
-                sharp.max_aniso.Assign(AmdGpu::AnisoRatio::One);
-        }
+        // (The single-LOD anisotropy rule is the fetch's own post-op, upstream #4782.)
+        const auto sharp = desc.GetSharp(stage);
         std::memcpy(out + i * sizeof(AmdGpu::Sampler), &sharp, sizeof(sharp));
     }
     out += sampler_bytes;

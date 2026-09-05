@@ -1302,7 +1302,7 @@ void Rasterizer::VrFogGridBeforeDraw(const GraphicsPipeline* pipeline) {
     scheduler.EndRendering();
     if (shadows) {
         Shader::ImageResource res{};
-        res.sharp_idx = Shader::VrHostImageBase + static_cast<u32>(Shader::VrHostImage::MoonAtlas);
+        res.vr_host = static_cast<u32>(Shader::VrHostImage::MoonAtlas);
         res.is_depth = true;
         VideoCore::TextureCache::ImageDesc desc = TextureDescFor(tsharp, res);
         VideoCore::ImageId image_id = texture_cache.FindImage(desc);

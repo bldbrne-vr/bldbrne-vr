@@ -1632,17 +1632,18 @@ bool SameResources(const Shader::Info& a, const Shader::Info& b) {
     for (size_t i = 0; i < a.buffers.size(); ++i) {
         const auto& x = a.buffers[i];
         const auto& y = b.buffers[i];
-        if (x.sharp_idx != y.sharp_idx || x.used_types != y.used_types ||
-            x.buffer_type != y.buffer_type || x.instance_attrib != y.instance_attrib ||
-            x.is_written != y.is_written || x.is_formatted != y.is_formatted ||
-            std::memcmp(&x.inline_cbuf, &y.inline_cbuf, sizeof(x.inline_cbuf)) != 0) {
+        if (!(x.sharp_fetch == y.sharp_fetch) || x.used_types != y.used_types ||
+            x.buffer_type != y.buffer_type || x.is_written != y.is_written ||
+            x.is_formatted != y.is_formatted || x.post_op != y.post_op ||
+            x.post_op_dw1_mask != y.post_op_dw1_mask || x.vr_host != y.vr_host) {
             return false;
         }
     }
     for (size_t i = 0; i < a.images.size(); ++i) {
         const auto& x = a.images[i];
         const auto& y = b.images[i];
-        if (x.sharp_idx != y.sharp_idx || x.is_depth != y.is_depth || x.is_atomic != y.is_atomic ||
+        if (!(x.sharp_fetch == y.sharp_fetch) || x.post_op != y.post_op || x.vr_host != y.vr_host ||
+            x.is_depth != y.is_depth || x.is_atomic != y.is_atomic ||
             x.is_array != y.is_array || x.is_written != y.is_written || x.is_r128 != y.is_r128 ||
             x.mip_fallback_mode != y.mip_fallback_mode ||
             x.constant_mip_index != y.constant_mip_index) {
@@ -1652,9 +1653,8 @@ bool SameResources(const Shader::Info& a, const Shader::Info& b) {
     for (size_t i = 0; i < a.samplers.size(); ++i) {
         const auto& x = a.samplers[i];
         const auto& y = b.samplers[i];
-        if (x.sharp_idx != y.sharp_idx || x.is_inline_sampler != y.is_inline_sampler ||
-            x.associated_image != y.associated_image || x.disable_aniso != y.disable_aniso ||
-            std::memcmp(&x.inline_sampler, &y.inline_sampler, sizeof(x.inline_sampler)) != 0) {
+        if (!(x.sharp_fetch == y.sharp_fetch) || x.post_op != y.post_op ||
+            x.post_op_tsharp_dw3_off != y.post_op_tsharp_dw3_off) {
             return false;
         }
     }

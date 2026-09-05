@@ -357,13 +357,8 @@ struct Rasterizer::PreparedResources {
         keyed &= key.Usable();
         key_hash = keyed ? key.Hash() : 0;
         for (const auto& desc : stage.samplers) {
-            auto sharp = desc.GetSharp(stage);
-            if (desc.disable_aniso) {
-                ASSERT(desc.associated_image < images.size());
-                const auto& image = images[desc.associated_image].sharp;
-                if (image.base_level == 0 && image.last_level == 0)
-                    sharp.max_aniso.Assign(AmdGpu::AnisoRatio::One);
-            }
+            // (The single-LOD anisotropy rule is the fetch's own post-op, upstream #4782.)
+            const auto sharp = desc.GetSharp(stage);
             samplers.push_back(sharp);
         }
         for (const auto& desc : stage.buffers)
@@ -13359,12 +13354,7 @@ void Rasterizer::BindSamplers(const Shader::Info& stage, Shader::Backend::Bindin
     for (const auto& sampler : stage.samplers) {
         auto ssharp = resource_bindings
             ? resource_bindings->sampler_values[&sampler - stage.samplers.data()] : sampler.GetSharp(stage);
-        if (!resource_bindings && sampler.disable_aniso) {
-            const auto& tsharp = stage.images[sampler.associated_image].GetSharp(stage);
-            if (tsharp.base_level == 0 && tsharp.last_level == 0) {
-                ssharp.max_aniso.Assign(AmdGpu::AnisoRatio::One);
-            }
-        }
+        // (The single-LOD anisotropy rule is the fetch's own post-op, upstream #4782.)
         // An S# with undefined fields (or a custom border colour without a table) binds the
         // default sampler (upstream #5137).
         const auto& bc_base = std::as_const(ScratchDraw::Registers(liverpool)).ta_bc_base;

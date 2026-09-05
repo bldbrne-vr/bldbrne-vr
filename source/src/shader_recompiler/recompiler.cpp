@@ -49,6 +49,7 @@ void EmitControlFlowGraph(IR::Program& program, Pools& pools, Gcn::CFG& cfg,
         }
         program.blocks.push_back(ir_block);
     }
+    ASSERT_MSG(!program.info.translation_failed, "Shader translation has failed");
     for (auto& block : cfg) {
         auto* ir_block = block.ir_block;
         if (block.branch_true) {
@@ -60,14 +61,6 @@ void EmitControlFlowGraph(IR::Program& program, Pools& pools, Gcn::CFG& cfg,
             ir_block->AddBranch(false_block);
         }
     }
-    /*for (auto it = program.blocks.begin(); it != program.blocks.end(); ) {
-        IR::Block* block{*it};
-        if (block->imm_predecessors.empty()) {
-            it = program.blocks.erase(it);
-        } else {
-            ++it;
-        }
-    }*/
     program.post_order_blocks = Shader::IR::PostOrder(program.blocks.front());
 }
 
@@ -121,12 +114,15 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
     }
     Shader::Optimization::RingAccessElimination(program, runtime_info);
     Shader::Optimization::ReadLaneEliminationPass(program);
+    Shader::IR::DumpProgram(program, info);
+    auto resources = Shader::Optimization::ResourceDiscoverPass(program, profile);
     Shader::Optimization::FlattenExtendedUserdataPass(program, srt_snapshot);
     if (srt_snapshot && srt_snapshot->differs) {
         // No flattened user data of this layout to read sharps from: the caller drops it.
         return program;
     }
-    Shader::Optimization::ResourceTrackingPass(program, profile);
+    Shader::IR::DumpProgram(program, info);
+    Shader::Optimization::ResourcePatchingPass(program.info, resources, profile);
     Shader::Optimization::LowerBufferFormatToRaw(program);
     Shader::Optimization::SharedMemorySimplifyPass(program, profile);
     Shader::Optimization::SharedMemoryToStoragePass(program, runtime_info, profile);
@@ -170,7 +166,7 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
     Shader::Optimization::BouncePass(program, runtime_info);
     Shader::Optimization::AirLightPass(program, runtime_info);
     Shader::Optimization::CollectShaderInfoPass(program, profile);
-    Shader::IR::DumpProgram(program, info);
+    // Shader::IR::DumpProgram(program, info);
 
     return program;
 }

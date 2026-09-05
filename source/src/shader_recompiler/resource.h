@@ -4,6 +4,9 @@
 
 #pragma once
 
+#include <array>
+#include <bit>
+#include <cstring>
 #include "common/types.h"
 #include "shader_recompiler/ir/type.h"
 #include "shader_recompiler/vr_push_data.h"
@@ -19,7 +22,66 @@ static constexpr u32 NUM_BUFFERS = 40;
 static constexpr u32 NUM_SAMPLERS = 16;
 static constexpr u32 NUM_FMASKS = 8;
 
-enum class BufferType : u32 {
+using SharpLocation = u16;
+
+constexpr SharpLocation UNKNOWN_LOCATION = std::numeric_limits<u16>::max();
+
+template <typename T>
+struct SharpFetch {
+    static constexpr std::size_t N = sizeof(T) / sizeof(u32);
+    static_assert(N <= 8);
+
+    std::array<u32, N> immediates;
+    std::array<SharpLocation, N> offsets;
+    u8 load_mask;
+
+    bool operator==(const SharpFetch&) const = default;
+
+    template <u32 num_dwords = N>
+        requires(num_dwords <= N)
+    constexpr bool Fetch(const u32* flatbuf, T* out) const {
+        u8 mask = load_mask;
+        for (u32 i = 0; i < num_dwords; i++) {
+            if (offsets[i] == UNKNOWN_LOCATION) {
+                return false;
+            }
+        }
+        std::array<u32, num_dwords> out_dw;
+        for (u32 i = 0; i < num_dwords; i++) {
+            out_dw[i] = (mask & 1) ? flatbuf[offsets[i]] : immediates[i];
+            mask >>= 1;
+        }
+        std::memcpy(out, out_dw.data(), sizeof(out_dw));
+        return true;
+    }
+};
+
+/// A sharp that is no guest data: every dword an immediate (the VR passes' own buffers, whose
+/// placeholder V# carries only their size).
+template <typename T>
+constexpr SharpFetch<T> ImmediateSharpFetch(const T& sharp) {
+    SharpFetch<T> fetch{};
+    fetch.immediates = std::bit_cast<std::array<u32, SharpFetch<T>::N>>(sharp);
+    fetch.offsets.fill(0);
+    fetch.load_mask = 0;
+    return fetch;
+}
+
+enum class SharpFetchPostOp : u8 {
+    None,
+    // For buffers
+    BitwiseOrDw1WithImm,
+    OffsetByProgramBase,
+    // For images,
+    ConvertCubeTo2DArray,
+    // For samplers
+    DisableAnisoIfSingleLod,
+    ForceRepeatXyzClamp,
+    ForceLastTexelXyClamp,
+    ClearAnisoRatioAndThreshold,
+};
+
+enum class BufferType : u8 {
     Guest,
     Flatbuf,
     BdaPagetable,
@@ -52,11 +114,10 @@ enum class BufferType : u32 {
 
 // VR host images (vr_host_image.cpp): an image a shader reads that is none of its draw's own, a
 // slot the rasterizer fills with a T# it captured at another draw (the moon's shadow atlas for
-// the light composite, ir/passes/moon_shafts.h). Such an ImageResource has sharp_idx
-// VrHostImageBase + slot, never a user-data index; GetSharp gives the slot's T#, or a null image
+// the light composite, ir/passes/moon_shafts.h). Such an ImageResource has vr_host =
+// slot (no user-data fetch); GetSharp gives the slot's T#, or a null image
 // while it has none. The T# stays until another one is captured (a preparation worker that reads
 // it ahead of the draw sees the same image).
-inline constexpr u32 VrHostImageBase = 0xFFFFFF00u;
 enum class VrHostImage : u32 {
     MoonAtlas = 0,
     AirDepth, // the eye depth the moon's shadow pass reads (ir/passes/air_light.h)
@@ -66,8 +127,7 @@ AmdGpu::Image GetVrHostImage(VrHostImage slot);
 // True when the slot's T# changed.
 bool SetVrHostImage(VrHostImage slot, const AmdGpu::Image& image);
 // The same for a buffer (a guest buffer of another draw, bound as that draw binds it: its GPU
-// contents): a BufferResource of type Guest with sharp_idx VrHostBufferBase + slot.
-inline constexpr u32 VrHostBufferBase = 0xFFFFFF00u;
+// contents): a BufferResource of type Guest with vr_host = slot.
 enum class VrHostBuffer : u32 {
     MoonSets = 0, // the directional light's light-set table (ir/passes/moon_shafts.h)
     Count,
@@ -75,40 +135,42 @@ enum class VrHostBuffer : u32 {
 AmdGpu::Buffer GetVrHostBuffer(VrHostBuffer slot);
 bool SetVrHostBuffer(VrHostBuffer slot, const AmdGpu::Buffer& buffer);
 
-struct Info;
+// A resource that is no VR host slot.
+inline constexpr u32 NoVrHost = ~0u;
 
 struct BufferResource {
-    u32 sharp_idx;
-    IR::Type used_types;
-    AmdGpu::Buffer inline_cbuf;
-    BufferType buffer_type;
-    u8 instance_attrib{};
+    SharpFetch<AmdGpu::Buffer> sharp_fetch{};
+    IR::Type used_types{};
+    BufferType buffer_type{};
     bool is_written{};
     bool is_formatted{};
+    SharpFetchPostOp post_op{};
+    u32 post_op_dw1_mask{};
+    u32 vr_host{NoVrHost}; // a VR host buffer's slot (VrHostBuffer)
 
     bool IsSpecial() const noexcept {
         return buffer_type != BufferType::Guest;
     }
 
     constexpr bool IsVrHost() const noexcept {
-        return !inline_cbuf && sharp_idx >= VrHostBufferBase &&
-               sharp_idx < VrHostBufferBase + static_cast<u32>(VrHostBuffer::Count);
+        return vr_host < static_cast<u32>(VrHostBuffer::Count);
     }
 
     constexpr AmdGpu::Buffer GetSharp(const auto& info) const noexcept {
-        AmdGpu::Buffer buffer{};
-        if (inline_cbuf) {
-            buffer = inline_cbuf;
-            if (inline_cbuf.base_address != 1) {
-                buffer.base_address += info.ProgramBase(); // address fixup
-            }
-        } else if (IsVrHost()) {
-            buffer = GetVrHostBuffer(static_cast<VrHostBuffer>(sharp_idx - VrHostBufferBase));
-        } else {
-            buffer = info.template ReadUdSharp<AmdGpu::Buffer>(sharp_idx);
+        AmdGpu::Buffer buffer;
+        if (IsVrHost()) {
+            buffer = GetVrHostBuffer(static_cast<VrHostBuffer>(vr_host));
+            return buffer.Valid() ? buffer : AmdGpu::Buffer::Null();
+        }
+        if (!sharp_fetch.Fetch(info.flattened_ud_buf.data(), &buffer)) {
+            return AmdGpu::Buffer::Null();
+        }
+        if (post_op == SharpFetchPostOp::BitwiseOrDw1WithImm) {
+            reinterpret_cast<u32*>(&buffer)[1] |= post_op_dw1_mask;
+        } else if (post_op == SharpFetchPostOp::OffsetByProgramBase) {
+            buffer.base_address += info.ProgramBase(); // address fixup
         }
         if (!buffer.Valid()) {
-            LOG_DEBUG(Render, "Encountered invalid buffer sharp");
             return AmdGpu::Buffer::Null();
         }
         return buffer;
@@ -116,47 +178,62 @@ struct BufferResource {
 };
 using BufferResourceList = boost::container::static_vector<BufferResource, NUM_BUFFERS>;
 
-enum class MipStorageFallbackMode : u32 { None, DynamicIndex, ConstantIndex };
+enum class MipStorageFallbackMode : u16 {
+    None,
+    DynamicIndex,
+    ConstantIndex,
+};
 
 struct ImageResource {
-    u32 sharp_idx;
+    SharpFetch<AmdGpu::Image> sharp_fetch{};
     bool is_depth{};
     bool is_atomic{};
     bool is_array{};
     bool is_written{};
     bool is_r128{};
+    u8 constant_mip_index{};
     MipStorageFallbackMode mip_fallback_mode{};
-    u32 constant_mip_index{};
+    SharpFetchPostOp post_op{};
+    u32 vr_host{NoVrHost}; // a VR host image's slot (VrHostImage)
 
     constexpr bool IsVrHost() const noexcept {
-        return sharp_idx >= VrHostImageBase &&
-               sharp_idx < VrHostImageBase + static_cast<u32>(VrHostImage::Count);
+        return vr_host < static_cast<u32>(VrHostImage::Count);
     }
 
     constexpr AmdGpu::Image GetSharp(const auto& info) const noexcept {
         AmdGpu::Image image{};
         if (IsVrHost()) {
-            image = GetVrHostImage(static_cast<VrHostImage>(sharp_idx - VrHostImageBase));
-        } else if (!is_r128) {
-            image = info.template ReadUdSharp<AmdGpu::Image>(sharp_idx);
-        } else {
-            const auto raw = info.template ReadUdSharp<u128>(sharp_idx);
-            std::memcpy(&image, &raw, sizeof(raw));
-            image.pitch = image.width;
+            image = GetVrHostImage(static_cast<VrHostImage>(vr_host));
+        } else if (!Fetch(info.flattened_ud_buf.data(), &image)) {
+            return AmdGpu::Image::Null(is_depth);
+        }
+        if (post_op == SharpFetchPostOp::ConvertCubeTo2DArray) {
+            image.type = u64(AmdGpu::ImageType::Color2DArray);
+            image.depth = (image.depth + 1) * 6 - 1;
         }
         if (!image.Valid()) {
-            LOG_DEBUG(Render_Vulkan, "Encountered invalid image sharp");
             image = AmdGpu::Image::Null(is_depth);
         } else if (is_depth) {
             const auto data_fmt = image.GetDataFmt();
             if (data_fmt != AmdGpu::DataFormat::Format16 &&
                 data_fmt != AmdGpu::DataFormat::Format32) {
-                LOG_DEBUG(Render_Vulkan,
-                          "Encountered non-depth image used with depth instruction!");
                 image = AmdGpu::Image::Null(true);
             }
         }
         return image;
+    }
+
+    constexpr bool Fetch(const u32* flatbuf, AmdGpu::Image* out) const {
+        if (!is_r128) {
+            // Fetch full 8 byte T#
+            return sharp_fetch.Fetch(flatbuf, out);
+        }
+        // Fetch r128 T# and fix pitch
+        if (!sharp_fetch.Fetch<4>(flatbuf, out)) {
+            return false;
+        }
+        out->pitch = out->width;
+        return true;
     }
 
     u32 NumBindings(const auto& info) const {
@@ -169,21 +246,37 @@ struct ImageResource {
 using ImageResourceList = boost::container::static_vector<ImageResource, NUM_IMAGES>;
 
 struct SamplerResource {
-    u32 sharp_idx;
-    AmdGpu::Sampler inline_sampler;
-    u32 is_inline_sampler : 1;
-    u32 associated_image : 4;
-    u32 disable_aniso : 1;
+    SharpFetch<AmdGpu::Sampler> sharp_fetch{};
+    SharpFetchPostOp post_op{};
+    SharpLocation post_op_tsharp_dw3_off{};
 
     constexpr AmdGpu::Sampler GetSharp(const auto& info) const noexcept {
-        return is_inline_sampler ? inline_sampler
-                                 : info.template ReadUdSharp<AmdGpu::Sampler>(sharp_idx);
+        AmdGpu::Sampler sampler{};
+        sharp_fetch.Fetch(info.flattened_ud_buf.data(), &sampler);
+        if (post_op == SharpFetchPostOp::DisableAnisoIfSingleLod) {
+            const u32 tsharp_dw3 = info.flattened_ud_buf[post_op_tsharp_dw3_off];
+            if (((tsharp_dw3 >> 12) & 0xff) == 0) {
+                sampler.max_aniso.Assign(AmdGpu::AnisoRatio::One);
+            }
+        } else if (post_op == SharpFetchPostOp::ForceRepeatXyzClamp) {
+            sampler.clamp_x.Assign(AmdGpu::ClampMode::Wrap);
+            sampler.clamp_y.Assign(AmdGpu::ClampMode::Wrap);
+            sampler.clamp_z.Assign(AmdGpu::ClampMode::Wrap);
+        } else if (post_op == SharpFetchPostOp::ForceLastTexelXyClamp) {
+            sampler.clamp_x.Assign(AmdGpu::ClampMode::ClampLastTexel);
+            sampler.clamp_y.Assign(AmdGpu::ClampMode::ClampLastTexel);
+            sampler.clamp_z.Assign(AmdGpu::ClampMode::Wrap);
+        } else if (post_op == SharpFetchPostOp::ClearAnisoRatioAndThreshold) {
+            sampler.max_aniso.Assign(AmdGpu::AnisoRatio::One);
+            sampler.aniso_threshold.Assign(0);
+        }
+        return sampler;
     }
 };
 using SamplerResourceList = boost::container::static_vector<SamplerResource, NUM_SAMPLERS>;
 
 struct FMaskResource {
-    u32 sharp_idx;
+    SharpLocation sharp_idx;
 
     constexpr AmdGpu::Image GetSharp(const auto& info) const noexcept {
         return info.template ReadUdSharp<AmdGpu::Image>(sharp_idx);
@@ -207,6 +300,7 @@ struct PushData {
     // Layer draws (NativeStereo::LayerDraws): the right eye's copy of a both-eye draw pushes
     // vr_hud with its sign bit set (the flags are >= 0: their value is its absolute value).
     static constexpr u32 NativeRightEyeBit = 0x8000'0000u;
+
 
     float xoffset;
     float yoffset;

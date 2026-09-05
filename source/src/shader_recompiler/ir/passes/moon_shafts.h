@@ -22,7 +22,7 @@
 // shadow mask darkens; the GPU writes the table). Rasterizer::VrMoonUpload hands the light
 // composite (BounceLight::IsCompositeProgram) the cascades as view-to-shadow rows of the flat
 // camera's view and the moon's direction in a buffer of its own (Shader::BufferType::
-// VrMoonShafts), the atlas as a host image (Shader::VrHostImageBase + VrHostImage::MoonAtlas)
+// VrMoonShafts), the atlas as a host image (ImageResource::vr_host = VrHostImage::MoonAtlas)
 // and the table as a host buffer (VrHostBuffer::MoonSets): the composite reads the light sets
 // (255 * w of the image its own per-set table is indexed by) of the surfaces at ColourPoints for
 // one colour of the air. BouncePass (light_shadow_pass.cpp) adds VrMoonShafts to the composite's

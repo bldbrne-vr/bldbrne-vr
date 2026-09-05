@@ -76,10 +76,10 @@ Id VrMoonShaftsCore(EmitContext& ctx, Id ndc, Id uv, Id depth, u32 sets_image, I
                                           &BufferResource::buffer_type);
     const auto table = std::ranges::find_if(info.buffers, [](const BufferResource& desc) {
         return desc.IsVrHost() &&
-               desc.sharp_idx == VrHostBufferBase + static_cast<u32>(VrHostBuffer::MoonSets);
+               desc.vr_host == static_cast<u32>(VrHostBuffer::MoonSets);
     });
     const auto image = std::ranges::find_if(info.images, [](const ImageResource& desc) {
-        return desc.sharp_idx == VrHostImageBase + static_cast<u32>(VrHostImage::MoonAtlas);
+        return desc.vr_host == static_cast<u32>(VrHostImage::MoonAtlas);
     });
     if (buffer == info.buffers.end() || image == info.images.end() ||
         (!air_pass && (!info.vr_light_shadow.on || table == info.buffers.end()))) {
@@ -368,7 +368,7 @@ Id EmitVrAirProbe(EmitContext& ctx, Id ndc, Id uv, Id depth, u32 sets_image) {
     const auto probe = std::ranges::find(info.buffers, BufferType::VrAirProbe, &BufferResource::buffer_type);
     const auto table = std::ranges::find_if(info.buffers, [](const BufferResource& desc) {
         return desc.IsVrHost() &&
-               desc.sharp_idx == VrHostBufferBase + static_cast<u32>(VrHostBuffer::MoonSets);
+               desc.vr_host == static_cast<u32>(VrHostBuffer::MoonSets);
     });
     if (!info.vr_light_shadow.on || sets_image == ~0u || buffer == info.buffers.end() ||
         probe == info.buffers.end() || table == info.buffers.end()) {

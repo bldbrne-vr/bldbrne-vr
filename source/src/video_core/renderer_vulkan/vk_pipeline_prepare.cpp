@@ -144,23 +144,37 @@ bool ValidFlat(const Shader::Info& info) {
         return offset <= info.flattened_ud_buf.size() &&
                words <= info.flattened_ud_buf.size() - offset;
     };
+    // Every dword a sharp fetch loads (resource.h SharpFetch) is in the flattened data; an
+    // immediate is none (a VR pass's own buffer); an unknown location fetches nothing.
+    const auto fetch_fits = [&](const auto& fetch, u32 num_dwords) {
+        for (u32 i = 0; i < num_dwords; ++i) {
+            if (((fetch.load_mask >> i) & 1) && fetch.offsets[i] != Shader::UNKNOWN_LOCATION &&
+                !fits(fetch.offsets[i], 1)) {
+                return false;
+            }
+        }
+        return true;
+    };
     for (const auto& b : info.buffers) {
         // A VR host buffer (resource.h) reads no user data.
-        if (!b.inline_cbuf && !b.IsVrHost() && !fits(b.sharp_idx, 4)) return false;
+        if (!b.IsVrHost() && !fetch_fits(b.sharp_fetch, 4)) return false;
         const auto sharp = b.GetSharp(info);
         if (sharp && b.is_formatted && !ValidConversion(sharp.data_format, sharp.num_format))
             return false;
     }
     for (const auto& i : info.images) {
         // A VR host image (resource.h) reads no user data.
-        if (!i.IsVrHost() && !fits(i.sharp_idx, i.is_r128 ? 4 : 8)) return false;
+        if (!i.IsVrHost() && !fetch_fits(i.sharp_fetch, i.is_r128 ? 4 : 8)) return false;
         const auto sharp = i.GetSharp(info);
         if (sharp && (!ValidConversion(sharp.data_format, sharp.num_format) ||
                       sharp.last_level < sharp.base_level)) return false;
     }
     for (const auto& f : info.fmasks) if (!fits(f.sharp_idx, 8)) return false;
-    for (const auto& s : info.samplers)
-        if (!s.is_inline_sampler && !fits(s.sharp_idx, 4)) return false;
+    for (const auto& s : info.samplers) {
+        if (!fetch_fits(s.sharp_fetch, 4)) return false;
+        if (s.post_op == Shader::SharpFetchPostOp::DisableAnisoIfSingleLod &&
+            !fits(s.post_op_tsharp_dw3_off, 1)) return false;
+    }
     return info.buffers.size() + info.images.size() + info.fmasks.size() <=
            Shader::StageSpecialization::MaxStageResources;
 }

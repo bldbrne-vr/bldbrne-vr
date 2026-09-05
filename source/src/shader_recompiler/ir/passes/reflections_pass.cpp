@@ -788,8 +788,8 @@ void AmbientLevelPass(IR::Program& program) {
     auto found = std::ranges::find(info.buffers, BufferType::VrGrade, &BufferResource::buffer_type);
     if (found == info.buffers.end()) {
         info.buffers.push_back({
+            .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(CinematicLook::BufferDwords * sizeof(u32))),
             .used_types = IR::Type::U32,
-            .inline_cbuf = AmdGpu::Buffer::Placeholder(CinematicLook::BufferDwords * sizeof(u32)),
             .buffer_type = BufferType::VrGrade,
         });
         found = std::prev(info.buffers.end());

@@ -49,22 +49,22 @@ void AirLightPass(IR::Program& program, const RuntimeInfo& runtime_info) {
     const auto buffer = [&](BufferType type, u32 dwords, bool written) {
         if (std::ranges::find(info.buffers, type, &BufferResource::buffer_type) == info.buffers.end()) {
             info.buffers.push_back({
+                .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(dwords * sizeof(u32))),
                 .used_types = IR::Type::U32,
-                .inline_cbuf = AmdGpu::Buffer::Placeholder(dwords * sizeof(u32)),
                 .buffer_type = type,
                 .is_written = written,
             });
         }
     };
     const auto image = [&](VrHostImage slot, bool depth) {
-        const u32 sharp = VrHostImageBase + static_cast<u32>(slot);
-        const auto found = std::ranges::find(info.images, sharp, &ImageResource::sharp_idx);
+        const u32 sharp = static_cast<u32>(slot);
+        const auto found = std::ranges::find(info.images, sharp, &ImageResource::vr_host);
         if (found != info.images.end()) {
             return static_cast<u32>(std::distance(info.images.begin(), found));
         }
         info.images.push_back({
-            .sharp_idx = sharp,
             .is_depth = depth,
+            .vr_host = sharp,
         });
         return static_cast<u32>(info.images.size() - 1);
     };

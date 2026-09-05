@@ -252,8 +252,8 @@ void LightShadowPass(IR::Program& program, const RuntimeInfo& runtime_info) {
             if (std::ranges::find(info.buffers, BufferType::VrBodyCapsules,
                                   &BufferResource::buffer_type) == info.buffers.end()) {
                 info.buffers.push_back({
+                    .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(BodyShadow::BufferDwords * sizeof(u32))),
                     .used_types = IR::Type::U32,
-                    .inline_cbuf = AmdGpu::Buffer::Placeholder(BodyShadow::BufferDwords * sizeof(u32)),
                     .buffer_type = BufferType::VrBodyCapsules,
                 });
             }
@@ -264,10 +264,10 @@ void LightShadowPass(IR::Program& program, const RuntimeInfo& runtime_info) {
             if (std::ranges::find(info.buffers, BufferType::VrBodyMaps,
                                   &BufferResource::buffer_type) == info.buffers.end()) {
                 info.buffers.push_back({
-                    .used_types = IR::Type::U32,
-                    .inline_cbuf = AmdGpu::Buffer::Placeholder(
+                    .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(
                         BodyShadow::MaxMaps * BodyShadow::MapTexels * BodyShadow::MapTexels *
-                        sizeof(u32)),
+                        sizeof(u32))),
+                    .used_types = IR::Type::U32,
                     .buffer_type = BufferType::VrBodyMaps,
                 });
             }
@@ -277,9 +277,8 @@ void LightShadowPass(IR::Program& program, const RuntimeInfo& runtime_info) {
                 std::ranges::find(info.buffers, BufferType::VrShadowGrid,
                                   &BufferResource::buffer_type) == info.buffers.end()) {
                 info.buffers.push_back({
+                    .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(LightShadow::Grid::BufferWords * sizeof(u32))),
                     .used_types = IR::Type::U32,
-                    .inline_cbuf =
-                        AmdGpu::Buffer::Placeholder(LightShadow::Grid::BufferWords * sizeof(u32)),
                     .buffer_type = BufferType::VrShadowGrid,
                     .is_written = !LightShadow::SceneMaps::Mask(),
                 });
@@ -289,9 +288,9 @@ void LightShadowPass(IR::Program& program, const RuntimeInfo& runtime_info) {
                 std::ranges::find(info.buffers, BufferType::VrSceneMaps,
                                   &BufferResource::buffer_type) == info.buffers.end()) {
                 info.buffers.push_back({
+                    .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(LightShadow::SceneMaps::Texels *
+                                                               sizeof(u32))),
                     .used_types = IR::Type::U32,
-                    .inline_cbuf = AmdGpu::Buffer::Placeholder(LightShadow::SceneMaps::Texels *
-                                                               sizeof(u32)),
                     .buffer_type = BufferType::VrSceneMaps,
                 });
             }
@@ -299,8 +298,8 @@ void LightShadowPass(IR::Program& program, const RuntimeInfo& runtime_info) {
                 std::ranges::find(info.buffers, BufferType::VrShadowMask,
                                   &BufferResource::buffer_type) == info.buffers.end()) {
                 info.buffers.push_back({
+                    .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(1024 * sizeof(u32))),
                     .used_types = IR::Type::U32,
-                    .inline_cbuf = AmdGpu::Buffer::Placeholder(1024 * sizeof(u32)),
                     .buffer_type = BufferType::VrShadowMask,
                 });
             }
@@ -312,8 +311,8 @@ void LightShadowPass(IR::Program& program, const RuntimeInfo& runtime_info) {
                 std::ranges::find(info.buffers, BufferType::VrShadowEdges,
                                   &BufferResource::buffer_type) == info.buffers.end()) {
                 info.buffers.push_back({
+                    .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(1024 * sizeof(u32))),
                     .used_types = IR::Type::U32,
-                    .inline_cbuf = AmdGpu::Buffer::Placeholder(1024 * sizeof(u32)),
                     .buffer_type = BufferType::VrShadowEdges,
                 });
             }
@@ -549,17 +548,17 @@ void AmbientOcclusionPass(IR::Program& program, const RuntimeInfo& runtime_info)
             if (std::ranges::find(info.buffers, BufferType::VrBodyCapsules,
                                   &BufferResource::buffer_type) == info.buffers.end()) {
                 info.buffers.push_back({
+                    .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(BodyShadow::BufferDwords * sizeof(u32))),
                     .used_types = IR::Type::U32,
-                    .inline_cbuf = AmdGpu::Buffer::Placeholder(BodyShadow::BufferDwords * sizeof(u32)),
                     .buffer_type = BufferType::VrBodyCapsules,
                 });
             }
             if (std::ranges::find(info.buffers, BufferType::VrSceneMaps,
                                   &BufferResource::buffer_type) == info.buffers.end()) {
                 info.buffers.push_back({
+                    .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(LightShadow::SceneMaps::Texels *
+                                                               sizeof(u32))),
                     .used_types = IR::Type::U32,
-                    .inline_cbuf = AmdGpu::Buffer::Placeholder(LightShadow::SceneMaps::Texels *
-                                                               sizeof(u32)),
                     .buffer_type = BufferType::VrSceneMaps,
                     .is_written = true,
                 });
@@ -570,9 +569,8 @@ void AmbientOcclusionPass(IR::Program& program, const RuntimeInfo& runtime_info)
                 std::ranges::find(info.buffers, BufferType::VrShadowGrid,
                                   &BufferResource::buffer_type) == info.buffers.end()) {
                 info.buffers.push_back({
+                    .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(LightShadow::Grid::BufferWords * sizeof(u32))),
                     .used_types = IR::Type::U32,
-                    .inline_cbuf =
-                        AmdGpu::Buffer::Placeholder(LightShadow::Grid::BufferWords * sizeof(u32)),
                     .buffer_type = BufferType::VrShadowGrid,
                     .is_written = LightShadow::SceneMaps::Mask(),
                 });
@@ -583,17 +581,17 @@ void AmbientOcclusionPass(IR::Program& program, const RuntimeInfo& runtime_info)
                 if (std::ranges::find(info.buffers, BufferType::VrShadowCasters,
                                       &BufferResource::buffer_type) == info.buffers.end()) {
                     info.buffers.push_back({
+                        .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(LightShadow::SceneMaps::CasterDwords *
+                                                                   sizeof(u32))),
                         .used_types = IR::Type::U32,
-                        .inline_cbuf = AmdGpu::Buffer::Placeholder(LightShadow::SceneMaps::CasterDwords *
-                                                                   sizeof(u32)),
                         .buffer_type = BufferType::VrShadowCasters,
                     });
                 }
                 if (std::ranges::find(info.buffers, BufferType::VrShadowMask,
                                       &BufferResource::buffer_type) == info.buffers.end()) {
                     info.buffers.push_back({
+                        .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(1024 * sizeof(u32))),
                         .used_types = IR::Type::U32,
-                        .inline_cbuf = AmdGpu::Buffer::Placeholder(1024 * sizeof(u32)),
                         .buffer_type = BufferType::VrShadowMask,
                         .is_written = true,
                     });
@@ -602,10 +600,10 @@ void AmbientOcclusionPass(IR::Program& program, const RuntimeInfo& runtime_info)
                     std::ranges::find(info.buffers, BufferType::VrBodyMaps,
                                       &BufferResource::buffer_type) == info.buffers.end()) {
                     info.buffers.push_back({
-                        .used_types = IR::Type::U32,
-                        .inline_cbuf = AmdGpu::Buffer::Placeholder(
+                        .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(
                             BodyShadow::MaxMaps * BodyShadow::MapTexels * BodyShadow::MapTexels *
-                            sizeof(u32)),
+                            sizeof(u32))),
+                        .used_types = IR::Type::U32,
                         .buffer_type = BufferType::VrBodyMaps,
                     });
                 }
@@ -614,9 +612,9 @@ void AmbientOcclusionPass(IR::Program& program, const RuntimeInfo& runtime_info)
                     std::ranges::find(info.buffers, BufferType::VrDepthPyramid,
                                       &BufferResource::buffer_type) == info.buffers.end()) {
                     info.buffers.push_back({
+                        .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(
+                            LightShadow::SceneMaps::PyramidHeaderWords * sizeof(u32))),
                         .used_types = IR::Type::U32,
-                        .inline_cbuf = AmdGpu::Buffer::Placeholder(
-                            LightShadow::SceneMaps::PyramidHeaderWords * sizeof(u32)),
                         .buffer_type = BufferType::VrDepthPyramid,
                     });
                 }
@@ -697,8 +695,8 @@ static void CinematicPass(IR::Program& program) {
     if (std::ranges::find(info.buffers, BufferType::VrGrade, &BufferResource::buffer_type) ==
         info.buffers.end()) {
         info.buffers.push_back({
+            .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(CinematicLook::BufferDwords * sizeof(u32))),
             .used_types = IR::Type::U32,
-            .inline_cbuf = AmdGpu::Buffer::Placeholder(CinematicLook::BufferDwords * sizeof(u32)),
             .buffer_type = BufferType::VrGrade,
         });
     }
@@ -806,8 +804,8 @@ static void FilmicPass(IR::Program& program, const RuntimeInfo& runtime_info) {
     if (std::ranges::find(info.buffers, BufferType::VrGrade, &BufferResource::buffer_type) ==
         info.buffers.end()) {
         info.buffers.push_back({
+            .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(CinematicLook::BufferDwords * sizeof(u32))),
             .used_types = IR::Type::U32,
-            .inline_cbuf = AmdGpu::Buffer::Placeholder(CinematicLook::BufferDwords * sizeof(u32)),
             .buffer_type = BufferType::VrGrade,
         });
     }
@@ -860,8 +858,8 @@ static void FilmicPass(IR::Program& program, const RuntimeInfo& runtime_info) {
     if (std::ranges::find(info.buffers, BufferType::VrAdaptation, &BufferResource::buffer_type) ==
         info.buffers.end()) {
         info.buffers.push_back({
+            .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(CinematicLook::AdaptDwords * sizeof(u32))),
             .used_types = IR::Type::U32,
-            .inline_cbuf = AmdGpu::Buffer::Placeholder(CinematicLook::AdaptDwords * sizeof(u32)),
             .buffer_type = BufferType::VrAdaptation,
             .is_written = true,
         });
@@ -902,8 +900,8 @@ void BouncePass(IR::Program& program, const RuntimeInfo& runtime_info) {
         std::ranges::find(info.buffers, BufferType::VrFogLights, &BufferResource::buffer_type) ==
             info.buffers.end()) {
         info.buffers.push_back({
+            .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(FogLight::BufferDwords * sizeof(u32))),
             .used_types = IR::Type::U32,
-            .inline_cbuf = AmdGpu::Buffer::Placeholder(FogLight::BufferDwords * sizeof(u32)),
             .buffer_type = BufferType::VrFogLights,
         });
     }
@@ -913,16 +911,16 @@ void BouncePass(IR::Program& program, const RuntimeInfo& runtime_info) {
         if (std::ranges::find(info.buffers, BufferType::VrMoonShafts,
                               &BufferResource::buffer_type) == info.buffers.end()) {
             info.buffers.push_back({
+                .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(MoonShafts::BufferDwords * sizeof(u32))),
                 .used_types = IR::Type::U32,
-                .inline_cbuf = AmdGpu::Buffer::Placeholder(MoonShafts::BufferDwords * sizeof(u32)),
                 .buffer_type = BufferType::VrMoonShafts,
             });
         }
-        const u32 atlas = VrHostImageBase + static_cast<u32>(VrHostImage::MoonAtlas);
-        if (std::ranges::find(info.images, atlas, &ImageResource::sharp_idx) == info.images.end()) {
+        const u32 atlas = static_cast<u32>(VrHostImage::MoonAtlas);
+        if (std::ranges::find(info.images, atlas, &ImageResource::vr_host) == info.images.end()) {
             info.images.push_back({
-                .sharp_idx = atlas,
                 .is_depth = true,
+                .vr_host = atlas,
             });
         }
         // And the directional light's light-set table (a host buffer: that pass's own guest
@@ -931,21 +929,21 @@ void BouncePass(IR::Program& program, const RuntimeInfo& runtime_info) {
         if (std::ranges::find(info.buffers, BufferType::VrAirProbe,
                               &BufferResource::buffer_type) == info.buffers.end()) {
             info.buffers.push_back({
+                .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(AirLight::ProbeSlots * AirLight::ProbeSlotDwords *
+                                                           sizeof(u32))),
                 .used_types = IR::Type::U32,
-                .inline_cbuf = AmdGpu::Buffer::Placeholder(AirLight::ProbeSlots * AirLight::ProbeSlotDwords *
-                                                           sizeof(u32)),
                 .buffer_type = BufferType::VrAirProbe,
                 .is_written = true,
             });
         }
-        const u32 sets = VrHostBufferBase + static_cast<u32>(VrHostBuffer::MoonSets);
+        const u32 sets = static_cast<u32>(VrHostBuffer::MoonSets);
         if (std::ranges::none_of(info.buffers, [&](const BufferResource& buffer) {
-                return buffer.IsVrHost() && buffer.sharp_idx == sets;
+                return buffer.IsVrHost() && buffer.vr_host == sets;
             })) {
             info.buffers.push_back({
-                .sharp_idx = sets,
                 .used_types = IR::Type::U32,
                 .buffer_type = BufferType::Guest,
+                .vr_host = sets,
             });
         }
     }
