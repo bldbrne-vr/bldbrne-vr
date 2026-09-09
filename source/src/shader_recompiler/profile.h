@@ -47,6 +47,7 @@ struct Profile {
     // Attachment shading rates on (fixed foveated rendering): a fragment shader may read its
     // fragment's size (ShadingRateKHR; the lamp shadows' AO pass, light_shadow.h SceneMaps).
     bool supports_fragment_shading_rate{};
+    bool supports_shader_subgroup_clock{};
     bool has_broken_spirv_clamp{};
     bool lower_left_origin_mode{};
     bool needs_manual_interpolation{};

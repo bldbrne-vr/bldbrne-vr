@@ -314,6 +314,12 @@ public:
         return features.tessellationShader;
     }
 
+    /// Returns true when the shaderSubgroupClock feature of
+    /// VK_KHR_shader_clock is supported.
+    bool IsShaderSubgroupClockSupported() const {
+        return shader_clock && shader_clock_features.shaderSubgroupClock;
+    }
+
     /// Returns the vendor ID of the physical device
     u32 GetVendorID() const {
         return properties.vendorID;
@@ -616,6 +622,7 @@ private:
         workgroup_memory_explicit_layout_features;
     vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT image_2d_view_of_3d_features;
     vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT list_restart_features;
+    vk::PhysicalDeviceShaderClockFeaturesKHR shader_clock_features;
     vk::DriverIdKHR driver_id;
     vk::UniqueDebugUtilsMessengerEXT debug_callback{};
     vk::UniqueDebugUtilsMessengerEXT address_callback{}; // GpuCrash::AddressMessenger
@@ -670,6 +677,7 @@ private:
     bool reflection_2x1{};
     bool foveation_shader_depth{};
     bool foveation_shader_mask{};
+    bool shader_clock{};
     bool supports_memory_budget{};
     bool gpu_checkpoints{}; // VK_NV_device_diagnostic_checkpoints (vk_gpu_crash.h)
     std::unique_ptr<Residency::Reader> residency;
