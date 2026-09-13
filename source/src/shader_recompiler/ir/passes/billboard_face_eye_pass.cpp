@@ -723,14 +723,14 @@ void BillboardFaceEyePass(IR::Program& program, const RuntimeInfo& runtime_info)
     // The selection is part of the shader specialization, including its cached representation.
     // DIBR uses the center camera; native stereo retains its existing per-eye camera path.
     const bool enabled = runtime_info.billboard_face_eye;
-    if (enabled && program.info.stage == Stage::Geometry) {
+    if (enabled && program.info.hw_stage == HwStage::Geometry) {
         RewriteGeometrySprites(program);
         return;
     }
-    if (!enabled || program.info.stage != Stage::Vertex) {
+    if (!enabled || program.info.hw_stage != HwStage::Vertex) {
         return;
     }
-    if (program.info.l_stage == LogicalStage::TessellationEval && RewriteParticleAxes(program)) {
+    if (program.info.sw_stage == SwStage::TessellationEval && RewriteParticleAxes(program)) {
         return;
     }
     const auto axes = FindAxes(program);

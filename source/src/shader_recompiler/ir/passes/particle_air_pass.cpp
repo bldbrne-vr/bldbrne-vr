@@ -177,7 +177,7 @@ IR::Inst* LastColourWrite(IR::Program& program, u32 component) {
 
 void ParticleAirPass(IR::Program& program, const RuntimeInfo& runtime_info) {
     auto& info = program.info;
-    if (info.stage != Stage::Fragment || program.blocks.empty() ||
+    if (info.hw_stage != HwStage::Fragment || program.blocks.empty() ||
         !ParticleAir::IsParticleProgram(info.pgm_hash)) {
         return;
     }

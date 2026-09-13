@@ -639,7 +639,7 @@ struct CapeState {
     // body_cutaway_pitch: how much of the cutaway the head's pitch asks for (0, 1 = half, 2 =
     // full), kept with a hysteresis so a head resting near a step does not flip pipelines.
     u32 cut_level{0};
-    // Body cutaway (body_cutaway): this frame's FragmentRuntimeInfo::vr_cut (0 = off), the draw's
+    // Body cutaway (body_cutaway): this frame's HwFragmentRuntimeInfo::vr_cut (0 = off), the draw's
     // request (set by VrCapeSkip for the player's body, taken by VrCutPipeline) and counts.
     // Shader::VrPushData: the code's radii are pushed with the draw (VrNativeDrawValues), and
     // every code selects the same cut variant.
@@ -934,7 +934,7 @@ bool CapeEnabled(const CapeState& cs, const Inspector& insp) {
                                    : VR::Body::GetBodySettings().hide_cape;
 }
 
-// A cutaway as FragmentRuntimeInfo::vr_cut: near and far in millimetres of game units, bit 31 =
+// A cutaway as HwFragmentRuntimeInfo::vr_cut: near and far in millimetres of game units, bit 31 =
 // back faces cut; 0 = none.
 u32 EncodeCut(const CapeState& cs, float near_m, float far_m, bool inside) {
     const auto mm = [&](float m) {
@@ -1156,7 +1156,7 @@ bool Rasterizer::VrCapeSkip(const GraphicsPipeline* pipeline, u32 index_offset) 
     VR::Vec3 object{};
     bool upright = false;
     float tilted_rot[9];
-    if (!ObjectPosition(pipeline->GetStage(Shader::LogicalStage::Vertex), object, &upright,
+    if (!ObjectPosition(pipeline->GetStage(Shader::SwStage::Vertex), object, &upright,
                         tilted_rot)) {
         return false;
     }
@@ -1178,8 +1178,8 @@ bool Rasterizer::VrCapeSkip(const GraphicsPipeline* pipeline, u32 index_offset) 
             !r.vs_output_control.clip_distance_enable && !r.vs_output_control.cull_distance_enable &&
             !r.clipper_control.user_clip_plane_enable &&
             r.num_instances.NumInstances() == 1 &&
-            !r.stage_enable.IsStageEnabled(u32(Shader::Stage::Geometry)) &&
-            !r.stage_enable.IsStageEnabled(u32(Shader::Stage::Local))) {
+            !r.stage_enable.IsStageEnabled(u32(Shader::HwStage::Geometry)) &&
+            !r.stage_enable.IsStageEnabled(u32(Shader::HwStage::Local))) {
             const u32 n = r.num_indices;
             const u32 bytes_per_index = r.index_buffer_type.index_type == AmdGpu::IndexType::Index16 ? 2 : 4;
             const VAddr addr = r.index_base_address.Address<VAddr>() + VAddr(index_offset) * bytes_per_index;
@@ -1194,7 +1194,7 @@ bool Rasterizer::VrCapeSkip(const GraphicsPipeline* pipeline, u32 index_offset) 
                 return cached.matches;
             });
             if (matches && pipeline->GetFetchShader()) {
-                const auto& vs = pipeline->GetStage(Shader::LogicalStage::Vertex);
+                const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
                 if (vs.stores.GetAny(Shader::IR::Attribute::ClipDistance) ||
                     vs.stores.GetAny(Shader::IR::Attribute::CullDistance)) return false;
                 for (const auto& attr : pipeline->GetFetchShader()->attributes) {
@@ -1223,8 +1223,8 @@ bool Rasterizer::VrCapeSkip(const GraphicsPipeline* pipeline, u32 index_offset) 
             regs.num_instances.NumInstances() == 1 && !regs.IsClipDisabled() &&
             !regs.vs_output_control.clip_distance_enable && !regs.vs_output_control.cull_distance_enable &&
             !regs.clipper_control.user_clip_plane_enable &&
-            !regs.stage_enable.IsStageEnabled(u32(Shader::Stage::Geometry)) &&
-            !regs.stage_enable.IsStageEnabled(u32(Shader::Stage::Local)) && pipeline->GetFetchShader()) {
+            !regs.stage_enable.IsStageEnabled(u32(Shader::HwStage::Geometry)) &&
+            !regs.stage_enable.IsStageEnabled(u32(Shader::HwStage::Local)) && pipeline->GetFetchShader()) {
             LoadPlayerBones(cs);
             const auto hand = face.part & 1u;
             const auto bone = hand ? VR::Body::C0000::R_Weapon : VR::Body::C0000::L_Weapon;
@@ -1237,7 +1237,7 @@ bool Rasterizer::VrCapeSkip(const GraphicsPipeline* pipeline, u32 index_offset) 
             const float tolerance_sq = tolerance * tolerance;
             const bool at_grip = cs.has_bones && gx * gx + gy * gy + gz * gz <= tolerance_sq;
             const bool at_root = upright && x * x + y * y + z * z <= tolerance_sq;
-            const auto& vs = pipeline->GetStage(Shader::LogicalStage::Vertex);
+            const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
             const u32 loc = Shader::VrCut::HoneLocation;
             bool free = !vs.stores.GetAny(Shader::IR::Attribute::Param0 + loc) &&
                         !vs.stores.GetAny(Shader::IR::Attribute::Param0 + (loc - 1)) &&
@@ -1538,7 +1538,7 @@ bool Rasterizer::VrCapeSkip(const GraphicsPipeline* pipeline, u32 index_offset) 
             lo = std::min(lo, v);
             hi = std::max(hi, v);
         }
-        const auto& vs = pipeline->GetStage(Shader::LogicalStage::Vertex);
+        const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
         std::string sizes;
         std::string cam;
         for (const auto& desc : vs.buffers) {
@@ -1627,7 +1627,7 @@ bool Rasterizer::VrCapeSkip(const GraphicsPipeline* pipeline, u32 index_offset) 
                                 count);
                 }
             }
-            const auto& vs = pipeline->GetStage(Shader::LogicalStage::Vertex);
+            const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
             const float* cam = nullptr;
             float m[68];
             for (const auto& desc : vs.buffers) {
@@ -1734,7 +1734,7 @@ bool Rasterizer::VrCapeSkip(const GraphicsPipeline* pipeline, u32 index_offset) 
                              "(world axes) of the camera, vs {:#x}",
                              count, entry.hash, index_addr, dx, up, dz,
                              pipeline->GetGraphicsKey()
-                                 .stage_hashes[u32(Shader::LogicalStage::Vertex)]);
+                                 .stage_hashes[u32(Shader::SwStage::Vertex)]);
                 }
                 return false;
             }
@@ -2038,7 +2038,7 @@ bool Rasterizer::VrIsComposite(const GraphicsPipeline* pipeline) {
         vr_skip_hud_frame = frame;
         vr_skip_hud_vs = VR::GetSettings().hud_after_vs;
     }
-    return pipeline->GuestShaderKey(Shader::LogicalStage::Vertex) == vr_skip_hud_vs;
+    return pipeline->GuestShaderKey(Shader::SwStage::Vertex) == vr_skip_hud_vs;
 }
 
 PipelineSkip::Veto Rasterizer::VrSkipVeto(const Shader::Info* vs) {
@@ -2117,7 +2117,7 @@ bool Rasterizer::VrFilterDraw(const GraphicsPipeline* pipeline, bool is_indexed,
         const bool glow_next = std::exchange(lantern_glow_next, false);
         if (VR::Bloodborne::LanternModelHidden() && !indirect) {
             const auto& hashes = pipeline->GetGraphicsKey().stage_hashes;
-            const u64 vs = hashes[u32(Shader::LogicalStage::Vertex)];
+            const u64 vs = hashes[u32(Shader::SwStage::Vertex)];
             if (vs == VR::HandLantern::ModelVsHash || vs == VR::HandLantern::GlowVsHash) {
                 const auto& regs = std::as_const(ScratchDraw::Registers(liverpool));
                 const u32 count = regs.num_indices;
@@ -2129,7 +2129,7 @@ bool Rasterizer::VrFilterDraw(const GraphicsPipeline* pipeline, bool is_indexed,
                     }
                 } else if (vs == VR::HandLantern::GlowVsHash &&
                            count == VR::HandLantern::GlowVertexCount &&
-                           hashes[u32(Shader::LogicalStage::Fragment)] ==
+                           hashes[u32(Shader::SwStage::Fragment)] ==
                                VR::HandLantern::GlowFsHash) {
                     VR::Vec3 at{};
                     if (glow_next) {
@@ -2181,8 +2181,8 @@ bool Rasterizer::VrFilterDraw(const GraphicsPipeline* pipeline, bool is_indexed,
     DrawInfo d{};
     d.index = insp.index++;
     const auto& key = pipeline->GetGraphicsKey();
-    d.vs = key.stage_hashes[u32(Shader::LogicalStage::Vertex)];
-    d.fs = key.stage_hashes[u32(Shader::LogicalStage::Fragment)];
+    d.vs = key.stage_hashes[u32(Shader::SwStage::Vertex)];
+    d.fs = key.stage_hashes[u32(Shader::SwStage::Fragment)];
     d.indexed = is_indexed;
     d.indirect = indirect;
     d.n = indirect ? 0 : regs.num_indices;
@@ -2212,9 +2212,9 @@ bool Rasterizer::VrFilterDraw(const GraphicsPipeline* pipeline, bool is_indexed,
             if (stage == nullptr) {
                 continue;
             }
-            if (stage->l_stage == Shader::LogicalStage::Vertex) {
+            if (stage->sw_stage == Shader::SwStage::Vertex) {
                 CollectBuffers(*stage, d.vs_bufs);
-            } else if (stage->l_stage == Shader::LogicalStage::Fragment) {
+            } else if (stage->sw_stage == Shader::SwStage::Fragment) {
                 CollectBuffers(*stage, d.fs_bufs);
                 for (const auto& image : stage->images) {
                     const auto t = image.GetSharp(*stage);
@@ -2257,8 +2257,8 @@ bool Rasterizer::VrFilterDraw(const GraphicsPipeline* pipeline, bool is_indexed,
                  static_cast<u32>(regs.polygon_control.cull_front) |
                      (static_cast<u32>(regs.polygon_control.cull_back) << 1),
                  BufList(d.vbs, true), BufList(d.vs_bufs, false), BufList(d.fs_bufs, false), tex,
-                 pipeline->GuestShaderKey(Shader::LogicalStage::Vertex),
-                 pipeline->GuestShaderKey(Shader::LogicalStage::Fragment),
+                 pipeline->GuestShaderKey(Shader::SwStage::Vertex),
+                 pipeline->GuestShaderKey(Shader::SwStage::Fragment),
                  aa_skip ? " aa=skip"
                  : false ? " aa=taa"
                          : (false ? " aa=smaa" : ""));
@@ -2497,7 +2497,7 @@ bool Rasterizer::VrLogDispatch(const ComputePipeline* pipeline, bool indirect) {
     if (!insp.enabled) {
         return false;
     }
-    const auto& cs = pipeline->GetStage(Shader::LogicalStage::Compute);
+    const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
     const bool skip = std::find(insp.skip_cs.begin(), insp.skip_cs.end(), cs.pgm_hash) !=
                       insp.skip_cs.end();
     if (insp.log_frames == 0) {

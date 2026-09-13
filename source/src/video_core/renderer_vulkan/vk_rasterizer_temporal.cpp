@@ -225,7 +225,7 @@ bool FullObjectMotion() {
     return full;
 }
 bool HasCharacterSkeleton(const GraphicsPipeline* pipeline) {
-    const auto& vs = pipeline->GetStage(Shader::LogicalStage::Vertex);
+    const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
     for (const auto& resource : vs.buffers) {
         if (resource.IsSpecial()) continue;
         const auto buffer = resource.GetSharp(vs);
@@ -1404,7 +1404,7 @@ void Rasterizer::VrTemporalBeforeDraw(const GraphicsPipeline* pipeline, bool ind
     t.motion_index_address = 0;
     if (t.gbuffer) {
         const bool character = HasCharacterSkeleton(pipeline);
-        const bool player = !character && IsPlayerMotion(pipeline->GetStage(Shader::LogicalStage::Vertex));
+        const bool player = !character && IsPlayerMotion(pipeline->GetStage(Shader::SwStage::Vertex));
         t.object_candidate = !indirect && t.scene.Objects() &&
                              (FullObjectMotion() || character || player);
         t.motion_characters += character;
@@ -1530,7 +1530,7 @@ const GraphicsPipeline* Rasterizer::VrTemporalSelect(const GraphicsPipeline* pip
                 uint32_t(regs.clipper_control.user_clip_plane_enable),state.probe_view_mask,state.num_color_attachments);
             for(const auto* stage:pipeline->GetStages()) if(stage)
                 LOG_WARNING(Render_Vulkan,"VR temporal motion stage: hardware={} logical={} hash={:#x} reserved={}",
-                    uint32_t(stage->stage),uint32_t(stage->l_stage),stage->pgm_hash,stage->uses_reserved_motion_varyings);
+                    uint32_t(stage->stage),uint32_t(stage->sw_stage),stage->pgm_hash,stage->uses_reserved_motion_varyings);
         }
         // The ordinary draw still writes scene depth. The composer keeps camera motion
         // where no valid object vector matches that depth.
@@ -1591,7 +1591,7 @@ uint32_t Rasterizer::VrTemporalPrepareDraw(const GraphicsPipeline* pipeline, uin
         }
     }
     if(!range.count) return refuse("empty or invalid index range");
-    const auto index=objects->Prepare({.shader=pipeline->GetStage(Shader::LogicalStage::Vertex).pgm_hash,
+    const auto index=objects->Prepare({.shader=pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
         .geometry=geometry,.indices=index_address,.topology=topology,.index_count=regs.num_indices,
         .instances=regs.num_instances.NumInstances(),.first_instance=first_instance,.vertices=range});
     if(!index) return refuse("position history allocation");
@@ -1634,7 +1634,7 @@ void Rasterizer::VrDibrMotionBeforeDraw(const GraphicsPipeline* pipeline, bool i
     d.gbuffer = true;
     ++d.draws;
     const bool character = HasCharacterSkeleton(pipeline);
-    const bool player = !character && IsPlayerMotion(pipeline->GetStage(Shader::LogicalStage::Vertex));
+    const bool player = !character && IsPlayerMotion(pipeline->GetStage(Shader::SwStage::Vertex));
     d.characters += character;
     d.player += player;
     // Indirect draws have no CPU vertex range: camera motion for them.
@@ -1725,7 +1725,7 @@ u32 Rasterizer::VrDibrMotionPrepareDraw(const GraphicsPipeline* pipeline, u64 ge
         }
     }
     if (!range.count) return 0;
-    const auto index = objects->Prepare({.shader = pipeline->GetStage(Shader::LogicalStage::Vertex).pgm_hash,
+    const auto index = objects->Prepare({.shader = pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
         .geometry = geometry, .indices = index_address, .topology = topology,
         .index_count = regs.num_indices, .instances = regs.num_instances.NumInstances(),
         .first_instance = first_instance, .vertices = range});

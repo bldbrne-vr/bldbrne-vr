@@ -1697,7 +1697,7 @@ void PairDescriptors(Vulkan::Scheduler& s,const Vulkan::Pipeline& pipeline,std::
                     if (g_camera_audit && pipeline.IsCompute()) {
                         ASSERT_MSG(right.buffer!=left.buffer || right.offset!=left.offset,
                                    "Native compute camera must select a distinct right-eye allocation");
-                        const auto hash=pipeline.GetStage(Shader::LogicalStage::Compute).pgm_hash;
+                        const auto hash=pipeline.GetStage(Shader::SwStage::Compute).pgm_hash;
                         static thread_local std::set<std::tuple<u64,u32,u64>> seen;
                         if (seen.emplace(hash,w.dstBinding,left.range).second)
                             LOG_INFO(Render_Vulkan,"VR compute camera pair: shader {:#x} binding {} bytes {} left offset {} right offset {}; vr_hud=1 selects descriptor 1",

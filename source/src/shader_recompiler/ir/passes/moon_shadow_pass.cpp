@@ -72,7 +72,7 @@ bool IsTap(IR::Opcode op) {
 
 void MoonShadowPass(IR::Program& program, const RuntimeInfo& runtime_info) {
     auto& info = program.info;
-    if (info.stage != Stage::Fragment ||
+    if (info.hw_stage != HwStage::Fragment ||
         (runtime_info.vr_ambient_occlusion & RuntimeInfo::VrMoonShadows) == 0 ||
         program.blocks.empty()) {
         return;

@@ -809,7 +809,7 @@ void AmbientLevelPass(IR::Program& program) {
 } // namespace
 
 void ReflectionsPass(IR::Program& program, const RuntimeInfo& runtime_info) {
-    if (program.info.stage != Stage::Fragment || program.blocks.empty()) {
+    if (program.info.hw_stage != HwStage::Fragment || program.blocks.empty()) {
         return;
     }
     const u8 flags = runtime_info.vr_ambient_occlusion;

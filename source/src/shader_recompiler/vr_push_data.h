@@ -16,7 +16,7 @@
 
 namespace Shader {
 
-// The VR body cutaway of a draw (FragmentRuntimeInfo::vr_cut's code: near radius in millimetres
+// The VR body cutaway of a draw (HwFragmentRuntimeInfo::vr_cut's code: near radius in millimetres
 // of game units in bits 0..15, far radius in bits 16..30, bit 31 = back faces cut too) as the
 // cutaway shader uses it: fragments nearer than `near_units` are cut, from there they fade in over
 // 1 / `scale` game units; the far radius is at least 1 mm beyond the near one. The baked
@@ -55,7 +55,7 @@ struct VrCut {
 // (members 13..22), read at run time with the eye chosen by the view index. One shader
 // permutation then serves every camera, light tile, cut radius and motion-buffer allocation;
 // before, each of them was baked into its own permutation (RuntimeInfo::native_projection /
-// native_light_bounds / vr_motion's addresses, FragmentRuntimeInfo::vr_cut), which are now only
+// native_light_bounds / vr_motion's addresses, HwFragmentRuntimeInfo::vr_cut), which are now only
 // flags. Without that limit they are baked as before and only scene_inverse is pushed (136 bytes,
 // fragment stages).
 // Every graphics pipeline layout has the one range 0..End (push constants survive the binds

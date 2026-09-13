@@ -139,7 +139,7 @@ const char* OutcomeText(u8 o) {
 
 u8 Rasterizer::VrAaDecide(const GraphicsPipeline* pipeline, bool indirect) {
     const auto& s = VR::GetSettings();
-    const u64 fs = pipeline->GuestShaderKey(Shader::LogicalStage::Fragment);
+    const u64 fs = pipeline->GuestShaderKey(Shader::SwStage::Fragment);
     if (indirect || fs != s.aa_fxaa_fs) {
         return static_cast<u8>(VR::Aa::Action::Draw);
     }
@@ -211,7 +211,7 @@ bool Rasterizer::VrAaReplace(const GraphicsPipeline* pipeline, const RenderState
     vr_aa_action = 0;
     // The draw's images as the texture cache bound them: its one texture B, its target A.
     VR::Aa::DrawImages di{};
-    const auto& fs_stage = pipeline->GetStage(Shader::LogicalStage::Fragment);
+    const auto& fs_stage = pipeline->GetStage(Shader::SwStage::Fragment);
     VideoCore::Image* b = nullptr;
     VideoCore::Image* a = nullptr;
     // bound_images: the colour targets and depth (PrepareRenderState), then the textures

@@ -71,17 +71,17 @@ static const u32 OtherNamingKeyVersion = Vulkan::PipelineCachePolicy::PipelineKe
 // The binary's word depends on what the program's SPIR-V depends on (its scope).
 static u32 ShaderBinaryVersionOf(const Shader::RuntimeInfo& runtime_info) {
     using namespace Vulkan::PipelineCachePolicy;
-    const bool fragment = runtime_info.stage == Shader::Stage::Fragment;
+    const bool fragment = runtime_info.hw_stage == Shader::HwStage::Fragment;
     // Geometry runs the vertex epilogue before every EmitVertex. Native export
     // shaders also contribute position masks to the draw's stereo flags.
-    const bool epilogue = runtime_info.stage == Shader::Stage::Vertex ||
-                          runtime_info.stage == Shader::Stage::Geometry ||
-                          (runtime_info.native_stereo && runtime_info.stage == Shader::Stage::Export);
+    const bool epilogue = runtime_info.hw_stage == Shader::HwStage::Vertex ||
+                          runtime_info.hw_stage == Shader::HwStage::Geometry ||
+                          (runtime_info.native_stereo && runtime_info.hw_stage == Shader::HwStage::Export);
     // VR_EYE_SPEC (shader_recompiler/eye_spec.h): a native stereo graphics module made with the
     // eye-spec markers is another binary; a session with the switch neither loads one made
     // without them (correct, but no variant could share anything) nor the other way round.
     const bool eye_spec = Shader::EyeSpec::Enabled() && runtime_info.native_stereo &&
-                          runtime_info.stage != Shader::Stage::Compute;
+                          runtime_info.hw_stage != Shader::HwStage::Compute;
     // Both sides of the mask change together. AO bit 16 also denotes a reflection
     // composite, so require the AO bit as well before treating it as a mask writer.
     constexpr u8 lamp_mask = Shader::RuntimeInfo::VrAmbientOcclusionBit |
@@ -112,7 +112,7 @@ static u32 ShaderBinaryVersionOf(const Shader::RuntimeInfo& runtime_info) {
         (runtime_info.vr_ambient_occlusion & Shader::RuntimeInfo::VrMoonShadows) != 0;
     // VR_EXP_EYE_INDEX / VR_EXP_CULL: every module of such a session is kept apart.
     return ShaderBinaryVersion(
-               ScopeOf(epilogue, fragment, fragment ? runtime_info.fs_info.vr_cut : 0u), lamp,
+               ScopeOf(epilogue, fragment, fragment ? runtime_info.hw.fs.vr_cut : 0u), lamp,
                fog_composite, unrolled_ao, moon_shadow,
                fragment && (runtime_info.vr_composite_light & Shader::RuntimeInfo::VrCompositeBounce)) ^
            (eye_spec ? 0x8000'0000u : 0u) ^ (edges_in_shader ? 0x2000'0000u : 0u) ^
@@ -653,7 +653,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
     // module's descriptors would be bound one off. Stale, compiled again.
     // The same since the moonlight in the air (moon_shafts.h): its buffer, the moon's shadow atlas
     // (a host image) and the light-set table (a host buffer).
-    if (program->info.stage == Shader::Stage::Fragment &&
+    if (program->info.hw_stage == Shader::HwStage::Fragment &&
         Shader::Optimization::BounceLight::IsCompositeProgram(program->info.pgm_hash) &&
         (std::ranges::none_of(program->info.buffers, [](const Shader::BufferResource& buffer) {
              return buffer.buffer_type == Shader::BufferType::VrFogLights;
@@ -672,7 +672,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
     }
     // The soft particle programs declare lit smoke's buffer in every permutation since
     // 2026-11-11 (ParticleAirPass): one written before numbers its resources without it.
-    if (program->info.stage == Shader::Stage::Fragment &&
+    if (program->info.hw_stage == Shader::HwStage::Fragment &&
         Shader::Optimization::ParticleAir::IsParticleProgram(program->info.pgm_hash) &&
         std::ranges::none_of(program->info.buffers, [](const Shader::BufferResource& buffer) {
             return buffer.buffer_type == Shader::BufferType::VrParticleLights;
@@ -892,7 +892,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
             LOG_WARNING(Render_Vulkan,
                         "Cached permutation {} ({:#018x}) of {}_{:x} conflicts with {}, skipping "
                         "preload",
-                        perm_idx, expected_id, program->info.stage, program->info.pgm_hash,
+                        perm_idx, expected_id, program->info.hw_stage, program->info.pgm_hash,
                         it != modules.end()
                             ? fmt::format("index {} ({:#018x})", std::distance(modules.begin(), it),
                                           it->id)
@@ -912,7 +912,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
     }
     ++programs_generation;
     // Like a compile's selection: the pipeline is created with its stages' own runtime infos.
-    selection.positions.Set(spec.runtime_info.stage, outputs.position);
+    selection.positions.Set(spec.runtime_info.hw_stage, outputs.position);
     load_runtime_infos[stage] = spec.runtime_info;
     load_starts[stage] = spec.start;
     it_pgm.value()->InsertPermut(module, std::move(spec), perm_idx, expected_id,

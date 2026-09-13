@@ -219,7 +219,7 @@ bool Dominates(const IR::Inst* a, const IR::Inst* b, const IR::Block* entry) {
 
 void WetBloodPass(IR::Program& program, const RuntimeInfo& runtime_info) {
     auto& info = program.info;
-    if (info.stage != Stage::Fragment || program.blocks.empty() ||
+    if (info.hw_stage != HwStage::Fragment || program.blocks.empty() ||
         (runtime_info.vr_composite_light & RuntimeInfo::VrWetBlood) == 0) {
         return;
     }

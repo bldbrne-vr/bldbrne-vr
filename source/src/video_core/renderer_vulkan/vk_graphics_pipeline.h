@@ -22,7 +22,7 @@ class TextureCache;
 
 namespace Vulkan {
 
-static constexpr u32 MaxShaderStages = static_cast<u32>(Shader::LogicalStage::NumLogicalStages);
+static constexpr u32 MaxShaderStages = static_cast<u32>(Shader::SwStage::NumLogicalStages);
 static constexpr u32 MaxVertexBufferCount = 32;
 
 class Instance;
@@ -154,7 +154,7 @@ public:
                      u64 vertex_output_locations = 0);
     ~GraphicsPipeline();
 
-    const PositionInputs& PositionFor(Shader::Stage stage) const {
+    const PositionInputs& PositionFor(Shader::HwStage stage) const {
         return position_inputs.For(stage);
     }
 

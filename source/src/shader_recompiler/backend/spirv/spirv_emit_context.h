@@ -65,7 +65,7 @@ public:
         const Id output_id{DefineVariable(type, builtin, spv::StorageClass::Output)};
         if (location) {
             Decorate(output_id, spv::Decoration::Location, *location);
-            if (l_stage == LogicalStage::Vertex && stage == Stage::Vertex) {
+            if (sw_stage == SwStage::Vertex && stage == HwStage::Vertex) {
                 ASSERT(*location < 64);
                 info.vertex_output_locations |= u64{1} << *location;
             }
@@ -200,8 +200,8 @@ public:
     Info& info;
     const RuntimeInfo& runtime_info;
     const Profile& profile;
-    Stage stage;
-    LogicalStage l_stage{};
+    HwStage hw_stage;
+    SwStage sw_stage{};
 
     Id last_label{};
     // VR light shadows (emit_spirv_light_shadow.cpp): the shader's one-time setup, made at its
@@ -369,15 +369,15 @@ public:
     // renderer_vulkan/vr_dibr_upscale.h: baked addresses, no VrPushData).
     bool VertexMotion() const {
         // A body-map capture (VrMotion::Capture) is the moon's single-view shadow pass's.
-        return stage == Stage::Vertex && l_stage == LogicalStage::Vertex &&
+        return stage == HwStage::Vertex && sw_stage == SwStage::Vertex &&
                (!runtime_info.native_stereo || runtime_info.native_multiview ||
                 runtime_info.vr_motion.Capture()) &&
-               !runtime_info.vs_info.clip_disable && runtime_info.vr_motion.enabled &&
+               !runtime_info.hw.vs.clip_disable && runtime_info.vr_motion.enabled &&
                (UsesVrPushData() ||
                 (runtime_info.vr_motion.params_address && runtime_info.vr_motion.positions_address));
     }
     bool FragmentMotion() const {
-        return l_stage == LogicalStage::Fragment &&
+        return sw_stage == SwStage::Fragment &&
                (!runtime_info.native_stereo || runtime_info.native_multiview) &&
                runtime_info.vr_motion.enabled && !runtime_info.vr_motion.Capture();
     }
@@ -403,7 +403,7 @@ public:
     // ...and the last vertex stage (the hardware VS stage: the vertex or evaluation program, or
     // the geometry program) writes gl_Layer, the eye's layer of the two-layer attachments.
     bool NativeLayerOutput() const {
-        return NativeLayerDraws() && (stage == Stage::Vertex || l_stage == LogicalStage::Geometry);
+        return NativeLayerDraws() && (stage == HwStage::Vertex || sw_stage == SwStage::Geometry);
     }
     // vr_hud as a graphics stage reads its flags: without a layer draw's eye bit.
     Id NativeHud(Id hud);
@@ -420,7 +420,7 @@ public:
     // push block and reads the draw's projection, light tiles, cut and motion buffers from it at
     // run time.
     bool UsesVrPushData() const {
-        return runtime_info.native_stereo && l_stage != LogicalStage::Compute &&
+        return runtime_info.native_stereo && sw_stage != SwStage::Compute &&
                profile.SupportsVrPushData();
     }
     // A float of the push block: member `index`, or `component` of that vector member.

@@ -224,18 +224,18 @@ std::optional<PrepProgramResult> PipelineCache::PrepareProgram(const PrepStageRe
 
 std::optional<PrepProgramResult> PipelineCache::PrepareProgramLocked(
     const PrepStageRequest& request, PrepWorker& worker, PipelineSelection* selected) {
-    using Shader::LogicalStage;
+    using Shader::SwStage;
     // Tessellation reads a separate constant buffer; geometry carries copy-shader spans.
     // Until those inputs are owned, they take the ordinary selector's fallback.
-    if (request.logical_stage == LogicalStage::TessellationControl ||
-        request.logical_stage == LogicalStage::TessellationEval ||
-        request.logical_stage == LogicalStage::Geometry ||
+    if (request.logical_stage == SwStage::TessellationControl ||
+        request.logical_stage == SwStage::TessellationEval ||
+        request.logical_stage == SwStage::Geometry ||
         request.user.size() > Shader::NUM_USER_DATA_REGS) return {};
     const auto it = program_cache.find(request.hash);
     if (it == program_cache.end() || !it->second->prep_template) return {};
     const auto& program = *it->second;
     const auto& prototype = *program.prep_template;
-    if (prototype.stage != request.stage || prototype.l_stage != request.logical_stage) return {};
+    if (prototype.stage != request.stage || prototype.sw_stage != request.logical_stage) return {};
     auto [private_it, inserted] = worker.inputs.try_emplace(&prototype, prototype);
     auto& owned = private_it->second;
     auto& info = owned.info;
@@ -315,8 +315,8 @@ std::optional<PrepProgramResult> PipelineCache::PrepareProgramLocked(
     ScratchDraw::Scope input_scope{{&input, 1}};
     // As GetProgram: a fragment permutation keeps only the colour targets its program writes.
     auto runtime = request.runtime;
-    if (runtime.stage == Shader::Stage::Fragment)
-        runtime.fs_info.KeepWrittenColorBuffers(prototype.mrt_mask, profile.needs_unorm_fixup);
+    if (runtime.hw_stage == Shader::HwStage::Fragment)
+        runtime.hw.fs.KeepWrittenColorBuffers(prototype.mrt_mask, profile.needs_unorm_fixup);
     const Shader::StageSpecialization spec(info, runtime, profile, request.start, &fetch);
     // Match the same direction and first-permutation order as the ordinary selector.
     const auto module = std::ranges::find(program.modules, spec, &Program::Module::spec);
@@ -326,7 +326,7 @@ std::optional<PrepProgramResult> PipelineCache::PrepareProgramLocked(
     if (module->info) return {};
     // Copy directly into the worker's selection while the module is locked.
     // The verification-only caller needs just the result, and fragments have no position inputs.
-    if (selected && request.stage != Shader::Stage::Fragment) {
+    if (selected && request.stage != Shader::HwStage::Fragment) {
         selected->SetOutputs(request.stage, request.logical_stage, module->outputs);
     }
     return PrepProgramResult{module->id, // the permutation's id, as GetProgram returns it
@@ -473,7 +473,7 @@ bool PrepareVertexBlob(const PreparedDraw& draw, const AmdGpu::Regs& regs,
         return false;
     const PrepWorker::Inputs* vs = nullptr;
     for (u32 k = 0; k < draw.num_stages; ++k)
-        if (draw.stages[k].logical == static_cast<u32>(Shader::LogicalStage::Vertex))
+        if (draw.stages[k].logical == static_cast<u32>(Shader::SwStage::Vertex))
             vs = context.inputs[draw.stages[k].logical];
     if (count && (!vs || vs->register_reads.size() != count))
         return false;
@@ -590,7 +590,7 @@ bool PrepareResourcesBlob(const PreparedDraw& draw, const PrepGraphicsContext& c
                  (size == 320 && stage.pgm_hash == NativeProjection::ReflectionProgram)) &&
                 memory->ClampRangeSize(sharp.base_address, size) == size)
                 s.captures.push_back({sharp.base_address, size});
-            else if (stage.l_stage == Shader::LogicalStage::Vertex && size == 416 &&
+            else if (stage.sw_stage == Shader::SwStage::Vertex && size == 416 &&
                      sharp.base_address >= 0x10000)
                 s.captures.push_back({sharp.base_address, 12 * sizeof(float)});
         }
@@ -1281,8 +1281,8 @@ std::shared_ptr<GraphicsSubmission> PipelineCache::BuildGraphicsSubmission(
     return s;
 }
 
-bool PipelineCache::PrepareGraphicsStage(PipelineSelection& selected, Shader::Stage stage,
-                                        Shader::LogicalStage logical,
+bool PipelineCache::PrepareGraphicsStage(PipelineSelection& selected, Shader::HwStage stage,
+                                        Shader::SwStage logical,
                                         Shader::Backend::Bindings& binding, u32 view_mask,
                                         PrepGraphicsContext& context) {
     const auto index = static_cast<u32>(logical);
@@ -1297,8 +1297,8 @@ bool PipelineCache::PrepareGraphicsStage(PipelineSelection& selected, Shader::St
     auto& info = prepared->inputs->info;
     // The selection's runtime info as the owner's GetProgram leaves it (a compile thread builds
     // this draw's pipeline from it): the written colour targets only.
-    if (stage == Shader::Stage::Fragment)
-        selected.runtime_infos[index].fs_info.KeepWrittenColorBuffers(info.mrt_mask,
+    if (stage == Shader::HwStage::Fragment)
+        selected.runtime_infos[index].hw.fs.KeepWrittenColorBuffers(info.mrt_mask,
                                                                      profile.needs_unorm_fixup);
     context.inputs[index] = prepared->inputs;
     context.identity[index] = prepared->identity;
@@ -1334,16 +1334,16 @@ bool PipelineCache::PrepareGraphicsDraw(PrepGraphicsContext& context, const AmdG
     selected.vr_fs_cut = 0;
     selected.vr_motion = {};
     selected.prepared_vertex_hash.reset();
-    for (const auto stage : {Shader::Stage::Fragment, Shader::Stage::Vertex}) {
-        const auto logical = stage == Shader::Stage::Fragment ? Shader::LogicalStage::Fragment
-                                                              : Shader::LogicalStage::Vertex;
+    for (const auto stage : {Shader::HwStage::Fragment, Shader::HwStage::Vertex}) {
+        const auto logical = stage == Shader::HwStage::Fragment ? Shader::SwStage::Fragment
+                                                              : Shader::SwStage::Vertex;
         const auto* pgm = regs.ProgramForStage(static_cast<u32>(stage));
         if (!pgm || !pgm->Address<u32*>())
             continue;
         AmdGpu::BinaryInfo header{};
         if (!ReadShaderHeader(pgm->Address<u64>(), header))
             return false;
-        if (stage == Shader::Stage::Vertex)
+        if (stage == Shader::HwStage::Vertex)
             selected.prepared_vertex_hash = header.shader_hash;
         if (!regs.stage_enable.IsStageEnabled(static_cast<u32>(stage)))
             continue;
@@ -1360,7 +1360,7 @@ bool PipelineCache::PrepareGraphicsDraw(PrepGraphicsContext& context, const AmdG
     // a program without one cannot be prepared anyway). Stage A keeps it (TryPreparedGraphics).
     context.view_mask = view_mask;
     if (view_predict && view_mask == 3) {
-        const auto fs = static_cast<u32>(Shader::LogicalStage::Fragment);
+        const auto fs = static_cast<u32>(Shader::SwStage::Fragment);
         u32 mrt_mask = 0;
         bool mrt_known = true;
         if (context.active[fs]) {
@@ -1525,15 +1525,15 @@ void PipelineCache::OnProgramSelected(Program& program, size_t perm_idx,
         }
     }
     if (!PrepVerifyInterval() || ++prep_sequence % PrepVerifyInterval()) return;
-    if (info.l_stage == Shader::LogicalStage::TessellationControl ||
-        info.l_stage == Shader::LogicalStage::TessellationEval ||
-        info.l_stage == Shader::LogicalStage::Geometry) return;
+    if (info.sw_stage == Shader::SwStage::TessellationControl ||
+        info.sw_stage == Shader::SwStage::TessellationEval ||
+        info.sw_stage == Shader::SwStage::Geometry) return;
     if (!preparation) preparation = std::make_shared<PipelinePreparation>();
     PrepStageRequest request;
     request.hash = info.pgm_hash;
     request.program_base = info.ProgramBase();
-    request.stage = info.stage;
-    request.logical_stage = info.l_stage;
+    request.stage = info.hw_stage;
+    request.logical_stage = info.sw_stage;
     request.runtime = runtime;
     request.start = start;
     request.user.assign(info.UserData().begin(), info.UserData().end());

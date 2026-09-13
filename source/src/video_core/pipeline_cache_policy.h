@@ -37,7 +37,7 @@
 //    scope since the asymmetric geometry-stage remap): VrVertexRevision - the fragment and compute
 //    shaders and the other stages stay cached;
 //  - the fragment programs change: VrFragmentRevision - the other stages stay cached. The
-//    body-cutaway permutations (FragmentRuntimeInfo::vr_cut != 0) are fragment programs too: their
+//    body-cutaway permutations (HwFragmentRuntimeInfo::vr_cut != 0) are fragment programs too: their
 //    word carries VrFragmentRevision with VrCutRevision, so they follow every fragment change (until
 //    2026-11-16 a change to every fragment permutation had to bump VrCutRevision by hand, and 160's
 //    and 162's did not: a code review);
@@ -50,7 +50,7 @@
 // scoped bump makes one stage stale, the other stages' programs are still preloaded (the pipeline
 // itself is created again on first use, without recompiling those programs).
 //
-// History: VrRevision 2 = FragmentRuntimeInfo::vr_cut (a layout change too), 3 = the aa_mode=taa
+// History: VrRevision 2 = HwFragmentRuntimeInfo::vr_cut (a layout change too), 3 = the aa_mode=taa
 // jitter in ApplyStereoShift. Before the scoped revisions every word carried VrRevision; the
 // asymmetric projection changes RuntimeInfo layout (meta 4) and the vertex epilogue (vertex 1);
 // vertex 2 = asymmetric light rectangles, vertex 3 = eye-facing sprites in native stereo,
@@ -58,12 +58,12 @@
 // meta 10 = Info::vr_screen_rect (compute pixel-rectangle passes per eye); VrRevision 7 + meta 11
 // = Shader::VrPushData: the projection, the light tiles and the cut radii are pushed per draw
 // (every native graphics stage declares the longer push block; RuntimeInfo keeps their flags,
-// RuntimeInfo::native_asymmetric is new and FragmentRuntimeInfo::vr_cut only 1 then), so the
+// RuntimeInfo::native_asymmetric is new and HwFragmentRuntimeInfo::vr_cut only 1 then), so the
 // per-camera, per-tile and per-radius permutations of the caches before it are never used again;
 // VrRevision 8 + meta 12 = the object-motion buffers' addresses are pushed too (the push block
 // gains them; a motion permutation keeps only RuntimeInfo::vr_motion's flag and is now cached on
 // disk with its pipeline, while one with baked addresses, without VrPushData, still never is);
-// fragment 1 + cut 1 = FragmentRuntimeInfo::color_buffers keeps only the targets the program
+// fragment 1 + cut 1 = HwFragmentRuntimeInfo::color_buffers keeps only the targets the program
 // writes, in the form the recompiler reads them (KeepWrittenColorBuffers: no data format, the
 // number format's class, the swizzle as CompMapping::Map sees it; flat and native stereo alike):
 // the SPIR-V is the same, but the metas before it hold every bound target as its registers say
@@ -138,9 +138,9 @@ static_assert(Fits(VrVertexRevision, ScopedBits) && Fits(VrFragmentRevision, 12u
               "a scoped revision past its field: widen the word (and retire the old one), never wrap");
 
 // `hw_vertex`: the program runs as the hardware vertex stage (RuntimeInfo::stage ==
-// Shader::Stage::Vertex, also when it is the logical tessellation-evaluation stage) or as the
+// Shader::HwStage::Vertex, also when it is the logical tessellation-evaluation stage) or as the
 // geometry stage, or supplies its native position inputs (ShaderBinaryVersionOf);
-// `fragment` + `vr_cut`: a fragment program and its FragmentRuntimeInfo::vr_cut.
+// `fragment` + `vr_cut`: a fragment program and its HwFragmentRuntimeInfo::vr_cut.
 constexpr Scope ScopeOf(bool hw_vertex, bool fragment, std::uint32_t vr_cut) {
     if (hw_vertex) {
         return Scope::VertexEpilogue;

@@ -81,7 +81,7 @@ std::optional<IR::Value> Factor(IR::Block* block, u32 handle, u32 dword) {
 
 void LightShadowPass(IR::Program& program, const RuntimeInfo& runtime_info) {
     auto& info = program.info;
-    if (info.stage != Stage::Fragment || program.blocks.empty()) {
+    if (info.hw_stage != HwStage::Fragment || program.blocks.empty()) {
         return;
     }
     // A light the game shadows itself (its own shadow map, compared: the cube-shadowed point
@@ -451,7 +451,7 @@ namespace Shader::Optimization {
 // x in the entry block) and a red channel beside a packed-depth green (a fraction).
 void AmbientOcclusionPass(IR::Program& program, const RuntimeInfo& runtime_info) {
     auto& info = program.info;
-    if (info.stage != Stage::Fragment ||
+    if (info.hw_stage != HwStage::Fragment ||
         (runtime_info.vr_ambient_occlusion & RuntimeInfo::VrAmbientOcclusionBit) == 0 ||
         program.blocks.empty()) {
         return;
@@ -688,7 +688,7 @@ namespace Shader::Optimization {
 
 static void CinematicPass(IR::Program& program) {
     auto& info = program.info;
-    if (info.stage != Stage::Fragment || program.blocks.empty() ||
+    if (info.hw_stage != HwStage::Fragment || program.blocks.empty() ||
         !CinematicLook::IsGradingProgram(info.pgm_hash)) {
         return;
     }
@@ -760,7 +760,7 @@ static IR::Inst* ToneMapFloorOf(const IR::Value& v, int depth) {
 // of the floored channels x, each one's uses moved to VrFilmic's.
 static void FilmicPass(IR::Program& program, const RuntimeInfo& runtime_info) {
     auto& info = program.info;
-    if (info.stage != Stage::Fragment || program.blocks.empty() ||
+    if (info.hw_stage != HwStage::Fragment || program.blocks.empty() ||
         !CinematicLook::IsToneMapProgram(info.pgm_hash)) {
         return;
     }
@@ -890,7 +890,7 @@ void BouncePass(IR::Program& program, const RuntimeInfo& runtime_info) {
     CinematicPass(program);
     FilmicPass(program, runtime_info);
     auto& info = program.info;
-    if (info.stage != Stage::Fragment || program.blocks.empty()) {
+    if (info.hw_stage != HwStage::Fragment || program.blocks.empty()) {
         return;
     }
     // The lights in the air's buffer (fog_light.h): declared for every permutation of the

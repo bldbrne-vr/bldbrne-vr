@@ -539,7 +539,7 @@ struct Rasterizer::DrawPacket {
     bool AddCopyShaderWrites(const Shader::Info& stage, const Shader::BufferResource& desc) {
         static constexpr u64 CopyShaderHash = 0xfefebf9f;
         if (!g_copy_writes || stage.pgm_hash != CopyShaderHash ||
-            stage.l_stage != Shader::LogicalStage::Compute || stage.buffers.size() < 3 ||
+            stage.sw_stage != Shader::SwStage::Compute || stage.buffers.size() < 3 ||
             &desc != &stage.buffers[2])
             return false;
         struct Control {
@@ -851,7 +851,7 @@ struct Rasterizer::DrawPacket {
             owned[i].Capture(stage, stage->UserData(), stage->FlatUserData(),
                              stage->ProgramBase());
             reads[i].clear();
-            if (graphics && stage->l_stage == Shader::LogicalStage::Vertex) {
+            if (graphics && stage->sw_stage == Shader::SwStage::Vertex) {
                 if (reuse & PreparedPacket::Vertex) {
                     // Bit 32: the V#s TryPreparedGraphics compared with ReadUdReg on this thread,
                     // in the order of this pipeline's fetch attributes (PacketReuse).
@@ -920,7 +920,7 @@ struct Rasterizer::DrawPacket {
                                     LOG_INFO(Render_Vulkan,
                                              "FAST big write: shader {:#x} stage {} binding {} base {:#x} "
                                              "size {:#x} stride {} records {} mapped {:#x}",
-                                             stage->pgm_hash, static_cast<u32>(stage->l_stage),
+                                             stage->pgm_hash, static_cast<u32>(stage->sw_stage),
                                              &desc - stage->buffers.data(),
                                              sharp.base_address, sharp.GetSize(), sharp.GetStride(),
                                              sharp.num_records,
@@ -958,7 +958,7 @@ struct Rasterizer::DrawPacket {
                         Core::Memory::Instance()->ClampRangeSize(sharp.base_address, size) ==
                             size) {
                         CaptureMemory(sharp.base_address, size);
-                    } else if (stage->l_stage == Shader::LogicalStage::Vertex &&
+                    } else if (stage->sw_stage == Shader::SwStage::Vertex &&
                                sharp.GetSize() == 416 && sharp.base_address >= 0x10000) {
                         CaptureMemory(sharp.base_address, 12 * sizeof(float));
                     }
@@ -1021,7 +1021,7 @@ struct Rasterizer::DrawPacket {
                         flat.size() == source.flat_size &&
                         (flat.empty() ||
                          std::memcmp(flat.data(), source.flat, flat.size_bytes()) == 0);
-            if (stage->l_stage == Shader::LogicalStage::Vertex)
+            if (stage->sw_stage == Shader::SwStage::Vertex)
                 vs = k;
             ++k;
         }
@@ -1324,7 +1324,7 @@ struct Rasterizer::DrawPacket {
             for (const auto* stage : pipeline->GetStages()) {
                 if (!stage)
                     continue;
-                const auto writer = stage->l_stage == Shader::LogicalStage::Compute
+                const auto writer = stage->sw_stage == Shader::SwStage::Compute
                                         ? DA::Kind::Compute
                                         : DA::Kind::Graphics;
                 audit_unknown |= stage->uses_dma;
@@ -2490,7 +2490,7 @@ struct Rasterizer::DynSkip {
         unowned += !owned;
         const u32 primitive_type = regs.reg_array[DynSkipPrimitiveTypeWord];
 
-        const auto* light_vertex = pipeline->GetStages()[u32(Shader::LogicalStage::Vertex)];
+        const auto* light_vertex = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
         if (r.recording_view_mask == 3 && light_vertex &&
             NativeProjection::ScreenQuadShader(light_vertex->pgm_hash)) {
             // The light-scissor union depends on the per-eye cameras: always recompute.
@@ -4166,8 +4166,8 @@ std::optional<float> Rasterizer::VrGlowDepthCut(const GraphicsPipeline* pipeline
         return std::nullopt;
     }
     const auto& stages = pipeline->GetStages();
-    const auto* vs = stages[u32(Shader::LogicalStage::Vertex)];
-    const auto* fs = stages[u32(Shader::LogicalStage::Fragment)];
+    const auto* vs = stages[u32(Shader::SwStage::Vertex)];
+    const auto* fs = stages[u32(Shader::SwStage::Fragment)];
     if (!vs || !fs || !NativeProjection::GlowRaysComposite(vs->pgm_hash, fs->pgm_hash)) {
         return std::nullopt;
     }
@@ -4401,11 +4401,11 @@ bool Rasterizer::SkipNoopDraw(const GraphicsPipeline* pipeline, const RenderStat
     if (!FastRender::On(SkipNoopDraws)) {
         return false;
     }
-    using Shader::LogicalStage;
+    using Shader::SwStage;
     const auto stages = pipeline->GetStages();
     const auto& db = state.depth_stencil_attachment;
     if (state.num_color_attachments != 0 || db.has_depth || db.has_stencil || db.image_view ||
-        stages[static_cast<u32>(LogicalStage::Fragment)] != nullptr) {
+        stages[static_cast<u32>(SwStage::Fragment)] != nullptr) {
         return false; // an attachment or a guest pixel shader: not this shape
     }
     auto& s = noop_draw_stats;
@@ -4417,11 +4417,11 @@ bool Rasterizer::SkipNoopDraw(const GraphicsPipeline* pipeline, const RenderStat
         ++s.fallback[reason];
         return false;
     };
-    const Shader::Info* const vs = stages[static_cast<u32>(LogicalStage::Vertex)];
-    if (vs == nullptr || vs->stage != Shader::Stage::Vertex ||
-        stages[static_cast<u32>(LogicalStage::TessellationControl)] != nullptr ||
-        stages[static_cast<u32>(LogicalStage::TessellationEval)] != nullptr ||
-        stages[static_cast<u32>(LogicalStage::Geometry)] != nullptr) {
+    const Shader::Info* const vs = stages[static_cast<u32>(SwStage::Vertex)];
+    if (vs == nullptr || vs->stage != Shader::HwStage::Vertex ||
+        stages[static_cast<u32>(SwStage::TessellationControl)] != nullptr ||
+        stages[static_cast<u32>(SwStage::TessellationEval)] != nullptr ||
+        stages[static_cast<u32>(SwStage::Geometry)] != nullptr) {
         return fallback(NoopStages);
     }
     if (NoopStageMayWrite(*vs)) {
@@ -4485,12 +4485,12 @@ bool Rasterizer::SkipNoopDraw(const GraphicsPipeline* pipeline, const RenderStat
 
 const char* Rasterizer::NoopDrawRecheck(const GraphicsPipeline* pipeline,
                                         const RenderState& state) const {
-    using Shader::LogicalStage;
+    using Shader::SwStage;
     const auto& key = pipeline->GetGraphicsKey();
     if (key.mrt_mask != 0 || key.num_color_attachments != 0) {
         return "the pipeline key has colour targets";
     }
-    if (key.stage_hashes[static_cast<u32>(LogicalStage::Fragment)] != 0) {
+    if (key.stage_hashes[static_cast<u32>(SwStage::Fragment)] != 0) {
         return "the pipeline key has a pixel shader";
     }
     for (const auto& attachment : state.color_attachments) {
@@ -4525,7 +4525,7 @@ const char* Rasterizer::NoopDrawRecheck(const GraphicsPipeline* pipeline,
             continue;
         }
         ++present;
-        if (stage->l_stage != LogicalStage::Vertex || stage->stage != Shader::Stage::Vertex) {
+        if (stage->sw_stage != SwStage::Vertex || stage->stage != Shader::HwStage::Vertex) {
             return "a guest stage other than the hardware VS";
         }
         if (NoopStageMayWrite(*stage)) {
@@ -4825,7 +4825,7 @@ void Rasterizer::VrBumpEndFrame() {
 void Rasterizer::VrNativeDrawValues(const GraphicsPipeline* pipeline,
                                     const VR::CameraRecord& record) {
     const auto& regs = std::as_const(ScratchDraw::Registers(liverpool));
-    const auto* light_vertex = pipeline->GetStages()[u32(Shader::LogicalStage::Vertex)];
+    const auto* light_vertex = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
     const bool mirror = VrInMirrorPass();
     // GuestShaderKey is HashCombine(program, 0); classification uses the raw program hash.
     vr_light_tiles.valid = recording_view_mask == 3 && light_vertex &&
@@ -4851,7 +4851,7 @@ void Rasterizer::VrNativeDrawValues(const GraphicsPipeline* pipeline,
     if constexpr (Common::Log::Enabled) {
         // (Tests: each fragment program that draws with a depth, once: why it has one.)
         static std::unordered_set<u64> noted;
-        const auto* frag = pipeline->GetStages()[u32(Shader::LogicalStage::Fragment)];
+        const auto* frag = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
         if (vr_push.bump_depth > 0.0f && frag != nullptr && noted.size() < 512 &&
             noted.insert(frag->pgm_hash ^ (u64{vr_bump.draw_need} << 60) ^
                          (u64{recording_vr.cut_code != 0} << 62))
@@ -5745,7 +5745,7 @@ void Rasterizer::VrShadowGridBeforeDraw(const GraphicsPipeline* pipeline) {
     if (vr_grid_ready || !Grid::Enabled() || !VrLampShadowsOn() || !VR::GraphicsOn()) {
         return;
     }
-    const auto* fs = pipeline->GetStages()[u32(Shader::LogicalStage::Fragment)];
+    const auto* fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
     if (fs == nullptr || std::ranges::none_of(fs->buffers, [](const auto& buffer) {
             return buffer.buffer_type == Shader::BufferType::VrShadowGrid;
         })) {
@@ -7078,7 +7078,7 @@ void Rasterizer::VrMirrorCamera(bool mirrored, VAddr camera) {
 void Rasterizer::VrMirrorAhead() {
     vr_mirror_looked = true;
     for (const auto* stage : vr_mirror_pipeline->GetStages()) {
-        if (!stage || stage->l_stage == Shader::LogicalStage::Compute) {
+        if (!stage || stage->sw_stage == Shader::SwStage::Compute) {
             continue;
         }
         for (u32 i = 0; i < stage->buffers.size(); ++i) {
@@ -7183,7 +7183,7 @@ void Rasterizer::VrSceneMapsBeforeDraw(const GraphicsPipeline* pipeline) {
         !VrSceneMapsOn() || !VR::GraphicsOn() || VrInMirrorPass()) {
         return;
     }
-    const auto* fs = pipeline->GetStages()[u32(Shader::LogicalStage::Fragment)];
+    const auto* fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
     if (fs == nullptr) {
         return;
     }
@@ -7271,7 +7271,7 @@ void Rasterizer::VrPyramidBeforeDraw(const GraphicsPipeline* pipeline) {
         !Scene::Pyramid() || !VrSceneMaskOn() || !VR::GraphicsOn() || VrInMirrorPass()) {
         return;
     }
-    const auto* fs = pipeline->GetStages()[u32(Shader::LogicalStage::Fragment)];
+    const auto* fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
     const u64 frame = VR::DrawFrameRecord().id;
     if (frame == 0 || vr_pyramid_frame == frame) {
         return;
@@ -7326,7 +7326,7 @@ void Rasterizer::VrEdgesBeforeDraw(const GraphicsPipeline* pipeline) {
         !VrSceneMaskOn() || !VR::GraphicsOn() || VrInMirrorPass()) {
         return;
     }
-    const auto* fs = pipeline->GetStages()[u32(Shader::LogicalStage::Fragment)];
+    const auto* fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
     const u64 frame = VR::DrawFrameRecord().id;
     if (frame == 0 || vr_edges_frame == frame) {
         return;
@@ -7980,7 +7980,7 @@ WaterBudget g_water_budget;
 // A character's draw (its vertex stage reads a bone palette of 640 bytes or more:
 // vk_rasterizer_temporal.cpp HasCharacterSkeleton's test, Motion::ClassifyBuffer).
 static bool WaterCharacterDraw(const GraphicsPipeline* pipeline) {
-    const auto& vs = pipeline->GetStage(Shader::LogicalStage::Vertex);
+    const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
     for (const auto& resource : vs.buffers) {
         if (resource.IsSpecial()) {
             continue;
@@ -8065,8 +8065,8 @@ bool Rasterizer::WaterReflectionSkipped() {
                            ? AmdGpu::SearchBinaryInfo(pgm->Address<u32*>()).shader_hash
                            : 0;
             };
-            const u64 vs = hash_of(static_cast<u32>(Shader::Stage::Vertex));
-            const u64 ps = hash_of(static_cast<u32>(Shader::Stage::Fragment));
+            const u64 vs = hash_of(static_cast<u32>(Shader::HwStage::Vertex));
+            const u64 ps = hash_of(static_cast<u32>(Shader::HwStage::Fragment));
             if (seen.size() < 512 && seen.insert(cb0.Address() ^ (vs << 20) ^ (ps << 40)).second) {
                 const auto& db = regs.depth_buffer;
                 LOG_INFO(Render_Vulkan,
@@ -8264,18 +8264,18 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, bool is_indexed, u
         DrawCensus::Get().Note(state.width, state.height, state.num_color_attachments,
                                state.depth_stencil_attachment.image_view != vk::ImageView{},
                                state.probe_view_mask, cell,
-                               [&](Shader::LogicalStage want) -> u64 {
+                               [&](Shader::SwStage want) -> u64 {
                                    for (const auto* stage : pipeline->GetStages())
-                                       if (stage && stage->l_stage == want)
+                                       if (stage && stage->sw_stage == want)
                                            return stage->pgm_hash; // the guest program's hash
                                    return 0;
-                               }(Shader::LogicalStage::Vertex),
-                               [&](Shader::LogicalStage want) -> u64 {
+                               }(Shader::SwStage::Vertex),
+                               [&](Shader::SwStage want) -> u64 {
                                    for (const auto* stage : pipeline->GetStages())
-                                       if (stage && stage->l_stage == want)
+                                       if (stage && stage->sw_stage == want)
                                            return stage->pgm_hash;
                                    return 0;
-                               }(Shader::LogicalStage::Fragment));
+                               }(Shader::SwStage::Fragment));
     }
     VrNativeAudit(pipeline, &state);
     if (vr_temporal_enabled)
@@ -8331,7 +8331,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, bool is_indexed, u
     std::optional<VideoCore::VertexFetch> fetch;
     if (!is_indexed) {
         const auto [first_vertex, first_instance] = GetDrawOffsets(
-            regs, pipeline->GetStage(Shader::LogicalStage::Vertex), pipeline->GetFetchShader());
+            regs, pipeline->GetStage(Shader::SwStage::Vertex), pipeline->GetFetchShader());
         fetch = VideoCore::VertexFetch{first_vertex, regs.num_indices, first_instance,
                                        regs.num_instances.NumInstances()};
     }
@@ -8348,7 +8348,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, bool is_indexed, u
         VideoCore::BufferCache::EncodeVertexBinds(*binds, scheduler.Commands());
     }
     {
-        const u64 vs_hash = pipeline->GuestShaderKey(Shader::LogicalStage::Vertex);
+        const u64 vs_hash = pipeline->GuestShaderKey(Shader::SwStage::Vertex);
         auto vr = VR::StereoForDraw(state.width, state.height,
                                     state.depth_stencil_attachment.has_depth, vs_hash);
         if (vr_ui.native) {
@@ -8397,7 +8397,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, bool is_indexed, u
     }
 
     FastRender::BProfile::Scope b_recording{FastRender::BProfile::Recording};
-    const auto& vs_info = pipeline->GetStage(Shader::LogicalStage::Vertex);
+    const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
     const auto& fetch_shader = pipeline->GetFetchShader();
     const auto [vertex_offset, instance_offset] =
         g_draw_noalloc ? GetDrawOffsets(regs, vs_info, fetch_shader)
@@ -8508,7 +8508,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, bool is_indexed, u
     {
         // The lamp shadows' mask pass (the game's AO pass) at a finer rate than the foveation's
         // (light_shadow.h MaskFoveaInner); every other pass as the foveation has it.
-        const auto* const mask_fs = pipeline->GetStages()[static_cast<size_t>(Shader::LogicalStage::Fragment)];
+        const auto* const mask_fs = pipeline->GetStages()[static_cast<size_t>(Shader::SwStage::Fragment)];
         // (... and the two half-size passes that make the depth it reads, the linear depth
         // 0x01ae5388 and the depth shrink 0xe820ee9d: traced finely over depth drawn in the
         // foveation's blocks, every surface in the ring was a staircase that shadowed itself,
@@ -8532,8 +8532,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, bool is_indexed, u
     VrShadowNearClear(state, regs.depth_clear);
     if (GpuCrash::CheckpointsOn()) [[unlikely]] {
         const auto& hashes = pipeline->GetGraphicsKey().stage_hashes;
-        GpuCrash::NoteDraw(hashes[static_cast<size_t>(Shader::LogicalStage::Vertex)],
-                           hashes[static_cast<size_t>(Shader::LogicalStage::Fragment)]);
+        GpuCrash::NoteDraw(hashes[static_cast<size_t>(Shader::SwStage::Vertex)],
+                           hashes[static_cast<size_t>(Shader::SwStage::Fragment)]);
     }
     if (BatchCensus::Enabled()) [[unlikely]] {
         NoteBatchCensus(pipeline, state, is_indexed, index_offset);
@@ -8544,7 +8544,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, bool is_indexed, u
     if (GpuPassProfiler* const profiler = GpuPassProfiler::For(scheduler);
         profiler != nullptr && GpuPassProfiler::DrawsOn()) [[unlikely]] {
         const auto* const fs_info = pipeline->GetStages()[static_cast<size_t>(
-            Shader::LogicalStage::Fragment)];
+            Shader::SwStage::Fragment)];
         const u64 ps = fs_info != nullptr ? fs_info->pgm_hash : 0;
         const auto layout = NativeProjection::LightListLayout(ps);
         if (fs_info != nullptr && layout.kind != NativeProjection::LightKind::None) {
@@ -8866,7 +8866,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         VideoCore::BufferCache::EncodeVertexBinds(*binds, scheduler.Commands());
     }
     {
-        const u64 vs_hash = pipeline->GuestShaderKey(Shader::LogicalStage::Vertex);
+        const u64 vs_hash = pipeline->GuestShaderKey(Shader::SwStage::Vertex);
         auto vr = VR::StereoForDraw(state.width, state.height,
                                     state.depth_stencil_attachment.has_depth, vs_hash);
         if (vr_ui.native) {
@@ -8989,8 +8989,8 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     VrShadowNearClear(state, std::as_const(ScratchDraw::Registers(liverpool)).depth_clear);
     if (GpuCrash::CheckpointsOn()) [[unlikely]] {
         const auto& hashes = pipeline->GetGraphicsKey().stage_hashes;
-        GpuCrash::NoteDraw(hashes[static_cast<size_t>(Shader::LogicalStage::Vertex)],
-                           hashes[static_cast<size_t>(Shader::LogicalStage::Fragment)]);
+        GpuCrash::NoteDraw(hashes[static_cast<size_t>(Shader::SwStage::Vertex)],
+                           hashes[static_cast<size_t>(Shader::SwStage::Fragment)]);
     }
 
     // We can safely ignore both SGPR UD indices and results of fetch shader parsing, as vertex and
@@ -9036,9 +9036,9 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
 // size, view mask, shaders and target formats (bbport vk_rasterizer.cpp:4666-4699, MarkPass).
 void Rasterizer::LabelGpuPass(GpuPassProfiler& profiler, const GraphicsPipeline* pipeline,
                               const RenderState& state) {
-    const u64 vs_hash = pipeline->GetStage(Shader::LogicalStage::Vertex).pgm_hash;
+    const u64 vs_hash = pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash;
     const Shader::Info* const ps =
-        pipeline->GetStages()[static_cast<u32>(Shader::LogicalStage::Fragment)];
+        pipeline->GetStages()[static_cast<u32>(Shader::SwStage::Fragment)];
     const u64 ps_hash = ps != nullptr ? ps->pgm_hash : 0;
     const u32 targets =
         std::min<u32>(static_cast<u32>(std::bit_width(pipeline->GetGraphicsKey().mrt_mask)),
@@ -9410,7 +9410,7 @@ void Rasterizer::DispatchDirectRecord(const ComputePipeline* pipeline) {
     FastRender::BProfile::Scope b_detail{FastRender::BProfile::ComputeHle};
     const auto& cs_program = ScratchDraw::ComputeRegisters(liverpool);
     VrNativeAudit(pipeline, nullptr);
-    const auto& cs = pipeline->GetStage(Shader::LogicalStage::Compute);
+    const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
     if (VrLogDispatch(pipeline, false)) {
         return; // the draw inspector's `skipcs`
     }
@@ -9650,7 +9650,7 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
         return; // the draw inspector's `skipcs`
     }
     if (vr_temporal_enabled)
-        VrTemporalDispatch(pipeline->GetStage(Shader::LogicalStage::Compute).pgm_hash);
+        VrTemporalDispatch(pipeline->GetStage(Shader::SwStage::Compute).pgm_hash);
     if (!BindResources(pipeline)) {
         return;
     }
@@ -9667,7 +9667,7 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
 
     scheduler.EndRendering();
     if (GpuPassProfiler* const profiler = GpuPassProfiler::For(scheduler)) [[unlikely]] {
-        const u64 cs_hash = pipeline->GetStage(Shader::LogicalStage::Compute).pgm_hash;
+        const u64 cs_hash = pipeline->GetStage(Shader::SwStage::Compute).pgm_hash;
         profiler->Mark(GpuPassProfiler::Mix(0xD15A'0000'0002ull, cs_hash),
                        GpuPassProfiler::Group::Dispatch, [&] {
                            return fmt::format("dispatch indirect cs {:08x}{}", cs_hash,
@@ -9675,7 +9675,7 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
                        });
     }
     FastRender::BProfile::Scope b_recording{FastRender::BProfile::Recording};
-    const auto& cs = pipeline->GetStage(Shader::LogicalStage::Compute);
+    const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
     EyeOverlap::Check* const eye_overlap = EyeOverlapBegin(cs); // bit 53, null when off
     // Compute pushes PushData alone (no VR values after it).
     pipeline->BindResources(set_writes, buffer_barriers, push_data, {}, NativeHandles(),
@@ -10722,7 +10722,7 @@ bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
     // we can skip the whole dispatch and update the tracked state instead. Also, it is not
     // intended to be consumed and in such rare cases (e.g. HTile introspection, CRAA) we
     // will need its full emulation anyways.
-    const auto& info = pipeline->GetStage(Shader::LogicalStage::Compute);
+    const auto& info = pipeline->GetStage(Shader::SwStage::Compute);
 
     // Assume if a shader reads metadata, it is a copy shader.
     for (const auto& desc : info.buffers) {
@@ -10797,7 +10797,7 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
 
     // Ensure shader only has 2 bound buffers
     const auto& cs_pgm = std::as_const(ScratchDraw::ComputeRegisters(liverpool));
-    const auto& info = pipeline->GetStage(Shader::LogicalStage::Compute);
+    const auto& info = pipeline->GetStage(Shader::SwStage::Compute);
     // VR_PERF_PROBE (tests): why a two-buffer compute shader is
     // not turned into an image copy, logged once per shader and reason (64 at most), with both
     // buffers and the images at their addresses. No effect on what is recorded.
@@ -11295,7 +11295,7 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
 
     // Ensure shader only has 2 bound buffers
     const auto& cs_pgm = std::as_const(ScratchDraw::ComputeRegisters(liverpool));
-    const auto& info = pipeline->GetStage(Shader::LogicalStage::Compute);
+    const auto& info = pipeline->GetStage(Shader::SwStage::Compute);
     // Bit 55: why the shader is refused, noted for IsComputeClearFill's counters. Also logged
     // once per (shader, reason): with the bit for cs 8b355b5a only, with VR_PERF_PROBE for it and
     // for every shader past the first check. No effect on what is recorded.
@@ -11398,7 +11398,7 @@ bool Rasterizer::IsComputeClearFill(const Pipeline* pipeline) {
     if (!pipeline->IsCompute() || !FastRender::On(ComputeClearFill)) {
         return false;
     }
-    const auto& info = pipeline->GetStage(Shader::LogicalStage::Compute);
+    const auto& info = pipeline->GetStage(Shader::SwStage::Compute);
     if (info.pgm_hash != ClearShaderHash) {
         return false;
     }
@@ -11948,7 +11948,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
     SmallUploadBatch upload_batch{
         buffer_cache, instance, stage, {buffer_bindings.data(), buffer_bindings.size()}};
     const auto shared_shadow_test = [&] {
-        return stage.l_stage != Shader::LogicalStage::Compute && db_desc.first &&
+        return stage.sw_stage != Shader::SwStage::Compute && db_desc.first &&
                NativeStereo::SharedShadowAtlas(texture_cache.GetImage(db_desc.first).info);
     };
     // FAST_CPU_CB_MEMO: asked once here (the shadow test only when a buffer follows, as the loop
@@ -11996,7 +11996,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
         // Flat user data is bound verbatim. A vertex constant can carry an eye-specific
         // camera only in the 864-byte scene layout. Keep the audit and verification paths.
         const bool plain_constant = constant && size != 864 && !desc.is_written &&
-            (stage.l_stage == Shader::LogicalStage::Vertex ||
+            (stage.sw_stage == Shader::SwStage::Vertex ||
              desc.buffer_type == Shader::BufferType::Flatbuf) &&
             !cb_verify && !g_camera_audit;
         if (plain_constant) {
@@ -12036,7 +12036,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
         NativeStereo::CameraConstants temporal_camera;
         const VideoCore::Buffer* owner = nullptr; // bit 25: the buffer this descriptor names
         const bool capture_temporal = vr_temporal && vr_temporal->gbuffer &&
-                                      stage.l_stage == Shader::LogicalStage::Vertex &&
+                                      stage.sw_stage == Shader::SwStage::Vertex &&
                                       vr_temporal->scene.Active();
         constant_bind_hits += constant != nullptr;
         bool projection_paired = false, mirrored = false;
@@ -12045,7 +12045,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
         // pairing call is a plain test, so the order changes nothing else.)
         const bool camera =
             size == 864 && NativeStereo::Enabled() &&
-            (stage.l_stage == Shader::LogicalStage::Compute || recording_view_mask != 0) &&
+            (stage.sw_stage == Shader::SwStage::Compute || recording_view_mask != 0) &&
             !desc.IsSpecial() && !desc.is_written &&
             (constant ? constant->camera : NativeStereo::CameraBuffer(
                 buffer_cache.GetUtilityBuffer(VideoCore::MemoryUsage::Stream),
@@ -12055,7 +12055,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
         // The frame's camera for the lamp shadows' slots (VrFogCaptureSceneView): the first scene
         // camera block bound this frame.
         if (size == 864 && !desc.IsSpecial() && !desc.is_written && vr_fog.view_frame != vr_fog.frame &&
-            recording_view_mask != 0 && stage.l_stage != Shader::LogicalStage::Compute &&
+            recording_view_mask != 0 && stage.sw_stage != Shader::SwStage::Compute &&
             VrSceneMapsOn() && !VrInMirrorPass() &&
             (constant || !buffer_cache.IsRegionGpuModified(vsharp.base_address, size))) [[unlikely]] {
             VrFogCaptureSceneView(constant ? reinterpret_cast<const float*>(constant_ring->mapped_data.data() +
@@ -12090,7 +12090,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
             native_paired_buffers |= u64{1} << i;
         if (projection_paired)
             native_projected_buffers |= u64{1} << i;
-        if (camera && stage.l_stage != Shader::LogicalStage::Compute && !vr_mirror_noted)
+        if (camera && stage.sw_stage != Shader::SwStage::Compute && !vr_mirror_noted)
             VrMirrorCamera(mirrored, vsharp.base_address);
         // (320: the game's reflections, NativeProjection::ReflectionLayout; that program only.)
         const bool light_size =
@@ -12099,17 +12099,17 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
         // A light of a planar reflection's pass (VrInMirrorPass): paired here upside down, also
         // when Stage A paired it (A does not know the pass), from A's copy of its bytes. Its draw's
         // camera is noted first (VrMirrorAhead): it may bind after the light.
-        if (mirror_flip && light_size && stage.l_stage == Shader::LogicalStage::Fragment &&
+        if (mirror_flip && light_size && stage.sw_stage == Shader::SwStage::Fragment &&
             recording_view_mask == 3 && !vr_mirror_noted && !vr_mirror_looked &&
             !desc.IsSpecial() && !desc.is_written)
             VrMirrorAhead();
         const bool mirror_light =
-            light_size && stage.l_stage == Shader::LogicalStage::Fragment && VrInMirrorPass();
+            light_size && stage.sw_stage == Shader::SwStage::Fragment && VrInMirrorPass();
         const bool ring_light = constant && !mirror_light;
         const bool lighting =
             (cb_memo ? asymmetric_memo : NativeStereo::AsymmetricProjection()) &&
-            (stage.l_stage == Shader::LogicalStage::Compute ||
-             (recording_view_mask != 0 && stage.l_stage == Shader::LogicalStage::Fragment)) &&
+            (stage.sw_stage == Shader::SwStage::Compute ||
+             (recording_view_mask != 0 && stage.sw_stage == Shader::SwStage::Fragment)) &&
             !desc.IsSpecial() && !desc.is_written && light_size &&
             (constant || !buffer_cache.IsRegionGpuModified(vsharp.base_address, size)) &&
             (ring_light ? constant->lighting : NativeStereo::LightingBuffer(
@@ -12125,7 +12125,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
         // (vr_warp first: with a headset this test ends at once, the user, 2026-12-14: "I do not
         // want ANY perf hit in VR".)
         if (!vr_warp && FlatNewGraphics() && !lighting && light_size &&
-            stage.l_stage == Shader::LogicalStage::Fragment && !desc.IsSpecial() &&
+            stage.sw_stage == Shader::SwStage::Fragment && !desc.IsSpecial() &&
             !desc.is_written && !mirror_light &&
             (constant || !buffer_cache.IsRegionGpuModified(vsharp.base_address, size))) [[unlikely]] {
             NativeStereo::PublishFlatLightInverse(
@@ -12154,7 +12154,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
         const bool screen_point =
             !camera && !lighting &&
             (cb_memo ? asymmetric_memo : NativeStereo::AsymmetricProjection()) &&
-            recording_view_mask != 0 && stage.l_stage == Shader::LogicalStage::Fragment &&
+            recording_view_mask != 0 && stage.sw_stage == Shader::SwStage::Fragment &&
             i == 0 && NativeStereo::ScreenPointShader(stage.pgm_hash) && !desc.IsSpecial() &&
             !desc.is_written && (constant || !buffer_cache.IsRegionGpuModified(vsharp.base_address, size)) &&
             NativeStereo::ScreenPointBuffer(
@@ -12170,7 +12170,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
         bool screen_rect = false;
         if (!camera && !lighting && !screen_point && rect.Valid() && i == rect.binding &&
             rect.image < stage.images.size() && NativeStereo::Enabled() &&
-            stage.l_stage == Shader::LogicalStage::Compute && !desc.IsSpecial() &&
+            stage.sw_stage == Shader::SwStage::Compute && !desc.IsSpecial() &&
             !desc.is_written && vr_eye_extent[0] != 0 &&
             (constant || !buffer_cache.IsRegionGpuModified(vsharp.base_address, size))) {
             const auto image = stage.images[rect.image].GetSharp(stage);
@@ -12193,7 +12193,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
         // a copy per eye with its lights moved like that eye's camera.
         const bool light_list =
             light_view_paired && i == 1 && !camera && !lighting && !screen_point && !screen_rect &&
-            stage.l_stage == Shader::LogicalStage::Fragment && recording_view_mask != 0 &&
+            stage.sw_stage == Shader::SwStage::Fragment && recording_view_mask != 0 &&
             !desc.IsSpecial() && !desc.is_written && NativeStereo::LightListShader(stage.pgm_hash) &&
             (constant || !buffer_cache.IsRegionGpuModified(vsharp.base_address, size)) &&
             NativeStereo::LightListBuffer(
@@ -12206,7 +12206,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
         // Light in the air (fog_light.h): the light pass's camera (its light208 buffer, before
         // its list), for where its lights are in the world ...
         if (i == 0 && size == 208 && (vr_fog.on || Shader::Optimization::BodyShadow::Enabled()) &&
-            stage.l_stage == Shader::LogicalStage::Fragment && !desc.IsSpecial() && !desc.is_written) {
+            stage.sw_stage == Shader::SwStage::Fragment && !desc.IsSpecial() && !desc.is_written) {
             const auto kind = NativeProjection::LightListLayout(stage.pgm_hash).kind;
             const bool frame_candidate = kind == NativeProjection::LightKind::Point ||
                 (kind == NativeProjection::LightKind::None && VrSceneMapsOn() &&
@@ -12222,7 +12222,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
         // ... and the frame's point lights, from the light pass's lists (the fog's, and his body
         // maps' lamps: vr_body_maps.h).
         if (i == 1 && (vr_fog.on || Shader::Optimization::BodyShadow::Enabled()) &&
-            stage.l_stage == Shader::LogicalStage::Fragment &&
+            stage.sw_stage == Shader::SwStage::Fragment &&
             !desc.IsSpecial() && !desc.is_written &&
             NativeProjection::LightListFor(stage.pgm_hash, size).kind !=
                 NativeProjection::LightKind::None &&
@@ -12239,7 +12239,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
         // only with the moonlight on, and with it off no lamp had a glow at all.)
         // (Buffer 0 of a fragment program first: Halos() is a function-local static, its guard read
         // at every buffer of every draw until 2026-11-17.)
-        if (i == 0 && stage.l_stage == Shader::LogicalStage::Fragment &&
+        if (i == 0 && stage.sw_stage == Shader::SwStage::Fragment &&
             (vr_moon.on || (vr_fog.on && Shader::Optimization::AirLight::Halos())) &&
             !desc.IsSpecial() && !desc.is_written &&
             (Shader::Optimization::MoonShafts::IsShadowProgram(stage.pgm_hash) ||
@@ -12257,7 +12257,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
         }
         // The air pass's mist (air_light.h Mist): this frame's view to world, from the reflections
         // pass's own buffer (the half-size host's: its rows 32..43).
-        if (vr_moon.on && i == 0 && size == 320 && stage.l_stage == Shader::LogicalStage::Fragment &&
+        if (vr_moon.on && i == 0 && size == 320 && stage.sw_stage == Shader::SwStage::Fragment &&
             !desc.IsSpecial() && !desc.is_written &&
             Shader::Optimization::AirLight::IsHalfProgram(stage.pgm_hash) &&
             (constant || !buffer_cache.IsRegionGpuModified(vsharp.base_address, size))) {
@@ -12271,7 +12271,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
             (size == 864 || size == 208 || size == 272 || size == 336 || size == 416) &&
             !buffer_cache.IsRegionGpuModified(vsharp.base_address, size))
             NativeStereo::AuditCameraBuffer(reinterpret_cast<const float*>(vsharp.base_address),
-                                            u32(size), stage.pgm_hash, u32(stage.l_stage), i,
+                                            u32(size), stage.pgm_hash, u32(stage.sw_stage), i,
                                             camera || lighting, projection_paired || lighting,
                                             VR::DrawFrameRecord(),
                                             (camera && mirrored) || (lighting && mirror_light));
@@ -12619,8 +12619,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
     // may build it from what its export stage computed. Either may have read a paired camera:
     // the flags of all of them are combined, so neither the eye shift nor the remap is applied twice.
     if (stereo_pipeline &&
-        (stage.stage == Shader::Stage::Vertex || stage.stage == Shader::Stage::Geometry ||
-         stage.stage == Shader::Stage::Export)) {
+        (stage.stage == Shader::HwStage::Vertex || stage.stage == Shader::HwStage::Geometry ||
+         stage.stage == Shader::HwStage::Export)) {
         const auto& inputs = stereo_pipeline->PositionFor(stage.stage);
         u32 flags = 0;
         if (inputs.camera && (inputs.camera & native_paired_buffers) == inputs.camera)
@@ -12984,18 +12984,18 @@ bool Rasterizer::BindTexturesFromMemoFast(const BindMemo::Entry& entry,
 void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding) {
     ScratchProfile::Cpu scratch_cpu(10, "Rasterizer::BindTextures");
     // Moonlight in the air (moon_shafts.h): the shadow pass's atlas, the light composite's.
-    if (vr_moon.on && stage.l_stage == Shader::LogicalStage::Fragment &&
+    if (vr_moon.on && stage.sw_stage == Shader::SwStage::Fragment &&
         Shader::Optimization::MoonShafts::IsShadowProgram(stage.pgm_hash)) [[unlikely]] {
         VrMoonCaptureAtlas(stage);
     }
     // The air pass (air_light.h): the moon's shadow pass's eye depth and picture, the composite's.
-    if ((vr_moon.on || vr_fog.on) && stage.l_stage == Shader::LogicalStage::Fragment &&
+    if ((vr_moon.on || vr_fog.on) && stage.sw_stage == Shader::SwStage::Fragment &&
         (Shader::Optimization::MoonShafts::IsShadowProgram(stage.pgm_hash) ||
          Shader::Optimization::BounceLight::IsCompositeProgram(stage.pgm_hash))) [[unlikely]] {
         VrAirCapture(stage);
     }
     // The bump map's class for this draw (a G-buffer program with one: BumpHeightPass).
-    if (stage.l_stage == Shader::LogicalStage::Fragment) {
+    if (stage.sw_stage == Shader::SwStage::Fragment) {
         vr_bump.draw_need = NeedKeep;
         if (stage.vr_bump_image < stage.images.size()) {
             const auto& desc = stage.images[stage.vr_bump_image];
@@ -13142,7 +13142,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
             continue;
         }
         if (Shader::Optimization::BumpProbe::Dir() != nullptr &&
-            stage.l_stage == Shader::LogicalStage::Fragment) [[unlikely]] {
+            stage.sw_stage == Shader::SwStage::Fragment) [[unlikely]] {
             VrBumpProbe(stage, static_cast<u32>(&image_desc - stage.images.data()), tsharp, memory);
         }
         // (A lamp's shadow map: a small array of at least six layers, a cube's faces; never one
@@ -14401,7 +14401,7 @@ void Rasterizer::UpdateViewportScissorState(const GraphicsPipeline* pipeline,
                     LOG_INFO(Render_Vulkan,
                              "VR light scissor: shader {:#x} hardware union active; left [{}, {}, "
                              "{}, {}] right [{}, {}, {}, {}]",
-                             pipeline->GetStages()[u32(Shader::LogicalStage::Vertex)]->pgm_hash,
+                             pipeline->GetStages()[u32(Shader::SwStage::Vertex)]->pgm_hash,
                              light_bounds[0][0], light_bounds[0][1], light_bounds[0][2],
                              light_bounds[0][3], light_bounds[1][0], light_bounds[1][1],
                              light_bounds[1][2], light_bounds[1][3]);

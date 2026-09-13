@@ -88,7 +88,7 @@ struct Saved {
     u64 hash{};
     u64 perm_id{};
     u32 stage{};
-    u32 l_stage{};
+    u32 sw_stage{};
     u64 program_base{};
     std::array<u32, Shader::ShaderParams::NumShaderUserData> user{};
     Shader::Backend::Bindings binding{};

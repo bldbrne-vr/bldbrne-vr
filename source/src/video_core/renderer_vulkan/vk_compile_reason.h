@@ -115,20 +115,65 @@ inline void DiffRuntime(const Shader::RuntimeInfo& a, const Shader::RuntimeInfo&
     if (a.native_light_bounds != b.native_light_bounds) {
         out.Add("native_light_bounds");
     }
-    using Shader::Stage;
-    // The tessellation fields the stages share (protected bases, reached through the union).
-    const auto common = [&](std::string_view cp_stride, std::string_view type,
-                            std::string_view topology, std::string_view partitioning) {
-        Field(out, cp_stride, a.hs_es_vs_info.hs_output_cp_stride,
-              b.hs_es_vs_info.hs_output_cp_stride);
-        Field(out, type, a.es_vs_info.tess_type, b.es_vs_info.tess_type);
-        Field(out, topology, a.es_vs_info.tess_topology, b.es_vs_info.tess_topology);
-        Field(out, partitioning, a.es_vs_info.tess_partitioning, b.es_vs_info.tess_partitioning);
-    };
-    switch (a.stage) {
-    case Stage::Fragment: {
-        const auto& x = a.fs_info;
-        const auto& y = b.fs_info;
+    using Shader::HwStage;
+    using Shader::SwStage;
+    Field(out, "hw_stage", a.hw_stage, b.hw_stage);
+    Field(out, "sw_stage", a.sw_stage, b.sw_stage);
+    if (a.hw_stage != b.hw_stage || a.sw_stage != b.sw_stage) {
+        return;
+    }
+    {
+        const auto& x = a.props;
+        const auto& y = b.props;
+        Field(out, "num_user_data", x.num_user_data, y.num_user_data);
+        Field(out, "num_input_vgprs", x.num_input_vgprs, y.num_input_vgprs);
+        Field(out, "num_allocated_vgprs", x.num_allocated_vgprs, y.num_allocated_vgprs);
+        Field(out, "fp_denorm_mode32", x.fp_denorm_mode32, y.fp_denorm_mode32);
+        Field(out, "fp_denorm_mode16_64", x.fp_denorm_mode16_64, y.fp_denorm_mode16_64);
+        Field(out, "fp_round_mode32", x.fp_round_mode32, y.fp_round_mode32);
+        Field(out, "fp_round_mode16_64", x.fp_round_mode16_64, y.fp_round_mode16_64);
+    }
+    // The software stage's fields (RuntimeInfo::HasSameSwInfo).
+    switch (a.sw_stage) {
+    case SwStage::Vertex: {
+        const auto& x = a.sw.vs;
+        const auto& y = b.sw.vs;
+        Field(out, "vs.step_rate_0", x.step_rate_0, y.step_rate_0);
+        Field(out, "vs.step_rate_1", x.step_rate_1, y.step_rate_1);
+        Field(out, "vs.tess_emulated_primitive", x.tess_emulated_primitive,
+              y.tess_emulated_primitive);
+        break;
+    }
+    case SwStage::TessellationControl: {
+        const auto& x = a.sw.tcs;
+        const auto& y = b.sw.tcs;
+        Field(out, "tcs.hs_output_cp_stride", x.hs_output_cp_stride, y.hs_output_cp_stride);
+        Field(out, "tcs.num_input_control_points", x.num_input_control_points,
+              y.num_input_control_points);
+        Field(out, "tcs.num_threads", x.num_threads, y.num_threads);
+        Field(out, "tcs.tess_type", x.tess_type, y.tess_type);
+        Field(out, "tcs.offchip_lds_enable", x.offchip_lds_enable, y.offchip_lds_enable);
+        Field(out, "tcs.ls_stride", x.ls_stride, y.ls_stride);
+        Field(out, "tcs.hs_output_base", x.hs_output_base, y.hs_output_base);
+        break;
+    }
+    case SwStage::TessellationEval: {
+        const auto& x = a.sw.tes;
+        const auto& y = b.sw.tes;
+        Field(out, "tes.hs_output_cp_stride", x.hs_output_cp_stride, y.hs_output_cp_stride);
+        Field(out, "tes.tess_type", x.tess_type, y.tess_type);
+        Field(out, "tes.tess_topology", x.tess_topology, y.tess_topology);
+        Field(out, "tes.tess_partitioning", x.tess_partitioning, y.tess_partitioning);
+        break;
+    }
+    default:
+        break;
+    }
+    // The hardware stage's fields (RuntimeInfo::HasSameHwInfo).
+    switch (a.hw_stage) {
+    case HwStage::Fragment: {
+        const auto& x = a.hw.fs;
+        const auto& y = b.hw.fs;
         for (u32 i = 0; i < Shader::MaxColorBuffers; ++i) {
             if (!(x.color_buffers[i] == y.color_buffers[i])) {
                 out.Add("fs.color_buffers", i);
@@ -151,52 +196,30 @@ inline void DiffRuntime(const Shader::RuntimeInfo& a, const Shader::RuntimeInfo&
         }
         break;
     }
-    case Stage::Vertex: {
-        const auto& x = a.vs_info;
-        const auto& y = b.vs_info;
-        common("vs.hs_output_cp_stride", "vs.tess_type", "vs.tess_topology",
-               "vs.tess_partitioning");
+    case HwStage::Vertex: {
+        const auto& x = a.hw.vs;
+        const auto& y = b.hw.vs;
         Field(out, "vs.num_outputs", x.num_outputs, y.num_outputs);
         Field(out, "vs.outputs", x.outputs, y.outputs);
         Field(out, "vs.foreground_probe", x.foreground_probe, y.foreground_probe);
-        Field(out, "vs.tess_emulated_primitive", x.tess_emulated_primitive,
-              y.tess_emulated_primitive);
         Field(out, "vs.emulate_depth_negative_one_to_one", x.emulate_depth_negative_one_to_one,
               y.emulate_depth_negative_one_to_one);
         Field(out, "vs.clip_disable", x.clip_disable, y.clip_disable);
-        Field(out, "vs.step_rate_0", x.step_rate_0, y.step_rate_0);
-        Field(out, "vs.step_rate_1", x.step_rate_1, y.step_rate_1);
         Field(out, "vs.user_clip_plane_mask", x.user_clip_plane_mask, y.user_clip_plane_mask);
         break;
     }
-    case Stage::Export:
-        common("es.hs_output_cp_stride", "es.tess_type", "es.tess_topology",
-               "es.tess_partitioning");
-        Field(out, "es.vertex_data_size", a.es_info.vertex_data_size, b.es_info.vertex_data_size);
+    case HwStage::Export:
+        Field(out, "es.vertex_data_size", a.hw.es.vertex_data_size, b.hw.es.vertex_data_size);
         break;
-    case Stage::Hull: {
-        const auto& x = a.hs_info;
-        const auto& y = b.hs_info;
-        Field(out, "hs.hs_output_cp_stride", a.hs_es_vs_info.hs_output_cp_stride,
-              b.hs_es_vs_info.hs_output_cp_stride);
-        Field(out, "hs.num_input_control_points", x.num_input_control_points,
-              y.num_input_control_points);
-        Field(out, "hs.num_threads", x.num_threads, y.num_threads);
-        Field(out, "hs.tess_type", x.tess_type, y.tess_type);
-        Field(out, "hs.offchip_lds_enable", x.offchip_lds_enable, y.offchip_lds_enable);
-        Field(out, "hs.ls_stride", x.ls_stride, y.ls_stride);
-        Field(out, "hs.hs_output_base", x.hs_output_base, y.hs_output_base);
+    case HwStage::Local:
+        Field(out, "ls.ls_stride", a.hw.ls.ls_stride, b.hw.ls.ls_stride);
         break;
-    }
-    case Stage::Local:
-        Field(out, "ls.ls_stride", a.ls_info.ls_stride, b.ls_info.ls_stride);
-        break;
-    case Stage::Geometry: {
-        const auto& x = a.gs_info;
-        const auto& y = b.gs_info;
+    case HwStage::Geometry: {
+        const auto& x = a.hw.gs;
+        const auto& y = b.hw.gs;
         Field(out, "gs.num_outputs", x.num_outputs, y.num_outputs);
         Field(out, "gs.outputs", x.outputs, y.outputs);
-        // As GeometryRuntimeInfo::operator== has it: both non-zero, not equal.
+        // As HwGeometryRuntimeInfo::operator== has it: both non-zero, not equal.
         if (!(x.num_invocations && y.num_invocations)) {
             out.Add("gs.num_invocations");
         }
@@ -206,9 +229,9 @@ inline void DiffRuntime(const Shader::RuntimeInfo& a, const Shader::RuntimeInfo&
         Field(out, "gs.vs_copy_hash", x.vs_copy_hash, y.vs_copy_hash);
         break;
     }
-    case Stage::Compute:
-        Field(out, "cs.workgroup_size", a.cs_info.workgroup_size, b.cs_info.workgroup_size);
-        Field(out, "cs.tgid_enable", a.cs_info.tgid_enable, b.cs_info.tgid_enable);
+    case HwStage::Compute:
+        Field(out, "cs.workgroup_size", a.hw.cs.workgroup_size, b.hw.cs.workgroup_size);
+        Field(out, "cs.tgid_enable", a.hw.cs.tgid_enable, b.hw.cs.tgid_enable);
         break;
     default:
         break;
@@ -610,7 +633,7 @@ private:
             why = "new permutation: " + fresh.Text();
             return NewPermutation;
         }
-        const auto bucket = by_vertex.find(key.stage_hashes[u32(Shader::LogicalStage::Vertex)]);
+        const auto bucket = by_vertex.find(key.stage_hashes[u32(Shader::SwStage::Vertex)]);
         if (bucket == by_vertex.end() || bucket->second.keys.empty()) {
             why = "existing modules, new key (no pipeline with its vertex module to compare)";
             return NewKey;
@@ -645,7 +668,7 @@ private:
                 modules.insert(key.stage_hashes[i]);
             }
         }
-        auto& bucket = by_vertex[key.stage_hashes[u32(Shader::LogicalStage::Vertex)]];
+        auto& bucket = by_vertex[key.stage_hashes[u32(Shader::SwStage::Vertex)]];
         if (bucket.keys.size() < MaxCompared) {
             bucket.keys.push_back(key);
         } else {

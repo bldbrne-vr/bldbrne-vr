@@ -118,7 +118,7 @@ bool OtherEffects(IR::Opcode op) {
 
 void ScreenRectPass(IR::Program& program) {
     auto& info = program.info;
-    if (info.stage != Stage::Compute) {
+    if (info.hw_stage != HwStage::Compute) {
         return;
     }
     std::optional<std::array<Coord, 2>> dst, src;

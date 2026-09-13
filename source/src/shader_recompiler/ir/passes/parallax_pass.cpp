@@ -788,7 +788,7 @@ struct Coord {
 
 void ParallaxPass(IR::Program& program, const RuntimeInfo& runtime_info) {
     auto& info = program.info;
-    if (info.stage != Stage::Fragment || program.blocks.empty() ||
+    if (info.hw_stage != HwStage::Fragment || program.blocks.empty() ||
         (runtime_info.vr_composite_light & RuntimeInfo::VrParallax) == 0 ||
         !Parallax::IsParallaxProgram(info.pgm_hash)) {
         return;
@@ -1047,7 +1047,7 @@ void BumpHeightPass(IR::Program& program, const RuntimeInfo& runtime_info) {
     auto& info = program.info;
     const bool on = (runtime_info.vr_composite_light & RuntimeInfo::VrBumpGaps) != 0;
     // (The map's programs only, whatever the key says: parallax.h BumpGaps::MapPrograms.)
-    if ((!debug && !on) || info.stage != Stage::Fragment || program.blocks.empty() ||
+    if ((!debug && !on) || info.hw_stage != HwStage::Fragment || program.blocks.empty() ||
         !Gaps::IsMapProgram(info.pgm_hash) ||
         LastWrite(program, IR::Attribute::RenderTarget5, 0) == nullptr) {
         return;

@@ -223,11 +223,11 @@ void FindGeometryScreenExports(EmitContext& ctx, const IR::Program& program) {
 }
 void FindNativeScreenExports(EmitContext& ctx, const IR::Program& program) {
     if (!ctx.runtime_info.native_multiview) return;
-    if (ctx.stage==Stage::Geometry) {
+    if (ctx.hw_stage==HwStage::Geometry) {
         FindGeometryScreenExports(ctx,program);
         return;
     }
-    if (ctx.stage!=Stage::Vertex) return;
+    if (ctx.hw_stage!=HwStage::Vertex) return;
     std::array<IR::Value,3> roots{};
     bool conflicting=false;
     for (auto* b:program.blocks) for (auto& i:*b) {

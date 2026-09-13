@@ -96,7 +96,7 @@ struct In {
 
 std::vector<u8> Encode(const Saved& r) {
     Out o;
-    o.Put(Magic), o.Put(Version), o.Put(r.hash), o.Put(r.perm_id), o.Put(r.stage), o.Put(r.l_stage);
+    o.Put(Magic), o.Put(Version), o.Put(r.hash), o.Put(r.perm_id), o.Put(r.stage), o.Put(r.sw_stage);
     o.Put(r.program_base), o.Put(r.user), o.Put(r.binding), o.Put(r.spv_hash),
         o.Put(r.runtime_info);
     o.PutVec(r.flat), o.PutVec(r.walker), o.Put(r.has_fetch), o.Put(r.fetch_size);
@@ -112,14 +112,14 @@ bool Decode(std::span<const u8> bytes, Saved& r) {
     if (!in.ok || magic != Magic || version != Version) {
         return false;
     }
-    in.Get(r.hash), in.Get(r.perm_id), in.Get(r.stage), in.Get(r.l_stage), in.Get(r.program_base);
+    in.Get(r.hash), in.Get(r.perm_id), in.Get(r.stage), in.Get(r.sw_stage), in.Get(r.program_base);
     in.Get(r.user), in.Get(r.binding), in.Get(r.spv_hash), in.Get(r.runtime_info);
     in.GetVec(r.flat), in.GetVec(r.walker), in.Get(r.has_fetch), in.Get(r.fetch_size);
     in.Get(r.vertex_offset_sgpr), in.Get(r.instance_offset_sgpr), in.GetVec(r.attributes, 256);
     in.GetVec(r.reads, 256), in.GetVec(r.tess_constants, 4096);
-    const bool stages_known = r.stage <= u32(Shader::Stage::Compute) &&
-                              r.l_stage < u32(Shader::LogicalStage::NumLogicalStages);
-    r.runtime_info.gs_info.vs_copy = {}; // never a pointer from the file
+    const bool stages_known = r.stage <= u32(Shader::HwStage::Compute) &&
+                              r.sw_stage < u32(Shader::SwStage::NumLogicalStages);
+    r.runtime_info.hw.gs.vs_copy = {}; // never a pointer from the file
     return in.ok && in.at == bytes.size() && stages_known;
 }
 
@@ -175,14 +175,14 @@ void Record(const Shader::Info& info, const Entry& entry, std::span<const u32> s
     }
     Saved& r = t_pending.emplace();
     r.hash = info.pgm_hash;
-    r.stage = u32(info.stage);
-    r.l_stage = u32(info.l_stage);
+    r.stage = u32(info.hw_stage);
+    r.sw_stage = u32(info.sw_stage);
     r.program_base = entry.program_base;
     r.user = entry.user;
     r.binding = entry.binding;
     r.spv_hash = XXH3_64bits(spv.data(), spv.size_bytes());
     r.runtime_info = entry.runtime_info;
-    r.runtime_info.gs_info.vs_copy = {}; // a guest pointer: a replay takes the code by its hash
+    r.runtime_info.hw.gs.vs_copy = {}; // a guest pointer: a replay takes the code by its hash
     const auto flat = info.FlatUserData();
     r.flat.assign(flat.begin(), flat.end());
     if (const auto* walker = reinterpret_cast<const u8*>(info.srt_info.walker_func)) {
@@ -283,8 +283,8 @@ size_t LoadPrograms(const std::vector<Saved>& records, VideoCore::ShaderArchive:
     std::unordered_set<u64> wanted;
     for (const auto& r : records) {
         wanted.insert(r.hash); // a geometry shader's .gpo also holds its copy shader
-        if (r.l_stage == u32(Shader::LogicalStage::Geometry)) {
-            wanted.insert(r.runtime_info.gs_info.vs_copy_hash);
+        if (r.sw_stage == u32(Shader::SwStage::Geometry)) {
+            wanted.insert(r.runtime_info.hw.gs.vs_copy_hash);
         }
     }
     std::error_code error;
@@ -340,9 +340,9 @@ Translated Translate(const Saved& r, const VideoCore::ShaderArchive::Programs& p
         user[index + 1] = u32(address >> 32);
     }
     auto runtime_info = r.runtime_info;
-    if (r.l_stage == u32(Shader::LogicalStage::Geometry)) {
-        runtime_info.gs_info.vs_copy = programs.CopyCode(runtime_info.gs_info.vs_copy_hash);
-        if (runtime_info.gs_info.vs_copy.empty()) {
+    if (r.sw_stage == u32(Shader::SwStage::Geometry)) {
+        runtime_info.hw.gs.vs_copy = programs.CopyCode(runtime_info.hw.gs.vs_copy_hash);
+        if (runtime_info.hw.gs.vs_copy.empty()) {
             out.failure = "its copy shader is not in the game's shaders";
             return out;
         }
@@ -359,8 +359,8 @@ Translated Translate(const Saved& r, const VideoCore::ShaderArchive::Programs& p
         }
     }
     const Shader::ShaderParams params{.user_data = user, .code = code, .hash = r.hash};
-    out.info = std::make_unique<Shader::Info>(Shader::Stage(r.stage),
-                                              Shader::LogicalStage(r.l_stage), params);
+    out.info = std::make_unique<Shader::Info>(Shader::HwStage(r.stage),
+                                              Shader::SwStage(r.sw_stage), params);
     auto& info = *out.info;
     info.pgm_base = r.program_base;
     if (!r.tess_constants.empty()) {
@@ -384,7 +384,7 @@ Translated Translate(const Saved& r, const VideoCore::ShaderArchive::Programs& p
     }
     // As CompileModule.
     info.uses_reserved_motion_varyings =
-        info.l_stage == Shader::LogicalStage::Vertex &&
+        info.sw_stage == Shader::SwStage::Vertex &&
         (info.stores.GetAny(Shader::IR::Attribute::Param0 +
                             (Shader::VrMotion::CurrentLocation - 1)) ||
          info.stores.GetAny(Shader::IR::Attribute::Param0 + Shader::VrMotion::CurrentLocation) ||
@@ -395,9 +395,9 @@ Translated Translate(const Saved& r, const VideoCore::ShaderArchive::Programs& p
         // As GetProgram: the specialization of the selection's runtime info (the fragment stage
         // keeps only the colour targets its program writes), from the start bindings.
         auto spec_runtime = r.runtime_info;
-        spec_runtime.gs_info.vs_copy = runtime_info.gs_info.vs_copy;
-        if (info.stage == Shader::Stage::Fragment) {
-            spec_runtime.fs_info.KeepWrittenColorBuffers(info.mrt_mask, profile.needs_unorm_fixup);
+        spec_runtime.hw.gs.vs_copy = runtime_info.hw.gs.vs_copy;
+        if (info.hw_stage == Shader::HwStage::Fragment) {
+            spec_runtime.hw.fs.KeepWrittenColorBuffers(info.mrt_mask, profile.needs_unorm_fixup);
         }
         out.spec.emplace(info, spec_runtime, profile, r.binding);
     }
@@ -432,12 +432,12 @@ void ReplayIfAsked(const Shader::Profile& profile) {
     const auto translate_start = std::chrono::steady_clock::now();
     u32 logged = 0;
     for (const auto& r : records) {
-        auto& t = by_stage[r.l_stage];
+        auto& t = by_stage[r.sw_stage];
         const auto result = Translate(r, programs, profile, pools, false);
         if (result.failure) {
             ++(programs.Code(r.hash).empty() ? t.missing : t.failed);
             if (!programs.Code(r.hash).empty() && logged++ < 20) {
-                LOG_WARNING(Render_Vulkan, "Shader replay: {:#x} stage {}: {}", r.hash, r.l_stage,
+                LOG_WARNING(Render_Vulkan, "Shader replay: {:#x} stage {}: {}", r.hash, r.sw_stage,
                             result.failure);
             }
             continue;
@@ -449,7 +449,7 @@ void ReplayIfAsked(const Shader::Profile& profile) {
             if (logged++ < 20) {
                 LOG_WARNING(Render_Vulkan,
                             "Shader replay: {:#x} stage {} perm {:#x}: SPIR-V differs ({} words)",
-                            r.hash, r.l_stage, r.perm_id, result.spv.size());
+                            r.hash, r.sw_stage, r.perm_id, result.spv.size());
             }
         }
     }

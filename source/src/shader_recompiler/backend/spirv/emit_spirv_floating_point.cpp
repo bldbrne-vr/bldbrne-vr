@@ -23,7 +23,7 @@ static bool FragmentFuses(const EmitContext& ctx) {
         const char* const env = std::getenv("VR_FS_EXACT_MATH");
         return env != nullptr && env[0] == '1';
     }();
-    return !exact && ctx.l_stage == LogicalStage::Fragment &&
+    return !exact && ctx.sw_stage == SwStage::Fragment &&
            !ctx.info.stores.GetAny(IR::Attribute::Depth) && !ctx.info.has_discard;
 }
 

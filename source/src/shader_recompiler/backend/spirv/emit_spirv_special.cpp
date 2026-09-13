@@ -58,7 +58,7 @@ static Id CutawayCut(EmitContext& ctx, bool pushed, const VrCut& baked) {
     return cut;
 }
 
-// VR body cutaway (FragmentRuntimeInfo::vr_cut): a fragment of the hunter's own body nearer to the
+// VR body cutaway (HwFragmentRuntimeInfo::vr_cut): a fragment of the hunter's own body nearer to the
 // first-person camera than `near` is discarded; between `near` and `far` it is kept with the
 // probability smoothstep(near, far, depth) against interleaved gradient noise on the pixel grid
 // (a stable dither, no hard edge). The view depth is 1 / gl_FragCoord.w (w_clip of a perspective
@@ -69,7 +69,7 @@ static Id CutawayCut(EmitContext& ctx, bool pushed, const VrCut& baked) {
 // VrPushData: near and the fade's scale are the draw's (vr_cut is only this permutation's flag),
 // a negative scale cuts the back faces; the same arithmetic as with the code's baked constants.
 void EmitVrCutaway(EmitContext& ctx) {
-    if (const s32 eye = VrCut::MonocularEye(ctx.runtime_info.fs_info.vr_cut); eye >= 0) {
+    if (const s32 eye = VrCut::MonocularEye(ctx.runtime_info.hw.fs.vr_cut); eye >= 0) {
         if (!ctx.runtime_info.native_stereo) {
             // DIBR reconstructs both eyes from this one source. Clear the foreground for
             // either optical eye; NativeEyeIndex() is always zero in this path.
@@ -92,13 +92,13 @@ void EmitVrCutaway(EmitContext& ctx) {
         return;
     }
     const bool pushed = ctx.UsesVrPushData();
-    const Id cut{CutawayCut(ctx, pushed, VrCut::Decode(ctx.runtime_info.fs_info.vr_cut))};
+    const Id cut{CutawayCut(ctx, pushed, VrCut::Decode(ctx.runtime_info.hw.fs.vr_cut))};
     const Id mask{ctx.OpSelect(ctx.U32[1], cut, ctx.u32_zero_value, ctx.ConstU32(0xFFFFFFFFu))};
     ctx.OpStore(ctx.OpAccessChain(ctx.output_u32, ctx.sample_mask, ctx.u32_zero_value), mask);
 }
 
 void EmitPrologue(EmitContext& ctx) {
-    if (ctx.stage == Stage::Fragment) {
+    if (ctx.hw_stage == HwStage::Fragment) {
         ctx.DefineAmdPerVertexAttribs();
         if (Sirit::ValidId(ctx.hone_span)) {
             const Id t = ctx.F32[1];
@@ -130,7 +130,7 @@ void EmitPrologue(EmitContext& ctx) {
             }
             EmitDiscardCond(ctx,outside);
         }
-        if (ctx.runtime_info.fs_info.CutsFragments() && Sirit::ValidId(ctx.frag_coord) &&
+        if (ctx.runtime_info.hw.fs.CutsFragments() && Sirit::ValidId(ctx.frag_coord) &&
             Sirit::ValidId(ctx.sample_mask) && !ctx.info.stores.Get(IR::Attribute::SampleMask)) {
             EmitVrCutaway(ctx);
         }
@@ -336,9 +336,9 @@ void ApplyStereoShift(EmitContext& ctx) {
         }
         return;
     }
-    if (ctx.runtime_info.vs_info.foreground_probe != 0) {
+    if (ctx.runtime_info.hw.vs.foreground_probe != 0) {
         Id offset = shift;
-        if (ctx.runtime_info.vs_info.foreground_probe == 2) {
+        if (ctx.runtime_info.hw.vs.foreground_probe == 2) {
             const Id eye = ctx.OpLoad(ctx.U32[1], ctx.probe_view_index);
             offset = ctx.OpSelect(type, ctx.OpIEqual(bool_type, eye, ctx.ConstU32(0u)),
                                   shift, ctx.OpFNegate(type, shift));
@@ -387,8 +387,8 @@ static_assert(((PushData::NativeWorld | PushData::NativeCameraPaired |
 #include "shader_recompiler/backend/spirv/emit_spirv_vr_motion.inc"
 
 void EmitEpilogue(EmitContext& ctx) {
-    if (ctx.stage == Stage::Vertex && Sirit::ValidId(ctx.hone_span)) {
-        const u32 part = ctx.runtime_info.vs_info.user_clip_plane_mask & 3u;
+    if (ctx.hw_stage == HwStage::Vertex && Sirit::ValidId(ctx.hone_span)) {
+        const u32 part = ctx.runtime_info.hw.vs.user_clip_plane_mask & 3u;
         const float guard = VR::HonedSteel::Guard(part);
         const float inv = 1.f / (VR::HonedSteel::Tip(part) - guard);
         const Id y = EmitGetAttribute(ctx, IR::Attribute::Param0, 1, 0);
@@ -408,19 +408,19 @@ void EmitEpilogue(EmitContext& ctx) {
         }
         ctx.OpStore(ctx.OpAccessChain(ctx.output_f32, ctx.blade_mouth_distance, ctx.ConstU32(0u)), distance);
     }
-    if (ctx.stage == Stage::Vertex && ctx.runtime_info.vs_info.emulate_depth_negative_one_to_one) {
+    if (ctx.hw_stage == HwStage::Vertex && ctx.runtime_info.hw.vs.emulate_depth_negative_one_to_one) {
         ConvertDepthMode(ctx);
     }
-    if (ctx.stage == Stage::Vertex && ctx.runtime_info.vs_info.clip_disable) {
+    if (ctx.hw_stage == HwStage::Vertex && ctx.runtime_info.hw.vs.clip_disable) {
         ConvertPositionToClipSpace(ctx);
     }
     // Screen-space (clip_disable) shaders use a virtual viewport, so they are left alone.
-    if (ctx.stage == Stage::Vertex && !ctx.runtime_info.vs_info.clip_disable) {
+    if (ctx.hw_stage == HwStage::Vertex && !ctx.runtime_info.hw.vs.clip_disable) {
         ApplyStereoShift(ctx);
     }
     // Layer draws: every both-eye vertex stage that ends before the rasterizer, screen-space ones
     // too, sends its primitives to its eye's layer.
-    if (ctx.stage == Stage::Vertex && ctx.NativeLayerOutput()) {
+    if (ctx.hw_stage == HwStage::Vertex && ctx.NativeLayerOutput()) {
         ctx.OpStore(ctx.output_layer, ctx.NativeEyeIndex());
     }
     // Store the final per-eye position, after the native stereo/asymmetric remap.

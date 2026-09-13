@@ -885,7 +885,7 @@ void Rasterizer::VrAirBeforeDraw(const GraphicsPipeline* pipeline) {
     if (!Air::Pass() || !vr_air.cells || !VR::GraphicsOn()) {
         return;
     }
-    const auto* fs = pipeline->GetStages()[u32(Shader::LogicalStage::Fragment)];
+    const auto* fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
     if (fs == nullptr || !Air::IsApplyProgram(fs->pgm_hash)) {
         return;
     }

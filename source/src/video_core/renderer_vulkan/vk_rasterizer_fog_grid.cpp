@@ -1262,7 +1262,7 @@ void Rasterizer::VrFogGridBeforeDraw(const GraphicsPipeline* pipeline) {
     if (!Grid::Enabled() || !vr_fog_grid || !VR::GraphicsOn() || VrInMirrorPass()) {
         return;
     }
-    const auto* fs = pipeline->GetStages()[u32(Shader::LogicalStage::Fragment)];
+    const auto* fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
     // (The game's own moon rays drawing: core/vr/moon_screen.h.)
     if (fs != nullptr && VR::MoonScreen::IsGameRaysProgram(fs->pgm_hash)) {
         VR::MoonScreen::GameRaysDrawn();

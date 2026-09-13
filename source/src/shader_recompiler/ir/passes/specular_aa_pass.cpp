@@ -139,7 +139,7 @@ std::optional<Position> FindPosition(const IR::Program& program, IR::Block* entr
 
 void SpecularAaPass(IR::Program& program, const RuntimeInfo& runtime_info) {
     auto& info = program.info;
-    if (info.stage != Stage::Fragment || program.blocks.empty() ||
+    if (info.hw_stage != HwStage::Fragment || program.blocks.empty() ||
         (runtime_info.vr_ambient_occlusion & RuntimeInfo::VrSpecularAa) == 0) {
         return;
     }
