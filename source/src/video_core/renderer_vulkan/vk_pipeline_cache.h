@@ -167,6 +167,11 @@ struct Program {
     }
 };
 
+struct DrawIndirectParams {
+    u16 vertex_sgpr_offset;
+    u32 instance_sgpr_offset;
+};
+
 // Whether two translations of a program declare the same resources, in the same order, with
 // what their descriptors and bindings depend on (the descriptor layout, the user data pushed, the
 // flattened user data's size). A permutation that does not gets its own Info (Program::Module).
@@ -195,6 +200,8 @@ struct PipelineSelection {
     u32 vr_probe_mode{};
     Shader::VrMotion vr_motion{};
     u32 vr_fs_cut{};
+    // An indirect draw's base vertex/instance user registers (upstream #5028); {} otherwise.
+    DrawIndirectParams draw_indirect{};
     // Worker discovery owns this hash; runtime construction must not rediscover
     // the light-rectangle vertex shader through unguarded guest memory.
     std::optional<u64> prepared_vertex_hash;
@@ -417,6 +424,11 @@ public:
 
     std::unique_lock<std::recursive_mutex> LockSelection() {
         return std::unique_lock{selection_mutex};
+    }
+    // Under the selection lock, before selecting a draw's pipeline: the user registers its vertex
+    // program reads the base vertex/instance from (an indirect draw's packet; {} otherwise).
+    void SetDrawIndirect(const DrawIndirectParams& params) {
+        selection.draw_indirect = params;
     }
     // `may_skip` (bit 40 with skip-the-draw on: native stereo, or FAST_ASYNC_PIPELINE_SKIP=1):
     // the caller, Stage A's direct draw, accepts null for a pass drawn every frame whose pipeline

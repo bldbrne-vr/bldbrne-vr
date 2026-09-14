@@ -433,6 +433,7 @@ public:
     Id instance_id{};
     Id push_data_block{};
     Id base_vertex{};
+    Id base_instance{};
     Id frag_coord{};
     Id shading_rate{}; // ShadingRateKHR (the lamp shadows' AO pass, with attachment rates)
     Id front_facing{};

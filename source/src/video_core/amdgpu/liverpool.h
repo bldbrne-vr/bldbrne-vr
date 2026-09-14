@@ -290,6 +290,7 @@ private:
 
     Vulkan::Rasterizer* rasterizer{};
     Libraries::VideoOut::VideoOutPort* vo_port{};
+    const bool guest_markers_enabled;
     std::jthread process_thread{};
     std::unique_ptr<ScratchDraw::SpeculativePool> scan_pool;
     u64 scan_ready{}, scan_pending{}, scan_unavailable{}, scan_stale{};

@@ -80,6 +80,7 @@
 #include "video_core/renderer_vulkan/vk_constant_ring.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_gpu_crash.h"
+#include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vr_frame_match.h"
 #include "video_core/renderer_vulkan/vr_dispatch_mono.h"
@@ -3504,7 +3505,9 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_,
                 [] {
                     const char* value = std::getenv("VR_EXTRA_LARGE_BIND_MEMO");
                     return !value || value[0] != '0';
-                }()} {
+                }()},
+      host_markers_enabled{EmulatorSettings.IsVkHostMarkersEnabled()},
+      guest_markers_enabled{EmulatorSettings.IsVkGuestMarkersEnabled()} {
     FastRender::Start();
     GpuPassProfiler::Init(instance, scheduler); // FAST_GPU_PASS_PROFILE only
     // VR_STALL_SAMPLER only (logs-on builds): flat mode has no VR presenter frame to start it.
@@ -4270,6 +4273,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     VR::DrawCameraScope camera_scope{own_camera ? &draw_camera : nullptr};
     FastRender::ProducerScope producer_scope{worker_active};
     auto selection_lock = pipeline_cache.LockSelection();
+    pipeline_cache.SetDrawIndirect({}); // a direct draw: no base vertex/instance registers
     pipeline_cache.NoteAsyncDraw(); // bit 40
     // FAST_CPU_VIEW_PREDICT (native stereo): 3, or 0 for targets that are not eye pairs, from the
     // worker's guess on a prepared hit, else this draw's own (GetDrawPipeline).
@@ -8692,7 +8696,8 @@ void Rasterizer::NoteBatchCensus(const GraphicsPipeline* pipeline, const RenderS
 }
 
 void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u32 stride,
-                              u32 max_count, VAddr count_address) {
+                              u32 max_count, VAddr count_address, u16 vertex_sgpr_offset,
+                              u16 instance_sgpr_offset) {
     UpdateDrawWorker();
     FastRender::NoteDraw();
     ScratchProfile::Cpu scratch_cpu(6, "Rasterizer::DrawIndirect");
@@ -8724,6 +8729,10 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     VR::DrawCameraScope camera_scope{own_camera ? &draw_camera : nullptr};
     FastRender::ProducerScope producer_scope{worker_active};
     auto selection_lock = pipeline_cache.LockSelection();
+    // The vertex program reads the draw's base vertex/instance from these user registers
+    // (upstream #5028); kept in the selection for every reselection of this draw.
+    pipeline_cache.SetDrawIndirect({.vertex_sgpr_offset = vertex_sgpr_offset,
+                                    .instance_sgpr_offset = instance_sgpr_offset});
     const GraphicsPipeline* pipeline =
         pipeline_cache.GetDrawPipeline(NativeStereo::Enabled() ? 3 : 0); // FAST_CPU_VIEW_PREDICT
     if (!pipeline) {
