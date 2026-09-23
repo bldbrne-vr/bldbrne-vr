@@ -15,6 +15,7 @@
 #include "common/crash_record.h"
 #include "common/debug.h"
 #include "common/div_ceil.h"
+#include "common/hash.h"
 #include "common/scope_exit.h"
 #include "core/emulator_settings.h"
 #include "core/memory.h"
@@ -1225,9 +1226,11 @@ void TextureCache::RefreshImage(Image& image, u32 first_mip) {
 }
 
 vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sampler,
-                                     AmdGpu::BorderColorBuffer border_color_base) {
+                                     AmdGpu::BorderColorBuffer border_color_base,
+                                     const bool is_depth) {
     // FAST bit 23: a per-thread direct-mapped memo skips the hash, mutex, map lookup and LRU
-    // touch per sampler per draw. Garbage collection bumps the generation (retired samplers
+    // touch per sampler per draw. Keyed by the S# and its use (a compare fetch, upstream #5020).
+    // Garbage collection bumps the generation (retired samplers
     // are destroyed through deferred operations); hits refresh the LRU every 256th use.
     static constexpr auto SamplerMemo = static_cast<FastRender::Bit>(23);
     static_assert(sizeof(AmdGpu::Sampler) == 16);
@@ -1236,6 +1239,7 @@ vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sampler,
         u64 generation;
         vk::Sampler handle;
         u32 uses;
+        bool is_depth;
         bool valid;
     };
     thread_local std::array<MemoEntry, 64> memo{};
@@ -1243,16 +1247,21 @@ vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sampler,
     if (FastRender::On(SamplerMemo)) {
         u64 words[2];
         std::memcpy(words, &sampler, sizeof(words));
-        entry = &memo[((words[0] ^ (words[1] * 0x9E3779B97F4A7C15ull)) * 0xC2B2AE3D27D4EB4Full) >> 58];
+        entry = &memo[((words[0] ^ (words[1] * 0x9E3779B97F4A7C15ull) ^ u64(is_depth)) *
+                       0xC2B2AE3D27D4EB4Full) >>
+                      58];
         if (entry->valid &&
             entry->generation == sampler_generation.load(std::memory_order_acquire) &&
+            entry->is_depth == is_depth &&
             std::memcmp(&entry->key, &sampler, sizeof(sampler)) == 0 && (++entry->uses & 255) != 0)
             return entry->handle;
     }
-    const u64 hash = XXH3_64bits(&sampler, sizeof(sampler));
+    // Compare and plain uses of one S# need separate samplers.
+    const u64 hash = HashCombine(XXH3_64bits(&sampler, sizeof(sampler)), is_depth);
 
     std::scoped_lock lock{samplers_mutex};
-    const auto [it, new_sampler] = samplers.try_emplace(hash, instance, sampler, border_color_base);
+    const auto [it, new_sampler] =
+        samplers.try_emplace(hash, instance, sampler, border_color_base, is_depth);
     if (new_sampler) {
         samplers.at(hash).lru_id = sampler_lru_cache.Insert(hash, gc_tick);
     } else {
@@ -1260,7 +1269,7 @@ vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sampler,
     }
     if (entry)
         *entry = {sampler, sampler_generation.load(std::memory_order_relaxed), it->second.Handle(), 1,
-                  true};
+                  is_depth, true};
     return it->second.Handle();
 }
 

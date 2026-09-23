@@ -1655,7 +1655,7 @@ bool SameResources(const Shader::Info& a, const Shader::Info& b) {
         const auto& x = a.samplers[i];
         const auto& y = b.samplers[i];
         if (!(x.sharp_fetch == y.sharp_fetch) || x.post_op != y.post_op ||
-            x.post_op_tsharp_dw3_off != y.post_op_tsharp_dw3_off) {
+            x.post_op_tsharp_dw3_off != y.post_op_tsharp_dw3_off || x.is_depth != y.is_depth) {
             return false;
         }
     }

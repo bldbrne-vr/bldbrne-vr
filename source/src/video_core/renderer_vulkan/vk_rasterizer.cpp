@@ -13369,7 +13369,7 @@ void Rasterizer::BindSamplers(const Shader::Info& stage, Shader::Backend::Bindin
                         static_cast<u32>(ssharp.border_color_type.Value()), bc_base.Address());
             ssharp = AmdGpu::Sampler{};
         }
-        const auto vk_sampler = texture_cache.GetSampler(ssharp, bc_base);
+        const auto vk_sampler = texture_cache.GetSampler(ssharp, bc_base, sampler.is_depth);
         image_infos.emplace_back(vk_sampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
         auto& set_write = set_writes[set_write_index++];
         set_write.dstSet = VK_NULL_HANDLE;
