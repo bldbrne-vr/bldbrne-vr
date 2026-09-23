@@ -1474,7 +1474,8 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& selection, u32 view
         bind_stage(Stage::Vertex, LogicalStage::Vertex);
         break;
     default:
-        UNREACHABLE_MSG("unhandled stage_en: {}", (u32)regs.stage_enable.raw);
+        LOG_WARNING(Render_Vulkan, "unimplemented shader stage {}", (u32)regs.stage_enable.raw);
+        return false;
     }
 
     if (prep && prep->failed) return false;
