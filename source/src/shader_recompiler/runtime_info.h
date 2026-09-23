@@ -210,6 +210,7 @@ struct HwFragmentRuntimeInfo {
     std::array<PsColorBuffer, MaxColorBuffers> color_buffers;
     AmdGpu::ShaderExportFormat z_export_format;
     u8 mrtz_mask{};
+    bool front_face_all_bits{false};
     bool dual_source_blending{false};
     bool clip_distance_emulation{false};
     // VR body cutaway (Bloodborne VR, vk_rasterizer_vr_draws.cpp): 0 = off; otherwise the
@@ -259,7 +260,8 @@ struct HwFragmentRuntimeInfo {
         return std::ranges::equal(color_buffers, other.color_buffers) &&
                en_flags == other.en_flags && addr_flags == other.addr_flags &&
                num_inputs == other.num_inputs && z_export_format == other.z_export_format &&
-               mrtz_mask == other.mrtz_mask && dual_source_blending == other.dual_source_blending &&
+               mrtz_mask == other.mrtz_mask && front_face_all_bits == other.front_face_all_bits &&
+               dual_source_blending == other.dual_source_blending &&
                clip_distance_emulation == other.clip_distance_emulation &&
                vr_cut == other.vr_cut &&
                std::ranges::equal(inputs.begin(), inputs.begin() + num_inputs, other.inputs.begin(),
