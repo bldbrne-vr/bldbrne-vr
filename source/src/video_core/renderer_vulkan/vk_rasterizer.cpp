@@ -12577,7 +12577,9 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                     barrier_hints.push_back({vk_buffer->Handle(), vk_buffer->NativeEntry()});
                 }
             }
-            if (desc.is_written && desc.is_formatted) {
+            if (desc.is_written) {
+                // Raw storage-buffer writes can also make an aliased cached image stale
+                // (upstream #5092; formatted writes only before).
                 texture_cache.InvalidateMemoryFromGPU(vsharp.base_address, size);
             }
         }
