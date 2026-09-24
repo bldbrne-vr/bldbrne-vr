@@ -183,6 +183,7 @@ inline void DiffRuntime(const Shader::RuntimeInfo& a, const Shader::RuntimeInfo&
         Field(out, "fs.addr_flags", x.addr_flags, y.addr_flags);
         Field(out, "fs.num_inputs", x.num_inputs, y.num_inputs);
         Field(out, "fs.z_export_format", x.z_export_format, y.z_export_format);
+        Field(out, "fs.num_samples", x.num_samples, y.num_samples);
         Field(out, "fs.mrtz_mask", x.mrtz_mask, y.mrtz_mask);
         Field(out, "fs.front_face_all_bits", x.front_face_all_bits, y.front_face_all_bits);
         Field(out, "fs.dual_source_blending", x.dual_source_blending, y.dual_source_blending);

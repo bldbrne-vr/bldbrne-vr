@@ -94,7 +94,7 @@ constexpr Word UpstreamBits = 4u, ScopedBits = 16u, RevisionBits = 8u;
 constexpr bool Fits(Word value, Word bits) {
     return value < (Word{1} << bits);
 }
-constexpr Word UpstreamShaderVersion = 4u; // upstream's ShaderBinary / ShaderMeta number
+constexpr Word UpstreamShaderVersion = 5u; // upstream's ShaderBinary / ShaderMeta number
 constexpr Word UpstreamKeyVersion = 4u;    // upstream's PipelineKey number
 
 constexpr Word VrKeyLayoutRevision = 10u;  // the stage hashes are permutation ids
