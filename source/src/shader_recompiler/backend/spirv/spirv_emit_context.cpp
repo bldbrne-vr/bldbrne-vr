@@ -514,8 +514,10 @@ void EmitContext::DefineInputs() {
         break;
     }
     case SwStage::Fragment: {
-        if (runtime_info.native_light_scissor || FragmentMotion() || info.loads.GetAny(IR::Attribute::FragCoord) ||
-            runtime_info.hw.fs.CutsFragments()) {
+        if (runtime_info.native_light_scissor || FragmentMotion() ||
+            info.loads.GetAny(IR::Attribute::FragCoord) || runtime_info.hw.fs.CutsFragments() ||
+            (info.loads.GetAny(IR::Attribute::BaryCoordPullModel) &&
+             !profile.supports_amd_shader_explicit_vertex_parameter)) {
             frag_coord = DefineVariable(F32[4], spv::BuiltIn::FragCoord, spv::StorageClass::Input);
         }
         // The lamp shadows' AO pass (it writes the shadow mask): its fragment's size, for the
@@ -558,6 +560,15 @@ void EmitContext::DefineInputs() {
             if (profile.supports_amd_shader_explicit_vertex_parameter) {
                 bary_coord_smooth = DefineVariable(F32[2], spv::BuiltIn::BaryCoordSmoothAMD,
                                                    spv::StorageClass::Input);
+            } else if (profile.supports_fragment_shader_barycentric && !ValidId(bary_coord)) {
+                bary_coord =
+                    DefineVariable(F32[3], spv::BuiltIn::BaryCoordKHR, spv::StorageClass::Input);
+            }
+        }
+        if (info.loads.GetAny(IR::Attribute::BaryCoordPullModel)) {
+            if (profile.supports_amd_shader_explicit_vertex_parameter) {
+                bary_coord_pull_model = DefineVariable(F32[3], spv::BuiltIn::BaryCoordPullModelAMD,
+                                                       spv::StorageClass::Input);
             } else if (profile.supports_fragment_shader_barycentric && !ValidId(bary_coord)) {
                 bary_coord =
                     DefineVariable(F32[3], spv::BuiltIn::BaryCoordKHR, spv::StorageClass::Input);
