@@ -1010,6 +1010,11 @@ int P2PSocket::Close() {
     return 0;
 }
 
+int P2PSocket::Shutdown(int how) {
+    LOG_ERROR(Lib_Net, "(STUBBED) called");
+    return 0;
+}
+
 int P2PSocket::SetSocketOptions(int level, int optname, const void* optval, u32 optlen) {
     if (level != ORBIS_NET_SOL_SOCKET) {
         LOG_WARNING(Lib_Net, "P2P setsockopt ignoring non-SOL_SOCKET level={} opt={}", level,
