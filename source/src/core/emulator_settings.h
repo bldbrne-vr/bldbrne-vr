@@ -590,8 +590,6 @@ private:
     mutable std::mutex m_webapi_session_mutex;
     std::string m_webapi_session_override;
 
-    bool m_loaded{false};
-
     static std::shared_ptr<EmulatorSettingsImpl> s_instance;
     static std::mutex s_mutex;
     static inline std::atomic<EmulatorSettingsImpl*> s_current{nullptr};
