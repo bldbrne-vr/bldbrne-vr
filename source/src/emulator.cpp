@@ -900,7 +900,6 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
         play_time_thread = std::jthread([this, id](std::stop_token stop) {
             while (Common::StoppableTimedWait(stop, std::chrono::seconds(60))) {
                 UpdatePlayTime(id);
-                start_time = std::chrono::steady_clock::now();
             }
         });
     }
@@ -966,6 +965,11 @@ void Emulator::EndAfterClose(const std::string& serial) {
                  static_cast<double>(VR::Exit::NowNs() - quit_ns) * 1e-6);
     } else {
         LOG_INFO(Loader, "VR exit: the window was closed");
+    }
+    // The minute timer first, so the two never update the play time at once (upstream #5142).
+    play_time_thread.request_stop();
+    if (play_time_thread.joinable()) {
+        play_time_thread.join();
     }
     UpdatePlayTime(serial);
     Storage::DataBase::Instance().Close();
@@ -1162,6 +1166,10 @@ void Emulator::Restart(std::filesystem::path eboot_path,
 }
 
 void Emulator::UpdatePlayTime(const std::string& serial) {
+    if (serial.empty() || start_time == std::chrono::steady_clock::time_point{}) {
+        return;
+    }
+
     const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
     const auto filePath = (user_dir / "play_time.txt").string();
 
@@ -1171,9 +1179,10 @@ void Emulator::UpdatePlayTime(const std::string& serial) {
         return;
     }
 
-    auto end_time = std::chrono::steady_clock::now();
-    auto duration = std::chrono::duration_cast<std::chrono::seconds>(end_time - start_time);
-    int total_seconds = static_cast<int>(duration.count());
+    const auto end_time = std::chrono::steady_clock::now();
+    const auto duration = std::chrono::duration_cast<std::chrono::seconds>(end_time - start_time);
+    start_time = end_time;
+    const int total_seconds = static_cast<int>(duration.count());
 
     std::vector<std::string> lines;
     std::string line;
