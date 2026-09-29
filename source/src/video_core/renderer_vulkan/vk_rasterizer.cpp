@@ -13360,8 +13360,21 @@ void Rasterizer::BindSamplers(const Shader::Info& stage, Shader::Backend::Bindin
                 ssharp.max_aniso.Assign(AmdGpu::AnisoRatio::One);
             }
         }
-        const auto vk_sampler = texture_cache.GetSampler(
-            ssharp, std::as_const(ScratchDraw::Registers(liverpool)).ta_bc_base);
+        // An S# with undefined fields (or a custom border colour without a table) binds the
+        // default sampler (upstream #5137).
+        const auto& bc_base = std::as_const(ScratchDraw::Registers(liverpool)).ta_bc_base;
+        if (!ssharp.Valid() || (ssharp.border_color_type.Value() == AmdGpu::BorderColor::Custom &&
+                                bc_base.Address() == 0)) {
+            LOG_WARNING(Render_Vulkan,
+                        "Rejecting invalid S# max_aniso={}, filter_mode={}, mip_filter={}, "
+                        "border_color_type={}, border_color_base={:#x}",
+                        static_cast<u32>(ssharp.max_aniso.Value()),
+                        static_cast<u32>(ssharp.filter_mode.Value()),
+                        static_cast<u32>(ssharp.mip_filter.Value()),
+                        static_cast<u32>(ssharp.border_color_type.Value()), bc_base.Address());
+            ssharp = AmdGpu::Sampler{};
+        }
+        const auto vk_sampler = texture_cache.GetSampler(ssharp, bc_base);
         image_infos.emplace_back(vk_sampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
         auto& set_write = set_writes[set_write_index++];
         set_write.dstSet = VK_NULL_HANDLE;
