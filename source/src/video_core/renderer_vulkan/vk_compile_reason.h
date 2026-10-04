@@ -132,6 +132,7 @@ inline void DiffRuntime(const Shader::RuntimeInfo& a, const Shader::RuntimeInfo&
         Field(out, "fp_denorm_mode16_64", x.fp_denorm_mode16_64, y.fp_denorm_mode16_64);
         Field(out, "fp_round_mode32", x.fp_round_mode32, y.fp_round_mode32);
         Field(out, "fp_round_mode16_64", x.fp_round_mode16_64, y.fp_round_mode16_64);
+        Field(out, "dx10_clamp", u32(x.dx10_clamp), u32(y.dx10_clamp));
     }
     // The software stage's fields (RuntimeInfo::HasSameSwInfo).
     switch (a.sw_stage) {
