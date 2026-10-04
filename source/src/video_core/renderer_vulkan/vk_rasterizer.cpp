@@ -10959,8 +10959,10 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
     // Perform image copy
     VideoCore::Image& src_image = desc0.is_written ? image1 : image0;
     VideoCore::Image& dst_image = desc0.is_written ? image0 : image1;
-    if (instance.IsMaintenance8Supported() ||
-        src_image.info.props.is_depth == dst_image.info.props.is_depth) {
+    // Same aspects only (upstream #5261): D32 <-> D32S8 goes through the buffer.
+    if ((instance.IsMaintenance8Supported() ||
+         src_image.info.props.is_depth == dst_image.info.props.is_depth) &&
+        src_image.aspect_mask == dst_image.aspect_mask) {
         dst_image.CopyImage(src_image);
     } else {
         const auto& copy_buffer =

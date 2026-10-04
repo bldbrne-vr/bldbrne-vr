@@ -437,8 +437,10 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
             // maintenance8 permits only specific color/depth format pairs, not arbitrary
             // equal-byte formats (e.g. RGBA8 -> D32S8 at reduced render resolutions).
             // Preserve bit reinterpretation through the buffer path for cross-aspect copies.
+            // Same aspects only (upstream #5261): D32 <-> D32S8 goes through the buffer.
             if (instance.IsMaintenance8Supported() &&
-                source_image.info.props.is_depth == new_info.props.is_depth) {
+                source_image.info.props.is_depth == new_info.props.is_depth &&
+                source_image.aspect_mask == new_image.aspect_mask) {
                 new_image.CopyImage(source_image);
             } else {
                 const auto& copy_buffer = buffer_cache.GetUtilityBuffer(MemoryUsage::DeviceLocal);
