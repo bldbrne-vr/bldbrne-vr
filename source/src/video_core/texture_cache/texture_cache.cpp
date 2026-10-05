@@ -428,7 +428,13 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
         auto& source_image = slot_images[cache_image_id];
         // Inherit image usage
         auto& new_image = slot_images[new_image_id];
+        // Layers or levels the source did not have start initialised (upstream #5229).
         new_image.usage = source_image.usage;
+        if (new_info.num_samples == 1 &&
+            (new_info.resources.layers > source_image.info.resources.layers ||
+             new_info.resources.levels > source_image.info.resources.levels)) {
+            RefreshImage(new_image);
+        }
         new_image.flags &= ~ImageFlagBits::Dirty;
         // When creating a depth buffer through overlap resolution don't clear it on first use.
         new_image.info.meta_info.htile_clear_mask = 0;
