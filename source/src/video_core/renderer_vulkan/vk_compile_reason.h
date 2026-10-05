@@ -190,6 +190,8 @@ inline void DiffRuntime(const Shader::RuntimeInfo& a, const Shader::RuntimeInfo&
         Field(out, "fs.dual_source_blending", x.dual_source_blending, y.dual_source_blending);
         Field(out, "fs.clip_distance_emulation", x.clip_distance_emulation,
               y.clip_distance_emulation);
+        Field(out, "fs.depth_before_shader", u32(x.depth_before_shader),
+              u32(y.depth_before_shader));
         Field(out, "fs.vr_cut", x.vr_cut, y.vr_cut);
         const u32 inputs = std::min({x.num_inputs, y.num_inputs, u32(x.inputs.size())});
         for (u32 i = 0; i < inputs; ++i) {
