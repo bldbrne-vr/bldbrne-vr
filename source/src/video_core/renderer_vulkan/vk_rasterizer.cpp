@@ -8871,7 +8871,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
                                        ? &binding_packet->vertex_view : nullptr,
                                    binds);
     if (is_indexed) {
-        buffer_cache.BindIndexBuffer(0, buffer_barriers, binds);
+        buffer_cache.BindIndexBuffer(0, buffer_barriers, binds, /*is_indirect=*/true);
     }
     if (binds) {
         VideoCore::BufferCache::EncodeVertexBinds(*binds, scheduler.Commands());

@@ -235,6 +235,15 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
 
     memory_tracker = std::make_unique<MemoryTracker>(tracker);
 
+    if (!instance.IsMaintenance6Supported()) {
+        constexpr u64 NullIndexBufferSize = 16;
+        null_index_buffer.emplace(instance, scheduler, MemoryUsage::Stream, 0, AllFlags,
+                                  NullIndexBufferSize);
+        Vulkan::SetObjectName(instance.GetDevice(), null_index_buffer->Handle(),
+                              "Null Index Buffer");
+        std::memset(null_index_buffer->mapped_data.data(), 0, NullIndexBufferSize);
+    }
+
     // Bit 33 (ObtainSmallDirect): read-back linear images reach guest memory through the backing
     // (TextureCache::DownloadImageMemory), unseen by the tracker, so a cached buffer could keep
     // older bytes than the stream copy would take.
@@ -1051,20 +1060,31 @@ void BufferCache::EncodeVertexBinds(const Vulkan::VertexBinds& binds,
         }
     }
     if (binds.index) {
-        cmdbuf.bindIndexBuffer(binds.index_buffer, binds.index_offset, binds.index_type);
+        if (binds.index_size != 0) {
+            cmdbuf.bindIndexBuffer2KHR(binds.index_buffer, binds.index_offset, binds.index_size,
+                                       binds.index_type);
+        } else {
+            cmdbuf.bindIndexBuffer(binds.index_buffer, binds.index_offset, binds.index_type);
+        }
     }
 }
 
 void BufferCache::BindIndexBuffer(
     u32 index_offset, boost::container::small_vector<vk::BufferMemoryBarrier2, 16>& barriers,
-    Vulkan::VertexBinds* binds) {
-    // FAST_CPU_STAGEB_SPLIT: the bind as values for EncodeVertexBinds, else encoded here.
-    const auto bind = [&](vk::Buffer buffer, vk::DeviceSize offset, vk::IndexType type) {
+    Vulkan::VertexBinds* binds, bool is_indirect) {
+    // FAST_CPU_STAGEB_SPLIT: the bind as values for EncodeVertexBinds, else encoded here. With
+    // maintenance5 the bind carries its size, so the GPU never reads past the guest's indices.
+    const bool sized = instance.IsMaintenance5Supported();
+    const auto bind = [&](vk::Buffer buffer, vk::DeviceSize offset, vk::DeviceSize size,
+                          vk::IndexType type) {
         if (binds) {
             binds->index = true;
             binds->index_buffer = buffer;
             binds->index_offset = offset;
             binds->index_type = type;
+            binds->index_size = sized ? size : 0;
+        } else if (sized) {
+            scheduler.Commands().bindIndexBuffer2KHR(buffer, offset, size, type);
         } else {
             scheduler.Commands().bindIndexBuffer(buffer, offset, type);
         }
@@ -1077,16 +1097,32 @@ void BufferCache::BindIndexBuffer(
     const bool is_index16 = regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16;
     const vk::IndexType index_type = is_index16 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
     const u32 index_size = is_index16 ? sizeof(u16) : sizeof(u32);
-    const VAddr index_address =
-        regs.index_base_address.Address<VAddr>() + index_offset * index_size;
+    const VAddr base_address = regs.index_base_address.Address<VAddr>();
+    const VAddr index_address = base_address + u64(index_offset) * index_size;
 
-    // Bind index buffer.
-    const u32 index_buffer_size = regs.num_indices * index_size;
+    // The indices the draw may read (upstream #5278, #5358): an indexed indirect draw its
+    // INDEX_BUFFER_SIZE capacity, a direct one its count within VGT_DMA_MAX_SIZE; never past
+    // mapped guest memory, and nothing without a base address.
+    const u32 num_indices =
+        is_indirect ? regs.max_index_size : std::min(regs.num_indices, regs.max_index_size);
+    const u64 requested_size = u64(num_indices) * index_size;
+    const u64 mapped_size =
+        base_address != 0 ? memory->ClampRangeSize(index_address, requested_size) : 0;
+    const u32 index_buffer_size = static_cast<u32>(Common::AlignDown(mapped_size, index_size));
+    if (index_buffer_size == 0) {
+        // Nothing to read: a null bind (maintenance6), else the small zero buffer (#5327).
+        if (null_index_buffer) {
+            bind(null_index_buffer->Handle(), 0, null_index_buffer->SizeBytes(), index_type);
+        } else {
+            bind(VK_NULL_HANDLE, 0, 0, index_type);
+        }
+        return;
+    }
     // Bit 34: the bind itself is always recorded (other code binds index buffers into the same
     // command stream, e.g. VrInFrame::Record); only obtaining the buffer is shortened.
     if (FastRender::On(IndexBind)) {
         if (const auto bound = ObtainIndexBuffer(index_address, index_buffer_size, barriers)) {
-            bind(bound->first->Handle(), bound->second, index_type);
+            bind(bound->first->Handle(), bound->second, index_buffer_size, index_type);
             return;
         }
     }
@@ -1101,7 +1137,7 @@ void BufferCache::BindIndexBuffer(
             barriers.emplace_back(*barrier);
         }
     }
-    bind(vk_buffer->Handle(), offset, index_type);
+    bind(vk_buffer->Handle(), offset, index_buffer_size, index_type);
 }
 
 std::optional<std::pair<Buffer*, u32>> BufferCache::ObtainIndexBuffer(

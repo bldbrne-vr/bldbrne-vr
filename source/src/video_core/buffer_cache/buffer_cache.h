@@ -239,9 +239,10 @@ public:
                            const VertexFetch* fetch = nullptr);
 
     /// Bind host index buffer for the current draw.
+    /// `is_indirect`: an indexed indirect draw, bound for its INDEX_BUFFER_SIZE capacity.
     void BindIndexBuffer(u32 index_offset,
                          boost::container::small_vector<vk::BufferMemoryBarrier2, 16>& barriers,
-                         Vulkan::VertexBinds* binds = nullptr);
+                         Vulkan::VertexBinds* binds = nullptr, bool is_indirect = false);
     /// FAST_CPU_STAGEB_SPLIT: encodes what BindVertexBuffers / BindIndexBuffer filled in `binds`.
     static void EncodeVertexBinds(const Vulkan::VertexBinds& binds,
                                   const Vulkan::RecorderProxy& cmdbuf);
@@ -547,6 +548,8 @@ private:
     StreamBuffer device_buffer;
     Buffer gds_buffer;
     Buffer bda_pagetable_buffer;
+    // Bound for an empty index range without maintenance6 (upstream #5327); zeros.
+    std::optional<Buffer> null_index_buffer;
     // Before slot_buffers: destroyed after them, so no view outlives the slabs it binds.
     SparsePool sparse_pool;
 

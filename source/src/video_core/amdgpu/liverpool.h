@@ -83,6 +83,8 @@ struct Liverpool {
             sizeof(u32);
         register_deltas.Mark(first, (sizeof(T) + sizeof(u32) - 1) / sizeof(u32));
     }
+    // INDEX_BUFFER_SIZE: the indexed indirect draws' capacity (upstream #5278).
+    u32 index_buffer_num_indices{};
     std::array<CbDbExtent, NUM_COLOR_BUFFERS> last_cb_extent{};
     CbDbExtent last_db_extent{};
 
