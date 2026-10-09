@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
+// SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -210,6 +210,7 @@ public:
     int CountOpen(std::string_view guest_prefix);
 
     void CreateStdHandles();
+    void FlushAll();
 
 private:
     std::vector<File*> m_files;
