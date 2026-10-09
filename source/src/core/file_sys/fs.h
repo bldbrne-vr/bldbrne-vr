@@ -101,6 +101,9 @@ public:
     // Bounded read from the mounted patch/base, bypassing the mod overlay.
     std::optional<std::vector<u8>> ReadGameAsset(std::string_view relative, u64 max_size);
 
+    /// Normalizes and validates a guest path (resolves dot and dot-dot components).
+    static std::optional<std::string> SanitizeGuestPath(std::string_view path);
+
     // The mount found is shared with the caller: it stays whole while the caller reads it, also
     // when another thread mounts or unmounts meanwhile (a save's folder goes as the save closes).
     std::shared_ptr<const MntPair> GetMountFromHostPath(const std::string& host_path) {
@@ -111,7 +114,14 @@ public:
         return it == m_mnt_pairs.end() ? nullptr : *it;
     }
 
-    std::shared_ptr<const MntPair> GetMount(const std::string& guest_path) {
+    std::shared_ptr<const MntPair> GetMount(std::string_view guest_path) {
+        // Dot-dot and double slashes resolved first (upstream #5207).
+        std::string normalized;
+        if (guest_path.find("..") != std::string_view::npos ||
+            guest_path.find("//") != std::string_view::npos) {
+            normalized = std::filesystem::path(guest_path).lexically_normal().generic_string();
+            guest_path = normalized;
+        }
         std::scoped_lock lock{m_mutex};
         const auto it = std::ranges::find_if(m_mnt_pairs, [&](const auto& mount) {
             // When doing starts-with check, add a trailing slash to make sure we don't match
