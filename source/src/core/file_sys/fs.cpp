@@ -167,6 +167,7 @@ void MntPoints::Mount(const std::filesystem::path& host_folder, const std::strin
 
     m_mnt_pairs.push_back(std::make_shared<const MntPair>(MntPair{
         host_folder, guest_folder_sanitized, read_only, std::move(stack), first_game_backend}));
+    LOG_INFO(Kernel_Fs, "Mounted '{}' -> '{}'", guest_folder_sanitized, host_folder.string());
 }
 
 void MntPoints::Unmount(const std::filesystem::path& host_folder, const std::string& guest_folder) {
