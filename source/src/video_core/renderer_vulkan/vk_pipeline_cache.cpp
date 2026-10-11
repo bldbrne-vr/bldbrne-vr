@@ -1651,7 +1651,8 @@ bool SameResources(const Shader::Info& a, const Shader::Info& b) {
         if (!(x.sharp_fetch == y.sharp_fetch) || x.used_types != y.used_types ||
             x.buffer_type != y.buffer_type || x.is_written != y.is_written ||
             x.is_formatted != y.is_formatted || x.post_op != y.post_op ||
-            x.post_op_dw1_mask != y.post_op_dw1_mask || x.vr_host != y.vr_host) {
+            x.post_op_dw1_mask != y.post_op_dw1_mask ||
+            x.post_op_dw2_shift != y.post_op_dw2_shift || x.vr_host != y.vr_host) {
             return false;
         }
     }
