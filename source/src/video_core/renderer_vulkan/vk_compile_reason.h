@@ -141,6 +141,9 @@ inline void DiffRuntime(const Shader::RuntimeInfo& a, const Shader::RuntimeInfo&
         const auto& y = b.sw.vs;
         Field(out, "vs.step_rate_0", x.step_rate_0, y.step_rate_0);
         Field(out, "vs.step_rate_1", x.step_rate_1, y.step_rate_1);
+        Field(out, "vs.vertex_sgpr_offset", x.vertex_sgpr_offset, y.vertex_sgpr_offset);
+        Field(out, "vs.instance_sgpr_offset", x.instance_sgpr_offset, y.instance_sgpr_offset);
+        Field(out, "vs.is_indirect", x.is_indirect, y.is_indirect);
         Field(out, "vs.tess_emulated_primitive", x.tess_emulated_primitive,
               y.tess_emulated_primitive);
         break;

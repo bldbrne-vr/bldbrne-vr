@@ -654,6 +654,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
         info.sw.vs.step_rate_1 = regs.vgt_instance_step_rate_1;
         info.sw.vs.vertex_sgpr_offset = selection.draw_indirect.vertex_sgpr_offset;
         info.sw.vs.instance_sgpr_offset = selection.draw_indirect.instance_sgpr_offset;
+        info.sw.vs.is_indirect = selection.draw_indirect.is_indirect;
         info.sw.vs.tess_emulated_primitive =
             regs.primitive_type == AmdGpu::PrimitiveType::RectList ||
             regs.primitive_type == AmdGpu::PrimitiveType::QuadList;

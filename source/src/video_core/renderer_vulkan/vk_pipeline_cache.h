@@ -170,6 +170,7 @@ struct Program {
 struct DrawIndirectParams {
     u16 vertex_sgpr_offset;
     u32 instance_sgpr_offset;
+    bool is_indirect;
 };
 
 // Whether two translations of a program declare the same resources, in the same order, with

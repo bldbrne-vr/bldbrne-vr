@@ -8732,7 +8732,8 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     // The vertex program reads the draw's base vertex/instance from these user registers
     // (upstream #5028); kept in the selection for every reselection of this draw.
     pipeline_cache.SetDrawIndirect({.vertex_sgpr_offset = vertex_sgpr_offset,
-                                    .instance_sgpr_offset = instance_sgpr_offset});
+                                    .instance_sgpr_offset = instance_sgpr_offset,
+                                    .is_indirect = true});
     const GraphicsPipeline* pipeline =
         pipeline_cache.GetDrawPipeline(NativeStereo::Enabled() ? 3 : 0); // FAST_CPU_VIEW_PREDICT
     if (!pipeline) {
