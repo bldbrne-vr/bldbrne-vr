@@ -986,6 +986,30 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc) {
     return image.FindView(desc.view_info);
 }
 
+bool TextureCache::RegisterMeta(VAddr address, MetaDataInfo info) {
+    const auto it = surface_metas.find(address);
+    if (it == surface_metas.end()) {
+        surface_metas.emplace(address, info);
+        return true;
+    }
+    auto& registered = it.value();
+    if (registered.type != info.type || registered.owner_uid != info.owner_uid) {
+        registered = info;
+        return true;
+    }
+    // Preserve the current clear state when the same render target is rebound.
+    registered.owner_id = info.owner_id;
+    registered.num_samples = info.num_samples;
+    return false;
+}
+
+void TextureCache::UnregisterMeta(VAddr address, u64 owner_uid) {
+    const auto it = surface_metas.find(address);
+    if (it != surface_metas.end() && it->second.owner_uid == owner_uid) {
+        surface_metas.erase(it);
+    }
+}
+
 ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& desc) {
     Image& image = slot_images[image_id];
     image.flags |= ImageFlagBits::GpuModified;
@@ -998,23 +1022,24 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
     UpdateImage(image_id);
 
     // Register meta data for this color buffer (a new entry starts cleared: MetaClearEpoch)
-    if (desc.info.meta_info.cmask_addr) {
-        if (surface_metas.emplace(desc.info.meta_info.cmask_addr,
-                                  MetaDataInfo{.type = MetaType::CMask})
-                .second) {
+    const auto register_meta = [&](VAddr& current, VAddr address, MetaType type) {
+        if (current != address) {
+            UnregisterMeta(current, image.image_uid);
+            current = address;
+        }
+        if (address && RegisterMeta(address, MetaDataInfo{
+                                                 .type = type,
+                                                 .owner_id = image_id,
+                                                 .owner_uid = image.image_uid,
+                                                 .num_samples = image.info.num_samples,
+                                             })) {
             meta_clear_epoch.fetch_add(1, std::memory_order_relaxed);
         }
-        image.info.meta_info.cmask_addr = desc.info.meta_info.cmask_addr;
-    }
-
-    if (desc.info.meta_info.fmask_addr) {
-        if (surface_metas.emplace(desc.info.meta_info.fmask_addr,
-                                  MetaDataInfo{.type = MetaType::FMask})
-                .second) {
-            meta_clear_epoch.fetch_add(1, std::memory_order_relaxed);
-        }
-        image.info.meta_info.fmask_addr = desc.info.meta_info.fmask_addr;
-    }
+    };
+    register_meta(image.info.meta_info.cmask_addr, desc.info.meta_info.cmask_addr,
+                  MetaType::CMask);
+    register_meta(image.info.meta_info.fmask_addr, desc.info.meta_info.fmask_addr,
+                  MetaType::FMask);
 
     return image.FindView(desc.view_info, false);
 }
@@ -1027,15 +1052,20 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
     UpdateImage(image_id);
 
     // Register meta data for this depth buffer (a new entry: MetaClearEpoch)
-    if (desc.info.meta_info.htile_addr) {
-        if (surface_metas
-                .emplace(desc.info.meta_info.htile_addr,
-                         MetaDataInfo{.type = MetaType::HTile,
-                                      .clear_mask = image.info.meta_info.htile_clear_mask})
-                .second) {
-            meta_clear_epoch.fetch_add(1, std::memory_order_relaxed);
-        }
-        image.info.meta_info.htile_addr = desc.info.meta_info.htile_addr;
+    const VAddr htile_addr = desc.info.meta_info.htile_addr;
+    if (image.info.meta_info.htile_addr != htile_addr) {
+        UnregisterMeta(image.info.meta_info.htile_addr, image.image_uid);
+        image.info.meta_info.htile_addr = htile_addr;
+    }
+    if (htile_addr && RegisterMeta(htile_addr,
+                                   MetaDataInfo{
+                                       .type = MetaType::HTile,
+                                       .owner_id = image_id,
+                                       .owner_uid = image.image_uid,
+                                       .num_samples = image.info.num_samples,
+                                       .clear_mask = image.info.meta_info.htile_clear_mask,
+                                   })) {
+        meta_clear_epoch.fetch_add(1, std::memory_order_relaxed);
     }
 
     AssociateStencil(image_id, desc.info);
@@ -1907,14 +1937,15 @@ void TextureCache::DeleteImage(ImageId image_id, bool immediate) {
 
     // Remove any registered meta areas.
     const auto& meta_info = image.info.meta_info;
+    // Only the entries still this image's (another image may hold the address now).
     if (meta_info.cmask_addr) {
-        surface_metas.erase(meta_info.cmask_addr);
+        UnregisterMeta(meta_info.cmask_addr, image.image_uid);
     }
     if (meta_info.fmask_addr) {
-        surface_metas.erase(meta_info.fmask_addr);
+        UnregisterMeta(meta_info.fmask_addr, image.image_uid);
     }
     if (meta_info.htile_addr) {
-        surface_metas.erase(meta_info.htile_addr);
+        UnregisterMeta(meta_info.htile_addr, image.image_uid);
     }
 
     {

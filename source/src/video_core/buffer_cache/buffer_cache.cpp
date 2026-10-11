@@ -2979,17 +2979,51 @@ std::optional<UploadStagingPool::Allocation> BufferCache::UploadCopies(
     return staging;
 }
 
+// The value of a fully expanded CMask for the colour target's sample count (upstream #5046).
+static constexpr std::optional<u32> CmaskColorExpandedValue(u32 num_samples) {
+    switch (num_samples) {
+    case 1:
+        return 0xFFFFFFFF;
+    case 2:
+        return 0xDDDDDDDD;
+    case 4:
+        return 0xEEEEEEEE;
+    case 8:
+        return 0xFFFFFFFF;
+    default:
+        return 0; // as upstream: read as cleared
+    }
+}
+
 bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, VAddr device_addr, u32 size) {
     ScratchProfile::Cpu scratch_cpu(4,"BufferCache::SynchronizeBufferFromImage");
-    if (auto type = texture_cache.IsMeta(device_addr)) {
-        if (*type == TextureCache::MetaType::HTile) {
-            static constexpr u32 ZmaskUncompressed = 0xf;
+    if (const auto meta = texture_cache.GetMetaInfo(device_addr)) {
+        const auto fill = [&](u32 value) {
             buffer.image_data = true; // bit 33: no longer guest bytes there
-            buffer.Fill(buffer.Offset(device_addr), size, ZmaskUncompressed);
+            buffer.Fill(buffer.Offset(device_addr), size, value);
             NoteMotionWrite(device_addr, size);
             return true;
+        };
+        if (meta->type == TextureCache::MetaType::HTile) {
+            static constexpr u32 ZmaskUncompressed = 0xf;
+            return fill(ZmaskUncompressed);
+        } else if (meta->type == TextureCache::MetaType::CMask) {
+            // Upstream #5046 / #5778: cleared reads as cleared, otherwise fully expanded.
+            if (meta->clear_mask == -1) {
+                return fill(0);
+            }
+            const auto expanded_value = CmaskColorExpandedValue(meta->num_samples);
+            if (!expanded_value) {
+                LOG_WARNING(Render_Vulkan,
+                            "Unsupported CMask sample count: address={:#x}, size={:#x}, "
+                            "samples={}",
+                            device_addr, size, meta->num_samples);
+                return false;
+            }
+            return fill(*expanded_value);
         } else {
-            LOG_WARNING(Render_Vulkan, "Unhandled metadata type {}", magic_enum::enum_name(*type));
+            LOG_WARNING(Render_Vulkan, "Unhandled metadata type {}",
+                        magic_enum::enum_name(meta->type));
         }
     }
     const ImageId image_id = texture_cache.FindImageFromRange(device_addr, size);
