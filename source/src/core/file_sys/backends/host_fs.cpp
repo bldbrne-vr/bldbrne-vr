@@ -2,11 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <chrono>
+#include <fstream>
 #include <system_error>
-
-#if defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__)
-#include <sys/stat.h>
-#endif
 
 #include "common/string_util.h"
 #include "core/file_sys/backends/host_fs.h"
@@ -14,11 +11,33 @@
 
 namespace Core::FileSys {
 
+namespace {
+
+FileStat MakeFileStat(const Common::FS::FileInfo& info, u32 inode) {
+    return {
+        .size = info.size,
+        .inode = inode,
+        .mtime_sec = info.mtime_sec,
+        .mtime_nsec = info.mtime_nsec,
+        .atime_sec = info.atime_sec,
+        .atime_nsec = info.atime_nsec,
+        .ctime_sec = info.ctime_sec,
+        .ctime_nsec = info.ctime_nsec,
+        .is_directory = info.is_directory,
+    };
+}
+
+} // namespace
+
 // Guest code expects POSIX sharing: opening a file already open for writing must not fail.
 HostFile::HostFile(std::filesystem::path host_path, Common::FS::FileAccessMode mode, bool read_only)
     : m_path(std::move(host_path)), m_file(m_path, mode, Common::FS::FileType::BinaryFile,
                                            Common::FS::FileShareFlag::ShareReadWrite),
-      m_read_only(read_only) {}
+      m_read_only(read_only) {
+    if (const auto info = m_file.GetInfo()) {
+        m_inode = GetGuestInode(FileIdentity{.host = info->identity}).value_or(0);
+    }
+}
 
 s64 HostFile::Read(void* dst, u64 size) {
     if (!m_file.IsOpen()) {
@@ -75,9 +94,9 @@ bool HostFile::IsOpen() const {
 }
 
 void HostFile::Stat(FileStat& out) {
-    out.size = Size();
-    out.is_directory = false;
-    StatTimes(m_path, out);
+    m_file.Flush();
+    const auto info = m_file.GetInfo();
+    out = info ? MakeFileStat(*info, m_inode) : FileStat{};
 }
 
 void HostFile::StatTimes(const std::filesystem::path& path, FileStat& out) {
@@ -222,6 +241,19 @@ bool HostFsBackend::Exists(std::string_view rel_path) {
 bool HostFsBackend::IsDirectory(std::string_view rel_path) {
     std::error_code ec;
     return std::filesystem::is_directory(Resolve(rel_path), ec);
+}
+
+bool HostFsBackend::Stat(std::string_view rel_path, FileStat& out) {
+    const auto info = Common::FS::GetFileInfo(Resolve(rel_path));
+    if (!info) {
+        return false;
+    }
+    const auto inode = GetGuestInode(FileIdentity{.host = info->identity});
+    if (!inode) {
+        return false;
+    }
+    out = MakeFileStat(*info, *inode);
+    return true;
 }
 
 std::unique_ptr<IFile> HostFsBackend::Open(std::string_view rel_path,

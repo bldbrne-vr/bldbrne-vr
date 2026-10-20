@@ -1039,6 +1039,12 @@ s32 PS4_SYSV_ABI posix_stat(const char* path, OrbisKernelStat* sb) {
             if (save_file) {
                 fst.size = size;
                 Core::FileSys::HostFile::StatTimes(path_name, fst);
+                // Its stable identity (upstream #5309), read without opening it for access.
+                if (const auto info = Common::FS::GetFileInfo(path_name)) {
+                    fst.inode = Core::FileSys::GetGuestInode(
+                                    Core::FileSys::FileIdentity{.host = info->identity})
+                                    .value_or(0);
+                }
             }
         }
         std::unique_ptr<Core::FileSys::IFile> handle;
@@ -1052,6 +1058,11 @@ s32 PS4_SYSV_ABI posix_stat(const char* path, OrbisKernelStat* sb) {
             }
         }
         if (save_file || handle) {
+            // A file the emulator serves itself (file_override.h) has no host identity: 0 keeps
+            // the default rather than failing the call.
+            if (fst.inode != 0) {
+                sb->st_ino = fst.inode;
+            }
             sb->st_size = static_cast<s64>(fst.size);
             if (fst.mtime_sec != 0 || fst.mtime_nsec != 0) {
                 sb->st_mtim.tv_sec = fst.mtime_sec;
@@ -1066,8 +1077,6 @@ s32 PS4_SYSV_ABI posix_stat(const char* path, OrbisKernelStat* sb) {
                         .count();
             }
         } else {
-            sb->st_size =
-                fs::exists(path_name, ec) ? static_cast<s64>(fs::file_size(path_name, ec)) : 0;
             sb->st_mtim.tv_sec =
                 std::chrono::duration_cast<std::chrono::seconds>(mtimestamp.time_since_epoch())
                     .count();
@@ -1149,6 +1158,10 @@ s32 PS4_SYSV_ABI fstat(s32 fd, OrbisKernelStat* sb) {
         Core::FileSys::FileStat fst{};
         if (file->handle) {
             file->handle->Stat(fst);
+        }
+        // An emulator-served file (file_override.h) has no inode: keep the default, as stat does.
+        if (fst.inode != 0) {
+            sb->st_ino = fst.inode;
         }
         sb->st_size = static_cast<s64>(fst.size);
         sb->st_blocks = (sb->st_size + 511) / 512;
