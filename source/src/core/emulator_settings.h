@@ -732,7 +732,12 @@ public:
                 return m_webapi_session_override; // (friends co-op: the emulator's own service)
             }
         }
-        return m_general.shadnet_webapi_server.get(m_configMode);
+        // Without trailing slashes (upstream #5554).
+        std::string url = m_general.shadnet_webapi_server.get(m_configMode);
+        while (!url.empty() && url.back() == '/') {
+            url.pop_back();
+        }
+        return url;
     }
     void SetShadNetWebApiServer(const std::string& v, bool specific = false) {
         m_general.shadnet_webapi_server.set(v, specific);
