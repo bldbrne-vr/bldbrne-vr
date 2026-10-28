@@ -1980,6 +1980,23 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             case PM4ItOpcode::IndirectBuffer: {
                 SyncGuestWrites("graphics_indirect_read");
                 const auto* indirect_buffer = reinterpret_cast<const PM4CmdIndirectBuffer*>(header);
+                if (indirect_buffer->chain) {
+                    // A chained buffer replaces the current one: the CP never comes back to the
+                    // rest of this buffer, which in reused segments still holds old commands
+                    // (upstream #5542). Run nested, so its prepared draws, copy and scanner
+                    // offsets stay its own (they are counted from a buffer's start), then end
+                    // this one.
+                    auto chained = ProcessGraphics(
+                        {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size}, {});
+                    RESUME_GFX(chained);
+                    while (!chained.handle.done()) {
+                        YIELD_GFX();
+                        RESUME_GFX(chained);
+                    }
+                    finished_nested.push_back(chained.handle);
+                    dcb = {};
+                    continue;
+                }
                 auto task = ProcessGraphics(
                     {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size}, {});
                 RESUME_GFX(task);
@@ -2148,6 +2165,15 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         case PM4ItOpcode::IndirectBuffer: {
             SyncGuestWrites("compute_indirect_read");
             const auto* indirect_buffer = reinterpret_cast<const PM4CmdIndirectBuffer*>(header);
+            if constexpr (is_indirect) {
+                if (indirect_buffer->chain) {
+                    // As for graphics, a chained buffer replaces the current one.
+                    acb = {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size};
+                    base_addr = reinterpret_cast<VAddr>(acb.data());
+                    acb_size = acb.size_bytes();
+                    continue;
+                }
+            }
             auto task = ProcessCompute<true>(
                 {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size}, vqid);
             RESUME_ASC(task, vqid);
