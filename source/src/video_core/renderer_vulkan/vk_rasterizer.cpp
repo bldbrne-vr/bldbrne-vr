@@ -108,6 +108,8 @@
 #undef MemoryBarrier
 #endif
 
+#include <vulkan/vulkan_format_traits.hpp>
+
 namespace Vulkan {
 namespace DA = FastRender::DrainAudit;
 
@@ -11354,10 +11356,12 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
                              image1.info.mips_layout[0].offset == 0 &&
                              image1.info.mips_layout[0].size == buf1.GetSize() &&
                              False(image1.flags & VideoCore::ImageFlagBits::Dirty);
+    // ... and the same number of components (upstream #5598).
     if ((!whole && !first_level) || image1.info.num_bits != buf1_bpp ||
-        image1.info.props.is_depth) {
+        image1.info.props.is_depth ||
+        AmdGpu::NumComponents(buf1.GetDataFmt()) != vk::componentCount(image1.info.pixel_format)) {
         return reject(ClearRefusal::Image,
-                      "the image at buffer 1 differs in size or bits, or is depth");
+                      "the image at buffer 1 differs in size, bits or components, or is depth");
     }
     t_clear_refusal = ClearRefusal::Accepted;
     if (info.pgm_hash == ClearShaderHash && FastRender::On(ComputeClearFill)) [[unlikely]] {
