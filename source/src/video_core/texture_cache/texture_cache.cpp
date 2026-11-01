@@ -460,8 +460,10 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
                                  vk::AccessFlagBits2::eShaderRead, {});
             new_image.Transit(vk::ImageLayout::eDepthAttachmentOptimal,
                               vk::AccessFlagBits2::eDepthStencilAttachmentWrite, {});
+            // The destination's actual sample count (upstream #5595: host limits).
             blit_helper.ReinterpretColorAsMsDepth(
-                new_info.size.width, new_info.size.height, new_info.num_samples,
+                new_info.size.width, new_info.size.height,
+                static_cast<u32>(new_image.backing->image.image_ci.samples),
                 source_image.info.pixel_format, new_info.pixel_format, source_image.GetImage(),
                 new_image.GetImage());
         } else {
