@@ -107,9 +107,12 @@ public:
     // The mount found is shared with the caller: it stays whole while the caller reads it, also
     // when another thread mounts or unmounts meanwhile (a save's folder goes as the save closes).
     std::shared_ptr<const MntPair> GetMountFromHostPath(const std::string& host_path) {
+        // Whole path components only (upstream #5568).
+        const auto host_norm = std::filesystem::path(host_path).generic_string();
         std::scoped_lock lock{m_mutex};
         const auto it = std::ranges::find_if(m_mnt_pairs, [&](const auto& mount) {
-            return host_path.starts_with(std::string{fmt::UTF(mount->host_path.u8string()).data});
+            const auto mnt_host = mount->host_path.generic_string();
+            return host_norm == mnt_host || host_norm.starts_with(mnt_host + "/");
         });
         return it == m_mnt_pairs.end() ? nullptr : *it;
     }

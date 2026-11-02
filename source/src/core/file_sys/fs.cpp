@@ -182,6 +182,11 @@ void MntPoints::Mount(const std::filesystem::path& host_folder, const std::strin
 
     m_mnt_pairs.push_back(std::make_shared<const MntPair>(MntPair{
         host_folder, guest_folder_sanitized, read_only, std::move(stack), first_game_backend}));
+    // Keep mounts sorted by prefix length in descending order for longest-prefix matching
+    // (upstream #5568).
+    std::stable_sort(m_mnt_pairs.begin(), m_mnt_pairs.end(), [](const auto& a, const auto& b) {
+        return a->mount.size() > b->mount.size();
+    });
     LOG_INFO(Kernel_Fs, "Mounted '{}' -> '{}'", guest_folder_sanitized, host_folder.string());
 }
 
