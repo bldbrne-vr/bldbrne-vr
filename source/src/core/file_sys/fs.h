@@ -105,6 +105,8 @@ public:
     /// Normalizes and validates a guest path (resolves dot and dot-dot components).
     static std::optional<std::string> SanitizeGuestPath(std::string_view path);
 
+    /// Invalidates path and case caches for the given guest path or all caches if empty.
+    void InvalidateCache(std::string_view guest_path = "");
     // The mount found is shared with the caller: it stays whole while the caller reads it, also
     // when another thread mounts or unmounts meanwhile (a save's folder goes as the save closes).
     std::shared_ptr<const MntPair> GetMountFromHostPath(const std::string& host_path) {
