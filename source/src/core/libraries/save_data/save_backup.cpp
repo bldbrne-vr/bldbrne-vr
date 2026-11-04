@@ -8,6 +8,9 @@
 #include <ranges>
 #include <semaphore>
 
+#include <array>
+#include <algorithm>
+
 #include <magic_enum/magic_enum.hpp>
 
 #include "core/libraries/kernel/threads.h"
@@ -24,9 +27,17 @@
 #include "common/thread.h"
 
 constexpr std::string_view sce_sys = "sce_sys";               // system folder inside save
-constexpr std::string_view backup_dir = "sce_backup";         // backup folder
-constexpr std::string_view backup_dir_tmp = "sce_backup_tmp"; // in-progress backup folder
-constexpr std::string_view backup_dir_old = "sce_backup_old"; // previous backup folder
+constexpr std::string_view backup_prefix = "sce_bu_";         // backup folder prefix
+constexpr std::string_view backup_prefix_tmp = "sce_bu_tmp_"; // in-progress backup folder prefix
+constexpr std::string_view backup_prefix_old = "sce_bu_old_"; // previous backup folder prefix
+// Before upstream #5636 the backups lived inside the save folder under these names; a save from
+// then still holds them. Left out of a backup, and removed once a new one is complete.
+constexpr std::array<std::string_view, 3> legacy_backup_dirs{"sce_backup", "sce_backup_tmp",
+                                                             "sce_backup_old"};
+static bool IsLegacyBackupDir(const std::filesystem::path& path) {
+    const auto name = path.filename().string();
+    return std::ranges::find(legacy_backup_dirs, name) != legacy_backup_dirs.end();
+}
 
 namespace fs = std::filesystem;
 
@@ -100,19 +111,23 @@ static void backup(const std::filesystem::path& dir_name) {
                                    std::make_error_code(std::errc::no_such_file_or_directory));
     }
 
-    const auto backup_dir = dir_name / ::backup_dir;
-    const auto backup_dir_tmp = dir_name / ::backup_dir_tmp;
-    const auto backup_dir_old = dir_name / ::backup_dir_old;
+    const auto parent = dir_name.parent_path();
+    const auto name = dir_name.filename().string();
+    const auto backup_dir = parent / (std::string(backup_prefix) + name);
+    const auto backup_dir_tmp = parent / (std::string(backup_prefix_tmp) + name);
+    const auto backup_dir_old = parent / (std::string(backup_prefix_old) + name);
 
     fs::remove_all(backup_dir_tmp);
     fs::remove_all(backup_dir_old);
 
     std::vector<std::filesystem::path> backup_files;
+    bool has_legacy_backup = false;
     for (const auto& entry : fs::directory_iterator(dir_name)) {
-        const auto filename = entry.path().filename();
-        if (filename != ::backup_dir) {
-            backup_files.push_back(entry.path());
+        if (IsLegacyBackupDir(entry.path())) {
+            has_legacy_backup = true;
+            continue;
         }
+        backup_files.push_back(entry.path());
     }
 
     g_backup_progress = 0;
@@ -133,6 +148,15 @@ static void backup(const std::filesystem::path& dir_name) {
     fs::rename(backup_dir_tmp, backup_dir);
     if (has_existing_backup) {
         fs::remove_all(backup_dir_old);
+    }
+    if (has_legacy_backup) {
+        // The new backup is complete: the old in-save copies are superseded.
+        for (const auto legacy : legacy_backup_dirs) {
+            std::error_code ec;
+            fs::remove_all(dir_name / legacy, ec);
+        }
+        LOG_INFO(Lib_SaveData, "Backup: removed the old in-save backup of {}",
+                 fmt::UTF(dir_name.u8string()));
     }
 }
 
@@ -282,19 +306,26 @@ bool NewRequest(Libraries::UserService::OrbisUserServiceUserId user_id, std::str
 bool Restore(const std::filesystem::path& save_path) {
     LOG_INFO(Lib_SaveData, "Restoring backup for {}", fmt::UTF(save_path.u8string()));
     std::unique_lock lk{RunningMutex()};
-    if (!fs::exists(save_path) || !fs::exists(save_path / backup_dir)) {
+    auto backup_dir = MakeBackupPath(save_path);
+    if (!fs::exists(save_path)) {
+        return false;
+    }
+    // A save not backed up since upstream #5636 has only its old in-save copy: restore from it.
+    const bool legacy = !fs::exists(backup_dir) && fs::exists(save_path / legacy_backup_dirs[0]);
+    if (legacy) {
+        backup_dir = save_path / legacy_backup_dirs[0];
+    } else if (!fs::exists(backup_dir)) {
         return false;
     }
     for (const auto& entry : fs::directory_iterator(save_path)) {
-        const auto filename = entry.path().filename();
-        if (filename != backup_dir) {
-            fs::remove_all(entry.path());
+        if (legacy && IsLegacyBackupDir(entry.path())) {
+            continue; // the copy being restored
         }
+        fs::remove_all(entry.path());
     }
 
-    for (const auto& entry : fs::directory_iterator(save_path / backup_dir)) {
-        const auto filename = entry.path().filename();
-        fs::copy(entry.path(), save_path / filename, fs::copy_options::recursive);
+    for (const auto& entry : fs::directory_iterator(backup_dir)) {
+        fs::copy(entry.path(), save_path / entry.path().filename(), fs::copy_options::recursive);
     }
 
     return true;
@@ -312,7 +343,7 @@ bool IsBackupExecutingFor(const std::filesystem::path& save_path) {
 }
 
 std::filesystem::path MakeBackupPath(const std::filesystem::path& save_path) {
-    return save_path / backup_dir;
+    return save_path.parent_path() / (std::string(backup_prefix) + save_path.filename().string());
 }
 
 std::optional<BackupRequest> PopLastEvent() {
