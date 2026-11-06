@@ -237,6 +237,7 @@ struct Info : InfoPersistent {
         u32 depth_image{};
         u32 colour_image{};
     } vr_reflection_upsample{};
+    bool has_movrel{};
 
     std::array<Interpolation, IR::NumParams> fs_interpolation{};
 
