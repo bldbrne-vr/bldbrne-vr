@@ -535,7 +535,8 @@ public:
     // VR body cutaway: the permutation of the current draw's pipeline (`base`, just returned by
     // GetGraphicsPipeline for the same registers) whose fragment shader cuts the fragments
     // nearer than `cut` (HwFragmentRuntimeInfo::vr_cut). Remembered per (base, cut); nullptr when
-    // the draw has no fragment shader or it writes SampleMask itself. VrPushData: one variant
+    // the draw has no fragment shader (a program writing SampleMask itself is cut too, the two
+    // masks ANDed: EmitVrCutaway). VrPushData: one variant
     // per base for every cut (the draw pushes its radii, VrCutVariant). `wait` false (bit 40):
     // also nullptr while its pipeline compiles in the background (not remembered: later draws
     // ask its job's state alone, vr_cut_pending, then install it), so the draw goes uncut

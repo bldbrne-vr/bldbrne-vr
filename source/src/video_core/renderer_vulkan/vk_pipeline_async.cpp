@@ -1212,14 +1212,14 @@ void PipelineCache::PrebuildVrCutPipeline(const GraphicsPipeline* base, u32 cut,
     if (!vr_cut_prebuilt.try_emplace(key, true).second) {
         return; // once per base pipeline and level; GetVrCutPipeline selects it when needed
     }
-    // GetVrCutPipeline's conditions: a fragment program that does not write the sample mask.
+    // GetVrCutPipeline's condition: a fragment program (one writing the sample mask too).
     const Shader::Info* fs = nullptr;
     for (const auto* stage : base->GetStages()) {
         if (stage != nullptr && stage->sw_stage == Shader::SwStage::Fragment) {
             fs = stage;
         }
     }
-    if (fs == nullptr || fs->stores.Get(Shader::IR::Attribute::SampleMask)) {
+    if (fs == nullptr) {
         return;
     }
     auto& async = *async_pipelines;

@@ -195,6 +195,16 @@ inline void DiffRuntime(const Shader::RuntimeInfo& a, const Shader::RuntimeInfo&
               y.clip_distance_emulation);
         Field(out, "fs.depth_before_shader", u32(x.depth_before_shader),
               u32(y.depth_before_shader));
+        Field(out, "fs.alpha_to_mask_enable", u32(x.alpha_to_mask_enable), u32(y.alpha_to_mask_enable));
+        Field(out, "fs.coverage_to_mask_enable", u32(x.coverage_to_mask_enable), u32(y.coverage_to_mask_enable));
+        Field(out, "fs.alpha_to_mask_eqaa_disable", u32(x.alpha_to_mask_eqaa_disable), u32(y.alpha_to_mask_eqaa_disable));
+        Field(out, "fs.alpha_to_mask_num_samples", u32(x.alpha_to_mask_num_samples), u32(y.alpha_to_mask_num_samples));
+        Field(out, "fs.msaa_num_samples", u32(x.msaa_num_samples), u32(y.msaa_num_samples));
+        Field(out, "fs.alpha_to_mask_offsets", u32(x.alpha_to_mask_offsets), u32(y.alpha_to_mask_offsets));
+        Field(out, "fs.aa_mask_per_pixel", u32(x.aa_mask_per_pixel), u32(y.aa_mask_per_pixel));
+        Field(out, "fs.mask_export_num_samples", u32(x.mask_export_num_samples), u32(y.mask_export_num_samples));
+        Field(out, "fs.mrt0_export_format", u32(x.mrt0_export_format), u32(y.mrt0_export_format));
+        Field(out, "fs.aa_mask", x.aa_mask, y.aa_mask);
         Field(out, "fs.vr_cut", x.vr_cut, y.vr_cut);
         const u32 inputs = std::min({x.num_inputs, y.num_inputs, u32(x.inputs.size())});
         for (u32 i = 0; i < inputs; ++i) {

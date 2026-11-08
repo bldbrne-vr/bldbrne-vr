@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+// SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -68,13 +68,22 @@ static Id CutawayCut(EmitContext& ctx, bool pushed, const VrCut& baked) {
 // fragments are cut too, at any depth (the inside of the body never shows through the opening).
 // VrPushData: near and the fade's scale are the draw's (vr_cut is only this permutation's flag),
 // a negative scale cuts the back faces; the same arithmetic as with the code's baked constants.
+// The cut's coverage: stored, or ANDed into the program's own when it writes one (the prologue
+// set it to all samples first; alpha to mask and the like AND theirs in after).
+static void StoreCutMask(EmitContext& ctx, Id mask) {
+    const Id pointer{ctx.OpAccessChain(ctx.output_u32, ctx.sample_mask, ctx.u32_zero_value)};
+    if (ctx.info.stores.Get(IR::Attribute::SampleMask)) {
+        mask = ctx.OpBitwiseAnd(ctx.U32[1], ctx.OpLoad(ctx.U32[1], pointer), mask);
+    }
+    ctx.OpStore(pointer, mask);
+}
+
 void EmitVrCutaway(EmitContext& ctx) {
     if (const s32 eye = VrCut::MonocularEye(ctx.runtime_info.hw.fs.vr_cut); eye >= 0) {
         if (!ctx.runtime_info.native_stereo) {
             // DIBR reconstructs both eyes from this one source. Clear the foreground for
             // either optical eye; NativeEyeIndex() is always zero in this path.
-            ctx.OpStore(ctx.OpAccessChain(ctx.output_u32, ctx.sample_mask, ctx.u32_zero_value),
-                        ctx.u32_zero_value);
+            StoreCutMask(ctx, ctx.u32_zero_value);
             return;
         }
         // A magnified eye must see through the hunter's hand and held tube. Keep the same
@@ -88,18 +97,24 @@ void EmitVrCutaway(EmitContext& ctx) {
         }
         const Id mask{ctx.OpSelect(ctx.U32[1], cut, ctx.u32_zero_value,
                                    ctx.ConstU32(0xFFFFFFFFu))};
-        ctx.OpStore(ctx.OpAccessChain(ctx.output_u32, ctx.sample_mask, ctx.u32_zero_value), mask);
+        StoreCutMask(ctx, mask);
         return;
     }
     const bool pushed = ctx.UsesVrPushData();
     const Id cut{CutawayCut(ctx, pushed, VrCut::Decode(ctx.runtime_info.hw.fs.vr_cut))};
     const Id mask{ctx.OpSelect(ctx.U32[1], cut, ctx.u32_zero_value, ctx.ConstU32(0xFFFFFFFFu))};
-    ctx.OpStore(ctx.OpAccessChain(ctx.output_u32, ctx.sample_mask, ctx.u32_zero_value), mask);
+    StoreCutMask(ctx, mask);
 }
 
 void EmitPrologue(EmitContext& ctx) {
     if (ctx.hw_stage == HwStage::Fragment) {
         ctx.DefineAmdPerVertexAttribs();
+        // All samples first: the body cutaway and the program's own mask writes (alpha to mask,
+        // the AA mask, its mask export) each AND theirs in (EmitSetAttribute SampleMask).
+        if (ctx.info.stores.Get(IR::Attribute::SampleMask)) {
+            ctx.OpStore(ctx.OpAccessChain(ctx.output_u32, ctx.sample_mask, ctx.u32_zero_value),
+                        ctx.ConstU32(0xFFFFFFFFu));
+        }
         if (Sirit::ValidId(ctx.hone_span)) {
             const Id t = ctx.F32[1];
             const auto F = [&](float x) { return ctx.Constant(t, x); };
@@ -131,7 +146,7 @@ void EmitPrologue(EmitContext& ctx) {
             EmitDiscardCond(ctx,outside);
         }
         if (ctx.runtime_info.hw.fs.CutsFragments() && Sirit::ValidId(ctx.frag_coord) &&
-            Sirit::ValidId(ctx.sample_mask) && !ctx.info.stores.Get(IR::Attribute::SampleMask)) {
+            Sirit::ValidId(ctx.sample_mask)) {
             EmitVrCutaway(ctx);
         }
     }

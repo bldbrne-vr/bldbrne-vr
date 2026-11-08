@@ -920,8 +920,8 @@ void EmitContext::DefineOutputs() {
         if (info.stores.Get(IR::Attribute::Depth)) {
             frag_depth = DefineVariable(F32[1], spv::BuiltIn::FragDepth, spv::StorageClass::Output);
         }
-        // The VR body cutaway (EmitVrCutaway) clears the coverage through SampleMask, unless the
-        // shader writes the mask itself (such draws are never given a cutaway permutation).
+        // The VR body cutaway (EmitVrCutaway) clears the coverage through SampleMask; with the
+        // program's own mask writes (alpha to mask and the like) both are ANDed together.
         if (runtime_info.hw.fs.HonesBlade())
             hone_span = DefineInput(F32[1], VrCut::HoneLocation);
         if (info.stores.Get(IR::Attribute::SampleMask) || runtime_info.hw.fs.CutsFragments()) {
