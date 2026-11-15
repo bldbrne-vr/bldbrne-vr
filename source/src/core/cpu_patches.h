@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+// SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
@@ -73,6 +73,14 @@ void RegisterPatchModule(void* module_ptr, u64 module_size, void* trampoline_are
 /// `code`'s module, for a hook stub that a 5-byte jump in the module reaches; nullptr if `code` is
 /// in no registered module or the module's reserve (16 KB) is used up. Never freed.
 void* ReserveNearCode(const void* code, u64 size);
+
+/// Fixed-point bit shift for guest TSC frequency scaling factor (4.60 fixed-point).
+constexpr u32 GuestTscMultiplierShift = 60;
+
+/// Updates the guest TSC scaling factor when CPU/TSC frequency changes.
+void UpdateGuestTscMultiplier();
+const u64* GetGuestTscMultiplierPtr();
+u64 GetGuestTscMultiplier();
 
 /// Applies CPU patches that need to be done before beginning executions.
 void PrePatchInstructions(u64 segment_addr, u64 segment_size);

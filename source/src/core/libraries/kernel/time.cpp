@@ -11,9 +11,11 @@
 #include "common/native_clock.h"
 #include "common/thread.h"
 #include "common/uint128.h"
+#include "core/cpu_patches.h"
 #include "core/libraries/kernel/kernel.h"
 #include "core/libraries/kernel/orbis_error.h"
 #include "core/libraries/kernel/posix_error.h"
+#include "core/libraries/kernel/process.h"
 #include "core/libraries/kernel/time.h"
 #include "core/libraries/libs.h"
 #include "core/vr/session_pause.h"
@@ -39,13 +41,41 @@ static std::chrono::system_clock::time_point network_boottime;
 static std::chrono::steady_clock::time_point initial_uptime;
 static std::unique_ptr<Common::NativeClock> clock;
 
+// Host TSC ticks in guest ticks (upstream #5715's fixed-point multiplier).
+static u64 ScaleToGuestTicks(u64 host_ticks) {
+#ifdef __SIZEOF_INT128__
+    const auto product = static_cast<unsigned __int128>(host_ticks) *
+                         static_cast<unsigned __int128>(Core::GetGuestTscMultiplier());
+    return static_cast<u64>(product >> Core::GuestTscMultiplierShift);
+#else
+    const u128 product = Common::Multiply64Into128(host_ticks, Core::GetGuestTscMultiplier());
+    return (product[1] << (64 - Core::GuestTscMultiplierShift)) |
+           (product[0] >> Core::GuestTscMultiplierShift);
+#endif
+}
+
 u64 PS4_SYSV_ABI sceKernelGetTscFrequency() {
-    return clock->GetTscFrequency();
+    u64 freq = 0;
+    size_t size = sizeof(freq);
+    if (posix_sysctlbyname("machdep.tsc_freq", &freq, &size, nullptr, 0) == 0 && freq != 0) {
+        return freq;
+    }
+    return sceKernelIsNeoMode() ? 2'133'000'000ULL : 1'594'000'000ULL;
+}
+
+u64 PS4_SYSV_ABI sceKernelGetCpuFrequency() {
+    s32 mhz = 0;
+    size_t size = sizeof(mhz);
+    if (posix_sysctlbyname("dev.cpu.0.freq", &mhz, &size, nullptr, 0) == 0 && mhz > 0) {
+        return static_cast<u64>(mhz) * 1'000'000ULL;
+    }
+    return sceKernelIsNeoMode() ? 2'133'000'000ULL : 1'594'000'000ULL;
 }
 
 u64 PS4_SYSV_ABI sceKernelGetProcessTime() {
+    // Pause-aware (the counter below) and in guest ticks since upstream #5715.
     return Common::MultiplyAndDivide64(sceKernelGetProcessTimeCounter(), 1'000'000,
-                                      clock->GetTscFrequency());
+                                      ScaleToGuestTicks(clock->GetTscFrequency()));
 }
 
 u64 PS4_SYSV_ABI sceKernelGetProcessTimeCounter() {
@@ -53,11 +83,12 @@ u64 PS4_SYSV_ABI sceKernelGetProcessTimeCounter() {
 }
 
 u64 PS4_SYSV_ABI sceKernelGetProcessTimeCounterFrequency() {
-    return clock->GetTscFrequency();
+    return sceKernelGetTscFrequency();
 }
 
 u64 PS4_SYSV_ABI sceKernelReadTsc() {
-    return VR::HeadsetPause().ReadClock([] { return clock->GetUptime(); });
+    // The VR headset pause's clock (session_pause.h), then scaled to the guest TSC rate.
+    return ScaleToGuestTicks(VR::HeadsetPause().ReadClock([] { return clock->GetUptime(); }));
 }
 
 static s32 posix_nanosleep_impl(const OrbisKernelTimespec* rqtp, OrbisKernelTimespec* rmtp,
@@ -635,6 +666,7 @@ void RegisterTime(Core::Loader::SymbolsResolver* sym) {
                  sceKernelGetProcessTimeCounterFrequency);
     LIB_FUNCTION("-2IRUCO--PM", "libkernel", 1, "libkernel", sceKernelReadTsc);
     LIB_FUNCTION("1j3S3n-tTW4", "libkernel", 1, "libkernel", sceKernelGetTscFrequency);
+    LIB_FUNCTION("iUohlUDiGac", "libkernel", 1, "libkernel", sceKernelGetCpuFrequency);
     LIB_FUNCTION("QvsZxomvUHs", "libkernel", 1, "libkernel", sceKernelNanosleep);
     LIB_FUNCTION("1jfXLRVzisc", "libkernel", 1, "libkernel", sceKernelUsleep);
     LIB_FUNCTION("-ZR+hG7aDHw", "libkernel", 1, "libkernel", sceKernelSleep);
