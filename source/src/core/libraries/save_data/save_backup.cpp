@@ -331,6 +331,10 @@ bool Restore(const std::filesystem::path& save_path) {
     return true;
 }
 
+std::unique_lock<std::mutex> LockForWrite() {
+    return std::unique_lock{RunningMutex()};
+}
+
 WorkerStatus GetWorkerStatus() {
     return g_backup_status;
 }
