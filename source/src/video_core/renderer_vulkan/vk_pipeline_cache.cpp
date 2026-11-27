@@ -1706,7 +1706,7 @@ bool SameResources(const Shader::Info& a, const Shader::Info& b) {
         const auto& x = a.images[i];
         const auto& y = b.images[i];
         if (!(x.sharp_fetch == y.sharp_fetch) || x.post_op != y.post_op || x.vr_host != y.vr_host ||
-            x.is_depth != y.is_depth || x.is_atomic != y.is_atomic ||
+            x.post_op_dw1_mask != y.post_op_dw1_mask || x.is_depth != y.is_depth || x.is_atomic != y.is_atomic ||
             x.is_array != y.is_array || x.is_written != y.is_written || x.is_r128 != y.is_r128 ||
             x.mip_fallback_mode != y.mip_fallback_mode ||
             x.constant_mip_index != y.constant_mip_index) {
