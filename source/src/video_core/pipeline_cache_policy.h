@@ -95,7 +95,7 @@ constexpr bool Fits(Word value, Word bits) {
     return value < (Word{1} << bits);
 }
 constexpr Word UpstreamShaderVersion = 13u; // upstream's ShaderBinary / ShaderMeta number
-constexpr Word UpstreamKeyVersion = 4u;    // upstream's PipelineKey number
+constexpr Word UpstreamKeyVersion = 5u;    // upstream's PipelineKey number
 
 constexpr Word VrKeyLayoutRevision = 10u;  // the stage hashes are permutation ids
 constexpr Word VrMetaLayoutRevision = 23u; // a permutation's own draw-time VR fields too (vr_bump_image: flat parallax) (22: its own resources; 21: vr_bump_image)
