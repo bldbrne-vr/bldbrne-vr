@@ -203,7 +203,6 @@ static void GenerateTcbCompare(void* /* address */, const ZydisDecodedInstructio
 
     // Set rsp to before red zone and save scratch register
     c.lea(rsp, ptr[rsp - 128]);
-    c.pushfq();
     c.push(scratch);
 
     // Retrieve value from TCB and store it in the scratch register
@@ -214,7 +213,6 @@ static void GenerateTcbCompare(void* /* address */, const ZydisDecodedInstructio
 
     // Restore registers
     c.pop(scratch);
-    c.popfq();
     c.lea(rsp, ptr[rsp + 128]);
 #else
     const auto src = ZydisToXbyakMemoryOperand(operands[1]);
@@ -235,7 +233,6 @@ static void GenerateTcbExclusiveOr(void* /* address */, const ZydisDecodedInstru
 
     // Set rsp to before red zone and save scratch register
     c.lea(rsp, ptr[rsp - 128]);
-    c.pushfq();
     c.push(scratch);
 
     // Retrieve value from TCB and store it in the scratch register
@@ -246,7 +243,6 @@ static void GenerateTcbExclusiveOr(void* /* address */, const ZydisDecodedInstru
 
     // Restore registers
     c.pop(scratch);
-    c.popfq();
     c.lea(rsp, ptr[rsp + 128]);
 #else
     const auto src = ZydisToXbyakMemoryOperand(operands[1]);
