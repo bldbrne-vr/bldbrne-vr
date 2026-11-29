@@ -11157,7 +11157,7 @@ std::optional<u32> ClearFillWord(const AmdGpu::Buffer& dst, const std::array<u32
     std::array<u32, 4> stored{};
     bool zero = true;
     for (u32 i = 0; i < count; ++i) {
-        const AmdGpu::CompSwizzle select = inverse.array[i];
+        const AmdGpu::CompSwizzle select = inverse.Get(i);
         switch (select) {
         case AmdGpu::CompSwizzle::Zero:
             stored[i] = 0;

@@ -38,11 +38,13 @@
 #include "shader_recompiler/ir/passes/specular_aa.h"
 #include "shader_recompiler/ir/passes/wet_blood.h"
 #include "video_core/amdgpu/liverpool.h"
+#include "video_core/amdgpu/pixel_format.h"
 #include "video_core/cache_storage.h"
 #include "video_core/startup_compile.h"
 #include "video_core/fast_render.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_compile_trace.h"
+#include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -636,7 +638,27 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
             };
         }
         for (u32 i = 0; i < Shader::MaxColorBuffers; i++) {
-            info.hw.fs.color_buffers[i] = selection.graphics_key.color_buffers[i];
+            const auto& col_buf = regs.color_buffers[i];
+            const auto data_format = col_buf.GetDataFmt();
+            const auto num_format = col_buf.GetNumberFmt();
+            // Metal seems to have an issue where 8-bit unorm/snorm/sRGB outputs to render target
+            // need a bias applied to round correctly; detect and set the flag for that here.
+            const auto needs_unorm_fixup = profile.needs_unorm_fixup &&
+                                           (num_format == AmdGpu::NumberFormat::Unorm ||
+                                            num_format == AmdGpu::NumberFormat::Snorm ||
+                                            num_format == AmdGpu::NumberFormat::Srgb) &&
+                                           (data_format == AmdGpu::DataFormat::Format8 ||
+                                            data_format == AmdGpu::DataFormat::Format8_8 ||
+                                            data_format == AmdGpu::DataFormat::Format8_8_8_8);
+            info.hw.fs.color_buffers[i] = Shader::PsColorBuffer{
+                .swizzle = col_buf.Swizzle().raw,
+                .num_class = u16(AmdGpu::GetNumberClass(num_format)),
+                .num_conversion = u16(col_buf.GetNumberConversion()),
+                .export_format = u16(regs.color_export_format.GetFormat(i)),
+                .blend_self_scale =
+                    !col_buf.info.blend_bypass && regs.blend_control[i].NeedsSelfScale(),
+                .needs_unorm_fixup = needs_unorm_fixup,
+            };
         }
         // Lowered user clip planes ride the same emulation path as guest-exported distances, so
         // the fragment side arms whenever the hardware vertex stage lowers them, keeping its input
@@ -1309,20 +1331,13 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& selection, u32 view_ma
         }
 
         // Fill color target information
-        auto& color_buffer = key.color_buffers[cb];
-        color_buffer.data_format = col_buf.GetDataFmt();
-        color_buffer.num_format = col_buf.GetNumberFmt();
-        color_buffer.num_conversion = col_buf.GetNumberConversion();
-        color_buffer.export_format = regs.color_export_format.GetFormat(cb);
-        color_buffer.swizzle = col_buf.Swizzle();
-
-        const auto& bc = regs.blend_control[cb];
-        color_buffer.blend_self_scale =
-            bc.enable && !col_buf.info.blend_bypass &&
-            (bc.color_func == AmdGpu::BlendControl::BlendFunc::Min ||
-             bc.color_func == AmdGpu::BlendControl::BlendFunc::Max) &&
-            bc.color_src_factor == AmdGpu::BlendControl::BlendFactor::SrcColor &&
-            bc.color_dst_factor == AmdGpu::BlendControl::BlendFactor::DstColor;
+        key.color_buffers[cb] = ColorBuffer{
+            .data_format = u16(col_buf.GetDataFmt()),
+            .num_format = u16(col_buf.GetNumberFmt()),
+            .blend_self_scale =
+                !col_buf.info.blend_bypass && regs.blend_control[cb].NeedsSelfScale(),
+            .swizzle = col_buf.Swizzle(),
+        };
     }
 
     // Compile and bind shader stages
@@ -1341,7 +1356,7 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& selection, u32 view_ma
             continue;
         }
         if ((key.mrt_mask & (1u << cb)) == 0) {
-            std::memset(&key.color_buffers[cb], 0, sizeof(Shader::PsColorBuffer));
+            std::memset(&key.color_buffers[cb], 0, sizeof(key.color_buffers[cb]));
             continue;
         }
 
@@ -1351,8 +1366,7 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& selection, u32 view_ma
         }
 
         // Apply swizzle to target mask
-        key.write_masks[cb] =
-            vk::ColorComponentFlags{key.color_buffers[cb].swizzle.ApplyMask(target_mask)};
+        key.write_masks[cb] = vk::ColorComponentFlags{col_buf.Swizzle().ApplyMask(target_mask)};
 
         // Fill color samples
         const u8 prev_color_samples = std::exchange(color_samples, col_buf.NumSamples());
@@ -1366,7 +1380,7 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& selection, u32 view_ma
     // key with one is stale with its fragment metas (VrFragmentRevision), the others stay valid.
     if (selection.infos[u32(SwStage::Fragment)]) {
         for (u32 cb = key.num_color_attachments; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
-            std::memset(&key.color_buffers[cb], 0, sizeof(Shader::PsColorBuffer));
+            std::memset(&key.color_buffers[cb], 0, sizeof(key.color_buffers[cb]));
         }
     }
 
@@ -1385,8 +1399,8 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& selection, u32 view_ma
         constexpr auto slot = Shader::VrMotion::Output;
         key.num_color_attachments = slot + 1;
         key.color_buffers[slot] = {};
-        key.color_buffers[slot].data_format = AmdGpu::DataFormat::Format32_32_32_32;
-        key.color_buffers[slot].num_format = AmdGpu::NumberFormat::Float;
+        key.color_buffers[slot].data_format = u16(AmdGpu::DataFormat::Format32_32_32_32);
+        key.color_buffers[slot].num_format = u16(AmdGpu::NumberFormat::Float);
         key.blend_controls[slot] = {};
         key.write_masks[slot] = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
                                 vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA;

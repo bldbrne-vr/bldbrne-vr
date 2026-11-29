@@ -180,12 +180,12 @@ enum class MrtSwizzle : u8 {
 static constexpr u32 MaxColorBuffers = 8;
 
 struct PsColorBuffer {
-    AmdGpu::DataFormat data_format : 6;
-    AmdGpu::NumberFormat num_format : 4;
-    AmdGpu::NumberConversion num_conversion : 4;
-    AmdGpu::ShaderExportFormat export_format : 4;
-    u32 blend_self_scale : 1;
-    AmdGpu::CompMapping swizzle;
+    u16 swizzle;
+    u16 num_class : 2;
+    u16 num_conversion : 4;
+    u16 export_format : 4;
+    u16 blend_self_scale : 1;
+    u16 needs_unorm_fixup : 1;
 
     bool operator==(const PsColorBuffer& other) const = default;
 };
@@ -245,32 +245,17 @@ struct HwFragmentRuntimeInfo {
 
     // The recompiler reads color_buffers[i] only for the targets the program exports
     // (Info::mrt_mask, fixed by its code; with dual source blending MRT1's export converts with
-    // target 0's entry): the others are cleared. Of a written target it reads the export format,
-    // the number conversion, the swizzle through CompMapping::Map (Zero and One keep their own
-    // component) and the number format's class (the output's type); the data format and the exact
-    // number format only for the unorm fix-up (`unorm_fixup`: Profile::needs_unorm_fixup). So two
-    // permutations never differ in what their SPIR-V does not read (PipelineCache::GetProgram),
-    // e.g. a written target going from Format10_11_11 to Format16_16_16_16 (float, alpha Zero
-    // then Alpha).
-    void KeepWrittenColorBuffers(u32 mrt_mask, bool unorm_fixup) noexcept {
+    // target 0's entry): the others are cleared, so two permutations never differ in what their
+    // SPIR-V does not read (PipelineCache::GetProgram). Since upstream #5763 a written target
+    // holds only what the shader reads (number class, conversion, export format, swizzle, the
+    // unorm fix-up bit), so it is kept as is; `unorm_fixup` is no longer needed.
+    void KeepWrittenColorBuffers(u32 mrt_mask, [[maybe_unused]] bool unorm_fixup) noexcept {
         if (dual_source_blending && (mrt_mask & 2u) != 0) {
             mrt_mask |= 1u;
         }
         for (u32 i = 0; i < MaxColorBuffers; ++i) {
-            auto& cb = color_buffers[i];
             if ((mrt_mask & (1u << i)) == 0) {
-                std::memset(&cb, 0, sizeof(PsColorBuffer));
-                continue;
-            }
-            for (u32 c = 0; c < 4; ++c) {
-                cb.swizzle.array[c] =
-                    AmdGpu::CompSwizzle(u32(AmdGpu::CompSwizzle::Red) + cb.swizzle.Map(c));
-            }
-            if (!unorm_fixup) {
-                cb.data_format = AmdGpu::DataFormat::FormatInvalid;
-                if (AmdGpu::GetNumberClass(cb.num_format) == AmdGpu::NumberClass::Float) {
-                    cb.num_format = AmdGpu::NumberFormat::Float;
-                }
+                std::memset(&color_buffers[i], 0, sizeof(PsColorBuffer));
             }
         }
     }

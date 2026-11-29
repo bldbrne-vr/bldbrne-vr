@@ -32,6 +32,16 @@ class DescriptorHeap;
 template <typename T>
 using VertexInputs = boost::container::static_vector<T, MaxVertexBufferCount>;
 
+struct ColorBuffer {
+    u16 data_format : 5;
+    u16 num_format : 4;
+    u16 blend_self_scale : 1;
+    u16 reserved : 6;
+    // VR (DIBR colour capture, SMAA luma weights): target 0's store swizzle, read back with
+    // its inverse. No extra pipelines: the fragment program's runtime info varies with it too.
+    AmdGpu::CompMapping swizzle;
+};
+
 // Owned per-draw values; resource resolution and barriers remain on the recording thread.
 struct VertexPreparation {
     VertexInputs<vk::VertexInputAttributeDescription2EXT> attributes;
@@ -94,7 +104,7 @@ struct GraphicsPipelineKey {
     u32 probe_view_mask;
     u32 patch_control_points;
     u32 num_color_attachments;
-    std::array<Shader::PsColorBuffer, AmdGpu::NUM_COLOR_BUFFERS> color_buffers;
+    std::array<ColorBuffer, AmdGpu::NUM_COLOR_BUFFERS> color_buffers;
     std::array<AmdGpu::BlendControl, AmdGpu::NUM_COLOR_BUFFERS> blend_controls;
     std::array<vk::ColorComponentFlags, AmdGpu::NUM_COLOR_BUFFERS> write_masks;
     AmdGpu::ColorBufferMask cb_shader_mask;

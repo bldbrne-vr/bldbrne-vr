@@ -68,7 +68,9 @@ ImageViewInfo::ImageViewInfo(const AmdGpu::Image& image, const Shader::ImageReso
     min_lod = static_cast<u32>(image.min_lod);
 
     if (!is_storage) {
-        mapping = Vulkan::LiverpoolToVK::ComponentMapping(image.DstSelect());
+        // Storage views use identity: their swizzle is applied in the shader (upstream #5763).
+        mapping = Vulkan::LiverpoolToVK::ComponentMapping(
+            AmdGpu::ImageViewMapping(image.LoadSwizzle(), AmdGpu::IsInteger(nfmt)));
     }
 }
 
