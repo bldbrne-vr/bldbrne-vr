@@ -27,6 +27,7 @@
 #include "core/file_sys/backends/host_fs.h"
 #include "core/file_sys/file_override.h"
 #include "core/vr/soft_save.h"
+#include "core/libraries/kernel/equeue.h"
 #include "core/libraries/kernel/file_system.h"
 #include "core/libraries/kernel/orbis_error.h"
 #include "core/libraries/kernel/posix_error.h"
@@ -303,6 +304,8 @@ s32 PS4_SYSV_ABI close(s32 fd) {
         file->handle.reset();
     } else if (file->type == Core::FileSys::FileType::Socket) {
         file->socket->Close();
+    } else if (file->type == Core::FileSys::FileType::Equeue) {
+        CloseEqueue(fd); // upstream #5783: the queue's waiters end and it leaves the map
     }
     file->is_opened = false;
     LOG_INFO(Kernel_Fs, "Closing {}", file->m_guest_name);
@@ -918,8 +921,12 @@ s32 PS4_SYSV_ABI fstat(s32 fd, OrbisKernelStat* sb) {
     case Core::FileSys::FileType::Epoll:
     case Core::FileSys::FileType::Resolver:
     case Core::FileSys::FileType::Equeue: {
-        LOG_ERROR(Kernel_Fs, "(STUBBED) file type {}", magic_enum::enum_name(file->type.load()));
-        break;
+        const s32 result = FstatEqueue(fd, sb);
+        if (result < 0) {
+            ErrSceToPosix(result);
+            return -1;
+        }
+        return result;
     }
     default:
         UNREACHABLE_MSG("{}", u32(file->type.load()));
