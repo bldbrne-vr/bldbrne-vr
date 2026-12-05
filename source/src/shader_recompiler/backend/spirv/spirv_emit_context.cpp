@@ -80,7 +80,9 @@ EmitContext::EmitContext(const Profile& profile_, const RuntimeInfo& runtime_inf
                          Bindings& binding_, bool merged_eyes_)
     : Sirit::Module(profile_.supported_spirv), info{info_}, runtime_info{runtime_info_},
       profile{profile_}, hw_stage{info.hw_stage}, sw_stage{info.sw_stage}, binding{binding_} {
-    merged_eyes = merged_eyes_ && runtime_info.native_stereo && sw_stage == SwStage::Compute;
+    // Ordered count emulates the workgroup ID (one group after another): no merged eyes there.
+    merged_eyes = merged_eyes_ && runtime_info.native_stereo && sw_stage == SwStage::Compute &&
+                  !info.uses_ordered_count;
     if (info.uses_dma || VertexMotion()) {
         SetMemoryModel(spv::AddressingModel::PhysicalStorageBuffer64, spv::MemoryModel::GLSL450);
     } else {
@@ -321,6 +323,20 @@ Id EmitContext::PushF32(u32 index, std::optional<u32> component) {
 }
 Id EmitContext::PushEyeF32(Id left, u32 index, u32 component) {
     return OpSelect(F32[1], left, PushF32(index, component), PushF32(index + 1, component));
+
+void EmitContext::DefinePrivateVars() {
+    if (info.uses_ordered_count) {
+        current_counter_var = DefineVar(U32[1], spv::StorageClass::Private, u32_zero_value);
+        Name(current_counter_var, "current_counter");
+        interfaces.push_back(current_counter_var);
+
+        if (info.uses_ordered_count_acquire_only) {
+            holding_ordered_counter_flag =
+                DefineVar(U1[1], spv::StorageClass::Private, false_value);
+            Name(holding_ordered_counter_flag, "holding_ordered_counter");
+            interfaces.push_back(holding_ordered_counter_flag);
+        }
+    }
 }
 
 void EmitContext::DefineInterfaces() {
@@ -338,6 +354,7 @@ void EmitContext::DefineInterfaces() {
     DefinePushDataBlock();
     DefineInputs();
     DefineOutputs();
+    DefinePrivateVars();
 }
 
 const VectorIds& GetAttributeType(EmitContext& ctx, AmdGpu::NumberClass num_class) {
@@ -446,6 +463,7 @@ void EmitContext::DefineAmdPerVertexAttribs() {
 }
 
 void EmitContext::DefineWorkgroupIndex() {
+    ASSERT(!info.uses_ordered_count);
     const Id workgroup_id_val{OpLoad(U32[3], workgroup_id)};
     const Id workgroup_x{OpCompositeExtract(U32[1], workgroup_id_val, 0)};
     const Id workgroup_y{OpCompositeExtract(U32[1], workgroup_id_val, 1)};
@@ -669,12 +687,14 @@ void EmitContext::DefineInputs() {
         break;
     }
     case SwStage::Compute:
-        if (info.loads.GetAny(IR::Attribute::WorkgroupIndex) ||
-            info.loads.GetAny(IR::Attribute::WorkgroupId) || merged_eyes) {
+        if (((info.loads.GetAny(IR::Attribute::WorkgroupIndex) ||
+              info.loads.GetAny(IR::Attribute::WorkgroupId)) &&
+             !info.uses_ordered_count) ||
+            merged_eyes) {
             workgroup_id =
                 DefineVariable(U32[3], spv::BuiltIn::WorkgroupId, spv::StorageClass::Input);
         }
-        if (info.loads.GetAny(IR::Attribute::WorkgroupIndex)) {
+        if (info.loads.GetAny(IR::Attribute::WorkgroupIndex) || info.uses_ordered_count) {
             num_workgroups_id =
                 DefineVariable(U32[3], spv::BuiltIn::NumWorkgroups, spv::StorageClass::Input);
         }
@@ -682,7 +702,7 @@ void EmitContext::DefineInputs() {
             local_invocation_id =
                 DefineVariable(U32[3], spv::BuiltIn::LocalInvocationId, spv::StorageClass::Input);
         }
-        if (info.loads.Get(IR::Attribute::LocalInvocationIndex)) {
+        if (info.loads.Get(IR::Attribute::LocalInvocationIndex) || info.uses_ordered_count) {
             local_invocation_index = DefineVariable(U32[1], spv::BuiltIn::LocalInvocationIndex,
                                                     spv::StorageClass::Input);
         }
@@ -1093,6 +1113,7 @@ EmitContext::BufferSpv EmitContext::DefineBuffer(bool is_written, bool is_cohere
     switch (buffer_type) {
     case BufferType::GdsBuffer:
         Name(id, "gds_buffer");
+        gds_buffer_binding = binding.unified;
         break;
     case BufferType::Flatbuf:
         Name(id, "srt_flatbuf");
@@ -1147,6 +1168,10 @@ EmitContext::BufferSpv EmitContext::DefineBuffer(bool is_written, bool is_cohere
         break;
     case BufferType::SharedMemory:
         Name(id, "ssbo_shmem");
+        break;
+    case BufferType::OrderedCountUtility:
+        ordered_count_utility_buffer_binding = binding.unified;
+        Name(id, "ordered_count_utility");
         break;
     default:
         Name(id, fmt::format("ssbo_{}", binding.buffer));
@@ -1667,6 +1692,11 @@ void EmitContext::DefineFunctions() {
     if (True(info.readconst_types & Info::ReadConstType::Dynamic)) {
         LOG_DEBUG(Render_Recompiler, "Shader {:#x} uses dynamic ReadConst", info.pgm_hash);
         read_const_dynamic = DefineReadConst(true);
+    }
+    if (info.uses_ordered_count) {
+        for (auto [op, release] : info.ordered_count_permutations) {
+            DefineOrderedCountFunction(op, release);
+        }
     }
 }
 

@@ -91,6 +91,7 @@ enum class BufferType : u8 {
     GdsBuffer,
     SharedMemory,
     ClipPlanes,
+    OrderedCountUtility,
     VrFogLights, // the light composite's lights in the air (ir/passes/fog_light.h)
     VrMoonShafts, // the light composite's moonlight in the air (ir/passes/moon_shafts.h)
     VrGrade, // cinematic grade parameters

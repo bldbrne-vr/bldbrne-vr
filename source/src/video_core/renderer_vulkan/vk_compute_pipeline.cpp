@@ -111,7 +111,8 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
     pipeline = std::move(pipe);
     SetObjectName(device, *pipeline, "Compute Pipeline {}", debug_str);
 
-    if (NativeStereo::Enabled() && MergedEyes::Mode() != '0') {
+    // DS_ORDERED_COUNT (upstream #5713) serialises the workgroups: never one eye per Z half.
+    if (NativeStereo::Enabled() && MergedEyes::Mode() != '0' && !info->uses_ordered_count) {
         merged = std::make_shared<MergedEyes::Variant>();
         merged->bindings.assign(bindings.begin(), bindings.end());
         merged->flags = flags;

@@ -700,7 +700,8 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
         info.hw.cs.workgroup_size = {cs_pgm.num_thread_x.full, cs_pgm.num_thread_y.full,
                                        cs_pgm.num_thread_z.full};
         info.hw.cs.tgid_enable = {cs_pgm.IsTgidEnabled(0), cs_pgm.IsTgidEnabled(1),
-                                    cs_pgm.IsTgidEnabled(2)};
+                                  cs_pgm.IsTgidEnabled(2)};
+        info.hw.cs.tg_size_en = cs_pgm.settings.tg_size_enable;
         info.hw.cs.shared_memory_size = cs_pgm.SharedMemSize();
         break;
     }

@@ -150,7 +150,12 @@ void EmitPrologue(EmitContext& ctx) {
             EmitVrCutaway(ctx);
         }
     }
-    if (ctx.info.loads.Get(IR::Attribute::WorkgroupIndex)) {
+    if (ctx.info.uses_ordered_count) {
+        ctx.InitEmulatedWorkgroupIndex();
+        if (ctx.info.loads.Get(IR::Attribute::WorkgroupId)) {
+            ctx.InitEmulatedWorkgroupId();
+        }
+    } else if (ctx.info.loads.Get(IR::Attribute::WorkgroupIndex)) {
         ctx.DefineWorkgroupIndex();
     }
     ctx.DefineBufferProperties();

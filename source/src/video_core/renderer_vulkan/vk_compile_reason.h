@@ -250,6 +250,7 @@ inline void DiffRuntime(const Shader::RuntimeInfo& a, const Shader::RuntimeInfo&
     case HwStage::Compute:
         Field(out, "cs.workgroup_size", a.hw.cs.workgroup_size, b.hw.cs.workgroup_size);
         Field(out, "cs.tgid_enable", a.hw.cs.tgid_enable, b.hw.cs.tgid_enable);
+        Field(out, "cs.tg_size_en", a.hw.cs.tg_size_en, b.hw.cs.tg_size_en);
         break;
     default:
         break;
