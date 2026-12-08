@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #pragma once
 
@@ -363,7 +363,7 @@ inline std::int64_t AnimHoldNs(std::int32_t id, float cap_s) {
     if (!(length > 0.0f)) {
         return cap;
     }
-    return std::min(cap, ns(length) + AnimExtraNs);
+    return std::min<std::int64_t>(cap, ns(length) + AnimExtraNs);
 }
 
 // What took the arms (highest first).
@@ -428,6 +428,8 @@ struct GateSignals {
     bool keep_torso{true};
     // vr.ini dodge_attack: a kept dodge takes swings and shots at any moment (GateOut::dodge_attack).
     bool dodge_attack{false};
+    // vr.ini hit_shoot: a kept hit reaction takes a gun shot at any moment (GateOut::hit_shoot).
+    bool hit_shoot{false};
     // A grab's or a visceral's throw state hands the arms back at the game's cancel window, as
     // the cinematic returns to VR (vr.ini cinematic_release, cinematic_exit_ms); off: the whole
     // throw state keeps them (the get-up's 0.7-0.9 s after VR is back).
@@ -466,6 +468,13 @@ struct GateOut {
     // attack window (the dodge plays on; the attack ends its i-frames, dodge_attack_iframes=0).
     // attack_ok stays the game's window (items, the crank and the transform still wait for it).
     bool dodge_attack{false};
+    // A kept hit reaction with vr.ini hit_shoot (the user, 2026-11-30: stunlocked in a combo,
+    // "dodge and attack might be blocked due to being animation locked, but maybe gun firing
+    // could be ok?"): a gun shot goes now whatever the stagger's attack window. Only the gun:
+    // swings, dodges, items and the transform still wait (attack_ok stays the game's). Only the
+    // on-feet staggers (KeepKind::Hit, arm_keep_on_hit): a knockdown, a launch, a grab or death
+    // takes the arm and with it the shot.
+    bool hit_shoot{false};
     // The game would take an item use now: no held clip (idle, locomotion, a clip handed back) nor
     // weapon switch, or its item window (AllowItems, TAE JumpTable 31) is open, CancelMinNs after
     // it started; never through a visceral or grab, an event animation, a ladder or death. A hunter
@@ -561,6 +570,7 @@ public:
                 out.attack_ok = cancelled;
                 out.torso = s.keep_torso || p.torso;
                 out.dodge_attack = s.dodge_attack && KeepKindOf(owner_id) == KeepKind::Dodge;
+                out.hit_shoot = s.hit_shoot && KeepKindOf(owner_id) == KeepKind::Hit;
             } else {
                 out.ik = {p.left_ik || cancelled[0], p.right_ik || cancelled[1]};
                 out.torso = p.torso;
@@ -569,6 +579,7 @@ public:
         if (switching) {
             out.attack_ok = {false, false};
             out.dodge_attack = false;
+            out.hit_shoot = false;
             out.switching = true;
         }
         const auto take_both = [&out](GateReason reason) {
@@ -577,6 +588,7 @@ public:
             out.reason = reason;
             out.kept = false;
             out.dodge_attack = false;
+            out.hit_shoot = false;
             out.items_ok = false;
         };
         // A pickup sets the event flag too, but your hand is already at the item.
@@ -608,6 +620,7 @@ public:
             out.held = false;
             out.kept = false;
             out.dodge_attack = false;
+            out.hit_shoot = false;
             out.attack_ok = {!switching, !switching};
             out.items_ok = !s.cancel_valid || (s.allow & AllowItems) != 0;
         }
@@ -620,7 +633,8 @@ public:
         }
         out.changed = !have_last || out.ik != last_ik || out.torso != last_torso ||
                       out.reason != last_reason || out.kept != last_kept ||
-                      out.attack_ok != last_attack_ok || out.dodge_attack != last_dodge_attack;
+                      out.attack_ok != last_attack_ok || out.dodge_attack != last_dodge_attack ||
+                      out.hit_shoot != last_hit_shoot;
         have_last = true;
         last_ik = out.ik;
         last_torso = out.torso;
@@ -628,6 +642,7 @@ public:
         last_kept = out.kept;
         last_attack_ok = out.attack_ok;
         last_dodge_attack = out.dodge_attack;
+        last_hit_shoot = out.hit_shoot;
         return out;
     }
 
@@ -812,6 +827,7 @@ private:
     bool last_kept{false};
     std::array<bool, 2> last_attack_ok{true, true};
     bool last_dodge_attack{false};
+    bool last_hit_shoot{false};
     bool ladder_dead{false};
     bool have_ladder{false};
     std::int8_t last_ladder{-1};

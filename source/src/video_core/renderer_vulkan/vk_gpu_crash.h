@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 #pragma once
 
@@ -36,6 +36,7 @@
 
 namespace Vulkan::GpuCrash {
 
+#undef None
 enum class Kind : u8 {
     None,
     CommandsBegin, // a: the command buffer's tick

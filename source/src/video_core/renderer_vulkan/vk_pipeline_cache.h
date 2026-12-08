@@ -129,7 +129,7 @@ struct Program {
         spec.info = own ? own.get() : &info;
         modules.emplace_back(module, std::move(spec), id, vertex_output_locations);
         modules.back().info = std::move(own);
-        PerfMemo::BumpEpoch();
+        PerfMemo::BumpShaderPermutationEpoch();
     }
 
     void InsertPermut(vk::ShaderModule module, Shader::StageSpecialization&& spec,

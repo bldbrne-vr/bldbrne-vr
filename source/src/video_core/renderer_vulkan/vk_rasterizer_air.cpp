@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 // The air pass's side of the rasterizer (shader_recompiler/ir/passes/air_light.h): what the
 // moon's shadow pass and the light composite draw into and read (VrAirCapture), the parameters of
@@ -545,7 +545,7 @@ u32 Rasterizer::VrAirUpload(std::span<u32> out, const Shader::Info& stage) {
                 const float forced = VR::Tune::Get("lighting.mist_area", -1.0f);
                 const float want = !VR::GetSettings().ground_mist ? 0.0f
                                    : forced >= 0.0f               ? std::min(forced, 1.0f)
-                                                                  : Mist::AreaShare(VR::GameArea::Area());
+                                                                  : Mist::AreaShare(VR::GameArea::Slot().load(std::memory_order_relaxed));
                 if (!vr_air.area_valid) {
                     vr_air.area_share = want;
                     vr_air.area_valid = true;
@@ -557,8 +557,12 @@ u32 Rasterizer::VrAirUpload(std::span<u32> out, const Shader::Info& stage) {
             namespace Room = Shader::Optimization::FogPatches::ShadowsRoom;
             const float room =
                 Room::Share(VR::GameArea::Slot().load(std::memory_order_relaxed) >> 16, place[0], place[1], place[2]);
+            // (None of the Fishing Hamlet's haze on the Orphan of Kos's beach: air_light.h KosBeach.)
+            const float beach =  Mist::HamletFog(VR::GameArea::Slot().load(std::memory_order_relaxed) >> 16)
+                                     ? Mist::KosBeach::Share(place[0], place[1], place[2])
+                                     : 0.0f;
             const float density =
-                view_ok ? open_sky * vr_air.area_share *
+                view_ok ? open_sky * vr_air.area_share * (1.0f - beach) *
                               std::clamp(VR::Tune::Get("lighting.mist", Mist::Density), 0.0f, 2.0f) *
                               (1.0f + (Room::HazeNow() - 1.0f) * room)
                         : 0.0f;

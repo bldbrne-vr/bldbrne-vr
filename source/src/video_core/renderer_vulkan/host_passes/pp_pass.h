@@ -28,11 +28,17 @@ public:
         // Native VR: the Kos ritual's vision (core/vr/trick_weapons.h KosRitualVisionAt; rise,
         // burst, clock, seed), pixel dimensions and the submitted eye's asymmetric FOV.
         std::array<float, 4> ritual{};
-        std::array<float, 4> ritual_view{}; // width, height, unused, unused
+        // (z: the head-centred rings' shift for this eye, tangent units: -+ IPD / 2 / their depth.)
+        std::array<float, 4> ritual_view{}; // width, height, ring shift, unused
         std::array<float, 4> ritual_fov{}; // tangents: left, right, up, down
+        // Native VR: the low-HP edges (core/vr/vitals.h EdgeDraw): the dark's opacity, its clear
+        // and full radii (fractions of the displayed field), the rally rim's opacity; and that
+        // field (degrees left, right, up, down: the eyes' union, as the overlay's FrameData).
+        std::array<float, 4> edge{};
+        std::array<float, 4> edge_field{};
     };
 
-    static_assert(sizeof(Settings) == 96);
+    static_assert(sizeof(Settings) == 128);
 
     void Create(vk::Device device, vk::Format surface_format, bool native_color = false, VmaAllocator allocator = {});
 

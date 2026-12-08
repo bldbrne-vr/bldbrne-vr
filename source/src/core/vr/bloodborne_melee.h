@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #pragma once
 
@@ -17,6 +17,7 @@
 #include "core/vr/weapon_fit.h"
 
 namespace VR::Bow { struct NativeGeometry; }
+namespace VR::DualBlades { struct LeanHit; }
 namespace VR::Solid { struct Shape; }
 
 // Bloodborne (v1.09 eboot): physical melee, the swing IS the attack (vr.ini melee=physical;
@@ -67,6 +68,8 @@ bool ItemBladeContact(Body::Vec3 a0, Body::Vec3 b0, Body::Vec3 a1, Body::Vec3 b1
                       float scale, Body::Vec3& contact, u32& target);
 // Recheck only the original native handle; reused/deleted actors and unavailable map casts deny.
 bool ItemBladeContactStillValid(u32 target, Body::Vec3 base, Body::Vec3 point, float scale);
+// Game:Main only. Resolves the current generation before inspecting the controller.
+bool EnemyControllerMatches(u32 handle, const u8* chr, const u8* ctrl);
 // Game loop only: a thrown item (a sphere of `radius`, world units, from `from` to `to`: one step
 // of its flight; `from` == `to`: held still, a touch) against live enemy hurtboxes, the hunter
 // never. True: the first it touches, `fraction` of the way, `away` from that enemy toward the item
@@ -90,6 +93,41 @@ bool EnemyCloseAhead(const u8* player, float within_m);
 // The Chikage draw's dash (chikage.h DashM): asked by the pull's lunge (any thread), played each
 // player update (MeleeSiteA).
 void RequestChikageDash(s64 now);
+// The Church Pick's anchor (core/vr/pick_hook.h). Any thread asks; the player's next update takes
+// it (the dash's own request slot: nothing more runs per update until one is asked).
+// A DRIVE: the hunter follows the level world way the presenter keeps adding to (PushPickDrive,
+// every frame: metres since the drive began), by the Chikage dash's warp, as far as the map (a
+// wall, a low wall, an overhang, a drop), the enemies (he stops `PickHook::LatchStopM` from a body
+// when `latch`, 70 cm otherwise) and his stamina (`stamina_per_m`, taken by the metre) allow; what
+// cannot be made is given up. It ends by itself 250 ms after the last push. No dodge clip, so no
+// i-frames. Returns the ask's serial.
+u32 StartPickDrive(float stamina_per_m, bool latch);
+// (`walk_x`, `walk_z`: his own walking now, world, m/s: made along with each stretch, free.)
+void PushPickDrive(u32 serial, float x, float z, float walk_x = 0.0f, float walk_z = 0.0f);
+// A HOP (the vault): `up_m` up and `forward_m` the way he faces as it starts (his own walk or
+// run) over `seconds`, for `stamina` taken as it starts (without that much: no hop). A ceiling
+// stops the rise, something ahead the way forward; the ground under him, or its time, ends it and
+// the game's own fall has him. Returns the ask's serial.
+// `dir_x`, `dir_z`: the way he goes in the game's world (the stick's); none (0, 0): the way he faces.
+u32 RequestPickHop(float forward_m, float up_m, float seconds, int stamina, float dir_x = 0.0f,
+                   float dir_z = 0.0f);
+// The newest ask's state: (serial << 4) | one of these.
+namespace PickMove {
+enum : u32 {
+    Pending = 0,   // not taken yet
+    Moving = 1,    // taken; the last stretch was made
+    Wall = 2,      // the map is in the way
+    Drop = 3,      // no ground ahead
+    Enemy = 4,     // an enemy is in the way
+    NoStamina = 5, // not the stamina for it
+    Over = 6,      // ended, or could not be taken
+};
+}
+u32 PickMoveState();
+// A vault carries him now (from its start to its end; any thread).
+bool PickHopFlying();
+// A drive or a vault moved him within the last 100 ms (steady ns; any thread).
+bool PickCarrying(s64 now_ns);
 bool SphereHitsCapsules(Body::Vec3 from, Body::Vec3 to, float radius, float scale,
                         const EnemyCapsules& caps, float& fraction, Body::Vec3& away,
                         u32* target = nullptr);
@@ -128,6 +166,15 @@ struct MeleeBody {
 // opens, keeps alive and ends the swing's attack, publishes the status. It first runs the
 // weapon-only transform's tick (core/vr/bloodborne_transform.h) with the same right-arm state.
 void MeleePoseTick(u8* chr, const MeleeBody& body);
+// Game update only. A held shot must match the same squeeze, hunter and living target.
+bool SpearShotAim(u8* player, s64 charge, s64 released, s64 now, Body::Vec3& origin, Body::Vec3& dir);
+void SpearPrepareVolley(s32 bid, s64 now);
+void SpearCancelVolley();
+void SpearShotRefused(s64 charge);
+void SpearShotFired(u8* player, s64 charge, s64 now);
+// True for the shot's pellet that struck the pinned enemy (its damage tripled here): a kill by it
+// goes limp and is blasted away (bloodborne_ragdoll.h RagdollOnPlayerHit).
+bool SpearShotDamage(u8* target, s32 bid, float& damage);
 
 // The main player's update (core/vr/bloodborne_heal.cpp site A): a new telegraph's AI notices,
 // and the visceral try for a new window (VR_MELEE_AI_LOG: the AIs' side, also with
@@ -136,7 +183,7 @@ void MeleeSiteA(u8* player);
 
 // The final-damage detour (DamageStep), for every hit the main player deals (`damage` = the final
 // float damage, writable): true when it was a physical swing's hit (scaled and reported).
-bool MeleeDamage(u8* res, u8* target, float* damage);
+bool MeleeDamage(u8* res, u8* target, float* damage, DualBlades::LeanHit& blade_hit);
 
 // A right-hand hit (the final-damage detour's damage result), for the kill ragdoll's push
 // (core/vr/bloodborne_ragdoll.h): the physical swing it came from (its window, the move, the
@@ -156,6 +203,7 @@ struct MeleeHitInfo {
     bool heavy{false};        // its row a heavy or a charged one (whatever the verdict) ...
     bool judged_light{false}; // ... a wind-up the classifier judged light: the light's damage
     bool chikage_draw{false}; // the Chikage's quick draw (sever_policy.h ChikageDrawChance)
+    bool grind{false};        // Logarius' Wheel's grinding hit while it spins (no stroke of the hand)
     float tip_speed{0.0f};  // the presenter's tip speed for that window (m/s; 0 unknown)
     float tip_peak{0.0f};   // ... its peak while the window was open (m/s; 0 unknown)
     float arc_deg{0.0f};    // how far its stroke swept the blade (the swing classifier's; 0 unknown)
@@ -171,6 +219,22 @@ struct MeleeHitInfo {
 // The final-damage detour (DamageStep): what MeleeDamage matched for this hit; false when the hit
 // is not a physical swing's (the blade may still be filled in for any right-hand hit).
 bool MeleeHitInfoOf(u8* res, MeleeHitInfo& out);
+
+// The damage step's left-hand hit (MeleeDamage, before HitPush on the same thread): a shield
+// bash's (core/vr/shield_bash.h): whether it was charged, and its hand's peak speed (m/s; 0 not
+// known). False for any other hit. Read once: the mark is cleared.
+struct ShieldBashHit {
+    bool charged{false};
+    float hand_mps{0.0f};
+};
+bool ShieldBashHitOf(const u8* res, ShieldBashHit& out);
+
+// As MeleeHitInfoOf, for a hit it does not match: a row with several hit parts (the Kirkhammer's
+// shaft, head and pommel: AtkParam hit0..hit2) makes one attack per part, and a hit by another
+// part than the first carries that one's handle. Matched here by its row to the newest swing still
+// live (or within its grace). For the hit push (core/vr/bloodborne_push.h) and a hammer row's
+// kill (the kill ragdoll's Arm: its swing's charge and speed); MeleeDamage keeps the exact match.
+bool MeleeHitInfoByRowOf(u8* res, MeleeHitInfo& out);
 
 // The final-damage detour: a hit by the right weapon's own left part (melee_left: the transformed
 // Beast Claw's left claw, a split blade's second blade), its swing's tip speeds and sweep from the

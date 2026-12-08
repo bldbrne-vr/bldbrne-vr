@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #pragma once
 
@@ -17,6 +17,17 @@
 
 #include "core/vr/vr_session.h"
 #include "video_core/renderer_vulkan/vk_common.h"
+
+// X11/X.h (pulled in through the windowing headers) defines atom-name macros --
+// None, Always, Bool, True, False --
+// that collide with engine enum members below (HudMode::None, CompareFunc::Always, ...).
+// Clear those macros for the rest of this translation unit.
+#undef Bool
+#undef None
+#undef True
+#undef False
+#undef Always
+
 #include "video_core/renderer_vulkan/vr_stereo_warp.h"
 
 namespace Vulkan {
@@ -44,6 +55,9 @@ public:
     [[nodiscard]] static BootHeadset PollBootHeadset(bool settle_meta = false);
     struct HeadsetInfo {
         std::string name;
+#ifdef __linux__
+        std::string gpu_uuid;
+#endif
         std::array<u32, 2> width{}, height{};
         u32 max_width{}, max_height{};
         float refresh_hz{};
@@ -107,6 +121,9 @@ public:
         std::array<EyeCrop, 2> crop{};       // where each image belongs in the render
         float eye_offset_m{};                // eye poses: head -/+ right * this (the warp's baseline)
         bool native{false}; // the game drew both eyes (vr_native_stereo): true depth, no DIBR warp
+        // The low-HP edges are in these eye images already (the native eyes' own pass,
+        // core/vr/vitals.h EdgeDraw): the frame thread draws none over this pair.
+        bool edges_baked{false};
         // Their depth (RecordStereoCopy only: VrStereoWarp::DepthBuffer, written in the same draw
         // stream): one float per eye pixel in crop rows from depth_offset, 0..1 between
         // depth_near_m and depth_far_m. No buffer: no depth.

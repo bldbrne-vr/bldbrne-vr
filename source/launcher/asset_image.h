@@ -1,24 +1,41 @@
 #pragma once
+#include <cstdint>
+#include <fstream>
 #include <vector>
 #include <d3d11.h>
 #include <wincodec.h>
 #include <wrl/client.h>
-#include "embedded_assets.h"
+#include "asset_files.h"
+#include "core.h"
 
 namespace Launcher {
-struct EmbeddedImage {
+using AssetDevice = ID3D11Device;
+struct AssetImage {
+    uintptr_t Texture() const { return reinterpret_cast<uintptr_t>(view.Get()); }
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> view;
     UINT width{}, height{};
 };
 
-inline EmbeddedImage LoadEmbeddedImage(ID3D11Device* device, int id) {
+// One of the launcher's pictures (asset_files.h), read from assets\ beside the exe. A missing or
+// unreadable file gives an empty image: the launcher draws without it.
+inline AssetImage LoadAssetImage(ID3D11Device* device, int id) {
     using Microsoft::WRL::ComPtr;
-    EmbeddedImage out;
-    const EmbeddedAsset asset = FindEmbeddedAsset(id);
-    // WIC only reads a memory stream it decodes from; the cast is for its non-const signature.
-    auto* data = const_cast<BYTE*>(asset.data);
-    const DWORD length = DWORD(asset.size);
-    if (!data || length == 0) return out;
+    AssetImage out;
+    std::vector<BYTE> file;
+    try {
+        const auto path = AssetFilePath(ExecutableDirectory() / L"assets", id);
+        if (path.empty()) return out;
+        std::ifstream in(path, std::ios::binary);
+        if (!in) return out;
+        in.seekg(0, std::ios::end);
+        const auto size = std::streamoff(in.tellg());
+        if (size <= 0 || size > 8 * 1024 * 1024) return out;
+        file.resize(size_t(size));
+        in.seekg(0);
+        if (!in.read(reinterpret_cast<char*>(file.data()), size)) return out;
+    } catch (...) {
+        return out;
+    }
     ComPtr<IWICImagingFactory> factory;
     ComPtr<IWICStream> stream;
     ComPtr<IWICBitmapDecoder> decoder;
@@ -27,7 +44,7 @@ inline EmbeddedImage LoadEmbeddedImage(ID3D11Device* device, int id) {
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                                IID_PPV_ARGS(&factory))) ||
         FAILED(factory->CreateStream(&stream)) ||
-        FAILED(stream->InitializeFromMemory(data, length)) ||
+        FAILED(stream->InitializeFromMemory(file.data(), DWORD(file.size()))) ||
         FAILED(factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnLoad, &decoder)) ||
         FAILED(decoder->GetFrame(0, &frame)) ||
         FAILED(frame->GetSize(&out.width, &out.height)) ||

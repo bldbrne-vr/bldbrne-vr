@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 #pragma once
 #include <array>
 #include <cstdint>
@@ -93,6 +93,16 @@ inline bool Drawn(const ModelMesh& mesh, std::optional<std::uint32_t> mask) {
 // bytes). Layout when the archive, its NpcParam or its rows are not as expected.
 ModelError LoadNpcDispMasks(std::span<const std::uint8_t> file,
                             std::unordered_map<std::int32_t, std::uint32_t>& out);
+
+// NpcParam's hit capsule by row id, from the same file: hitHeight (+0x10) and hitRadius (+0x14),
+// metres (a Yharnam huntsman 1.8 / 0.30, a Scourge Beast 2.01 / 0.9, the Cleric Beast 6.0 / 2.2):
+// how big the enemy is (core/vr/push_policy.h SizeShare).
+struct NpcSize {
+    float radius{0.0f};
+    float height{0.0f};
+};
+ModelError LoadNpcSizes(std::span<const std::uint8_t> file,
+                        std::unordered_map<std::int32_t, NpcSize>& out);
 
 // A DCX (DFLT) file's contents, inflated (at most 256 MiB): e.g. a character's own texture file,
 // c<id>_2.tpf.dcx, a PS4 TPF kept beside its chrbnd (24 of the game's characters keep theirs so).

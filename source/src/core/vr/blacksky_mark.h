@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: 2026 BB-VR contributors
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 #pragma once
 // The Blacksky Eye's mark (2026-11-25: "users don't know how to target with it ... would
 // we have the eye cast a faint dot ... so that we know where it would be targetting"; "SUPER

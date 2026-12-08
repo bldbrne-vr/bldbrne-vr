@@ -22,6 +22,7 @@
 #include "core/vr/card_tier.h"
 #include "core/vr/game_reflections.h"
 #include "core/vr/lamp_channel.h"
+#include "core/vr/bloodborne_enemy_bars.h"
 #include "core/vr/lock_follow.h"
 #include "common/sync_log.h"
 #include <algorithm>
@@ -70,6 +71,8 @@
 #include "core/vr/page_pad.h"
 #include "core/vr/pad_zoom.h"
 #include "core/vr/melee_settings.h"
+#include "core/vr/loading_tips.h"
+#include "core/vr/rolling_mist.h"
 #include "core/vr/bow.h"
 #include "core/vr/torch_lift.h"
 #include "core/vr/trick_weapons.h"
@@ -149,6 +152,7 @@ struct State {
     Settings settings{};
     // These standalone values do not publish any accompanying state.
     std::atomic<int> empty_vial_refill{Lamps::DefaultVialsWhenOut};
+    std::atomic<int> low_bullet_refill{Lamps::DefaultBulletsWhenLow};
     // Bit 0 is enabled, bits 1..2 are the tier, initially Medium.
     std::atomic<u8> lamp_shadow_request{2};
     Aa::FrameTransition aa_transition;
@@ -162,6 +166,8 @@ struct State {
 
     std::mutex head_mutex;
     HeadState head{};
+    // The last published sample that was tracked (GetLastTrackedHead; under head_mutex).
+    HeadState tracked_head{};
     // One coherent input sample: [space serial:30 | steady milliseconds:32 | eye+1:2].
     std::atomic<u64> monocular_sample{0};
     std::atomic<float> monocular_zoom{1.0f};
@@ -289,6 +295,8 @@ struct State {
     float lock_follow_last_off{0.0f};  // logs: the target off the view at its last reading
     float lock_follow_last_dist{0.0f}; // logs: and its distance
     bool lock_follow_up_close{false};  // logs: the view holding still up close
+    std::atomic_bool lock_stick_lets_go{false}; // LockStickLetsGo
+    bool lock_follow_not_boss_logged{false};    // logs: a lock with no boss bar (once a lock)
     u32 lock_trace_n{0};               // VR_LOCK_TRACE
     s64 lock_trace_t0{0};
     std::atomic_bool game_menu{false};
@@ -654,6 +662,13 @@ int ParseVialRefillCount(const std::string& value) {
     return static_cast<int>(std::lround(clamped));
 }
 
+int ParseBulletRefillCount(const std::string& value) {
+    const float clamped =
+        std::clamp(ParseFinite(value), static_cast<float>(Lamps::MinBulletsWhenLow),
+                   static_cast<float>(Lamps::MaxBulletsWhenLow));
+    return static_cast<int>(std::lround(clamped));
+}
+
 std::optional<u8> ParseLampShadowTier(std::string_view value) {
     if (value == "lite") return 0;
     if (value == "medium" || value == "0") return 1;
@@ -897,6 +912,8 @@ void ParseSettingsLine(Settings& s, const std::string& key, const std::string& v
         s.desktop_mirror = std::clamp(static_cast<s32>(std::lround(f())), 0, 60);
     } else if (key == "desktop_mirror_view") {
         s.desktop_mirror_view = static_cast<u8>(DesktopMirror::ParseView(value));
+    } else if (key == "desktop_mirror_join_m") {
+        s.desktop_mirror_join_m = std::clamp(f(), 0.0f, 1000.0f);
     } else if (key == "eye_taa_follow") {
         s.eye_taa_follow = value == "1" || value == "true";
     } else if (key == "eye_taa_gate_px") {
@@ -1288,6 +1305,8 @@ void ParseSettingsLine(Settings& s, const std::string& key, const std::string& v
         s.lockon_follow_max_off_deg = std::clamp(finite(), 3.0f, 30.0f);
     } else if (key == "lockon_follow_near_m") {
         s.lockon_follow_near_m = std::clamp(finite(), 0.0f, 3.0f);
+    } else if (key == "lockon_follow_bosses_only") {
+        s.lockon_follow_bosses_only = value == "1" || value == "true";
     } else if (key == "lockon_move_commit_s") {
         s.lockon_move_commit_s = std::clamp(finite(), 0.0f, 10.0f);
     } else if (key == "vertical_smoothing_ms") {
@@ -1307,6 +1326,10 @@ void ParseSettingsLine(Settings& s, const std::string& key, const std::string& v
         s.hand_tremor_filter = value == "1" || value == "true";
     } else if (key == "hand_rig") {
         s.hand_rig = value == "1" || value == "true";
+    } else if (key == "hand_touch") {
+        s.hand_touch = value == "1" || value == "true";
+    } else if (key == "loading_tips") {
+        s.loading_tips = value == "1" || value == "true";
     } else if (key == "corpse_hands") {
         s.corpse_hands = value == "1" || value == "true";
     } else if (key == "weighted_weapons") {
@@ -1386,6 +1409,8 @@ void ParseSettingsLine(Settings& s, const std::string& key, const std::string& v
         Assists::live.SetHpBonus(s.player_hp_bonus_pct);
     } else if (key == "empty_vial_refill") {
         s.empty_vial_refill = ParseVialRefillCount(value);
+    } else if (key == "low_bullet_refill") {
+        s.low_bullet_refill = ParseBulletRefillCount(value);
     } else if (key == "weapon_voice") {
         s.weapon_voice = value == "1" || value == "true";
     } else if (key == "weapon_voice_volume") {
@@ -1430,6 +1455,8 @@ void ParseSettingsLine(Settings& s, const std::string& key, const std::string& v
         s.lean_100_seen = value == "1" || value == "true";
     } else if (key == "lean_096_seen") {
         s.lean_096_seen = value == "1" || value == "true";
+    } else if (key == "lean_0925_seen") {
+        s.lean_0925_seen = value == "1" || value == "true";
     } else if (key == "lean_cd_470_seen") {
         s.lean_cd_470_seen = value == "1" || value == "true";
     } else if (key == "duck_127_seen") {
@@ -1443,6 +1470,8 @@ void ParseSettingsLine(Settings& s, const std::string& key, const std::string& v
         // it would pin 100 ms over lean_iframes_ms' new default.)
     } else if (key == "dodge_attack") {
         s.dodge_attack = value == "1" || value == "true";
+    } else if (key == "hit_shoot") {
+        s.hit_shoot = value == "1" || value == "true";
     } else if (key == "dodge_attack_iframes") {
         s.dodge_attack_iframes = value == "1" || value == "true";
     } else if (key == "stereo_mode") {
@@ -1522,6 +1551,12 @@ void ParseSettingsLine(Settings& s, const std::string& key, const std::string& v
         s.heavy_arc = value == "1" || value == "true";
     } else if (key == "heavy_arc_deg") {
         s.heavy_arc_deg = std::clamp(f(), 90.0f, 220.0f);
+    } else if (key == "heavy_speed_scale") {
+        const float v = f();
+        s.heavy_speed_scale = v > 0.0f ? std::clamp(v, 0.3f, 3.0f) : 0.0f;
+    } else if (key == "trigger_heavy_speed") {
+        const float v = f();
+        s.trigger_heavy_speed = v > 0.0f ? std::clamp(v, 1.0f, 12.0f) : 0.0f;
     } else if (key == "heavy_windup_deg") {
         s.heavy_windup_deg = std::clamp(f(), 80.0f, 150.0f);
     } else if (key == "seated") {
@@ -1633,6 +1668,8 @@ void ParseSettingsLine(Settings& s, const std::string& key, const std::string& v
         s.heal_vignette_color = v;
     } else if (key == "hit_vignette") {
         s.hit_vignette = value == "1" || value == "true";
+    } else if (key == "dodge_glow") {
+        s.dodge_glow = value == "1" || value == "true";
     } else if (key == "hit_vignette_strength") {
         s.hit_vignette_strength = std::clamp(f(), 0.0f, 1.0f);
     } else if (key == "hit_vignette_fade_ms") {
@@ -1746,6 +1783,8 @@ void ParseSettingsLine(Settings& s, const std::string& key, const std::string& v
         s.fog_banks = value == "1" || value == "true";
     } else if (key == "ground_mist") {
         s.ground_mist = value == "1" || value == "true";
+    } else if (key == "rolling_mist") {
+        s.rolling_mist = value == "1" || value == "true";
     } else if (key == "moon_shafts_quality") {
         s.moon_shafts_quality = std::clamp(std::atoi(value.c_str()), 0, 2);
     } else if (key == "cinematic_look") {
@@ -1838,6 +1877,8 @@ void ParseSettingsLine(Settings& s, const std::string& key, const std::string& v
         s.cinematic_ladder_skip = value == "1" || value == "true";
     } else if (key == "ladder_skip_on_seen") {
         s.ladder_skip_on_seen = value == "1" || value == "true";
+    } else if (key == "lockon_smooth_seen") {
+        s.lockon_smooth_seen = value == "1" || value == "true";
     } else if (key == "cinematic_ladder_skip_speed") {
         s.cinematic_ladder_skip_speed = std::clamp(f(), 1.0f, Cinematic::LadderSkipMaxSpeed);
     } else if (key == "cinematic_ladder_combat_exit") {
@@ -1880,8 +1921,29 @@ Settings& GetSettings() {
     return S().settings;
 }
 
+void LoadingTips::PublishControls() {
+    const auto& s = GetSettings();
+    const auto& melee = Melee::GetMeleeSettings();
+    const bool motion = !s.controls_classic && CurrentPlayStyle() == PlayStyle::Style::Motion;
+    const auto& two_hand = TwoHand::GetTwoHandSettings();
+    const auto& quick = Quick::GetQuickSettings();
+    const bool physical_vials = motion && Body::GetBodySettings().body && s.inject && !s.right_grip_draw &&
+                                quick.quick_items && quick.quick_arc;
+    const bool pockets = physical_vials && quick.holster_mode != 0;
+    controls.store({motion && s.shoulder_switch,
+                    motion && melee.physical && melee.visceral && melee.visceral_thrust,
+                    melee.visceral_pull, motion, two_hand.enabled && !s.right_grip_draw,
+                    two_hand.optimized_controls,
+                    pockets || (physical_vials && s.left_scheme == 2 && quick.belt_vial),
+                    pockets && quick.shoulder_vial}, std::memory_order_relaxed);
+}
+
 int EmptyVialRefillCount() {
     return S().empty_vial_refill.load(std::memory_order_relaxed);
+}
+
+int LowBulletRefillCount() {
+    return S().low_bullet_refill.load(std::memory_order_relaxed);
 }
 
 LampShadowRequest GetLampShadowRequest() {
@@ -1911,6 +1973,8 @@ namespace {
 // Initialize the frame settings before rendering starts. Live requests are queued separately.
 void PublishFrameSettings() {
     auto& st = S();
+    LoadingTips::PublishControls();
+    RollingMistSetting().store(st.settings.rolling_mist, std::memory_order_relaxed);
     const u32 word = PackStereo(st.settings.stereo, st.settings.stereo_mode);
     st.stereo_word.store(word);
     st.stereo_request.store(word);
@@ -1918,6 +1982,7 @@ void PublishFrameSettings() {
     Graphics::upscale_focus.store(st.settings.upscale_focus, std::memory_order_relaxed);
     GraphicsAsked().store(GraphicsAskedOf(st.settings), std::memory_order_release);
     st.empty_vial_refill.store(st.settings.empty_vial_refill, std::memory_order_relaxed);
+    st.low_bullet_refill.store(st.settings.low_bullet_refill, std::memory_order_relaxed);
     PublishLampShadowRequest(st.settings.light_shadows, st.settings.light_shadow_tier);
 }
 // vr.ini in the user directory, or the file VR_INI names (test runs use their own copy and never
@@ -2181,6 +2246,10 @@ void LoadSettings() {
                 << "desktop_mirror_view="
                 << DesktopMirror::ViewName(static_cast<DesktopMirror::View>(d.desktop_mirror_view))
                 << "\n"
+                << "# the wide view (desktop_mirror_view=wide): where the two eyes join, the "
+                   "distance (m) at which\n# they line up (near things repeat at the join; 0 = "
+                   "infinity)\n"
+                << "desktop_mirror_join_m=" << d.desktop_mirror_join_m << "\n"
                 << "# 1 = the eyes go to the headset with their depth, so it can correct head "
                    "movement\n# too (positional timewarp; untested on Link: try it); 0 = "
                    "rotation only\n"
@@ -2212,6 +2281,12 @@ void LoadSettings() {
                 << "heavy_arc=" << (d.heavy_arc ? 1 : 0) << "\n"
                 << "# blade sweep in degrees for a heavy (seated uses 85%)\n"
                 << "heavy_arc_deg=" << d.heavy_arc_deg << "\n"
+                << "# a rigid weapon's heavy also takes hand speed, each weapon its own: this times "
+                   "them (1 = as they are, 0 = off: 2.5 m/s for all)\n"
+                << "heavy_speed_scale=" << d.heavy_speed_scale << "\n"
+                << "# the right trigger's heavy still takes a real swing: the hand speed in m/s "
+                   "it needs, slower it is a light (0 = off: any swing)\n"
+                << "trigger_heavy_speed=" << d.trigger_heavy_speed << "\n"
                 << "# how far back the blade must start (degrees from pointing forward) to count "
                    "as wound up\n"
                 << "heavy_windup_deg=" << d.heavy_windup_deg << "\n"
@@ -2347,6 +2422,10 @@ void LoadSettings() {
                 << "heal_vignette_strength=" << d.heal_vignette_strength << "\n"
                 << "heal_vignette_color=" << d.heal_vignette_color[0] << ","
                 << d.heal_vignette_color[1] << "," << d.heal_vignette_color[2] << "\n"
+                << "# 1 = a blue glow at the edge of the view, on the side you leaned or ducked "
+                   "to, while that dodge protects you (0: only the split Blade of Mercy and "
+                   "Rakuyo show it; the dodge's sound always plays)\n"
+                << "dodge_glow=" << (d.dodge_glow ? 1 : 0) << "\n"
                 << "# 1 = a small red flash at the edges of the view when a hit takes HP\n"
                 << "hit_vignette=" << (d.hit_vignette ? 1 : 0) << "\n"
                 << "# its opacity at the edge of the view (0 .. 1) and colour (r,g,b 0 .. 1)\n"
@@ -2708,9 +2787,10 @@ void LoadSettings() {
                 << "# third person, locked on: the highest camera pitch (deg, 90 = no cap)\n"
                 << "lockon_pitch_max_deg=" << d.lockon_pitch_max_deg << "\n"
                 << "# first person, locked on: the view turns to keep the target in front (0 = "
-                   "off, 1 = snap,\n# 2 = smooth, 3 = always centred); looking away from it releases the "
-                   "lock\n"
+                   "off, 1 = snap,\n# 2 = smooth past a zone, 3 = always centred: the VR page's "
+                   "Smooth); looking away\n# from it releases the lock\n"
                 << "lockon_follow=" << d.lockon_follow << "\n"
+                << "lockon_smooth_seen=1\n"
                 << "# how far the target may move before the view turns (deg)\n"
                 << "lockon_follow_zone_deg=" << d.lockon_follow_zone_deg << "\n"
                 << "# looking this far from the target (deg) for this long (s, 0 = never) "
@@ -2725,6 +2805,8 @@ void LoadSettings() {
                 << "lockon_follow_max_off_deg=" << d.lockon_follow_max_off_deg << "\n"
                 << "# up close (m from the target, along the ground): the view holds still; 0 = never\n"
                 << "lockon_follow_near_m=" << d.lockon_follow_near_m << "\n"
+                << "# only while a boss bar is up (there the turn stick lets go and turns); 0 = every enemy\n"
+                << "lockon_follow_bosses_only=" << (d.lockon_follow_bosses_only ? 1 : 0) << "\n"
                 << "# a direction held on the left stick keeps going the same way while the view "
                    "turns,\n# easing back to the view over this long (s, 0 = the stick "
                    "always follows the view)\n"
@@ -2745,6 +2827,13 @@ void LoadSettings() {
                 << "# unarmed hands' fingers follow the controller (thumb on the buttons, index on "
                    "the trigger, the grip)\n"
                 << "hand_rig=" << (d.hand_rig ? 1 : 0) << "\n"
+                << "# unarmed hands' fingers bend on what they touch, each on its own (walls, the "
+                   "weapon in your\n# other hand), and the palm stops at that weapon; no sparks "
+                   "(needs hand_rig and weapon_wall)\n"
+                << "hand_touch=" << (d.hand_touch ? 1 : 0) << "\n"
+                << "# the game's loading pages show a VR tip now and then, worded for your "
+                   "controls;\n# 0: the game's own pages only\n"
+                << "loading_tips=" << (d.loading_tips ? 1 : 0) << "\n"
                 << "# unarmed hands push corpses and hold them with a squeeze (drag, lift, throw)\n"
                 << "corpse_hands=" << (d.corpse_hands ? 1 : 0) << "\n"
                 << "# experimental weapon weight + air resistance: 0 off, 1 on; fractions soften it\n"
@@ -2821,6 +2910,9 @@ void LoadSettings() {
                 << "# Blood Vials you get when you die or rest at a lamp with none carried and "
                    "none\n# stored (1..8; offline only)\n"
                 << "empty_vial_refill=" << d.empty_vial_refill << "\n"
+                << "# Quicksilver Bullets you are topped up to when you die or rest at a lamp "
+                   "with fewer\n# carried and none stored (0..20, 0 = none; offline only)\n"
+                << "low_bullet_refill=" << d.low_bullet_refill << "\n"
                 << "# 1 = a weapon's voice line the first time it comes to hand (voice/<weapon>.mp3 "
                    "next to the\n# emulator); its volume in % (0..200). weapon_voice_heard lists "
                    "the lines heard: remove it to\n# hear them all again\n"
@@ -2849,7 +2941,7 @@ void LoadSettings() {
                 << "# a quick sideways or backward lean of the head (lean_dodge_speed / _dist_m) "
                    "makes you invulnerable for this\n# many ms of game time, at most once per the "
                    "cooldown; no dodge and no animation (0 .. 300, 0 = off;\n# standing, motion "
-                   "controls)\n"
+                   "controls). A lean that goes on 3.3 cm further: 80 ms more\n"
                 << "lean_iframes_ms=" << d.lean_iframes_ms << "\n"
                 << "# the one-time switch of an older default lean_iframes_ms (180, 200) to 250 "
                    "already happened\n"
@@ -2861,6 +2953,7 @@ void LoadSettings() {
                 << "lean_104_seen=1\n"
                 << "lean_100_seen=1\n"
                 << "lean_096_seen=1\n"
+                << "lean_0925_seen=1\n"
                 << "lean_cd_470_seen=1\n"
                 << "lean_iframes_cooldown_ms=" << d.lean_iframes_cooldown_ms << "\n"
                 << "# a quick duck of the head (down at least duck_speed m/s and 18 cm) makes "
@@ -2876,6 +2969,11 @@ void LoadSettings() {
                 << "# 0 = attacking during a dodge ends its invincibility at once (fair), 1 = it "
                    "stays (pure fun)\n"
                 << "dodge_attack_iframes=" << (d.dodge_attack_iframes ? 1 : 0) << "\n"
+                << "# 1 = a gun that fires at the pull still fires while an enemy's hit staggers "
+                   "you (on your feet; not knocked down or\n# grabbed), 0 = it waits for the "
+                   "stagger, as the game (needs arm_keep_on_hit=1; swings, dodges and items "
+                   "always wait)\n"
+                << "hit_shoot=" << (d.hit_shoot ? 1 : 0) << "\n"
                 << "# flat screen (the game's own camera) during scripted full-body animations\n"
                 << "cinematic=" << (d.cinematic ? 1 : 0) << "\n"
                 << "# your viscerals, ripostes, backstabs\n"
@@ -2944,6 +3042,9 @@ void LoadSettings() {
                 << "# ground mist where the area has it (the Forbidden Woods); needs moon_shafts "
                    "(acts at once)\n"
                 << "ground_mist=" << (d.ground_mist ? 1 : 0) << "\n"
+                << "# the mist rolls (the Forbidden Woods, the Hunter's Dream) and Hemwick has low "
+                   "ribbons of it;\n# 0: the still mist from before (read at start)\n"
+                << "rolling_mist=" << (d.rolling_mist ? 1 : 0) << "\n"
                 << "# their quality: 0 low (cheapest), 1 medium, 2 high (read at start)\n"
                 << "# (not set: by your graphics card's memory, 0 at 12 GB, 1 from 13.8 GiB)\n"
                 << "#moon_shafts_quality=1\n"
@@ -3276,6 +3377,14 @@ void LoadSettings() {
         loaded.lean_096_seen = true;
         SaveSetting("lean_096_seen", "1");
     }
+    if (!loaded.lean_0925_seen) {
+        if (std::abs(loaded.lean_dodge_speed - 0.96f) < 1e-4f) {
+            loaded.lean_dodge_speed = Lean::DefaultSpeed;
+            SaveSetting("lean_dodge_speed", "0.925");
+        }
+        loaded.lean_0925_seen = true;
+        SaveSetting("lean_0925_seen", "1");
+    }
     if (!loaded.lean_cd_470_seen) {
         // One time (2026-11-20: "it would be nice if the cooldown is 0.47s"): a vr.ini
         // written before carries the old default 480. Other values stay.
@@ -3377,6 +3486,38 @@ void LoadSettings() {
         update("knife_assist", quick.knife_assist, 0.875f, defaults.knife_assist);
         quick.throw_nudge_seen = true;
         SaveSetting("throw_nudge_seen", "1");
+    }
+    if (auto& whip = Whip::GetWhipSettings(); !whip.cutter_unroll_305_seen) {
+        if (whip.UsesOldCutterUnrollDefault()) {
+            const float speed = Whip::CutterLab::DefaultStartSpeed;
+            LOG_INFO(Core, "VR: whip_cutter_unroll_speed {} -> {} (the new default)",
+                     whip.cutter_lab.pstart, speed);
+            whip.cutter_lab.pstart = speed;
+            SaveSetting("whip_cutter_unroll_speed", fmt::format("{}", speed));
+        }
+        whip.cutter_unroll_305_seen = true;
+        SaveSetting("cutter_unroll_305_seen", "1");
+    }
+    if (auto& melee = Melee::GetMeleeSettings(); !melee.charge_146_seen) {
+        if (melee.UsesOldChargeDefault()) {
+            LOG_INFO(Core, "VR: melee_charge_s {} -> {} (the new default)", melee.charge_s,
+                     Melee::MeleeSettings::DefaultChargeS);
+            melee.charge_s = Melee::MeleeSettings::DefaultChargeS;
+            SaveSetting("melee_charge_s", fmt::format("{}", melee.charge_s));
+        }
+        melee.charge_146_seen = true;
+        SaveSetting("charge_146_seen", "1");
+    }
+    if (auto& quick = Quick::GetQuickSettings(); !quick.molotov_wide_seen) {
+        // One time (the user, 2026-11-30: Molotovs easier to shoot, "strengthen that a bit"): a
+        // vr.ini written before carries molotov_burst_deg=12, the old default. Another value stays.
+        if (quick.molotov_burst_deg == 12.0f) {
+            LOG_INFO(Core, "VR: molotov_burst_deg 12 -> 16 (the new default)");
+            quick.molotov_burst_deg = 16.0f;
+            SaveSetting("molotov_burst_deg", "16");
+        }
+        quick.molotov_wide_seen = true;
+        SaveSetting("molotov_wide_seen", "1");
     }
     if (auto& quick = Quick::GetQuickSettings(); !quick.fan_seen) {
         // One time (2026-10-27: Fan A the default): a vr.ini written before carries
@@ -3506,6 +3647,25 @@ void LoadSettings() {
         }
         loaded.ladder_skip_on_seen = true;
         SaveSetting("ladder_skip_on_seen", "1");
+    }
+    if (!loaded.lockon_smooth_seen) {
+        // One time (the user, 2026-11-28: lock-on follow on by default, Smooth): a vr.ini written
+        // by 0.9.78 or 0.9.79 carries lockon_follow=0, its default then. An Off chosen after this
+        // is kept.
+        if (loaded.lockon_follow == 0) {
+            LOG_INFO(Core, "VR: lockon_follow 0 -> 3 (the new default, Smooth)");
+            loaded.lockon_follow = 3;
+            SaveSetting("lockon_follow", "3");
+        }
+        // The same versions wrote ui_lock_marker_scale=0.88, their default, into every new vr.ini
+        // (the key is on no page), so the smaller dot would never reach them. Any other size stays.
+        if (loaded.ui_lock_marker_scale == 0.88f) {
+            LOG_INFO(Core, "VR: ui_lock_marker_scale 0.88 -> 0.6 (the new default)");
+            loaded.ui_lock_marker_scale = 0.6f;
+            SaveSetting("ui_lock_marker_scale", "0.6");
+        }
+        loaded.lockon_smooth_seen = true;
+        SaveSetting("lockon_smooth_seen", "1");
     }
     if (loaded.physical_evasion && loaded.lean_dodge) {
         // A quick lean would both roll and move the hurtboxes.
@@ -3686,6 +3846,10 @@ bool LampWarpArrivedWithin(float seconds) {
 
 void NotePlayerArrival() {
     g_player_arrival_ns.store(NowNs(), std::memory_order_release);
+}
+
+s64 LastPlayerArrivalNs() {
+    return g_player_arrival_ns.load(std::memory_order_acquire);
 }
 
 bool PlayerArrivedWithin(float seconds) {
@@ -3919,6 +4083,9 @@ void PublishHead(const HeadState& state) {
     // The presenter publishes every sample after the ShiftTrackingSpace of the space it was
     // located in (same thread), so the current serial is that space's.
     st.head.space_serial = st.space_serial.load(std::memory_order_acquire);
+    if (st.head.valid) {
+        st.tracked_head = st.head;
+    }
 }
 
 HeadState GetHead() {
@@ -3928,6 +4095,15 @@ HeadState GetHead() {
     }
     std::scoped_lock lk{st.head_mutex};
     return st.head;
+}
+
+HeadState GetLastTrackedHead() {
+    auto& st = S();
+    if (st.simulated.load(std::memory_order_relaxed)) {
+        return SimulatedHead();
+    }
+    std::scoped_lock lk{st.head_mutex};
+    return st.head.valid ? st.head : st.tracked_head;
 }
 
 void PublishMonocularEye(s32 eye, u32 space_serial, s64 steady_ns, float zoom, float strength) {
@@ -4749,7 +4925,8 @@ CameraOverride OnCameraTick(float game_pitch, float game_yaw, float game_vfov, b
             // A recenter during a menu waits for the live head: the frozen menu sample is still
             // in the tracking space from before the recenter (the view inside the panel keeps
             // its offset meanwhile).
-            if (!menu_hold && st.recenter.exchange(false)) {
+            const bool recentered = !menu_hold && st.recenter.exchange(false);
+            if (recentered) {
                 st.roomscale_walk.Reset();
                 st.head_origin = head.head.position;
                 st.neck_origin = NeckPivot(head.head);
@@ -4774,6 +4951,9 @@ CameraOverride OnCameraTick(float game_pitch, float game_yaw, float game_vfov, b
             TestTurnTick(now, turn);
             if (turn != 0.0f) {
                 st.base_yaw = WrapAngle(st.base_yaw + turn);
+                if (!takeover && !recentered && !menu_hold && !game_orbit_mode) {
+                    result.hand_carry_turn = turn;
+                }
                 if (std::abs(turn) > 0.1f) {
                     ++st.turn_serial; // the eyes must not mix pre- and post-turn images
                 }
@@ -4800,7 +4980,9 @@ CameraOverride OnCameraTick(float game_pitch, float game_yaw, float game_vfov, b
         // Lock-on follow (core/vr/lock_follow.h; lockon_follow): locked on in first person, the
         // view turns back to a target that moved away from where it belongs, through the turn
         // queue as a snap turn does (the arms turn with it; the turn stick switches targets
-        // meanwhile, AddTurn's rule); looking away asks the presenter to release the lock.
+        // meanwhile, AddTurn's rule, or on a lone boss lets go and turns: LockFollow::StickLetGo);
+        // looking away asks the presenter to release the lock. Bosses only
+        // (lockon_follow_bosses_only): while the game shows a boss bar.
         if (pair_first) {
             LockFollow::Settings follow{s.lockon_follow, s.lockon_follow_zone_deg,
                                         s.lockon_cancel_deg, s.lockon_cancel_s,
@@ -4808,10 +4990,23 @@ CameraOverride OnCameraTick(float game_pitch, float game_yaw, float game_vfov, b
             follow.smooth_s = s.lockon_follow_smooth_s;
             follow.max_off_deg = s.lockon_follow_max_off_deg;
             follow.near_m = s.lockon_follow_near_m;
+            const int boss_bars = Bloodborne::BossBarsShown();
+            const bool boss_ok = !s.lockon_follow_bosses_only || boss_bars > 0;
             const s64 target_ns = st.lock_target_ns.load(std::memory_order_acquire);
             LockFollow::Input in{};
-            in.locked = first_person_lock && !menu_hold && !IsFreeCamera() &&
+            in.locked = first_person_lock && boss_ok && !menu_hold && !IsFreeCamera() &&
                         st.lock_target_locked.load(std::memory_order_relaxed);
+            if (s.lockon_follow != LockFollow::Off && first_person_lock && !boss_ok &&
+                st.lock_target_locked.load(std::memory_order_relaxed)) {
+                if (!st.lock_follow_not_boss_logged) {
+                    st.lock_follow_not_boss_logged = true;
+                    LOG_INFO(Core, "VR lock-on follow: not a boss (no boss bar): the view stays "
+                                   "yours, the turn stick switches targets "
+                                   "(lockon_follow_bosses_only)");
+                }
+            } else if (!first_person_lock) {
+                st.lock_follow_not_boss_logged = false;
+            }
             in.have_target = st.lock_target_have.load(std::memory_order_relaxed) &&
                              now - target_ns < 200'000'000;
             in.target_yaw = st.lock_target_yaw.load(std::memory_order_relaxed);
@@ -4829,11 +5024,13 @@ CameraOverride OnCameraTick(float game_pitch, float game_yaw, float game_vfov, b
                 st.lock_follow_frames = 0;
                 st.lock_follow_blind = 0;
                 LOG_INFO(Core, "VR lock-on follow: on ({}; zone {:.0f} deg, release past {:.0f} "
-                         "deg for {:.2f} s)",
+                         "deg for {:.2f} s; {} boss bar{}{})",
                          s.lockon_follow == 1   ? "snap"
                          : s.lockon_follow == 2 ? "smooth"
                                                 : "centred",
-                         s.lockon_follow_zone_deg, s.lockon_cancel_deg, s.lockon_cancel_s);
+                         s.lockon_follow_zone_deg, s.lockon_cancel_deg, s.lockon_cancel_s,
+                         boss_bars, boss_bars == 1 ? "" : "s",
+                         boss_bars == 1 ? ": the turn stick lets go and turns" : "");
             } else if (was_active && !st.lock_follow.Active()) {
                 const char* why =
                     s.lockon_follow == LockFollow::Off ? "turned off"
@@ -4841,6 +5038,7 @@ CameraOverride OnCameraTick(float game_pitch, float game_yaw, float game_vfov, b
                     : !st.lock_target_locked.load(std::memory_order_relaxed)
                         ? "the game let go of the target"
                     : !first_person_lock ? "not the first-person view"
+                    : !boss_ok           ? "no boss bar (lockon_follow_bosses_only)"
                     : menu_hold          ? "a menu"
                                          : "the free camera";
                 LOG_INFO(Core, "VR lock-on follow: off: {} ({} snaps, {:+.0f} deg turned in all; "
@@ -4939,6 +5137,8 @@ CameraOverride OnCameraTick(float game_pitch, float game_yaw, float game_vfov, b
                 st.lock_aim_yaw.store(in.target_yaw, std::memory_order_relaxed);
             }
             st.lock_aim.store(aim, std::memory_order_relaxed);
+            st.lock_stick_lets_go.store(st.lock_follow.Active() && boss_bars == 1,
+                                        std::memory_order_relaxed);
         }
 
         const float render_aspect =
@@ -6275,6 +6475,11 @@ bool ApplySetting(const std::string& key, const std::string& value) {
                                         std::memory_order_relaxed);
             return true;
         }
+        if (name == "low_bullet_refill") {
+            S().low_bullet_refill.store(ParseBulletRefillCount(std::string{Ini::Trim(value)}),
+                                        std::memory_order_relaxed);
+            return true;
+        }
         if (name == "light_shadows") {
             const auto setting = Ini::Trim(value);
             PublishLampShadowRequest(setting == "1" || setting == "true", std::nullopt);
@@ -6287,6 +6492,7 @@ bool ApplySetting(const std::string& key, const std::string& value) {
             return true;
         }
         ParseSettingsLine(S().settings, std::string{Ini::Trim(key)}, std::string{Ini::Trim(value)});
+        LoadingTips::PublishControls();
         if (Ini::Trim(key) == "fog_banks") {
             PublishGraphicsAsked(AskFogBanks, S().settings.fog_banks);
         } else if (Ini::Trim(key) == "moon_shafts") {
@@ -6385,6 +6591,10 @@ bool LockAimYaw(float& yaw) {
 
 float TakeLockFollowTurn() {
     return S().lock_follow_turn_out.exchange(0.0f, std::memory_order_relaxed);
+}
+
+bool LockStickLetsGo() {
+    return S().lock_stick_lets_go.load(std::memory_order_relaxed);
 }
 
 namespace {

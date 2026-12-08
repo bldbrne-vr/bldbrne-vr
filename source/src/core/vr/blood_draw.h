@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: 2026 BB-VR contributors
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 #pragma once
 // Blood bullets by hand (the tester's 2026-11-04 "Right hand -> left shoulder + grip button = right
 // hand grabs an empty injection vial. Using it (by stabbing like a blood vial), should make it
@@ -28,6 +29,15 @@ inline constexpr std::int64_t ShowFullNs = 700'000'000;  // full, then put away
 inline constexpr std::int64_t PutAwayNs = 220'000'000;   // its fade as it goes
 inline constexpr std::int64_t LostNs = 300'000'000;      // untracked / not gameplay this long: away
 inline constexpr std::int64_t StabGraceNs = 200'000'000; // no stab right after the draw
+// The touch tick as the right hand reaches the left shoulder (Output::touch; the user,
+// 2026-12-01: "a tiny bump when right hand goes into left shoulder ... to be consistent" with the
+// left hand's at the right shoulder's vial): it says "the hand is in, squeeze now", so only where
+// a squeeze would draw the syringe and the syringe could be used: not with the squeeze already
+// held as the hand arrives (that never draws), not while the hand is another act's, not with the
+// five Blood Bullets already there (the game would refuse the stab), and not again within
+// TouchGapNs (the zone's edge and its speed limit: a hand hovering there is one arrival).
+inline constexpr std::int32_t FullBullets = 5;
+inline constexpr std::int64_t TouchGapNs = 600'000'000;
 // The game's D-pad up instead: site A counts its Blood Bullets this long (past AnswerNs).
 inline constexpr std::int64_t FallbackCountNs = 2'500'000'000;
 // The vial's hold where the needle went in only for an answer this soon after the stab (the
@@ -91,6 +101,7 @@ struct Output {
     bool made{};         // this frame: the game took the stab (the Blood Vial's thump, its hold)
     bool stab_too_soon{}; // this frame: a stab inside StabGraceNs of the draw, ignored (re-arm)
     bool owns_grip{};    // the right grip is the syringe's (no transform, no L1)
+    bool touch{};        // this frame: the hand came into the shoulder's zone, a draw to be had
     Feel feel{Feel::None};
     const char* log{nullptr};
 };
@@ -146,6 +157,14 @@ public:
         const bool press = grip && !grip_;
         grip_ = grip;
         const bool live = in.gameplay && in.tracked;
+        // The touch tick (TouchGapNs above): the frame the hand comes in, a draw to be had.
+        const bool there = live && in.at_shoulder && !in.busy && phase_ == Phase::Idle;
+        if (there && !there_ && !grip && !(in.bullets_valid && in.bullets >= FullBullets) &&
+            (touch_ns_ == 0 || in.now - touch_ns_ >= TouchGapNs)) {
+            out.touch = true;
+            touch_ns_ = in.now;
+        }
+        there_ = there;
         lost_ns_ = live ? 0 : (lost_ns_ == 0 ? in.now : lost_ns_);
         const bool lost = !live && in.now - lost_ns_ >= LostNs;
         switch (phase_) {
@@ -257,10 +276,10 @@ private:
         since_ = now;
     }
     Phase phase_{Phase::Idle};
-    std::int64_t since_{}, lost_ns_{}, bullets_ns_{}, stab_ns_{};
+    std::int64_t since_{}, lost_ns_{}, bullets_ns_{}, stab_ns_{}, touch_ns_{};
     std::int32_t bullets_before_{-1};
     float fill_at_{};
-    bool grip_{}, owns_{}, made_{};
+    bool grip_{}, owns_{}, made_{}, there_{};
 };
 
 } // namespace VR::BloodDraw

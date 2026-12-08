@@ -261,13 +261,27 @@ vk::ShaderModule Compile(std::string_view code, vk::ShaderStageFlagBits stage, v
     return words.empty() ? vk::ShaderModule{} : CompileSPV(words, device);
 }
 
-vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device) {
-    const vk::ShaderModuleCreateInfo shader_info = {
-        .codeSize = code.size() * sizeof(u32),
+static auto CreateShaderModule(std::span<const u32> code, vk::Device device) {
+    return device.createShaderModule(vk::ShaderModuleCreateInfo{
+        .codeSize = code.size_bytes(),
         .pCode = code.data(),
-    };
+    });
+}
 
-    auto [module_result, module] = device.createShaderModule(shader_info);
+vk::ShaderModule TryCompile(std::string_view code, vk::ShaderStageFlagBits stage, vk::Device device) {
+    const auto words = CompileGlsl(code, stage);
+    if (words.empty()) return {};
+    const auto [result, module] = CreateShaderModule(words, device);
+    if (result != vk::Result::eSuccess) {
+        LOG_WARNING(Render_Vulkan, "Optional {} shader module unavailable: {}", vk::to_string(stage),
+                    vk::to_string(result));
+        return {};
+    }
+    return module;
+}
+
+vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device) {
+    const auto [module_result, module] = CreateShaderModule(code, device);
     ASSERT_MSG(module_result == vk::Result::eSuccess, "Failed to compile SPIR-V shader: {}",
                vk::to_string(module_result));
     return module;

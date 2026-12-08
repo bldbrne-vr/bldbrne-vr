@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #version 450
 
@@ -206,6 +206,57 @@ void AugurSprayVertex(vec3 corner,vec3 velocity,vec2 shape,float age,mat3 axes,
     drop_data=vec3(corner.xy,shape.y);
 }
 // END AUGUR SPRAY
+// The weapons' sparks (core/vr/sparks.h Burst; uv.x -2035): one spark a particle of the burst
+// mesh, exactly uv.z of them (the particles' numbers shuffled by the burst's seed uv.w), each
+// with its own numbers (independent hashes of its velocity and the seed), thrown,
+// slowed and pulled down exactly as Sparks::Field does it (Spawn's cone and numbers; Step's drag
+// 1.5 /s and gravity 9.8 in closed form), drawn as a streak along its last 12 ms of flight:
+// 0.7 mm thick at the head, twice that at the tail, never thinner than 1.5 pixels (its light
+// thinned by as much: no shimmer without MSAA). axes: the scrape's way, the surface's normal, across (each `scale` long);
+// k: speed, the normal's share, the life's scale, the window its sparks are born over.
+bool SparkVertex(vec3 corner,vec3 particle,float age,mat3 axes,vec3 origin,vec3 down,float path,
+                 vec4 k,float share,float seed,float pixel,out vec3 eye,out vec3 data,out float thin) {
+    eye=vec3(0);data=vec3(0);thin=0.;
+    // Its number (0 .. 107, the mesh's z fraction) through a shuffle of the 108 by the seed
+    // (37 has no factor in common with 108): the first `share` of them are this burst's.
+    const float number=floor(fract(corner.z)*1024.+.5);
+    if(mod(number*37.+floor(seed),108.)>=share)return false;
+    const vec3 q=particle+vec3(seed*.0137,seed*.0071,seed*.0193);
+    const vec4 r=fract(sin(vec4(dot(q,vec3(12.9898,78.233,37.719)),dot(q,vec3(39.346,11.135,83.155)),
+                                dot(q,vec3(73.156,52.235,9.151)),dot(q,vec3(27.619,57.583,61.337))))*43758.5453);
+    const vec3 r3=fract(sin(vec3(dot(q,vec3(94.673,39.759,17.431)),dot(q,vec3(5.281,91.337,47.853)),
+                                 dot(q,vec3(63.727,24.197,88.463))))*24634.6345);
+    const vec2 r2=r3.xy;
+    const float h0=r3.z;
+    const float born=r2.y*k.w;
+    const float a=age-born;
+    const float life=(.15+.3*r.w)*k.z;
+    if(a<0.||a>=life)return false;
+    const float scale=length(axes[1]);
+    if(!(scale>1e-6))return false;
+    const vec3 along=axes[0]/scale,normal=axes[1]/scale,side=axes[2]/scale;
+    const vec3 dir=normalize(along*(1.-k.y)+normal*(k.y+.25)+side*(r.x-.5)*.9+along*(r.y-.5)*.5+normal*r.z*.4);
+    const vec3 v0=dir*(k.x*(.6+.8*r2.x)*scale);
+    const vec3 vt=down*(9.8/1.5); // the terminal fall (down: `scale` long)
+    const float e=exp(-1.5*a);
+    const vec3 head=origin+along*(path*r2.y*scale)+normal*(.004*scale)+(v0-vt)*((1.-e)/1.5)+vt*a;
+    const vec3 v=(v0-vt)*e+vt;
+    const vec3 tail=head-v*.012;
+    const float s=.5*corner.y+.5; // 0 the head .. 1 the tail
+    if(!(min(head.z,tail.z)>1e-4))return false; // (all of it in front of the eye, or none drawn)
+    const vec3 centre=mix(head,tail,s);
+    const vec3 back=tail-head;
+    const vec3 c=cross(back,centre);
+    const float cl=length(c);
+    if(!(cl>1e-12))return false;
+    const float size=.6+.4*fract(h0*211.3+.47);
+    const float true_w=.0007*size*scale*(1.+s);
+    const float w=max(true_w,pixel*centre.z); // (pixel: 0.75 px at depth 1, each side)
+    thin=true_w/w;
+    eye=centre+(c/cl)*(corner.x*w);
+    data=vec3(corner.x,s,1.-a/life);
+    return true;
+}
 void main() {
     out_gray = gl_InstanceIndex;
     if (out_gray == 256) {
@@ -242,6 +293,22 @@ void main() {
             vec3(dd.mv[0].w,dd.mv[1].w,dd.mv[2].w),dd.emissive.xyz,dd.uv.z,eye,drop_data);
         // uv: the particle's kind and the burst's style for its shading (AugurSprayShade).
         out_view=eye;out_local=drop_data;out_uv=vec2(in_position.z,dd.uv.z);out_normal=vec3(0,0,1);out_anchor=vec2(-1);
+        gl_Position=vec4(dd.proj.x*eye.x,-dd.proj.y*eye.y,depth_a*eye.z+depth_b,eye.z);
+        gl_Position.xy+=gl_Position.w*dd.proj.zw;
+        return;
+    }
+    if(shade==1 && dd.uv.x==-2035.0) {
+        mat3 axes=transpose(mat3(dd.mv[0].xyz,dd.mv[1].xyz,dd.mv[2].xyz));
+        vec3 eye,data;float thin;
+        out_normal=vec3(0,0,1);out_anchor=vec2(-1);
+        if(!SparkVertex(in_position,in_normal,dd.uv.y,axes,vec3(dd.mv[0].w,dd.mv[1].w,dd.mv[2].w),
+                        dd.emissive.xyz,dd.emissive.w,dd.color,dd.uv.z,dd.uv.w,
+                        dd.extra.w!=0.0?1.5*dd.extra.w/max(abs(dd.proj.y),1e-4):.0009,eye,data,thin)) {
+            out_view=vec3(0);out_local=vec3(0);out_uv=vec2(0);
+            gl_Position=vec4(2.,2.,2.,1.); // (not one of this burst's, not born yet, or burnt out)
+            return;
+        }
+        out_view=eye;out_local=data;out_uv=vec2(thin,0.);
         gl_Position=vec4(dd.proj.x*eye.x,-dd.proj.y*eye.y,depth_a*eye.z+depth_b,eye.z);
         gl_Position.xy+=gl_Position.w*dd.proj.zw;
         return;

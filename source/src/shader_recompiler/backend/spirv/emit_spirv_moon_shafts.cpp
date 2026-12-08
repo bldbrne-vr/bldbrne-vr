@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 // VrMoonShafts (ir/passes/moon_shafts.h): the moonlight the air scatters towards the eye along
 // this pixel's ray, through the gaps in the moon's shadow. Per pixel: the moon's colour (the

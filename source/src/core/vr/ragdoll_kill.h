@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #pragma once
 
@@ -389,12 +389,18 @@ struct PushConfig {
     float close_near_m{0.8f};
 };
 
-enum class PushAttack { Normal, HeavyTwoHand, Charged, StakeBlast };
+// SpearShot: the Rifle Spear's shot into its pinned enemy's wound (the user, 2026-12-03: "They
+// should ragdoll in that case and be kicked back if it's this attack that kills them"): the stake's
+// blast at first, then "does it have to be so powerful?": a charged attack's push (about 60% of
+// the blast's), then "I think like 75 might be better": SpearShotShare of the blast's momentum
+// and caps, the charged push's lift and its limit down.
+enum class PushAttack { Normal, HeavyTwoHand, Charged, StakeBlast, SpearShot };
 
 constexpr const char* PushAttackName(PushAttack a) {
     return a == PushAttack::HeavyTwoHand ? "a two-handed heavy's"
            : a == PushAttack::Charged    ? "a charged attack's"
            : a == PushAttack::StakeBlast ? "the stake's blast"
+           : a == PushAttack::SpearShot  ? "the Rifle Spear's shot into the wound"
                                          : "a swing's";
 }
 
@@ -407,6 +413,13 @@ inline constexpr float ChargedMomentumFactor = 1.7f;
 inline constexpr float ChargedCap = 1.35f;
 inline constexpr float ChargedLift = 0.15f;
 inline constexpr float ChargedDownMax = 0.3f;
+
+// The stake's blast: its momentum and caps x these (StakeBlast). The spear's shot: SpearShotShare
+// of them (the user, 2026-12-03: 75% of the stake's).
+inline constexpr float StakeBlastMomentumFactor = 2.5f;
+inline constexpr float StakeBlastCap = 2.25f;
+inline constexpr float StakeBlastFallbackLift = 0.4f;
+inline constexpr float SpearShotShare = 0.75f;
 
 // These exceptions raise the momentum and the added-velocity caps (the stake's blast a little more
 // lift too: the tester, 2026-11-02, "bump the kickback the stakedriver has when we kill an enemy",
@@ -425,10 +438,16 @@ inline PushConfig AttackPushConfig(float scale, PushAttack attack) {
         cfg.fallback_lift = 0.3f;
         cfg.lift = ChargedLift;
         cfg.down_max = ChargedDownMax;
+    } else if (attack == PushAttack::SpearShot) {
+        cfg.momentum_kg *= StakeBlastMomentumFactor * SpearShotShare;
+        cap = StakeBlastCap * SpearShotShare;
+        cfg.fallback_lift = StakeBlastFallbackLift * SpearShotShare;
+        cfg.lift = ChargedLift;
+        cfg.down_max = ChargedDownMax;
     } else if (attack == PushAttack::StakeBlast) {
-        cfg.momentum_kg *= 2.5f;
-        cap = 2.25f;
-        cfg.fallback_lift = 0.4f;
+        cfg.momentum_kg *= StakeBlastMomentumFactor;
+        cap = StakeBlastCap;
+        cfg.fallback_lift = StakeBlastFallbackLift;
     }
     cfg.dv_all_max *= cap;
     cfg.dv_local_max *= cap;

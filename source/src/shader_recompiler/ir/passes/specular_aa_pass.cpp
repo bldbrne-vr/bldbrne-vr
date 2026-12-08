@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 // Less shimmer on shiny details (specular_aa.h): in the game's light programs and its ambient
 // composite (RuntimeInfo::VrSpecularAa, set for their hashes only), recognized from IR:

@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 #pragma once
 
@@ -220,7 +220,15 @@ struct Patch {
     float clear{0.0f}; // m from the eye: none of it within 0.4 of this, all of it from this on (0: the
                        // patches' common near fade only). A distant-view bank is not fog in your street.
     float slope_x{0.0f}, slope_z{0.0f}; // its ground's rise per metre along the world's x and z (Slope)
+    enum class Motion : u8 { Still, GroundRoll, Horizon } motion{Motion::Still};
 };
+
+// World positions of the six distant-mist emitters (FXR 921001) in the Dream garden.
+inline constexpr std::array<std::array<float, 3>, 6> DreamHorizon{{
+    {-0.812f, -12.524f, -58.362f}, {-49.746f, -5.074f, -17.067f},
+    {-20.375f, 2.283f, 23.599f}, {65.191f, -13.083f, 13.702f},
+    {52.669f, -17.330f, -36.149f}, {24.707f, -7.257f, 42.725f},
+}};
 
 // The patches. Places are the game's world coordinates (VR_TEST_POS_LOG; the fog patches' log
 // line gives the camera's place and where it looks).
@@ -543,6 +551,11 @@ inline std::span<const Patch> TestPatches() {
     return {patches.data(), count};
 }
 
+// Maximum height of the Dream ground emitters at the peak of PatchAt's rolling animation.
+inline constexpr float GroundCrestHeight(float shape) {
+    return shape == -1.0f ? 1.20f : 1.0f;
+}
+
 // The columns of the grid a picked patch can be seen in (fog_grid.h RectVec4: first x, first y, last
 // x, last y; a column outside them never sets the patch up, vr_fog_grid.comp). `patch`: its 16
 // floats as Pick gives them; `rows`: the grid's view to world (three rows of four: the rotation,
@@ -566,8 +579,8 @@ inline std::array<float, 4> Columns(std::span<const float, 16> patch, const std:
     // Its half sizes along its own axes (x along (cos, 0, sin) of its turn, y up, z the third), as
     // tall as the shader makes it at its far side.
     const float rx = grow / std::max(v[4], 1e-4f), rz = grow / std::max(v[6], 1e-4f);
-    const float ry =
-        grow / std::max(v[5], 1e-4f) + 0.5f * (distance + std::max(rx, rz)) * frustum[3] / float(gy) + shear;
+    const float cell_spread = 0.5f * (distance + std::max(rx, rz)) * frustum[3] / float(gy);
+    const float ry = (grow / std::max(v[5], 1e-4f) + cell_spread) * GroundCrestHeight(v[10]) + shear;
     // ... and along the view's right, up and ahead: an ellipsoid's, or a box's (a patch that is a
     // rounded box seen from above lies inside its box).
     float half[3];
@@ -935,6 +948,14 @@ inline u32 Pick(u32 map, const std::array<float, 3>& camera, float strength, flo
             }
         }
     }
+    if (map == 0x1500 && strength > 0.0f && AirLight::Mist::RollingFog()) {
+        for (const auto& pos : DreamHorizon) {
+            Patch crest{0x1500, pos[0], pos[1], pos[2], 17.f, 2.8f, 17.f, .075f,
+                        0.f, .88f, false, .42f, 1.f, 0.f, 16.f};
+            crest.motion = Patch::Motion::Horizon;
+            consider(crest, strength);
+        }
+    }
     for (const Patch& p : TestPatches()) {
         consider(p, strength);
     }
@@ -951,7 +972,9 @@ inline u32 Pick(u32 map, const std::array<float, 3>& camera, float strength, flo
         v[7] = std::clamp(p.edge, 0.05f, 1.0f);
         v[8] = p.y;
         v[9] = p.fall > 0.01f ? 1.0f / p.fall : 0.0f;
-        v[10] = p.box ? 1.0f : 0.0f;
+        // All moving Dream patches are round. Keep the box test (> .5) identical.
+        v[10] = p.motion == Patch::Motion::GroundRoll ? -1.f :
+                p.motion == Patch::Motion::Horizon ? .25f : float(p.box);
         // (Past 1 the noise takes all of the density in places: holes and wisps, as the game's
         // own lingering fog has; core/vr/fog_emitters.h.)
         v[11] = std::clamp(p.noise * near[i].noise, 0.0f, 3.0f);

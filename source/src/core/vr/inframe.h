@@ -1,15 +1,16 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #pragma once
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 
@@ -88,6 +89,14 @@ enum class MeshId : std::uint16_t {
     BlackskyEye, BlackskyCornea,
     Cylinder, // a unit cylinder along +Y, radius 1, y 0 .. 1 (debug: the solid weapons' capsules)
     Cigarette, CigarettePacket,
+    // The Great Cold One (core/vr/cold_one.h; vr_goods_meshes.h): its brown glass bottle
+    // (Shade::Syringe: the beer, its head and its bubbles are the shader's), its paper label in
+    // two halves (Shade::Icon: our label art, a picture to each half) and the crown cap it is
+    // found with (Shade::Goods, tin).
+    ColdOneBottle, ColdOneLabelLeft, ColdOneLabelRight, ColdOneCap,
+    // ... thrown and smashed: its neck, its heel, three shards of its wall (the bottle's own
+    // triangles: the same glass), and the ball its eye is drawn in once it is out.
+    ColdOneNeck, ColdOneHeel, ColdOneShardA, ColdOneShardB, ColdOneShardC, ColdOneEyeBall,
     QuickHolsterLow, // shallow front rail for small stored items
     Count,
 };
@@ -505,16 +514,15 @@ inline std::array<float, 3> CarryPoint(const PlayFrame& from, const PlayFrame& t
     return {to.eye_world[0] + w[0], to.eye_world[1] + w[1], to.eye_world[2] + w[2]};
 }
 
-// inframe_hand_sync: whether two updates in a row carry (`apply`): not a teleport, a snap turn or
-// a scale change between them (your play space moved more than 1 m or turned more than 20
-// degrees). `still`: nothing moved (it applies and moves nothing). Pure (unit tests).
+// Carry consecutive updates with stable scale, up to one metre of travel and either a
+// small heading change or the camera's confirmed turn. `still`: nothing moved.
 struct CarryStep {
     bool apply{false};
     bool still{false};
     float moved_m{0.0f};  // the play space's move (metres)
     float turn_rad{0.0f}; // and its turn
 };
-inline CarryStep CarryStepOf(const PlayFrame& from, const PlayFrame& to) {
+inline CarryStep CarryStepOf(const PlayFrame& from, const PlayFrame& to, float applied_turn = 0.f) {
     CarryStep s{};
     const auto o_from = from.ToWorld({0.0f, 0.0f, 0.0f});
     const auto o_to = to.ToWorld({0.0f, 0.0f, 0.0f});
@@ -522,7 +530,12 @@ inline CarryStep CarryStepOf(const PlayFrame& from, const PlayFrame& to) {
     s.moved_m = std::sqrt(dx * dx + dy * dy + dz * dz) / (to.scale > 0.0f ? to.scale : 1.0f);
     const float turn = std::abs(to.base_yaw - from.base_yaw);
     s.turn_rad = std::min(turn, std::abs(turn - 6.2831853f));
-    s.apply = s.moved_m <= 1.0f && s.turn_rad <= 0.35f && std::abs(to.scale - from.scale) <= 1e-4f;
+    // Large heading changes must match the signed turn consumed on this camera update.
+    // Compare modulo one revolution so a snap across +/-pi works in either direction.
+    s.apply = s.moved_m <= 1.0f && std::abs(to.scale - from.scale) <= 1e-4f &&
+              (s.turn_rad <= 0.35f ||
+               (applied_turn != 0.f && std::abs(std::remainder(
+                   (to.base_yaw - from.base_yaw) - applied_turn, 6.2831853f)) < 1e-4f));
     s.still = s.apply && s.moved_m < 1e-5f && s.turn_rad < 1e-6f;
     return s;
 }
@@ -540,7 +553,7 @@ struct HandCarry {
 };
 void SetHandCarry(const HandCarry& carry);
 // The carry of `record` (false: none: not first person, inframe_hand_sync=0, standing still, a
-// teleport or a snap turn, or another record's).
+// camera discontinuity, or another record's).
 bool GetHandCarry(std::uint64_t record, HandCarry& out);
 
 // inframe_hand_sync (render-camera hook, after the producers submitted `record`'s lists): the
@@ -630,6 +643,10 @@ void NoteMiss();
 
 // GPU thread: a submitted list was drawn into its frame / the renderer turned itself off.
 void NoteDrawn();
+// The renderer's pipeline for translucent items (Item::translucent): 0 not known yet, 1 there,
+// 2 failed (what needs it stays hidden). A producer with another way to show its effect (the
+// weapons' sparks: the overlay's) keeps that one until this says 1.
+inline std::atomic<int> translucent_state{0};
 void NoteDisabled();
 // GPU thread: a list taken for a frame the renderer can draw into, but nothing of it in view (the
 // pouches on your hips while you look up): not a refusal, Available()'s 30 start again.

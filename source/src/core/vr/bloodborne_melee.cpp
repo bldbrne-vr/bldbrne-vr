@@ -9,6 +9,7 @@
 #include "core/vr/shaman_blade.h"
 #include "core/vr/bloodborne_evasion.h"
 #include <algorithm>
+#include <utility>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -22,8 +23,12 @@
 
 #include "common/logging/log.h"
 #include "common/thread.h"
+#include "core/vr/rifle_spear.h"
+#include "core/vr/bloodborne_push.h"
+#include "core/vr/bloodborne_stagger.h"
 #include "core/vr/amygdalan_arm.h"
 #include "core/vr/amygdalan_hook.h"
+#include "core/vr/item_audio.h"
 #include "core/vr/beast_claw_hand.h"
 #include "core/vr/bloodborne_deflect.h"
 #include "core/vr/bloodborne_gun.h"
@@ -49,6 +54,7 @@
 #include "core/vr/boom_blast.h"
 #include "core/vr/combat_channel.h"
 #include "core/vr/dual_blades.h"
+#include "core/vr/dual_blade_lean.h"
 #include "core/vr/ragdoll_kill.h"
 #include "core/vr/feature_cost.h"
 #include "core/vr/hook_util.h"
@@ -61,11 +67,13 @@
 #include "core/vr/object_break_haptics.h"
 #include "core/vr/object_break_hook.h"
 #include "core/vr/plunge.h"
+#include "core/vr/push_policy.h"
 #include "core/vr/solid_weapon.h"
 #include "core/vr/stake_driver.h"
 #include "core/vr/transform_settings.h"
 #include "core/vr/trick_weapons.h"
 #include "core/vr/chikage.h"
+#include "core/vr/pick_slide.h"
 #include "core/vr/two_hand_grip.h"
 #include "core/vr/visceral_channel.h"
 #include "core/vr/visceral_intent.h"
@@ -74,7 +82,9 @@
 #include "core/vr/vr_session.h"
 #include "core/vr/whip_damage.h"
 #include "core/vr/whip_moves.h"
+#include "core/vr/shield_bash.h"
 #include "core/vr/whip_settings.h"
+#include "core/vr/wheel_rev.h"
 #include "core/vr/whip_spin.h"
 
 namespace VR::Bloodborne {
@@ -334,6 +344,8 @@ constexpr std::array<u8, 37> InvokeStaminaSig = {
 };
 constexpr u32 OffsetDataFlags = 0x200;
 // The damage result of a hit (the final-damage detour's rcx; also the map hit's).
+constexpr u32 ResDamageLevel = 0x1C; // s32: the row's dmgLevel (the hit reaction), as copied
+constexpr u32 ResKnockback = 0x54;   // f32: ... and its knockbackDist (m) (2026-11-29 dump)
 constexpr u32 ResBid = 0x38;
 constexpr u32 ResAtkParam = 0x3C;
 constexpr u32 ResHand = 0x44;
@@ -390,6 +402,8 @@ using AiChrFn = u8*(PS4_SYSV_ABI*)(void* accessor);
 // ---- Install state ------------------------------------------------------------------------------
 
 u8* g_base = nullptr;
+constexpr u64 BossMenuRva = 0x5562878;
+bool g_spear_boss_layout{};
 bool g_installed = false; // the attack path (physical melee can run)
 bool g_physical = false;  // ... and melee=physical
 bool g_visceral = false;
@@ -440,6 +454,8 @@ bool g_dry_run = false;   // VR_MELEE_DRYRUN: everything decided and logged, no 
 bool g_telegraph = false; // the AI notices matched (melee_telegraph can send them)
 bool g_ai_log = false;    // VR_MELEE_AI_LOG: the AIs' side (tests; also with melee=vanilla)
 bool g_ai_god = false;    // VR_MELEE_AI_GOD (tests, with the AI log): AIs near the hunter keep HP
+bool g_ai_god_lives = false; // VR_MELEE_AI_GOD=2: ... and a swing's hit that would kill leaves
+                             // 1 HP (the game holds HP to its maximum, so more HP cannot be given)
 
 s64 NowNs() {
     return B::SteadyNowNs();
@@ -582,14 +598,22 @@ u64 Sound(s32 id, B::Vec3 pos, s32 sound_type = -1) {
 struct Attack {
     s32 weapon_variation{-1};
     bool form_b{false};
-    bool arm_hook{false}; // a trigger-held Arm stroke: flexible sections catch, club still hurts
     u32 serial{0};
     s32 bid{-1};
     u32 handle{0xFFFFFFFFu};
     M::MoveKind kind{M::MoveKind::Light};
     const M::MoveRow* row{nullptr};
     const M::MoveRow* light{nullptr}; // the form's light row (a heavy window judged light)
-    bool verdict_light{false};        // a heavy window the classifier judged light
+    bool verdict_light{false};        // a heavy window the classifier judged light (the
+                                      // classifier's verdict alone; in the hit hook's own copy
+                                      // also a hit that landed before it without the force)
+    bool verdict_known{false};        // ... or heavy: judged at all (else a hit asks M::HitIsLight)
+    float heavy_speed{0.0f};          // m/s, the hand speed its weapon's heavy takes (0: no rule)
+    float force_peak{0.0f};           // m/s, the hand's peak in its stroke so far (asked of that)
+    bool armed{false};                // the right trigger chose its kind (M::HitIsLight)
+    bool heavy_hit{false};            // a hit of it was paid as a heavy
+    bool hit_light{false};            // its latest hit landed before the verdict without the
+                                      // force: a light's (HitInfoOf: that hit's push, sever, kill)
     s32 cost{0};                      // the stamina it took
     M::SwingStamina stamina_rule{};    // frozen for this attack, including refreshes
     int light_stamina_pct{50};
@@ -606,11 +630,14 @@ struct Attack {
     float arc_peak{0.0f};   // rad: the widest its stroke swept (0 unknown)
     bool transform{false}; // the game's transform attack of a flick (core/vr/melee_moves.h)
     bool saw{false};       // native grinding attack: no swing-speed or cadence scaling
+    bool sense_saw_contact{false}; // this paid Whirligig pulse requested contact haptics
+    bool grind{false};     // ... Logarius' Wheel's while it spins (WheelGrindTick): it pushes
     bool powered{false};   // released Stake Driver charge: no swing-speed scaling
     bool flick{false};     // opened by a flick (FlickOpen): outside the combo budget
     float two_hand{1.0f};  // a two-handed swing's factor (MeleeWindow::two_hand; 1 = one-handed)
     bool two_handed{false}; // latched for the attack, even when the bonus is disabled
     float support_damage{1.0f}; // frozen when the attack starts; all its hits use the same penalty
+    s64 spear_charge{};
     s64 chikage_coat{};
     bool chikage_draw{false}; // the Chikage's quick draw (chikage.h g_draw_hit_ns)
     bool blood_blast{false};  // the Bloodletter's blast (blood_blast.h): no speed scale, no x0.90
@@ -788,6 +815,7 @@ struct TickState {
     bool unpaid_live{false};
     u32 cur_frames{0};
     bool whoosh_done{false};
+    VR::Chikage::PendingWave chikage_wave{};
     s32 whoosh{-1}; // the weapon's own swing sound and blade trail (core/vr/melee_moves.h)
     s32 trail_ffx{TrailFfx};
     s32 trail_base{-1};
@@ -826,6 +854,7 @@ struct TickState {
     // The blade's ends at the last pose tick (TrackBlade), and the weapon they were read for.
     s64 blade_ns{0};
     B::Vec3 blade_base{}, blade_tip{};
+    B::Vec3 spear_grip{}; // sampled with blade_ns; a wrist turn can move the capsule base
     float blade_yaw{0.0f}; // the play space's heading then
     s32 blade_variation{-1};
     s32 blade_style{-1};
@@ -869,6 +898,16 @@ struct BladeTrack {
     s64 ns{0};
 };
 BladeTrack g_blade{};
+struct SpearStroke {
+    s64 charge{}, sample{};
+    B::Vec3 tip{};
+    u32 space{};
+};
+SpearStroke g_spear_stroke{}; // under g_attack_mutex, like g_blade
+// The last pose update's body: the arm the hunter's own and swings not held back (SpearTick's
+// first two refusals), for the hit (TrySpearHit, the damage thread).
+std::atomic<bool> g_spear_arm_ok{false};
+RifleSpear::HandMotion g_spear_motion{}; // player pose thread only
 // The right weapon's blade from its grip, at the last pose tick (MeleeBladeReach).
 struct BladeReach {
     bool valid{false};
@@ -1592,7 +1631,7 @@ struct SawAttackState {
     Attack attack{};
     bool live{false};
     bool exhausted{false};
-    u32 pulse{0};
+    VR::Tricks::SawContactProbe bite;
 };
 SawAttackState g_saw{};
 
@@ -1609,35 +1648,49 @@ void EndSawAttack(s64 now) {
     g_saw.live = false;
 }
 
+// Filled from an already matched native damage record. No body pointers cross updates.
+std::atomic<u64> g_saw_hit_receipt{};
+float SawContactDepth(u32 victim, B::Vec3 blade);
+
+void EndSawBite(s64 now) {
+    if (g_saw.bite.Stop()) Combat::PublishSawContact({now, -1.0f});
+}
+
 bool SawAttackTick(u8* chr, const MeleeBody& body, const TickState& t,
                    const char* gate, float dt, s64 now) {
     namespace Tr = VR::Tricks;
     if (g_saw.chr != chr) {
         EndSawAttack(now);
+        EndSawBite(now);
         g_saw = {};
         g_saw.chr = chr;
     }
     Combat::SawRequest request{};
-    const bool fresh = Combat::LatestSawRequest(request) && Tr::SawFresh(request.ns, now);
-    const bool owns = fresh && Tr::GetTrickSettings().saw_spin && g_physical &&
-                      t.variation == 3100 && t.form_b && request.rev > 0.0f;
+    const bool fresh = t.variation == 3100 && t.form_b && g_physical &&
+                       Tr::GetTrickSettings().saw_spin && Combat::LatestSawRequest(request) &&
+                       Tr::SawFresh(request.ns, request.ns > now ? NowNs() : now);
+    const bool owns = fresh && request.rev > 0.0f;
     const bool allowed = owns && gate == nullptr && body.body && !TransformRun().active;
     if (!fresh || !request.held) {
         g_saw.exhausted = false; // empty stamina requires releasing the trigger before restarting
     }
     if (!allowed) {
         EndSawAttack(now);
+        EndSawBite(now);
         g_saw.clock = {};
         SetSawWeaponPose(chr, 0.0f, false);
         return owns;
     }
+    bool refreshed = true;
     const bool pulse = g_saw.clock.Step(request.rev, request.held && !g_saw.exhausted, dt);
     if (!SetSawWeaponPose(chr, g_saw.clock.Time(), !g_saw.exhausted)) {
         EndSawAttack(now);
+        EndSawBite(now);
         return owns;
     }
     if (!g_saw.clock.Active()) {
         EndSawAttack(now);
+        EndSawBite(now);
         return owns;
     }
     u8* const module = Module(chr, OffsetAttackModule);
@@ -1646,6 +1699,7 @@ bool SawAttackTick(u8* chr, const MeleeBody& body, const TickState& t,
     if (module == nullptr || data == nullptr || !DummyAt(chr, 12100, blade) ||
         !DummyAt(chr, RightWeaponDummy, grip) || B::Length(blade - grip) > DummyNearM) {
         EndSawAttack(now);
+        EndSawBite(now);
         SetSawWeaponPose(chr, 0.0f, false);
         return owns;
     }
@@ -1653,23 +1707,28 @@ bool SawAttackTick(u8* chr, const MeleeBody& body, const TickState& t,
         EndSawAttack(now);
         if (Read<s32>(data + OffsetStamina) <= 0) {
             g_saw.exhausted = true;
+            EndSawBite(now);
             SetSawWeaponPose(chr, 0.0f, false);
             LOG_INFO(Core, "VR saw: stopped (no stamina; release the trigger to restart)");
             return owns;
         }
-        const M::MoveRow& row = SawRows[g_saw.pulse++ & 1];
+        // Keep pulse IDs distinct across hunter loads.
+        static u32 pulse_id{};
+        const M::MoveRow& row = SawRows[pulse_id++ & 1];
         const s32 bid = BehaviorId(chr, row.judge);
         if (bid < 0 || GunBehaviorRefType(bid) != 0) {
             g_saw.exhausted = true;
+            EndSawBite(now);
             SetSawWeaponPose(chr, 0.0f, false);
             LOG_WARNING(Core, "VR saw: native grinding row {} unavailable", row.judge);
             return owns;
         }
-        const u32 serial = 0x80000000u | g_saw.pulse;
+        const u32 serial = Combat::SawSerialBit | pulse_id;
         const u32 slot = FirstSlot + (serial & 1);
         const u8 ok = g_dry_run ? 0 : Invoke(chr, module, bid, slot, row.stamina, M::SwingStamina{});
         if (ok == 0) {
             g_saw.exhausted = true;
+            EndSawBite(now);
             return owns;
         }
         Attack a{};
@@ -1678,6 +1737,7 @@ bool SawAttackTick(u8* chr, const MeleeBody& body, const TickState& t,
         a.handle = Read<u32>(module + OffsetAttackSlots + slot * 8);
         a.row = &row;
         a.saw = true;
+        a.sense_saw_contact = request.bite_feedback;
         a.created_ns = now;
         a.since_counted_s = Tr::SawHitS;
         g_saw.attack = a;
@@ -1696,7 +1756,19 @@ bool SawAttackTick(u8* chr, const MeleeBody& body, const TickState& t,
             EndSawAttack(now);
         } else {
             Invoke(chr, module, a.bid, slot, a.row->stamina, M::SwingStamina{});
+            if (a.sense_saw_contact && request.bite_feedback)
+                refreshed = Read<u8>(module + OffsetAttackSlots + slot * 8 + 4) != 0;
         }
+    }
+    if (refreshed && request.bite_feedback && g_saw.live && g_saw.attack.sense_saw_contact) {
+        const auto depth = g_saw.bite.Step(g_saw.attack.serial,
+            g_saw_hit_receipt.load(std::memory_order_relaxed), now,
+            [&](u32 victim) { return SawContactDepth(victim, blade); });
+        if (depth) Combat::PublishSawContact({now, *depth});
+    } else {
+        // A refused refresh or disabled feedback retires this pulse's receipt.
+        g_saw.attack.sense_saw_contact = false;
+        EndSawBite(now);
     }
     if (g_saw.live && g_regen) {
         PauseRegen(chr);
@@ -1704,10 +1776,113 @@ bool SawAttackTick(u8* chr, const MeleeBody& body, const TickState& t,
     return owns;
 }
 
+// Logarius' Wheel's grind while it spins (core/vr/wheel_rev.h Grind): the wheel's own small
+// grinding row (421, a110's R1 chain: motion value 15, hit ball 0.8 m at dummy 12100) on our
+// slots like the saw's, with no L2, HKS input or player animation, and no stamina (the rev drains
+// HP). One attack per hit window, kept alive until the next: an enemy the wheel touches meanwhile
+// takes that one hit, and the hit drives it back (bloodborne_push.h HitPush). A swing of the wheel's
+// own comes first: no window while one is live.
+constexpr M::MoveRow WheelGrindRow = {VR::WheelRev::GrindJudge, 0, 15, 12100, -1, 0.8f, 0.09f,
+                                      false, -1, -1, -1, -1, 0.533f, 0.0f};
+struct WheelGrindState {
+    u8* chr{nullptr};
+    VR::WheelRev::Grind clock{};
+    Attack attack{};
+    bool live{false};
+    bool refused{false}; // the row is not there: said once
+    u32 pulse{0};
+};
+WheelGrindState g_grind{};
+
+void EndWheelGrind(s64 now) {
+    if (!g_grind.live) {
+        return;
+    }
+    std::scoped_lock lock{g_attack_mutex};
+    for (Attack& a : g_attacks) {
+        if (a.grind && a.serial == g_grind.attack.serial &&
+            a.created_ns == g_grind.attack.created_ns) {
+            a.ended_ns = now;
+        }
+    }
+    g_grind.live = false;
+}
+
+void WheelGrindTick(u8* chr, const MeleeBody& body, const TickState& t, const char* gate, float dt,
+                    s64 now) {
+    if (g_grind.chr != chr) {
+        EndWheelGrind(now);
+        g_grind = {};
+        g_grind.chr = chr;
+    }
+    float spin_t = 0.0f;
+    const bool spinning = g_physical && t.variation == 1200 && t.form_b && gate == nullptr &&
+                          body.body && !t.cur_live && !t.unpaid_live && !TransformRun().active &&
+                          WheelSpinNow(chr, spin_t);
+    const bool pulse = g_grind.clock.Step(spinning, spin_t, dt);
+    u8* const module = spinning ? Module(chr, OffsetAttackModule) : nullptr;
+    if (module == nullptr) {
+        EndWheelGrind(now);
+        return;
+    }
+    const M::SwingStamina free = M::SwingStaminaOf(0, false);
+    if (pulse) {
+        EndWheelGrind(now);
+        const M::MoveRow& row = WheelGrindRow;
+        const s32 bid = BehaviorId(chr, row.judge);
+        if (bid < 0 || GunBehaviorRefType(bid) != 0) {
+            if (!g_grind.refused) {
+                g_grind.refused = true;
+                LOG_WARNING(Core, "VR wheel grind: the grinding row {} is not there (bid {})",
+                            row.judge, bid);
+            }
+            return;
+        }
+        const u32 serial = 0x40000000u | ++g_grind.pulse;
+        const u32 slot = FirstSlot + (serial & 1);
+        const u8 ok = g_dry_run ? 0 : Invoke(chr, module, bid, slot, row.stamina, free);
+        if (ok == 0) {
+            return;
+        }
+        Attack a{};
+        a.serial = serial;
+        a.bid = bid;
+        a.handle = Read<u32>(module + OffsetAttackSlots + slot * 8);
+        a.row = &row;
+        a.saw = true;
+        a.grind = true;
+        a.weapon_variation = t.variation;
+        a.form_b = true;
+        a.created_ns = now;
+        a.since_counted_s = VR::WheelRev::GrindEveryS;
+        g_grind.attack = a;
+        g_grind.live = true;
+        {
+            std::scoped_lock lock{g_attack_mutex};
+            g_attacks[g_attack_next++ % g_attacks.size()] = a;
+        }
+        LOG_INFO(Core, "VR wheel grind: hit window {} at {:.2f} s of the spin (judge {} bid {} "
+                       "handle {:#x})",
+                 g_grind.pulse, spin_t, row.judge, bid, a.handle);
+    } else if (g_grind.live && !g_dry_run) {
+        const Attack& a = g_grind.attack;
+        const u32 slot = FirstSlot + (a.serial & 1);
+        // (As the saw: a retired hitbox is never made again within its window.)
+        if (Read<u32>(module + OffsetAttackSlots + slot * 8) != a.handle ||
+            HitEntry(a.handle, a.bid) == nullptr) {
+            EndWheelGrind(now);
+        } else {
+            Invoke(chr, module, a.bid, slot, a.row->stamina, free);
+        }
+    }
+}
+
 // The window's attack is over (ended, replaced, or the window gone): stamina for an onset window
-// that never committed and hit nothing, or the difference of a heavy window judged light that hit
-// nothing, goes back; `replaced` (a flick: the stroke goes on as the transform attack, which takes
-// its own stamina): all of it when it hit nothing. Returns the finalized attack.
+// that never committed and hit nothing goes back, and the difference to a light's for a heavy
+// window of which no hit was paid as a heavy's (judged light, or every hit landed before the
+// verdict without the force: M::HitIsLight); `replaced` (a flick: the stroke goes on as the
+// transform attack, which takes its own stamina): all of it when it hit nothing. Returns the
+// finalized attack.
 Attack Finalize(u8* chr, TickState& t, const Combat::MeleeWindow* w, const char* why, s64 now,
                 bool replaced = false) {
     if (!t.cur_live) {
@@ -1725,6 +1900,21 @@ Attack Finalize(u8* chr, TickState& t, const Combat::MeleeWindow* w, const char*
         for (Attack& r : g_attacks) {
             if (r.serial == t.cur.serial && r.bid == t.cur.bid && r.created_ns == t.cur.created_ns) {
                 r.ended_ns = now;
+                // (A verdict that came with the window's last frame: the update's own sync of
+                // it runs after this.)
+                if (w != nullptr && w->serial == r.serial && w->verdict_known && !r.transform &&
+                    r.kind != M::MoveKind::Light) {
+                    r.verdict_known = true;
+                    r.verdict_light = r.verdict_light || w->verdict == 0;
+                }
+                // The trigger's heavy whose window is gone with no verdict (a new swing took its
+                // place) and whose hand never had a real swing's speed: the light it was.
+                if (r.armed && !r.verdict_known && !r.transform && r.kind == M::MoveKind::Heavy &&
+                    r.heavy_speed > 0.0f && !(r.force_peak >= r.heavy_speed) &&
+                    (w == nullptr || w->serial != r.serial || !w->open)) {
+                    r.verdict_known = true;
+                    r.verdict_light = true;
+                }
                 a = r;
             }
         }
@@ -1739,12 +1929,17 @@ Attack Finalize(u8* chr, TickState& t, const Combat::MeleeWindow* w, const char*
         Refund(chr, a.cost, a.serial, "the stroke became the transform attack, nothing hit yet");
     } else if (a.hits == 0 && aborted) {
         Refund(chr, a.cost, a.serial, "the swing never committed and hit nothing");
-    } else if (a.hits == 0 && a.verdict_light && a.light != nullptr && a.row != nullptr &&
-               a.row->stamina > 0) {
-        // The heavy row's cost minus the light row's (the cost the game took, scaled).
+    } else if (!a.transform && M::HeavyCostBack(a.kind, a.heavy_hit, a.verdict_light, a.hits) &&
+               a.light != nullptr && a.row != nullptr && a.row->stamina > 0) {
+        // The heavy row's cost minus the light row's (the cost the game took, scaled): judged
+        // light and it hit nothing, or every hit of it was paid as a light's (judged light before
+        // it landed, or landed before the verdict without the weapon's heavy speed).
         Refund(chr, a.cost - M::PartialCost(a.cost * a.light->stamina / a.row->stamina,
                                          a.light_stamina_pct), a.serial,
-               "a wound-up swing judged light, nothing hit");
+               a.hits == 0        ? "a wound-up swing judged light, nothing hit"
+               : a.verdict_light ? "a wound-up swing judged light, its hits were lights"
+                                 : "a wound-up swing's hits all landed without its heavy's "
+                                   "force: lights");
     }
     LOG_INFO(Core,
              "VR melee: #{} {}{} ended after {:.0f} ms, {} frames ({}): {} hits {:.1f} damage, {} "
@@ -1820,7 +2015,7 @@ s32 EquippedRightId(const u8* equip) {
 }
 
 // Opens the window's attack on `row` (core/vr/melee_moves.h): InvokeAttack on our slot, the
-// game's own hit list and capsule, melee_stamina_pct of its stamina (50% by default: Invoke);
+// game's own hit list and capsule, melee_stamina_pct of its stamina (80% by default: Invoke);
 // then the swing sound, trail and (a swing that cost the game's full stamina) the regen pause.
 // `transform`: the game's transform attack of a flick (FlickOpen), `since_s` its cadence, `near_m`
 // how near the grip the row's hit dummy must be (the part in the hand). `soft`: a refusal is only
@@ -1873,10 +2068,12 @@ void BloodBlastFfxTick(u8* chr, const TickState& t, s64 now) {
     }
 }
 
+enum class SwingSource { Ordinary, BeforeTransform, AfterTransform };
+
 bool OpenAttack(u8* chr, TickState& t, const Combat::MeleeWindow& w, float arm, s64 now,
                 const M::MoveRow* row, M::MoveKind kind, M::MoveKind want, bool lighter,
                 const M::MoveRow* light, bool transform, float since_s,
-                float near_m = DummyNearM, bool soft = false) {
+                float near_m, SwingSource source) {
     near_m = AmygdalanArm::MarkerLimit(t.variation, t.form_b,
                                       M::Kos::MarkerLimit(t.variation, near_m));
     u8* const module = Module(chr, OffsetAttackModule);
@@ -1928,7 +2125,7 @@ bool OpenAttack(u8* chr, TickState& t, const Combat::MeleeWindow& w, float arm, 
     } else if (M::StaminaRefuses(stamina_rule, Read<s32>(data + OffsetStamina))) {
         refuse = "no stamina";
     }
-    if (refuse != nullptr && soft) {
+    if (refuse != nullptr && source == SwingSource::BeforeTransform) {
         LOG_INFO(Core,
                  "VR melee: #{} {} not opened in the old form: {} (variation {} style {} judge {}); "
                  "the transform attack serves the stroke",
@@ -2019,8 +2216,6 @@ bool OpenAttack(u8* chr, TickState& t, const Combat::MeleeWindow& w, float arm, 
     Attack a{};
     a.weapon_variation = t.variation;
     a.form_b = t.form_b;
-    a.arm_hook = t.variation == 2500 && t.form_b &&
-                 VR::Whip::LatestSwingInput(now, AmygdalanHook::MaxAgeNs).arm_lash;
     a.serial = w.serial;
     a.bid = bid;
     a.handle = handle;
@@ -2031,6 +2226,19 @@ bool OpenAttack(u8* chr, TickState& t, const Combat::MeleeWindow& w, float arm, 
     a.powered = powered_stake;
     a.chikage_draw = w.chikage_draw_weapon >= 0 && !transform;
     a.blood_blast = blood_blast;
+    if (t.variation == RifleSpear::Variation && t.form_b && !transform && !w.unpaid) {
+        const s64 full = RifleSpear::charge.stamp.load(std::memory_order_acquire);
+        if (full > 0 && w.open_ns >= full)
+            a.spear_charge = full;
+        LOG_INFO(Core, "VR rifle spear: #{} swing in form B: the impale {}, the left trigger {}", w.serial,
+                 a.spear_charge ? "armed: it can catch"
+                 : full > 0     ? "armed only after the swing began"
+                 : full < 0     ? "pinned already"
+                                : "not armed (hold the left trigger)",
+                 RifleSpear::Fresh(now, RifleSpear::both_held_ns.load(std::memory_order_acquire))
+                     ? "held"
+                     : "not held");
+    }
     a.cost = std::max(stamina_before - stamina_after, 0);
     a.stamina_rule = stamina_rule;
     a.light_stamina_pct = VR::Melee::GetMeleeSettings().stamina_pct;
@@ -2048,12 +2256,35 @@ bool OpenAttack(u8* chr, TickState& t, const Combat::MeleeWindow& w, float arm, 
     a.support_damage = VR::TwoHand::UnsupportedDamage(
         w.unsupported_family, t.variation / 10, t.form_b, transform);
     a.chikage_coat = !transform && !t.form_b && t.variation == 200 ? w.chikage_coat : 0;
+    t.chikage_wave = {};
+    if (a.chikage_coat && ok && !g_dry_run &&
+        VR::Chikage::WaveSwing(kind == M::MoveKind::Charged, w.armed, w.powered,
+                               source != SwingSource::Ordinary, a.chikage_draw) &&
+        VR::Chikage::wave_rows_ready.load(std::memory_order_acquire) && GunImpaleReady()) {
+        // The coat waits for the wave, which leaves as the stroke stops (MeleePoseTick's
+        // chikage_wave_step); this swing's own hit takes no coat bonus.
+        t.chikage_wave.serial = w.serial;
+        t.chikage_wave.coat = a.chikage_coat;
+        a.chikage_coat = 0;
+        LOG_INFO(Core, "VR chikage: #{} charged swing with the coat: the blood wave leaves as the "
+                       "stroke stops",
+                 w.serial);
+    } else if (a.chikage_coat && kind == M::MoveKind::Charged) {
+        LOG_INFO(Core, "VR chikage: #{} charged swing, no wave (armed {} powered {} flick {} quick "
+                       "draw {} rows {})",
+                 w.serial, w.armed, w.powered, source != SwingSource::Ordinary, a.chikage_draw,
+                 VR::Chikage::wave_rows_ready.load(std::memory_order_relaxed));
+    }
     a.damage_scale = transform ? 1.0f : std::clamp(w.damage_scale, 0.25f, 3.0f);
     a.row_scale = !transform && row != nullptr && t.variation == M::Bowblade::Variation
                       ? M::Bowblade::DamageScale(t.variation, *row, M::FindMoves(t.variation))
                       : 1.0f;
     a.verdict_light =
         !transform && w.verdict_known && w.verdict == 0 && kind != M::MoveKind::Light;
+    a.verdict_known = w.verdict_known;
+    a.heavy_speed = transform ? 0.0f : w.heavy_speed;
+    a.force_peak = w.force_peak;
+    a.armed = w.armed;
     // Opened while the hunter falls (or just landed from a deep fall): a plunge, held to the
     // landing (MeleePoseTick).
     const auto plunge_cfg = PlungeConfig();
@@ -2148,7 +2379,8 @@ void UnpaidOpen(TickState& t, const Combat::MeleeWindow& w, const M::MoveRow* ro
 // (the Hunter Axe's head 1.69 m out), and no refusal (the transform attack serves the stroke).
 void Create(u8* chr, TickState& t, const Combat::MeleeWindow& w, float arm, s64 now,
             bool flick = false) {
-    if (t.moves == nullptr || (flick && t.weapon_why != nullptr)) {
+    if (t.moves == nullptr || (flick && t.weapon_why != nullptr) ||
+        (w.ludwig_scrape && t.variation != 810)) {
         if (flick) {
             t.flick.phase = FlickPhase::Gap; // no old-form swing: straight to the transform attack
             return;
@@ -2186,7 +2418,7 @@ void Create(u8* chr, TickState& t, const Combat::MeleeWindow& w, float arm, s64 
         OpenAttack(chr, t, w, arm, now, choice.row, choice.kind, want, choice.lighter, light, false,
                    w.since_counted_s,
                    blast || IsWhipRow(choice.row) ? WhipNearM : flick ? FlickNearM : DummyNearM,
-                   flick);
+                   flick ? SwingSource::BeforeTransform : SwingSource::Ordinary);
     if (blast && made && !g_dry_run) {
         namespace BB = VR::BloodBlast;
         g_blood_blast_cost = true; // (MeleeSiteA adds it: SpEffects are added there only)
@@ -2391,7 +2623,7 @@ void FlickOpen(u8* chr, TickState& t, const Combat::MeleeWindow& w, float arm, s
     const float since =
         f.old_hits > 0 ? static_cast<float>(now - f.old_created_ns) * 1e-9f : w.since_counted_s;
     OpenAttack(chr, t, w, arm, now, row, kind, want, lighter, light, transform, since,
-               whip ? WhipNearM : FlickNearM);
+               whip ? WhipNearM : FlickNearM, SwingSource::AfterTransform);
     if (t.cur_live) {
         f.phase = FlickPhase::Live;
         t.cur.flick = true;
@@ -2633,6 +2865,11 @@ void Refresh(u8* chr, TickState& t, const Combat::MeleeWindow& w, s64 now) {
                 if (w.serial == t.cur.serial) {
                     r.tip = w.tip_speed;
                     r.hand_peak = w.hand_peak; // a hit after the next window opened keeps it
+                    r.verdict_known = r.verdict_known || w.verdict_known;
+                    if (!r.transform) {
+                        r.heavy_speed = w.heavy_speed;
+                    }
+                    r.force_peak = std::max(r.force_peak, w.force_peak);
                     r.tip_peak = w.tip_peak;
                     r.arc_peak = w.arc_peak;
                     // Two-handed (both hands moved): known once the left hand has moved.
@@ -2816,6 +3053,13 @@ u32 PS4_SYSV_ABI MeleeMapHit(u8* module, u8* /*map*/, u8* res, u32 /*soft*/) {
         report = ++a->walls == 1;
         a->last_wall_ns = now;
         claimed = *a;
+        // (A wall struck before the verdict without the force: no heavy's blast, as an enemy.)
+        claimed.verdict_light =
+            claimed.verdict_light || (!claimed.transform &&
+                                      M::HitIsLight(
+                                          claimed.kind, claimed.verdict_known, claimed.force_peak,
+                                          claimed.heavy_speed, claimed.armed,
+                                          static_cast<float>(now - claimed.created_ns) * 1e-9f));
     }
     if (report) {
         const B::Vec3 at{Read<float>(res + ResPosition), Read<float>(res + ResPosition + 4),
@@ -3254,6 +3498,9 @@ struct LeftTick {
     float tip_peak{0.0f};
     float arc_peak{0.0f};
     bool sure{false};
+    s32 split_variation{}; // this attack's split weapon, captured under the hit lookup lock
+    u32 bash_charged_serial{0}; // the shield bash that took the charge (all its hits charged)
+    float hand_peak{0.0f};      // a shield bash's: its window's peak hand speed (m/s, synced)
     s64 created_ns{0};
     s64 ended_ns{0};
     const char* logged_why{nullptr};
@@ -3425,7 +3672,10 @@ void LeftOpen(u8* chr, LeftTick& l, const Combat::MeleeWindow& w, s64 now) {
         l.hits = 0;
         l.tip_peak = 0.0f;
         l.arc_peak = 0.0f;
+        l.hand_peak = 0.0f;
         l.sure = l.verified && !l.probing;
+        l.split_variation = !l.gun && l.hand == HandRight && DualBlades::IsDualBlades(l.variation)
+                                ? l.variation : 0;
         l.created_ns = now;
         l.ended_ns = 0;
     }
@@ -3867,13 +4117,20 @@ void LeftMeleeTick(u8* chr, const TickState& t, const MeleeBody& body, s64 now,
     // (Its swing's peaks: only the Beast Claw's left claw cuts.)
     const bool swing = have && l.live && w.serial == l.serial &&
                        l.variation == VR::Sever::BeastClawVariation;
-    if (sure != l.sure || (swing && (w.tip_peak > l.tip_peak || w.tip_speed > l.tip_peak ||
-                                     w.arc_peak > l.arc_peak))) {
+    // (... and a shield bash's hand: how hard it shoves, core/vr/shield_bash.h Force.)
+    const bool bash = have && l.live && w.serial == l.serial && l.punch < 0 &&
+                      w.hand_peak > l.hand_peak;
+    if (sure != l.sure || bash ||
+        (swing && (w.tip_peak > l.tip_peak || w.tip_speed > l.tip_peak ||
+                   w.arc_peak > l.arc_peak))) {
         std::scoped_lock lock{g_attack_mutex};
         l.sure = sure;
         if (swing) {
             l.tip_peak = std::max({l.tip_peak, w.tip_peak, w.tip_speed});
             l.arc_peak = std::max(l.arc_peak, w.arc_peak);
+        }
+        if (bash) {
+            l.hand_peak = w.hand_peak;
         }
     }
     status.left_ok = why == nullptr;
@@ -3886,13 +4143,27 @@ void LeftMeleeTick(u8* chr, const TickState& t, const MeleeBody& body, s64 now,
     status.left_shield = l.punch < 0;
 }
 
+// The damage step's shield bash (ShieldBashHitOf): the damage record it was for, by its address
+// and its attack (HitPush reads it right after, on the same thread, once).
+struct BashMark {
+    const u8* res{nullptr};
+    s32 bid{-1};
+    u32 handle{0};
+    ShieldBashHit hit{};
+};
+thread_local BashMark t_bash{};
+
 // The damage step: a hit of the left swing's attack (its row and capsule): the left hand's impact.
-bool LeftMeleeHit(u8* res, float& damage, s64 now) {
+bool LeftMeleeHit(u8* res, float& damage, s64 now, DualBlades::LeanHit& blade_hit) {
     const s32 bid = Read<s32>(res + ResBid);
     const u32 handle = Read<u32>(res + ResHandle);
     u32 serial = 0;
     bool gun = false;
+    bool shield = false;
+    bool charged = false;
+    float hand_peak = 0.0f;
     float scale = 1.0f;
+    t_bash = {};
     {
         std::scoped_lock lock{g_attack_mutex};
         LeftTick& l = g_left;
@@ -3903,7 +4174,37 @@ bool LeftMeleeHit(u8* res, float& damage, s64 now) {
         serial = l.serial;
         gun = l.gun;
         scale = l.damage_scale;
+        if (l.sure && l.split_variation) {
+            blade_hit = {l.created_ns, l.split_variation, true};
+        }
         ++l.hits;
+        // A shield bash (core/vr/shield_bash.h): its first hit takes a waiting charge, and every
+        // hit of that bash is a charged one.
+        shield = l.punch < 0;
+        if (shield) {
+            hand_peak = l.hand_peak;
+            charged = l.bash_charged_serial == serial;
+            if (!charged && VR::ShieldBash::TakeCharge(VR::Body::SteadyNowNs())) {
+                l.bash_charged_serial = serial;
+                charged = true;
+            }
+        }
+    }
+    if (shield) {
+        namespace SB = VR::ShieldBash;
+        if (charged && std::isfinite(damage) && damage > 0.0f) {
+            damage *= SB::ChargedDamageScale;
+        }
+        const s32 row_level = Read<s32>(res + ResDamageLevel);
+        const s32 level = SB::LevelOf(row_level, charged);
+        if (level != row_level) {
+            std::memcpy(res + ResDamageLevel, &level, sizeof(level));
+        }
+        t_bash = {res, bid, handle, {charged, hand_peak}};
+        LOG_INFO(Core, "VR shield bash: #{} {}hit at {:.1f} m/s, dmg {:.1f}{}, hit reaction {} -> {}",
+                 serial, charged ? "CHARGED " : "", hand_peak, damage,
+                 charged ? fmt::format(" (x{:.1f})", SB::ChargedDamageScale) : std::string{},
+                 row_level, level);
     }
     // The split blades' (a honed one's: core/vr/dual_blades.h); else its damage is the game's.
     const float before = damage;
@@ -4053,6 +4354,9 @@ void InstallMelee(VAddr base, u64 size) {
         if (g_ai_log) {
             g_base = module;
             g_ai_god = std::getenv("VR_MELEE_AI_GOD") != nullptr;
+            if (const char* god = std::getenv("VR_MELEE_AI_GOD"); god != nullptr) {
+                g_ai_god_lives = god[0] == '2';
+            }
         }
         LOG_INFO(Core, "VR melee: AI log {}{}", g_ai_log ? "on" : "NOT on (a signature differs)",
                  g_ai_god ? " (VR_MELEE_AI_GOD: the AIs near the hunter keep their HP)" : "");
@@ -4063,6 +4367,13 @@ void InstallMelee(VAddr base, u64 size) {
         return;
     }
     g_base = module;
+    // The retail enemy-damage HUD compares the victim handle to three boss handles.
+    // Verify the pointer load, offset, count, compare and stride before using its layout.
+    constexpr u8 boss_load[] = {0x8b,0x47,0x08,0xb9,0x5c,0x16,0,0,0x48,0x03,0x0d,0xa4,0x3d,0xb3,0x03};
+    constexpr u8 boss_loop[] = {0x83,0xfa,2,0x7f,0x0f,0xff,0xc2,0x39,1,0x48,0x8d,0x49,0x14,0x75,0xf1};
+    g_spear_boss_layout = size >= BossMenuRva + sizeof(void*) &&
+        !std::memcmp(module + 0x1a2eac5, boss_load, sizeof(boss_load)) &&
+        !std::memcmp(module + 0x1a2eae0, boss_loop, sizeof(boss_loop));
     struct Site {
         const char* name;
         u64 rva;
@@ -4200,6 +4511,17 @@ u8* ItemBladeTarget(u32 handle) {
     return vtable == g_base+ChrInsVtableRva || vtable == g_base+EnemyInsVtableRva ? chr : nullptr;
 }
 
+float SawContactDepth(u32 handle, B::Vec3 blade) {
+    const u8* victim = ItemBladeTarget(handle);
+    if (!victim || victim == g_saw.chr || !B::IsFinite(blade)) return -1.0f;
+    const u8* data = Module(victim, L::OffsetDataModule);
+    if (!data || Read<s32>(data + L::OffsetHp) <= 0) return -1.0f;
+    const auto root = ChrPos(victim);
+    if (!B::IsFinite(root)) return -1.0f;
+
+    return VictimSawBiteDepth(victim, root, blade);
+}
+
 bool ItemBladePath(u8* player, B::Vec3 base, B::Vec3 point, float scale) {
     // Check that the hand has not been carried through scenery before checking the
     // blade. A ray starting at an already-clipped hand alone could miss that wall.
@@ -4210,6 +4532,11 @@ bool ItemBladePath(u8* player, B::Vec3 base, B::Vec3 point, float scale) {
            MapSpherePathClear(base,point,radius);
 }
 } // namespace
+
+bool EnemyControllerMatches(u32 handle, const u8* chr, const u8* ctrl) {
+    const u8* live = ItemBladeTarget(handle);
+    return live && live == chr && Read<const u8*>(live + L::OffsetChrCtrl) == ctrl;
+}
 
 bool ItemBladeContactStillValid(u32 target, B::Vec3 base, B::Vec3 point, float scale) {
     namespace S = VR::ShamanBlade;
@@ -4275,42 +4602,68 @@ bool ItemBladeContact(B::Vec3 a0, B::Vec3 b0, B::Vec3 a1, B::Vec3 b1,
     return false;
 }
 
+namespace {
+// The same bounded native AI lists for both queries. Filter roots before reading health or rigs.
+template<class InRange, class Visit>
+bool VisitNearbyEnemies(const u8* player, InRange in_range, Visit visit) {
+    u8* const managers = player ? Read<u8*>(g_base+AiManagersRva) : nullptr;
+    if (!Plausible(managers)) return false;
+    const s32 count = Read<s32>(managers+OffsetAiManagerCount);
+    u8* const array = Read<u8*>(managers+OffsetAiManagerArray);
+    // Central Yharnam reports 17 managers in the native runtime. Eight was a
+    // sampling limit in the old AI observer, not the maximum valid native count.
+    // Keep the walk bounded; each list and the resulting capsule store are capped too.
+    if (count == 0) return true;
+    if (count < 0 || count > 64 || !Plausible(array)) return false;
+    bool complete = true;
+    for (s32 m=0; m<count; ++m) {
+        u8* const manager = array+static_cast<size_t>(m)*AiManagerSize;
+        const u8* const begin = Read<u8*>(manager+OffsetAiListBegin);
+        const u8* const end = Read<u8*>(manager+OffsetAiListEnd);
+        if (begin == end) continue;
+        const auto first = reinterpret_cast<uintptr_t>(begin);
+        const auto last = reinterpret_cast<uintptr_t>(end);
+        if (!Plausible(begin) || !Plausible(end) || last < first ||
+            (last - first) % sizeof(u8*) != 0) {
+            complete = false;
+            continue;
+        }
+        const size_t slots = (last - first) / sizeof(u8*);
+        const size_t limit = std::min<size_t>(slots, 256);
+        if (slots > limit) complete = false;
+        for (size_t k = 0; k < limit; ++k) {
+            u8* const node = Read<u8*>(begin + k * sizeof(u8*));
+            u8* const think = Plausible(node) ? Read<u8*>(node+OffsetAiEntryThink) : nullptr;
+            u8* const ai = Plausible(think) ? Read<u8*>(think) : nullptr;
+            u8* const chr = Plausible(ai) ? AiChr(ai) : nullptr;
+            if (!chr || chr==player) continue;
+            const B::Vec3 root = ChrPos(chr);
+            if (!B::IsFinite(root) || !in_range(root) ||
+                !VR::ShamanBlade::CharacterHandle(Read<u32>(chr + 0x08))) continue;
+            u8* const data = Module(chr,L::OffsetDataModule);
+            if (!data || Read<s32>(data+L::OffsetHp)<=0) continue;
+            if (!visit(chr, root)) return false;
+        }
+    }
+    return complete;
+}
+} // namespace
+
 size_t GatherEnemyCapsules(B::Vec3 centre, float reach, float scale, EnemyCapsules& out) {
     namespace S = VR::ShamanBlade;
     out.count = 0;
     if (!g_installed || !S::Finite(centre) || !S::ValidScale(scale) || !std::isfinite(reach) ||
         reach <= 0) return 0;
     u8* const player = MainPlayer();
-    u8* const managers = player ? Read<u8*>(g_base+AiManagersRva) : nullptr;
-    if (!Plausible(managers)) return 0;
-    const s32 count = Read<s32>(managers+OffsetAiManagerCount);
-    u8* const array = Read<u8*>(managers+OffsetAiManagerArray);
-    // Central Yharnam reports 17 managers in the native runtime. Eight was a
-    // sampling limit in the old AI observer, not the maximum valid native count.
-    // Keep the walk bounded; each list and the resulting capsule store are capped too.
-    if (count <= 0 || count > 64 || !Plausible(array))
-        return 0;
     // The live enemies near it (their root within `reach` plus a tall one's 6 m), nearest first,
     // so a full store keeps the ones that matter.
     struct Near { u8* chr; B::Vec3 root; float d2; };
     std::array<Near, 64> near_list;
     size_t found = 0;
     const float r = reach+6.0f*scale;
-    for (s32 m=0; m<count; ++m) {
-        u8* const manager = array+static_cast<size_t>(m)*AiManagerSize;
-        u8* entry = Read<u8*>(manager+OffsetAiListBegin);
-        u8* const end = Read<u8*>(manager+OffsetAiListEnd);
-        for (int k=0; k<256 && Plausible(entry) && entry<end; ++k, entry+=8) {
-            u8* const node = Read<u8*>(entry);
-            u8* const think = Plausible(node) ? Read<u8*>(node+OffsetAiEntryThink) : nullptr;
-            u8* const ai = Plausible(think) ? Read<u8*>(think) : nullptr;
-            u8* const chr = Plausible(ai) ? AiChr(ai) : nullptr;
-            if (!chr || chr==player) continue;
-            const B::Vec3 root = ChrPos(chr);
-            const float d2 = B::IsFinite(root) ? B::LengthSq(root-centre) : -1.0f;
-            if (!(d2 >= 0.0f) || d2 > r*r || !S::CharacterHandle(Read<u32>(chr+0x08))) continue;
-            u8* const data = Module(chr,L::OffsetDataModule);
-            if (!data || Read<s32>(data+L::OffsetHp)<=0) continue;
+    VisitNearbyEnemies(player, [&](B::Vec3 root) { return B::LengthSq(root - centre) <= r * r; },
+        [&](u8* chr, B::Vec3 root) {
+            const float d2 = B::LengthSq(root - centre);
             if (found < near_list.size()) {
                 near_list[found++] = {chr, root, d2};
             } else {
@@ -4320,8 +4673,8 @@ size_t GatherEnemyCapsules(B::Vec3 centre, float reach, float scale, EnemyCapsul
                     if (near_list[i].d2 > near_list[farthest].d2) farthest = i;
                 if (d2 < near_list[farthest].d2) near_list[farthest] = {chr, root, d2};
             }
-        }
-    }
+            return true;
+        });
     std::sort(near_list.begin(), near_list.begin()+static_cast<std::ptrdiff_t>(found),
               [](const Near& a, const Near& b) { return a.d2 < b.d2; });
     static std::array<VR::GrabCamera::CollisionCapsule, 64> scratch; // Game:Main only
@@ -4339,13 +4692,14 @@ size_t GatherEnemyCapsules(B::Vec3 centre, float reach, float scale, EnemyCapsul
     return out.count;
 }
 
-bool SphereHitsCapsules(B::Vec3 from, B::Vec3 to, float radius, float scale,
-                        const EnemyCapsules& caps, float& fraction, B::Vec3& away, u32* target) {
+static bool SphereHitsCapsulesWithin(B::Vec3 from, B::Vec3 to, float radius, float scale,
+                                     const EnemyCapsules& caps, float& fraction, B::Vec3& away,
+                                     u32* target, float max_length_m, bool* precise_tip = nullptr) {
     namespace S = VR::ShamanBlade;
     if (!S::Finite(from) || !S::Finite(to) || !S::ValidScale(scale) || !std::isfinite(radius) ||
         radius <= 0 || radius > scale) return false;
     const float length = B::Length(to-from);
-    if (!(length >= 0.0f) || length > 2.0f*scale) return false; // (0: a still item, a touch)
+    if (!(length >= 0.0f && length <= max_length_m * scale)) return false;
     const auto e = [](B::Vec3 p) { return Evade::Vec3{p.x,p.y,p.z}; };
     float best = 2.0f;
     for (size_t c=0; c<caps.count && c<EnemyCapsules::Max; ++c) {
@@ -4364,11 +4718,17 @@ bool SphereHitsCapsules(B::Vec3 from, B::Vec3 to, float radius, float scale,
             best = t;
             away = B::Vec3{p.x-q.x, 0.0f, p.z-q.z};
             if (target) *target = caps.handle[c];
+            if (precise_tip) *precise_tip = AmygdalanHook::PreciseTip(d2, cap.radius, scale);
         }
     }
     if (best > 1.0f) return false;
     fraction = best;
     return true;
+}
+
+bool SphereHitsCapsules(B::Vec3 from, B::Vec3 to, float radius, float scale,
+                        const EnemyCapsules& caps, float& fraction, B::Vec3& away, u32* target) {
+    return SphereHitsCapsulesWithin(from, to, radius, scale, caps, fraction, away, target, 2.f);
 }
 
 namespace {
@@ -4378,24 +4738,651 @@ struct ChikageDash {
     B::Vec3 dir{};
     float done{0.0f}; // m covered
 };
-ChikageDash g_dash{};                   // the player's update only
+
+// The Church Pick moves the hunter further than the Chikage's dash, and faster: its way is
+// swept at three heights, not at the chest alone (the user: "Make sure we don't clip through
+// walls etc"). The game's own sphere casts against the map, each a sweep (no step is long enough
+// to jump a wall): the shins (33 to 77 cm up: a low wall, a railing's foot, stairs going up; a
+// curb passes under it), the chest (as the Chikage's dash), the head (125 to 175 cm: a beam, an
+// arch). What stops it, or nullptr. A cast that cannot be made counts as blocked.
+const char* SlideBlocked(B::Vec3 feet, B::Vec3 dir, float reach) {
+    struct Probe {
+        float height, radius;
+        const char* what;
+    };
+    static constexpr Probe Probes[] = {{1.0f, 0.30f, "a wall"},
+                                       {0.55f, 0.22f, "a low wall or a step up"},
+                                       {1.5f, 0.25f, "an overhang"}};
+    for (const Probe& p : Probes) {
+        const B::Vec3 from = feet + B::Vec3{0.0f, p.height, 0.0f};
+        const B::Vec3 to = from + dir * reach;
+        if (MapSpherePathClear(from, to, p.radius)) {
+            continue;
+        }
+        // Something touches the sphere where it starts (he stopped at it, or stands by it): the
+        // way that LEAVES it is free, when the sphere's core passes all of it and nothing touches
+        // where it ends. Into it or along it he is stopped as ever. (Without this, once stopped at
+        // a thing every way was stopped "after 0 cm", straight back from it as well: the mock, and
+        // the third headset session's runs of "a wall after 0 cm".)
+        B::Vec3 normal{};
+        float fraction{1.0f};
+        if (SweepMapSphere(from, to, p.radius, normal, fraction) == MapSweep::Hit &&
+            fraction <= 0.02f && MapSpherePathClear(from, to, p.radius * 0.5f) &&
+            MapSpherePathClear(to, to + dir * 0.05f, p.radius)) {
+            continue;
+        }
+        return p.what;
+    }
+    return nullptr;
+}
+// The narrower second cast starts higher to find stairs or floors missed by the first.
+bool PickSlideFloor(B::Vec3 point, float& rise) {
+    return PickHook::SlideFloorRise([&](float above, float radius, float& fraction, float& normal_y) {
+        B::Vec3 normal{};
+        const auto result = SweepMapSphere(point + B::Vec3{0.0f, above, 0.0f},
+                                           point - B::Vec3{0.0f, PickHook::GroundBelowM, 0.0f},
+                                           radius, normal, fraction);
+        normal_y = normal.y;
+        return result == MapSweep::Hit;
+    }, rise);
+}
+
+using DashWarpFn = void(PS4_SYSV_ABI*)(u8*, float*, float*, u32);
+DashWarpFn DashWarp(const u8* player) {
+    // Both retail 1.09 PlayerIns tables relocate slot +0x5F8 to the same function.
+    constexpr u64 PlayerTable = 0x538F310, PlayerSubclassTable = 0x538FA80, WarpRva = 0x18CD600;
+    if (!Plausible(player)) return nullptr;
+    const u8* vtable = Read<u8*>(player);
+    if (vtable != g_base + PlayerTable && vtable != g_base + PlayerSubclassTable) return nullptr;
+    u8* fn = Read<u8*>(vtable + 0x5F8);
+    return fn == g_base + WarpRva ? reinterpret_cast<DashWarpFn>(fn) : nullptr;
+}
+
+ChikageDash g_dash{}; // player's update only
+// A positive request is the Chikage's timestamp. A negative request identifies a Pick order.
 std::atomic<s64> g_dash_request{0};
+// `scanned` false: the enemies could not all be checked (0 m: the slide does not move blind).
+float PickSlideTravel(const u8* player, B::Vec3 feet, B::Vec3 dir, float metres, float stop_m,
+                      bool& scanned) {
+    scanned = false;
+    if (!g_installed || !Plausible(player) || !B::IsFinite(feet) || !B::IsFinite(dir)) return 0.f;
+    PickHook::SlideSweep sweep(feet, dir, metres, stop_m);
+    // The existing gather considers 64 nearby characters. Keep that cap, streaming
+    // all verified bones on each. Dense rigs must not hide a later enemy in the path.
+    int rigs_left = 64;
+    const bool clear = VisitNearbyEnemies(player, [&](B::Vec3 root) { return sweep.MayReach(root); },
+        [&](u8* chr, B::Vec3 root) {
+            return rigs_left-- > 0 && ClipPickSlide(chr, root, sweep);
+        });
+    // (A visit ended by a body right in the way is a full answer: no room.)
+    scanned = clear || sweep.Travel() <= 0.f;
+    return clear ? sweep.Travel() : 0.f;
+}
+
+// ---- The Church Pick's anchor (core/vr/pick_hook.h) ----
+// The presenter's two asks, taken by the player's update through the dash's own request slot (so
+// nothing more runs per update for them until one is asked): a DRIVE (the hunter follows the way
+// the presenter adds to each frame: the hands hauling him to the anchor, then his speed carrying
+// on), and a HOP (the vault: an arc up and forward).
+enum class PickAsk : u8 { Drive, Hop };
+struct PickOrder {
+    PickAsk ask{PickAsk::Drive};
+    u32 serial{0};
+    s64 asked_ns{0};
+    float stop_m{VR::Chikage::DashStopM}; // Drive: how near an enemy's body he stops
+    float per_m{0.0f};                    // Drive: stamina a metre
+    float forward_m{0.0f}, up_m{0.0f}, seconds{0.0f}; // Hop: the way he faces
+    int stamina{0};                       // Hop: its cost
+    float dir_x{0.0f}, dir_z{0.0f};       // Hop: the way he goes (none: the way he faces)
+};
+std::mutex g_pick_mutex;
+PickOrder g_pick_order{};         // under g_pick_mutex
+std::atomic<u32> g_pick_state{0}; // (serial << 4) | PickMove (bloodborne_melee.h)
+std::atomic<u64> g_drive_way{0};  // PickHook::PackDrive: the way asked of the drive so far
+std::atomic<u64> g_drive_walk{0}; // ... and his own walking now (the same word: m/s for metres)
+std::atomic<s64> g_drive_ns{0};   // ... when it was last renewed
+std::atomic<bool> g_hop_flying{false}; // a vault carries him (PickHopFlying)
+std::atomic<s64> g_pick_carry_ns{0};   // the last update a drive or a vault moved him
+
+struct PickDrive {
+    bool active{false};
+    u32 serial{0};
+    float x{0.0f}, z{0.0f}; // the way made (or given up) so far
+    float stop_m{VR::Chikage::DashStopM};
+    float per_m{0.0f};
+    float owed{0.0f}; // stamina not taken yet (under one point)
+    float moved{0.0f};
+    int paid{0};
+    u32 state{PickMove::Moving};
+    B::Vec3 from{1e9f, 0.0f, 0.0f}; // where he was at its first stretch (the log's)
+    B::Vec3 put{1e9f, 0.0f, 0.0f};  // where the last stretch put him
+    s64 last_ns{0};                 // ... and when it was looked at last
+    float own{0.0f};                // his way between the stretches, not theirs (the log's: his
+                                    // own walking; under zero, the game took a stretch back)
+};
+struct PickHop {
+    bool active{false};
+    u32 serial{0};
+    s64 start_ns{0};
+    B::Vec3 dir{};
+    float y0{0.0f};
+    float forward_m{0.0f}, up_m{0.0f}, seconds{0.0f};
+    float done{0.0f};   // m forward of its pace (what something ahead held back counts as done)
+    float made{0.0f};   // m forward really made (the log's)
+    float top{0.0f};    // the highest he was found over y0 (the log's: did the game keep him up)
+    bool walled{false}; // something ahead held it back at least once (the log's)
+    bool put{false};    // where the vault last put him (its height): the game's answer to it
+    float put_y{0.0f};
+};
+PickDrive g_drive{}; // player's update only
+PickHop g_hop{};     // player's update only
+
+void SetPickState(u32 serial, u32 state) {
+    g_pick_state.store((serial << 4) | state, std::memory_order_release);
+}
+
+// An ask taken, the player's update.
+void TakePickOrder(u8* player, u32 serial, s64& now, const u8* physics) {
+    const bool can_warp = Plausible(physics);
+    PickOrder order{};
+    {
+        std::scoped_lock lock{g_pick_mutex};
+        if (g_pick_order.serial != serial) return;
+        order = g_pick_order;
+    }
+    if (order.asked_ns > now) now = NowNs();
+    const bool timely = order.asked_ns > 0 && now - order.asked_ns < 200'000'000;
+    if (!timely || !can_warp) {
+        LOG_INFO(Core, "VR pick hook: ask #{} not taken ({})", serial,
+                 timely ? "the game's warp is not the one known" : "taken too late, or no player");
+        SetPickState(serial, PickMove::Over);
+        return;
+    }
+    if (order.ask == PickAsk::Drive) {
+        if (g_hop.active) {
+            // (A vault in the air is never cut short by a drive: the review, 2026-12-03, and the
+            // user's "it just drops me down straight". The presenter anchors nothing meanwhile.)
+            LOG_INFO(Core, "VR pick hook: drive #{} not taken: the vault #{} is in the air",
+                     serial, g_hop.serial);
+            SetPickState(serial, PickMove::Over);
+            return;
+        }
+        g_drive = {};
+        g_drive.active = true;
+        g_drive.serial = serial;
+        g_drive.stop_m = std::clamp(order.stop_m, 0.1f, 2.0f);
+        g_drive.per_m = std::isfinite(order.per_m) ? std::clamp(order.per_m, 0.0f, 100.0f) : 0.0f;
+        SetPickState(serial, PickMove::Moving);
+        LOG_INFO(Core, "VR pick hook: drive #{} begun ({:.1f} stamina a metre, stops {:.0f} cm "
+                       "from an enemy); no dodge clip, no i-frames",
+                 serial, g_drive.per_m, g_drive.stop_m * 100.0f);
+        return;
+    }
+    const B::Vec3 feet = ChrPos(player);
+    // (Physics +0x1D4: his yaw; facing (-sin, -cos), as the Chikage's dash goes.)
+    const float yaw = Read<float>(physics + 0x1D4);
+    if (!std::isfinite(yaw) || !(order.up_m > 0.0f && order.up_m <= PickHook::MaxVaultHeightM) ||
+        !(order.forward_m >= 0.0f && order.forward_m <= PickHook::MaxSlideM) ||
+        !(order.seconds >= 0.15f && order.seconds <= 2.0f) || !B::IsFinite(feet) ||
+        std::abs(feet.x) > 1e8f) {
+        LOG_INFO(Core, "VR pick hook: hop #{} not made (invalid parameters, or no place)", serial);
+        SetPickState(serial, PickMove::Over);
+        return;
+    }
+    const int paid = PayHunterStamina(player, order.stamina);
+    if (paid < 0) {
+        LOG_INFO(Core, "VR pick hook: hop #{} refused: not {} stamina to pay for it", serial,
+                 order.stamina);
+        SetPickState(serial, PickMove::NoStamina);
+        return;
+    }
+    g_drive.active = false;
+    g_hop = {};
+    g_hop.active = true;
+    g_hop.serial = serial;
+    g_hop.start_ns = now;
+    // The way he goes (the stick's, as the presenter read it), else the way he faces: a vault
+    // backing away or to the side goes that way, never at what he faces.
+    const float way = std::hypot(order.dir_x, order.dir_z);
+    const bool going_way = std::isfinite(way) && way > 0.5f && way < 1.5f;
+    g_hop.dir = going_way ? B::Vec3{order.dir_x / way, 0.0f, order.dir_z / way}
+                          : B::Vec3{-std::sin(yaw), 0.0f, -std::cos(yaw)};
+    g_hop.y0 = feet.y;
+    g_hop.forward_m = order.forward_m;
+    g_hop.up_m = order.up_m;
+    g_hop.seconds = order.seconds;
+    g_hop_flying.store(true, std::memory_order_release);
+    SetPickState(serial, PickMove::Moving);
+    LOG_INFO(Core, "VR pick hook: hop #{}: {:.0f} cm up, {:.0f} cm the way he {} ({:.2f}, "
+                   "{:.2f}) over {:.2f} s, {} stamina paid; no dodge clip, no i-frames",
+             serial, g_hop.up_m * 100.0f, g_hop.forward_m * 100.0f,
+             going_way ? "goes" : "faces", g_hop.dir.x, g_hop.dir.z, g_hop.seconds, paid);
+}
+
+void WarpHunter(DashWarpFn warp, u8* player, const u8* physics, B::Vec3 to) {
+    alignas(16) std::array<float, 4> position{to.x, to.y, to.z, 1.0f};
+    alignas(16) std::array<float, 4> rotation{};
+    std::memcpy(rotation.data(), physics + 0x1D0, sizeof(rotation));
+    warp(player, position.data(), rotation.data(), 1);
+}
+
+// The drive's next stretch: what is left of the way asked, as far as the map, the enemies and
+// his stamina allow. What cannot be made is given up (he does not catch it up later).
+// (A slide's stretch climbs onto a step or a stair up to this high, PickDriveTick: each stretch
+// on its own, from the ground it stands on, never added up over a flight. 0.5 at first; the user,
+// 2026-12-03: "give it a bit leeway by 5cm more".)
+constexpr float PickStepUpM = 0.55f;
+
+void PickDriveTick(u8* player, s64 now, DashWarpFn warp, const u8* physics) {
+    const auto over = [&](const char* why) {
+        g_drive.active = false;
+        // (How far he really is from where it began: his own walking, and whatever the game
+        // made of the way, are in it.)
+        const B::Vec3 at = ChrPos(player);
+        const float real = g_drive.from.x < 1e8f && B::IsFinite(at)
+                               ? std::hypot(at.x - g_drive.from.x, at.z - g_drive.from.z)
+                               : -1.0f;
+        LOG_INFO(Core, "VR pick hook: drive #{} over ({}): {:.0f} cm made, {} stamina; he is "
+                       "{:.0f} cm from where it began, {:.0f} cm of it between the stretches "
+                       "(his own walking)",
+                 g_drive.serial, why, g_drive.moved * 100.0f, g_drive.paid, real * 100.0f,
+                 g_drive.own * 100.0f);
+        SetPickState(g_drive.serial, PickMove::Over);
+    };
+    if (now - g_drive_ns.load(std::memory_order_relaxed) > 250'000'000) {
+        over("its frames stopped");
+        return;
+    }
+    const PickHook::DriveWay way =
+        PickHook::UnpackDrive(g_drive_way.load(std::memory_order_relaxed));
+    if (way.serial != (g_drive.serial & 0x3FFFFFu)) return; // (not this drive's yet)
+    const float dt = g_drive.last_ns != 0
+                         ? std::clamp(static_cast<float>(now - g_drive.last_ns) * 1e-9f, 0.0f, 0.05f)
+                         : 0.0f;
+    g_drive.last_ns = now;
+    B::Vec3 left{way.x - g_drive.x, 0.0f, way.z - g_drive.z};
+    const float asked = B::Length(left);
+    if (!(asked > 0.002f)) return; // (nothing of the drive's: his walking is the game's)
+    const B::Vec3 me = ChrPos(player);
+    if (!warp || !Plausible(physics) || !B::IsFinite(me) || std::abs(me.x) > 1e8f) {
+        over("could not warp");
+        return;
+    }
+    if (g_drive.from.x > 1e8f) {
+        g_drive.from = me;
+    }
+    if (g_drive.put.x < 1e8f) {
+        g_drive.own += std::hypot(me.x - g_drive.put.x, me.z - g_drive.put.z);
+    }
+    if (asked > 0.6f) {
+        left = left * (0.6f / asked); // (an update's most: 54 m/s at 90 a second)
+    }
+    // His own walk or run goes on under the drive. On the update a stretch is warped the game's
+    // own movement of him is mostly lost (the mock, walking at full stick, 4 m/s: with a stroke
+    // that made 4 m he went 4.9 m/s; the third headset session, the user: "trying to slide while
+    // moving, my movement overwrite the slide so it never slid"): it is made with the stretch,
+    // at the presenter's word of his speed, and costs nothing.
+    const PickHook::DriveWay walking =
+        PickHook::UnpackDrive(g_drive_walk.load(std::memory_order_relaxed));
+    B::Vec3 walk{walking.x * dt, 0.0f, walking.z * dt};
+    if (walking.serial != (g_drive.serial & 0x3FFFFFu) || !(B::Length(walk) <= 0.5f)) {
+        walk = {};
+    }
+    const B::Vec3 stretch = left + walk;
+    const float want = B::Length(stretch);
+    if (!(want > 1e-4f)) return;
+    const B::Vec3 dir = stretch * (1.0f / want);
+    const auto give_up = [&](u32 state, const char* at) {
+        g_drive.x = way.x;
+        g_drive.z = way.z;
+        g_drive.put = {1e9f, 0.0f, 0.0f};
+        if (g_drive.state != state) {
+            g_drive.state = state;
+            SetPickState(g_drive.serial, state);
+            LOG_INFO(Core, "VR pick hook: drive #{} stopped at {} after {:.0f} cm",
+                     g_drive.serial, at, g_drive.moved * 100.0f);
+        }
+    };
+    bool scanned = true;
+    const float travel = PickSlideTravel(player, me, dir, want, g_drive.stop_m, scanned);
+    if (!(travel > 1e-4f)) {
+        give_up(PickMove::Enemy, scanned ? "an enemy" : "enemies that could not all be checked");
+        return;
+    }
+    // The ground where the stretch ends, from a metre up: a step or a stair up is climbed onto
+    // (the walls' sweeps start 33 cm up, so a step passes under them; at his own height the
+    // stretch put his feet inside the stairs and he fell through them: the user, 2026-12-03, "I
+    // slide against stairs, and rather than going up the stairs, went right through them"). Up
+    // to PickStepUpM a stretch; higher, a wall. Down, his own fall as before. Found first, and
+    // the walls' sweeps made from there: from his own feet the next steps of a flight going up
+    // are always at the shins' height ahead ("I still get stuck on stairs ... I can slide
+    // backwards but not forward": 17 slides stopped at "a low wall or a step up").
+    float rise{};
+    const bool destination = PickSlideFloor(me + dir * travel, rise);
+    if (!destination || !PickHook::SlideGroundSupported(travel, false, [&](float d) {
+            if (d == travel) return true; // destination already sampled
+            float intermediate{};
+            return PickSlideFloor(me + dir * d, intermediate) && intermediate <= PickStepUpM;
+        })) {
+        give_up(PickMove::Drop, "a drop (no ground confirmed)");
+        return;
+    }
+    if (rise > PickStepUpM) {
+        give_up(PickMove::Wall, "a step up too high to climb");
+        return;
+    }
+    const float lift = rise > 0.01f ? rise : 0.0f;
+    if (const char* wall = SlideBlocked(me + B::Vec3{0.0f, lift, 0.0f}, dir, travel + 0.25f)) {
+        give_up(PickMove::Wall, wall);
+        return;
+    }
+    // (What of the stretch is the drive's own: its way, and its stamina.)
+    const float share = travel / want;
+    const B::Vec3 made = left * share;
+    g_drive.owed += B::Length(made) * g_drive.per_m;
+    if (g_drive.owed >= 1.0f) {
+        const int cost = static_cast<int>(g_drive.owed);
+        const int paid = PayHunterStamina(player, cost);
+        if (paid < 0) {
+            g_drive.owed = 0.0f;
+            give_up(PickMove::NoStamina, "the end of his stamina");
+            return;
+        }
+        g_drive.owed -= static_cast<float>(cost);
+        g_drive.paid += paid;
+    }
+    const B::Vec3 to{me.x + dir.x * travel, me.y + lift, me.z + dir.z * travel};
+    WarpHunter(warp, player, physics, to);
+    g_pick_carry_ns.store(now, std::memory_order_relaxed);
+    g_drive.put = to;
+    g_drive.moved += B::Length(made);
+    if (travel < want) {
+        give_up(PickMove::Enemy, "an enemy");
+        return;
+    }
+    g_drive.x += made.x;
+    g_drive.z += made.z;
+    if (g_drive.state != PickMove::Moving) {
+        g_drive.state = PickMove::Moving;
+        SetPickState(g_drive.serial, PickMove::Moving);
+    }
+}
+
+// The vault's next stretch: up and over along an arc (4 up t (1 - t)), forward while nothing is
+// ahead; a ceiling stops the rise and the ground under him ends it. Past its time the arc goes
+// on down, at the same pace forward, until he lands (the user, 2026-12-03: "it just drops me
+// down straight. So the momentum should continue ... the curve should go like up and down. It
+// shouldn't like go like up and then down a cliff"): only HopFallT of its time on (3.84 times
+// its height under where it began) does the game's own fall have him. Something ahead holds it
+// back only while it is there (over a low wall it goes on), the map not answering ends it (never
+// sinking through a floor it cannot see), and so does a stagger, a grab or his death.
+constexpr float HopFallT = 1.6f;
+constexpr float HopGroundAboveM = 0.6f; // the arc's ground found from this far over him
+// Found this much over where the vault put him, on its way down: the game stood him on something.
+constexpr float HopPushedUpM = 0.05f;
+void PickHopTick(u8* player, s64 now, DashWarpFn warp, const u8* physics) {
+    const auto over = [&](const char* why) {
+        g_hop.active = false;
+        g_hop_flying.store(false, std::memory_order_release);
+        LOG_INFO(Core, "VR pick hook: hop #{} over ({}): {:.0f} cm forward{}, found up to {:.0f} "
+                       "cm up of the {:.0f} asked",
+                 g_hop.serial, why, g_hop.made * 100.0f,
+                 g_hop.walled ? " (held back by something ahead for a while)" : "",
+                 g_hop.top * 100.0f, g_hop.up_m * 100.0f);
+        SetPickState(g_hop.serial, PickMove::Over);
+    };
+    const B::Vec3 me = ChrPos(player);
+    if (!warp || !Plausible(physics) || !B::IsFinite(me) || std::abs(me.x) > 1e8f) {
+        over("could not warp");
+        return;
+    }
+    const float t = static_cast<float>(now - g_hop.start_ns) * 1e-9f / g_hop.seconds;
+    if (!std::isfinite(t) || t < 0.0f) {
+        over("its clock");
+        return;
+    }
+    g_hop.top = std::max(g_hop.top, me.y - g_hop.y0);
+    if (t >= HopFallT) {
+        over("its time: the game's own fall from here");
+        return;
+    }
+    if (B::BodyStatus body{}; B::LatestBodyStatus(body) && (!body.driven || body.daze != 0)) {
+        over("staggered, grabbed or down: the game has him");
+        return;
+    }
+    // VR_TEST_OLD_HOP_LANDING (tests only: before/after replays): the landing as before 9b0cd55cd,
+    // looked for from just over the arc and only on the way down.
+    static const bool old_landing = std::getenv("VR_TEST_OLD_HOP_LANDING") != nullptr;
+    // On its way down, the game's own collision has the last word: found higher than where the
+    // vault put him, the game has stood him on something, and he has landed. (The user's 12-03
+    // vault in Oedon Chapel came down into a flight of stairs that no sweep under the arc saw:
+    // each began inside the steps. The game pushed him up out of them for three updates while
+    // the arc kept him going, then down through them, under the map.) Down from here is the
+    // game's, as on any landing. Normally it has him a few cm under where he was put.
+    if (!old_landing && g_hop.put && t > 0.5f && me.y - g_hop.put_y > HopPushedUpM) {
+        over("the game stood him on something");
+        return;
+    }
+    const B::Vec3 up{0.0f, 1.0f, 0.0f};
+    float travel = 0.0f;
+    const float step = g_hop.forward_m * t - g_hop.done;
+    bool held_back = false;
+    if (step > 1e-4f && B::LengthSq(g_hop.dir) > 0.0f) {
+        bool scanned = true;
+        travel = PickSlideTravel(player, me, g_hop.dir, step, VR::Chikage::DashStopM, scanned);
+        if (travel > 1e-4f && SlideBlocked(me, g_hop.dir, travel + 0.25f) != nullptr) {
+            travel = 0.0f;
+        }
+        travel = std::max(travel, 0.0f);
+        held_back = travel < step;
+        g_hop.walled = g_hop.walled || held_back;
+    }
+    const B::Vec3 next{me.x + g_hop.dir.x * travel, me.y, me.z + g_hop.dir.z * travel};
+    const float want_y = g_hop.y0 + g_hop.up_m * 4.0f * t * (1.0f - t);
+    float y = want_y;
+    if (want_y > me.y) {
+        const B::Vec3 head = next + up * 1.7f;
+        if (!MapSpherePathClear(head, head + up * (want_y - me.y + 0.05f), 0.25f)) {
+            y = me.y; // a ceiling: no higher
+        }
+    }
+    if (old_landing) {
+        if (t > 0.5f && want_y <= me.y) {
+            B::Vec3 normal{};
+            float fraction{};
+            const MapSweep ground = SweepMapSphere(next + up * 0.5f,
+                                                   B::Vec3{next.x, want_y - 0.05f, next.z}, 0.12f,
+                                                   normal, fraction);
+            if (ground != MapSweep::Clear) {
+                over(ground == MapSweep::Hit ? "the ground under him"
+                                             : "the map not answering: the game's own fall");
+                return;
+            }
+        }
+        WarpHunter(warp, player, physics, {next.x, y, next.z});
+        g_pick_carry_ns.store(now, std::memory_order_relaxed);
+        g_hop.done += held_back ? step : travel;
+        g_hop.made += travel;
+        return;
+    }
+    // VR_TEST_HOP_LOG (tests only): every update of the vault, where the arc wants him, where the
+    // game has him, and what is under and ahead of him.
+    static const bool hop_log = std::getenv("VR_TEST_HOP_LOG") != nullptr;
+    if (hop_log) {
+        B::Vec3 n1{};
+        float f1{};
+        const B::Vec3 hi{next.x, me.y + 3.0f, next.z};
+        const B::Vec3 lo{next.x, me.y - 3.0f, next.z};
+        const MapSweep g = SweepMapSphere(hi, lo, 0.12f, n1, f1);
+        LOG_INFO(Core, "VR hop log: #{} t {:.2f} me {} want_y {:.2f} y {:.2f} travel {:.3f} of {:.3f}{}"
+                       " | ground at next from +3 m: {}",
+                 g_hop.serial, t, V3(me), want_y, y, travel, step, held_back ? " (held back)" : "",
+                 g == MapSweep::Hit ? fmt::format("{:.2f}", hi.y + (lo.y - hi.y) * f1 - 0.12f)
+                 : g == MapSweep::Clear ? std::string{"none in 6 m"}
+                                        : std::string{"unavailable"});
+    }
+    // The ground where the arc goes, from HopGroundAboveM over the higher of him and the arc
+    // (from just over the arc, its way down into a flight of stairs going up began inside the
+    // steps and never met them: the user's 12-03 vault in Oedon Chapel went on to the end of its
+    // time inside them and he fell through the map). Ground over the arc is stood on: rising,
+    // the arc lifts onto it; coming down, he lands on it.
+    {
+        B::Vec3 normal{};
+        float fraction{};
+        const float from_y = std::max(me.y, y) + HopGroundAboveM;
+        const B::Vec3 top{next.x, from_y, next.z};
+        const B::Vec3 bottom{next.x, y - 0.05f, next.z};
+        const MapSweep ground = SweepMapSphere(top, bottom, 0.12f, normal, fraction);
+        const bool falling = t > 0.5f && want_y <= me.y;
+        if (ground == MapSweep::Hit) {
+            const float ground_y = top.y + (bottom.y - top.y) * fraction - 0.12f;
+            if (falling || ground_y >= y) {
+                WarpHunter(warp, player, physics, {next.x, std::max(ground_y, y), next.z});
+                g_pick_carry_ns.store(now, std::memory_order_relaxed);
+                g_hop.put = true;
+                g_hop.put_y = std::max(ground_y, y);
+                g_hop.made += travel;
+                if (falling) {
+                    over("the ground under him");
+                    return;
+                }
+                g_hop.done += held_back ? step : travel;
+                return;
+            }
+        } else if (ground == MapSweep::Unavailable && falling) {
+            over("the map not answering: the game's own fall");
+            return;
+        }
+    }
+    WarpHunter(warp, player, physics, {next.x, y, next.z});
+    g_pick_carry_ns.store(now, std::memory_order_relaxed);
+    g_hop.put = true;
+    g_hop.put_y = y;
+    // (Held back, the pace goes on without him: over the thing, no leap to catch up.)
+    g_hop.done += held_back ? step : travel;
+    g_hop.made += travel;
+}
 } // namespace
 
 void RequestChikageDash(s64 now) {
     g_dash_request.store(now, std::memory_order_release);
 }
 
-// Each player update: the dash's next stretch, warped (ChrIns vt+0x5F8, as the visceral test
-// places its target), or its end.
+namespace {
+u32 AskPick(PickOrder order) {
+    std::scoped_lock lock{g_pick_mutex};
+    order.serial = (g_pick_order.serial + 1) & 0x3FFFFFu;
+    order.serial = order.serial != 0 ? order.serial : 1;
+    order.asked_ns = NowNs();
+    g_pick_order = order;
+    g_pick_state.store(order.serial << 4, std::memory_order_release);
+    g_dash_request.store(-static_cast<s64>(order.serial), std::memory_order_release);
+    return order.serial;
+}
+} // namespace
+
+u32 StartPickDrive(float stamina_per_m, bool latch) {
+    PickOrder order{};
+    order.ask = PickAsk::Drive;
+    order.per_m = stamina_per_m;
+    order.stop_m = latch ? PickHook::LatchStopM : VR::Chikage::DashStopM;
+    const u32 serial = AskPick(order);
+    PushPickDrive(serial, 0.0f, 0.0f);
+    return serial;
+}
+
+void PushPickDrive(u32 serial, float x, float z, float walk_x, float walk_z) {
+    g_drive_walk.store(PickHook::PackDrive(serial, walk_x, walk_z), std::memory_order_relaxed);
+    g_drive_way.store(PickHook::PackDrive(serial, x, z), std::memory_order_relaxed);
+    g_drive_ns.store(NowNs(), std::memory_order_relaxed);
+}
+
+u32 RequestPickHop(float forward_m, float up_m, float seconds, int stamina, float dir_x,
+                   float dir_z) {
+    PickOrder order{};
+    order.ask = PickAsk::Hop;
+    order.dir_x = dir_x;
+    order.dir_z = dir_z;
+    order.forward_m = forward_m;
+    order.up_m = up_m;
+    order.seconds = seconds;
+    order.stamina = stamina;
+    return AskPick(order);
+}
+
+u32 PickMoveState() {
+    return g_pick_state.load(std::memory_order_acquire);
+}
+
+bool PickHopFlying() {
+    return g_hop_flying.load(std::memory_order_acquire);
+}
+
+bool PickCarrying(s64 now_ns) {
+    const s64 at = g_pick_carry_ns.load(std::memory_order_relaxed);
+    return at != 0 && now_ns - at < 100'000'000;
+}
+
+// Each player update: the Chikage draw's dash, or the Church Pick's drive or hop: the next
+// stretch, warped (ChrIns vt+0x5F8, as the visceral test places its target), or its end.
+// VR_TEST_PLACE="x,y,z,seconds" (tests only: a recorded headset moment replayed in the mock): the
+// hunter warped once to that world position (game units), that many seconds after the first
+// player update. Read once.
+void TestPlaceTick(u8* player, s64 now) {
+    struct Place {
+        bool on{false};
+        B::Vec3 at{};
+        double seconds{0.0};
+    };
+    static const Place place = [] {
+        Place p{};
+        if (const char* v = std::getenv("VR_TEST_PLACE"); v != nullptr && *v) {
+            p.on = std::sscanf(v, "%f,%f,%f,%lf", &p.at.x, &p.at.y, &p.at.z, &p.seconds) == 4;
+        }
+        return p;
+    }();
+    static s64 first = 0;
+    static bool done = false;
+    if (!place.on || done) return;
+    if (first == 0) first = now;
+    if (static_cast<double>(now - first) * 1e-9 < place.seconds) return;
+    const auto warp = DashWarp(player);
+    u8* const physics = warp ? Module(player, 0x68) : nullptr;
+    if (!warp || !Plausible(physics)) return;
+    done = true;
+    const B::Vec3 was = ChrPos(player);
+    WarpHunter(warp, player, physics, place.at);
+    LOG_INFO(Core, "VR test place: the hunter warped from {} to {}", V3(was), V3(place.at));
+}
+
 void ChikageDashTick(u8* player, s64 now) {
     namespace Ck = VR::Chikage;
-    u8* const physics = Module(player, 0x68);
-    if (const s64 asked = g_dash_request.exchange(0, std::memory_order_acq_rel); asked > 0) {
+    {
+        static const bool place = std::getenv("VR_TEST_PLACE") != nullptr;
+        if (place) TestPlaceTick(player, now);
+    }
+    // The idle path needs no read-modify-write and no guest player/module lookup.
+    if (!g_dash.active && !g_drive.active && !g_hop.active &&
+        !g_dash_request.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const s64 asked = g_dash_request.exchange(0, std::memory_order_acq_rel);
+    if (asked > now) now = NowNs();
+    const auto warp = DashWarp(player);
+    u8* const physics = warp ? Module(player, 0x68) : nullptr;
+    if (asked > 0) {
         if (Plausible(physics) && now >= asked && now - asked < 200'000'000) {
             const float yaw = Read<float>(physics + 0x1D4);
             g_dash = {true, asked, B::Vec3{-std::sin(yaw), 0.0f, -std::cos(yaw)}, 0.0f};
         }
+    } else if (asked < 0) {
+        TakePickOrder(player, static_cast<u32>(-asked), now, physics);
+    }
+    if (g_drive.active) {
+        PickDriveTick(player, now, warp, physics);
+    }
+    if (g_hop.active) {
+        PickHopTick(player, now, warp, physics);
     }
     if (!g_dash.active) {
         return;
@@ -4415,19 +5402,15 @@ void ChikageDashTick(u8* player, s64 now) {
         if (t >= Ck::DashS) stop("ended", g_dash.done);
         return;
     }
-    u8* const vtable = Read<u8*>(player);
-    u8* const fn = Plausible(vtable) ? Read<u8*>(vtable + 0x5F8) : nullptr;
-    using WarpFn = void(PS4_SYSV_ABI*)(u8* chr, float* position, float* rotation, u32);
     const B::Vec3 me = ChrPos(player);
-    if (!Plausible(fn) || fn < g_base || fn >= g_base + ChrInsVtableRva || !B::IsFinite(me) ||
-        std::abs(me.x) > 1e8f) {
+    if (!warp || !B::IsFinite(me) || std::abs(me.x) > 1e8f) {
         stop("could not warp", g_dash.done);
         return;
     }
-    const B::Vec3 up{0.0f, 1.0f, 0.0f};
-    const B::Vec3 next = me + g_dash.dir * step;
     // A wall (the body's sphere at the chest, a little ahead of the step), no ground under the
     // next step (a drop), or an enemy right ahead: it stops there.
+    const B::Vec3 up{0.0f, 1.0f, 0.0f};
+    const B::Vec3 next = me + g_dash.dir * step;
     const B::Vec3 chest = me + up * 1.0f;
     if (!MapSpherePathClear(chest, chest + g_dash.dir * (step + 0.25f), 0.3f)) {
         stop("stopped at a wall", g_dash.done);
@@ -4441,23 +5424,17 @@ void ChikageDashTick(u8* player, s64 now) {
         stop("stopped at an enemy", g_dash.done);
         return;
     }
-    alignas(16) std::array<float, 4> position{next.x, me.y, next.z, 1.0f};
-    alignas(16) std::array<float, 4> rotation{};
-    std::memcpy(rotation.data(), physics + 0x1D0, sizeof(rotation));
-    reinterpret_cast<WarpFn>(fn)(player, position.data(), rotation.data(), 1);
+    WarpHunter(warp, player, physics, {next.x, me.y, next.z});
     g_dash.done = want;
 }
 
-bool EnemyCloseAhead(const u8* player, float within_m) {
+namespace {
+// A live enemy's hurt capsule within `within_m` of the hunter (level), within 60 degrees of the
+// level unit direction `ahead`. `caps`: the caller's buffer.
+bool EnemyCloseAlong(const u8* player, B::Vec3 ahead, float within_m, EnemyCapsules& caps) {
     if (!Plausible(player)) return false;
-    u8* const physics = Module(player, 0x68);
-    if (!Plausible(physics)) return false;
-    // (Physics +0x1D4: his yaw; facing (-sin, -cos): the visceral test's placing below.)
-    const float yaw = Read<float>(physics + 0x1D4);
     const B::Vec3 me = ChrPos(player);
-    if (!std::isfinite(yaw) || !B::IsFinite(me) || std::abs(me.x) > 1e8f) return false;
-    const B::Vec3 ahead{-std::sin(yaw), 0.0f, -std::cos(yaw)};
-    static EnemyCapsules caps; // Game:Main only
+    if (!B::IsFinite(ahead) || !B::IsFinite(me) || std::abs(me.x) > 1e8f) return false;
     if (GatherEnemyCapsules(me, within_m + 1.0f, 1.0f, caps) == 0) return false;
     const auto e = [](B::Vec3 p) { return Evade::Vec3{p.x, p.y, p.z}; };
     for (size_t c = 0; c < caps.count && c < EnemyCapsules::Max; ++c) {
@@ -4470,6 +5447,19 @@ bool EnemyCloseAhead(const u8* player, float within_m) {
         if (level < 1e-3f || B::Dot(off, ahead) >= 0.5f * level) return true;
     }
     return false;
+}
+
+} // namespace
+
+bool EnemyCloseAhead(const u8* player, float within_m) {
+    if (!Plausible(player)) return false;
+    u8* const physics = Module(player, 0x68);
+    if (!Plausible(physics)) return false;
+    // (Physics +0x1D4: his yaw; facing (-sin, -cos): the visceral test's placing below.)
+    const float yaw = Read<float>(physics + 0x1D4);
+    if (!std::isfinite(yaw)) return false;
+    static EnemyCapsules caps; // Game:Main only
+    return EnemyCloseAlong(player, B::Vec3{-std::sin(yaw), 0.0f, -std::cos(yaw)}, within_m, caps);
 }
 
 bool ItemSphereEnemyHit(B::Vec3 from, B::Vec3 to, float radius, float scale, float& fraction,
@@ -4486,8 +5476,7 @@ bool MeleePhysicalWanted() {
 }
 
 // A character's world frame: ChrCtrl's matrix (three float4 rows {R, t}); `axes`: R's columns.
-static bool ChrFrame(const u8* chr, B::Vec3& pos, std::array<B::Vec3, 3>& axes) {
-    u8* const ctrl = Read<u8*>(chr + L::OffsetChrCtrl);
+static bool CtrlFrame(const u8* ctrl, B::Vec3& pos, std::array<B::Vec3, 3>& axes) {
     if (!Plausible(ctrl)) return false;
     const u8* w = ctrl + OffsetCtrlWorld;
     std::array<float, 12> m{};
@@ -4501,17 +5490,478 @@ static bool ChrFrame(const u8* chr, B::Vec3& pos, std::array<B::Vec3, 3>& axes) 
 
 // An enemy's weight from its hit capsules near `at` (their volume as flesh, world scale removed):
 // a living ragdoll's bodies have no mass of their own until it goes limp.
-static float CapsuleKg(u32 handle, B::Vec3 at, float scale) {
-    static EnemyCapsules caps; // Game:Main only (the render tick), as ItemSphereEnemyHit's
-    if (GatherEnemyCapsules(at, 8.f * scale, scale, caps) == 0) return 0.f;
+static float CapsuleKg(const u8* target, u32 handle, float scale,
+                       const EnemyCapsules* gathered = nullptr) {
     float volume = 0.f;
-    for (size_t i = 0; i < caps.count; ++i) {
-        if (caps.handle[i] != handle) continue;
-        const auto& c = caps.capsules[i];
+    const auto add = [&](const VR::GrabCamera::CollisionCapsule& c) {
         const float r = c.radius / scale, l = B::Length(c.b - c.a) / scale;
         volume += 3.14159265f * r * r * l + 4.f / 3.f * 3.14159265f * r * r * r;
+    };
+    if (gathered && gathered->count < EnemyCapsules::Max) {
+        for (size_t i = 0; i < gathered->count; ++i)
+            if (gathered->handle[i] == handle) add(gathered->capsules[i]);
+    } else {
+        // A full broad-phase result can end halfway through this enemy. Read only
+        // its own validated bodies, also used by a free fling with no prior gather.
+        std::array<VR::GrabCamera::CollisionCapsule, 64> caps;
+        const size_t n = VictimCapsules(target, ChrPos(target), scale, caps);
+        for (size_t i = 0; i < n && i < caps.size(); ++i)
+            if (caps[i].radius <= 2.f * scale) add(caps[i]);
     }
     return std::isfinite(volume) ? volume * VR::AmygdalanHook::FleshKgPerM3 : 0.f;
+}
+
+struct ArmStroke {
+    u64 player{};
+    u32 space{};
+    s64 sample{};
+    float scale{}, dt{};
+    B::Vec3 root{}, middle{}, tip{}, old_root{}, old_middle{}, old_tip{};
+};
+static VR::SeqLock<ArmStroke> g_arm_stroke;
+
+namespace {
+struct SpearHit {
+    u32 handle{};
+    const u8* actor{};
+    const u8* ctrl{};
+    s64 charge{}, hit{};
+    B::Vec3 contact{};
+    u32 space{};
+};
+VR::SeqLock<SpearHit> g_spear_hit;
+std::atomic<s64> g_spear_pending{};
+struct SpearPin {
+    SpearHit hit{};
+    const u8* player{};
+    RifleSpear::Hold hold{};
+    B::Vec3 local{}, point{}, direction{};
+    s64 until{};
+    float scale{};
+    float depth{RifleSpear::DepthM}; // how far up the shaft its wound may stay (CatchDepth)
+    float slack{};                   // how far off the spear's line it was caught (m)
+    float stood_x{}, stood_z{};      // where the enemy stood when it was caught (Leash)
+    bool warned{}; // its "about to work free" vibration sent
+    s64 told{};    // its last "on the point" log line
+};
+SpearPin g_pin{}; // Pose tick and BladeShotTick, both on the player's update.
+s64 g_spear_blood_until{};
+// The stream of blood from the spear's point (SpearTick: a burst each update until then): as it
+// goes in, as it is yanked out, as the gun fires into the wound (the most).
+// (The user, 2026-12-02, after the mock clips: "Maybe a tad less blood thrown": 450 / 200 / 1100.)
+constexpr s64 SpearCatchBloodNs = 300'000'000;
+constexpr s64 SpearYankBloodNs = 150'000'000;
+constexpr s64 SpearShotBloodNs = 800'000'000;
+constexpr s64 SpearShotFlashNs = 150'000'000;
+constexpr s32 SpearShotBurstSlot = BloodBlast::BurstSlot + 2; // 30343: the shot's second burst
+s64 g_spear_shot_blood_until{};
+// The spear's blade may be this far (m, at world scale 1) from the wound before it is out. 1.2
+// from its point until 2026-12-07: the hand easing back and turning after a natural thrust
+// reached that within half a second (7 of the user's 13 holds in the headset). At 3 the mock's
+// hand could swing the spear 2 m clear of the enemy and keep the hold to its end; 1.8 lets the
+// natural drift be and ends a spear plainly taken away.
+constexpr float SpearWoundM = 1.8f;
+struct SpearVolley {
+    SpearHit victim{};
+    s32 bid{};
+    s64 fired{};
+    B::Vec3 direction{};
+};
+VR::SeqLock<SpearVolley> g_spear_volley;
+std::atomic<s64> g_spear_volley_ns{};
+std::atomic<s64> g_spear_kick_ns{}; // hit receipt, applied after native damage/HP commits
+// The shot's other pellets on the same enemy (a spread: the first takes the x3, a later one may
+// kill): its kill is the shot's all the same. Game:Main only (the damage detour).
+const u8* g_spear_shot_actor{};
+s64 g_spear_shot_ns{};
+s32 g_spear_shot_bid{};
+
+bool OrdinarySpearTarget(u32 handle) {
+    if (!g_spear_boss_layout) return false;
+    const auto* menu = Read<const u8*>(g_base + BossMenuRva);
+    if (!Plausible(menu)) return false;
+    for (size_t i = 0; i < 3; ++i)
+        if (Read<u32>(menu + 0x165c + i * 0x14) == handle) return false;
+    return true;
+}
+
+u8* SpearVictim(const SpearHit& h) {
+    u8* target = ItemBladeTarget(h.handle);
+    if (!target || target != h.actor || Read<const u8*>(target + L::OffsetChrCtrl) != h.ctrl ||
+        !OrdinarySpearTarget(h.handle) || RifleSpear::SpecialBossRow(Read<s32>(target + 0x70)))
+        return nullptr;
+    const auto* data = Module(target, L::OffsetDataModule);
+    if (!data || Read<s32>(data + L::OffsetHp) <= 0) return nullptr;
+    const auto* mod = Module(target, L::OffsetThrowModule);
+    const auto* node = mod ? Read<const u8*>(mod + L::OffsetThrowNode) : nullptr;
+    return Plausible(node) && Read<u8>(node + L::OffsetThrowState) ? nullptr : target;
+}
+
+void EndSpearPin() {
+    if (!g_pin.hit.charge) return;
+    RifleSpear::charge.Unpin(g_pin.hit.charge); // (a shot already spent it: then nothing)
+    SetArmStandingTarget(nullptr, nullptr, 0, 0);
+    g_pin = {};
+}
+
+void TrySpearHit(const Attack& a, u8* target, u8* res, float damage, s64 now) {
+    // (Logs, 2026-12-02: the user's first headset try made no impale. One line per hit of a
+    // form-B Rifle Spear swing: the first gate it failed, or the roll.)
+    static s64 told{};
+    const auto no = [&](const char* why) {
+        if (told != a.created_ns) {
+            told = a.created_ns;
+            LOG_INFO(Core, "VR rifle spear: hit {:.0f} with no impale: {}", damage, why);
+        }
+    };
+    const auto chord = RifleSpear::both_held_ns.load(std::memory_order_acquire);
+    if (g_dry_run || !Plausible(target) || target == MainPlayer() || !(damage >= 1.f)) return;
+    if (!RifleSpear::Fresh(NowNs(), chord)) return no("the left trigger was not held");
+    if (!a.spear_charge) return no("the impale was not armed when the swing opened");
+    if (a.spear_charge != RifleSpear::charge.stamp.load(std::memory_order_acquire))
+        return no("the arming was let go or spent");
+    if (!IsStaggerSpeedInstalled() || !PushInstalled() || !GunImpaleReady())
+        return no("a hook it needs is not installed");
+    // What the confirmation an update later would refuse and is already known here, before the
+    // hit's reaction is taken off (a refused catch then left the enemy neither pinned nor
+    // flinching): the arm not ours, or swings held back, at the last pose update.
+    if (!g_spear_arm_ok.load(std::memory_order_acquire))
+        return no("the arm is not driven by your hand, or swings are held back");
+    const u32 handle = Read<u32>(target + 8);
+    const u8* ctrl = Read<const u8*>(target + L::OffsetChrCtrl);
+    SpearHit hit{handle, target, ctrl, a.spear_charge, now,
+        {Read<float>(res + ResPosition), Read<float>(res + ResPosition + 4),
+         Read<float>(res + ResPosition + 8)}};
+    if (!Plausible(ctrl) || !B::IsFinite(hit.contact) || !SpearVictim(hit))
+        return no("the target cannot be pinned (a boss, thrown, dead or gone)");
+    const auto* data = Module(target, L::OffsetDataModule);
+    if (!data || damage >= Read<s32>(data + L::OffsetHp)) return no("the hit killed it");
+    B::Anchor anchor{};
+    if (!B::LatestAnchor(anchor) || !anchor.valid || !RifleSpear::Fresh(NowNs(), anchor.steady_ns) ||
+        !VR::ShamanBlade::ValidScale(anchor.world_scale)) return no("no fresh anchor");
+    const float scale = anchor.world_scale;
+    std::scoped_lock lock{g_attack_mutex};
+    static s64 last_attempt{};
+    const auto sampled = NowNs();
+    if (last_attempt == a.created_ns) return;
+    if (!g_blade.valid || !RifleSpear::Fresh(sampled, g_blade.ns)) return no("no fresh blade");
+    // Native damage can arrive just after the hand stops at the end of the jab.
+    if (g_spear_stroke.charge != a.spear_charge || !RifleSpear::Fresh(sampled, g_spear_stroke.sample) ||
+        g_spear_stroke.sample < a.created_ns - RifleSpear::FreshNs)
+        return no("the swing was not a straight thrust along the spear (fast enough, point first)");
+    if (!RifleSpear::OnSpear(hit.contact, g_blade.base, g_blade.tip, g_spear_stroke.tip, scale))
+        return no("the contact was not on the spear");
+    last_attempt = a.created_ns; // Multiple capsules or enemies never reroll the stroke.
+    // Claim at damage time. A right release between this hit and the next pose
+    // already belongs to the impale; BladeShotTick runs after that pose validates it.
+    // VR_RIFLE_SPEAR_TEST_PIN=1 (tests): every clean catch wins its roll.
+    static const bool always = [] {
+        const char* v = std::getenv("VR_RIFLE_SPEAR_TEST_PIN");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (!always && !RifleSpear::Wins(AmygdalanHook::ContactBits(a.created_ns, handle)))
+        return no("the 80% roll missed");
+    if (RifleSpear::charge.Pin(a.spear_charge)) {
+        hit.space = g_spear_stroke.space;
+        g_spear_hit.Store(hit);
+        g_spear_pending.store(hit.charge, std::memory_order_release);
+        // No knock-back on the hit that impales (the user, 2026-12-03: the enemy "pushed back ...
+        // it looks as if it is stabbing the air"): its flinch plays, slowed, on the point.
+        // ... and no hit reaction at all (2026-12-07): with only the knock-back off, the row's
+        // flinch still played, and a flinching enemy's recoil does not go through the step the
+        // hold replaces: it was thrown 1.5 m in half a second with the hold on (the user's
+        // headset logs, and "the enemy recoils and is pushed back ... big enemies can be stabbed
+        // because they don't stagger"). Damage level 0, as the wheel's grind and the Arm's
+        // fling do: the enemy's own clip carries on, slowed, where it stands.
+        const float knock = Read<float>(res + ResKnockback);
+        const s32 level = Read<s32>(res + ResDamageLevel);
+        const float no_knock = 0.0f;
+        const s32 no_level = 0;
+        std::memcpy(res + ResKnockback, &no_knock, sizeof(no_knock));
+        std::memcpy(res + ResDamageLevel, &no_level, sizeof(no_level));
+        LOG_INFO(Core, "VR rifle spear: hit {:.0f}: IMPALED (its hit reaction {} and knock-back "
+                       "{:.2f} m taken off; let go of the right trigger to fire into the wound)",
+                 damage, level, knock);
+        // The hold from this moment, not from the catch's confirmation an update later (it lapses
+        // by itself within AmygdalanHook::MaxAgeNs if the catch is not confirmed).
+        SetArmStandingTarget(target, ctrl, handle, NowNs(), RifleSpear::PinnedRate);
+    } else {
+        no("the charge was taken at the same moment");
+    }
+}
+
+s64 TakePendingSpearCharge() {
+    return g_spear_pending.load(std::memory_order_acquire)
+               ? g_spear_pending.exchange(0, std::memory_order_acq_rel) : 0;
+}
+
+void SpearTick(u8* chr, const TickState& t, const MeleeBody& body, s64 now, s64 pending) {
+    const bool equipped = t.form_b && t.variation == RifleSpear::Variation;
+    if (g_spear_blood_until) {
+        if (equipped && now < g_spear_blood_until) {
+            SpawnWeaponFfx(chr, BloodBlast::BurstSlot, BloodBlast::BurstFfx, 12120);
+            // The shot into the wound (the user: "sprays TONS of blood"): a second burst at the
+            // muzzle in a slot of its own, and the Bloodletter's blood flash at its start.
+            if (now < g_spear_shot_blood_until) {
+                SpawnWeaponFfx(chr, SpearShotBurstSlot, BloodBlast::BurstFfx, 12130);
+                if (g_spear_shot_blood_until - now > SpearShotBloodNs - SpearShotFlashNs)
+                    SpawnWeaponFfx(chr, BloodBlast::FlashSlot, BloodBlast::FlashFfx, 12120);
+            }
+        } else {
+            g_spear_blood_until = 0;
+            g_spear_shot_blood_until = 0;
+        }
+    }
+    if (g_spear_kick_ns.load(std::memory_order_acquire)) {
+        const auto fired = g_spear_kick_ns.exchange(0, std::memory_order_acq_rel);
+        SpearVolley volley{};
+        if (fired && now >= fired && now - fired <= 250'000'000 &&
+            fired >= VR::LastPlayerArrivalNs() && g_spear_volley.Load(volley) && volley.fired == fired) {
+            if (auto* victim = SpearVictim(volley.victim); victim && !RagdollKillPending(victim))
+                PushChr(victim, volley.direction.x, volley.direction.z, 2.1f, .28f);
+        }
+    }
+    if (g_spear_volley_ns.load(std::memory_order_relaxed)) {
+        auto stamp = g_spear_volley_ns.load(std::memory_order_acquire);
+        if (stamp && (now < stamp || now - stamp > 180'000'000))
+            g_spear_volley_ns.compare_exchange_strong(stamp, 0);
+    }
+    if (!pending && !g_pin.hit.charge) return;
+    // (Logs, 2026-12-02 headset: three catches at the hit, none confirmed here: no pin, no flash,
+    // no feedback. Why a catch is not confirmed, or a pin ends: one line each.)
+    // The damage hook has already claimed this squeeze. Every abandoned confirmation
+    // must return that exact claim, even if tracking or the hit snapshot was lost.
+    auto rollback = RifleSpear::charge.RollbackUnlessConfirmed(pending);
+    const bool confirming = !g_pin.hit.charge;
+    const auto lost = [&](const char* why, bool end) {
+        if (confirming) {
+            LOG_INFO(Core, "VR rifle spear: the catch NOT confirmed: {}", why);
+            // The hold the hit itself began (TrySpearHit) goes with the catch: EndSpearPin below
+            // only ends a confirmed pin's, and left to lapse it held the enemy up to 100 ms more.
+            SetArmStandingTarget(nullptr, nullptr, 0, 0);
+        } else {
+            LOG_INFO(Core, "VR rifle spear: the pin ends after {:.2f} s: {}",
+                     static_cast<float>(now - g_pin.hit.hit) * 1e-9f, why);
+        }
+        if (end) EndSpearPin();
+    };
+    const s64 arrival = VR::LastPlayerArrivalNs();
+    B::HandsSample hands{};
+    B::Anchor anchor{};
+    if (!equipped) return lost("not the Rifle Spear in form B", true);
+    if (!body.driven || !body.right_ik) return lost("the arm is not driven by your hand", true);
+    if (body.held) return lost("swings are held back", true);
+    if (VR::IsGameMenuOpen() || VR::MenuPanelActive() || VR::CinematicActive() ||
+        TransformRun().active)
+        return lost("a menu, cinematic or transform", true);
+    if (!B::LatestHands(hands) || !B::IsTracked(hands.hand[1]) || !B::LatestAnchor(anchor) ||
+        !anchor.valid || !VR::ShamanBlade::ValidScale(anchor.world_scale))
+        return lost("no tracked hand or anchor", true);
+    if (!RifleSpear::Fresh(now, t.blade_ns)) return lost("the blade's pose is stale", true);
+    const auto sampled = NowNs(); // Input can publish a new hand pose during this game update.
+    const B::Vec3 axis = B::Normalize(t.blade_tip - t.blade_base, {});
+    if (!RifleSpear::Fresh(sampled, hands.steady_ns) || !RifleSpear::Fresh(sampled, anchor.steady_ns) ||
+        B::LengthSq(axis) < .9f)
+        return lost("the hand or anchor sample is stale", true);
+    SpearHit hit = g_pin.hit;
+    if (!hit.charge && (!pending || !g_spear_hit.Load(hit) || hit.charge != pending ||
+                        !RifleSpear::Fresh(sampled, hit.hit)))
+        return lost("the catch is too old by this update", false);
+    if (hit.space != hands.space_serial) return lost("the tracking space changed", true);
+    u8* victim = hit.charge >= arrival ? SpearVictim(hit) : nullptr;
+    B::Vec3 root{};
+    std::array<B::Vec3, 3> axes{};
+    if (!victim) return lost("the enemy cannot be pinned now (dead, thrown or a boss)", true);
+    if (!CtrlFrame(hit.ctrl, root, axes)) return lost("no frame for the enemy", true);
+    if (!g_pin.hit.charge) {
+        if (RagdollKillPending(victim)) return lost("the enemy is dying", false);
+        if (const float off = RifleSpear::FromSpearSq(hit.contact, t.blade_base, t.blade_tip);
+            off > anchor.world_scale * anchor.world_scale) {
+            LOG_INFO(Core, "VR rifle spear: the catch NOT confirmed: the spear is {:.2f} m "
+                           "from the wound (over 1 m)",
+                     std::sqrt(off));
+            SetArmStandingTarget(nullptr, nullptr, 0, 0); // (the hit's own hold, not left to lapse)
+            return;
+        }
+        LOG_INFO(Core, "VR rifle spear: the catch confirmed: pinned for {:.1f} s",
+                 static_cast<float>(RifleSpear::Duration(
+                     AmygdalanHook::ContactBits(hit.hit, hit.handle))) * 1e-9f);
+        const B::Vec3 delta = hit.contact - root;
+        g_pin.hit = hit;
+        rollback.Cancel();
+        g_pin.player = chr;
+        g_pin.hold = {};
+        g_pin.hold.base = t.spear_grip;
+        g_pin.hold.axis = axis;
+        g_pin.hold.caught = now;
+        g_pin.scale = anchor.world_scale;
+        {
+            // Where it was caught is where it stays: only the spear's later movement moves it.
+            const B::Vec3 off = hit.contact - t.blade_tip;
+            const float along = B::Dot(off, axis);
+            g_pin.depth = RifleSpear::CatchDepth(along, g_pin.scale);
+            g_pin.slack = std::min(std::sqrt(B::LengthSq(off - axis * along)) / g_pin.scale,
+                                   RifleSpear::ContactM);
+            g_pin.stood_x = root.x;
+            g_pin.stood_z = root.z;
+        }
+        g_pin.local = {B::Dot(delta, axes[0]), B::Dot(delta, axes[1]), B::Dot(delta, axes[2])};
+        g_pin.until = now + RifleSpear::Duration(AmygdalanHook::ContactBits(hit.hit, hit.handle));
+        VR::ItemAudio::Play(VR::ItemAudio::Splash, now, .85f, .88f);
+        RifleSpear::impale_ns.store(now, std::memory_order_relaxed); // its red flash
+        Combat::PushMeleeEvent({Combat::MeleeEventKind::SpearImpale, 0, 0.f, 0.f, now});
+        // Blood at the wound as it goes in (the user: "lots of blood should be splattered"): the
+        // burst now and a stream from the point for SpearCatchBloodNs (the tick above).
+        SpawnWeaponFfx(chr, BloodBlast::BurstSlot, BloodBlast::BurstFfx, 12120);
+        g_spear_blood_until = now + SpearCatchBloodNs;
+    }
+    g_pin.point = root + axes[0] * g_pin.local.x + axes[1] * g_pin.local.y + axes[2] * g_pin.local.z;
+    g_pin.direction = axis;
+    // Where the enemy should stand for its wound to sit on the spear (its planar step, the hold's).
+    B::Vec3 to =
+        root + (RifleSpear::WoundOnSpear(g_pin.point, t.blade_tip, axis, g_pin.scale, g_pin.depth,
+                                         g_pin.slack) -
+                g_pin.point);
+    RifleSpear::Leash(g_pin.stood_x, g_pin.stood_z, g_pin.scale, to.x, to.z);
+    if constexpr (Common::Log::Enabled) {
+        // (Tests, VR_PUSH_TRACE, each update: where the enemy is against where it was caught,
+        // and whether the hold has it.)
+        static const bool trace = std::getenv("VR_PUSH_TRACE") != nullptr;
+        if (trace)
+        LOG_INFO(Core, "VR rifle spear: pin {:.2f} s: the enemy at ({:.2f}, {:.2f}, {:.2f}), {:.2f} m "
+                       "from where it was caught; the hold {}",
+                 static_cast<float>(now - g_pin.hold.caught) * 1e-9f, root.x, root.y, root.z,
+                 std::hypot(root.x - g_pin.stood_x, root.z - g_pin.stood_z),
+                 ArmHoldsStandingMovement(victim, hit.ctrl) ? "has it" : "does NOT have it");
+    }
+    if (now - g_pin.told >= 500'000'000) {
+        // (Logs: how well the enemy stays on the point, twice a second.)
+        g_pin.told = now;
+        const B::Vec3 off = g_pin.point - t.blade_tip;
+        const float along = B::Dot(off, axis);
+        LOG_INFO(Core, "VR rifle spear: pinned {:.1f} s: the wound {:.2f} m up the shaft, {:.2f} m "
+                       "off its line; the enemy {:.2f} m from where that puts it",
+                 static_cast<float>(now - g_pin.hold.caught) * 1e-9f, -along,
+                 std::sqrt(B::LengthSq(off - axis * along)),
+                 std::hypot(to.x - root.x, to.z - root.z));
+    }
+    if (!g_pin.warned && now >= g_pin.until - RifleSpear::WarnNs && now < g_pin.until) {
+        g_pin.warned = true;
+        Combat::PushMeleeEvent({Combat::MeleeEventKind::SpearSlipping, 0, 0.f, 0.f, now});
+        LOG_INFO(Core, "VR rifle spear: the pinned enemy is working free ({:.1f} s left): the "
+                       "warning vibration",
+                 static_cast<float>(g_pin.until - now) * 1e-9f);
+    }
+    if (now >= g_pin.until) {
+        // The game handles the shot just after this pose. Honor an on-time release that
+        // arrived between updates, while still checking withdrawal, death and recenter.
+        Combat::BladeShot queued{};
+        if (!Combat::LatestBladeShot(queued) ||
+            !RifleSpear::CanFire(queued.impale_charge, hit.charge, queued.press_ns, g_pin.until, now))
+            return lost("its time ran out", true);
+    }
+    if (chr != g_pin.player) return lost("another hunter", true);
+    const bool pulled =
+        g_pin.hold.Step(t.spear_grip, axis, g_pin.scale, t.blade_ns) == RifleSpear::HoldStep::Yank;
+    // (From the blade, not its point alone: run through, the point is far past the wound.)
+    const float from_wound =
+        std::sqrt(RifleSpear::FromSpearSq(g_pin.point, t.blade_base, t.blade_tip));
+    if (pulled || from_wound > SpearWoundM * g_pin.scale) {
+        // The yank (the user: "we either yank the weapon (plays sound and everything resumes)"):
+        // pulled back, swept or turned out, or its point drawn out of the wound: a wet pull, a
+        // little blood off the point, and the enemy moves again.
+        const B::Vec3 off = t.spear_grip - g_pin.hold.base;
+        const float depth = B::Dot(off, g_pin.hold.axis);
+        LOG_INFO(Core, "VR rifle spear: YANKED out after {:.2f} s (back {:.2f} m from its deepest, "
+                       "sideways {:.2f} m, axis turned {:.0f} deg, the point {:.2f} m from the "
+                       "wound, {})",
+                 static_cast<float>(now - g_pin.hold.caught) * 1e-9f, g_pin.hold.deepest - depth,
+                 std::sqrt(B::LengthSq(off - g_pin.hold.axis * depth)),
+                 std::acos(std::clamp(B::Dot(axis, g_pin.hold.axis), -1.0f, 1.0f)) * 57.29578f,
+                 from_wound, g_pin.hold.settled ? "settled" : "in the jab's recoil");
+        VR::ItemAudio::Play(VR::ItemAudio::Splash, now, .7f, 1.3f);
+        SpawnWeaponFfx(chr, BloodBlast::BurstSlot, BloodBlast::BurstFfx, 12120);
+        g_spear_blood_until = now + SpearYankBloodNs;
+        EndSpearPin();
+        return;
+    }
+    SetArmStandingTarget(victim, hit.ctrl, hit.handle, now, RifleSpear::PinnedRate,
+                         {true, to.x, to.z, g_pin.scale});
+}
+} // namespace
+
+bool SpearShotAim(u8* player, s64 charge, s64 released, s64 now, B::Vec3& origin, B::Vec3& dir) {
+    if (!RifleSpear::CanFire(charge, g_pin.hit.charge, released, g_pin.until, now) ||
+        g_pin.player != player || charge < VR::LastPlayerArrivalNs() || !SpearVictim(g_pin.hit))
+        return false;
+    dir = g_pin.direction;
+    origin = g_pin.point - dir * (.28f * g_pin.scale);
+    return true;
+}
+
+void SpearShotRefused(s64 charge) {
+    if (!charge || charge != g_pin.hit.charge) return;
+    LOG_INFO(Core, "VR rifle spear: the pin ends after {:.2f} s: the shot into the wound was refused",
+             static_cast<float>(NowNs() - g_pin.hit.hit) * 1e-9f);
+    EndSpearPin();
+}
+
+void SpearShotFired(u8* player, s64 charge, s64 now) {
+    if (charge != g_pin.hit.charge || player != g_pin.player) return;
+    LOG_INFO(Core, "VR rifle spear: the pin ends after {:.2f} s: FIRED into the wound",
+             static_cast<float>(now - g_pin.hit.hit) * 1e-9f);
+    // The shot into the wound (the user: "throws the enemy back and sprays TONS of blood").
+    g_spear_blood_until = now + SpearShotBloodNs;
+    g_spear_shot_blood_until = now + SpearShotBloodNs;
+    SpawnWeaponFfx(player, BloodBlast::BurstSlot, BloodBlast::BurstFfx, 12120);
+    EndSpearPin();
+}
+
+void SpearPrepareVolley(s32 bid, s64 now) {
+    g_spear_volley.Store({g_pin.hit, bid, now, g_pin.direction});
+    g_spear_volley_ns.store(now, std::memory_order_release);
+}
+
+void SpearCancelVolley() { g_spear_volley_ns.store(0, std::memory_order_release); }
+
+bool SpearShotDamage(u8* target, s32 bid, float& damage) {
+    // Native pellets retain their spread, defense, and kill handling. Reward one
+    // confirmed pellet on the actual pinned victim, never a bystander or a later shot.
+    const s64 now = NowNs();
+    if (g_spear_shot_actor && target == g_spear_shot_actor && bid == g_spear_shot_bid &&
+        now >= g_spear_shot_ns && now - g_spear_shot_ns <= 250'000'000)
+        return true; // another pellet of the same shot into the same wound (no second x3)
+    s64 fired = g_spear_volley_ns.load(std::memory_order_acquire);
+    if (!fired) return false;
+    // (Logs, 2026-12-03 headset: two shots into the wound killed with the game's own death, no
+    // blast: why a pellet is not the shot into the wound, once per shot.)
+    static s64 told{};
+    const auto no = [&](const char* why) {
+        if (told != fired) {
+            told = fired;
+            LOG_INFO(Core, "VR rifle spear: a pellet {:.0f} ms after the shot is not its hit into "
+                           "the wound: {} (bid {})",
+                     static_cast<double>(now - fired) * 1e-6, why, bid);
+        }
+        return false;
+    };
+    if (now < fired || now - fired > 180'000'000 || fired < VR::LastPlayerArrivalNs()) {
+        g_spear_volley_ns.compare_exchange_strong(fired, 0);
+        return no("too late");
+    }
+    SpearVolley v{};
+    if (!g_spear_volley.Load(v) || v.fired != fired) return no("no volley");
+    if (v.bid != bid) return no("another bullet row");
+    if (target != v.victim.actor) return no("another character");
+    if (!SpearVictim(v.victim)) return no("the pinned enemy cannot be the victim now");
+    if (!g_spear_volley_ns.compare_exchange_strong(fired, 0)) return no("taken");
+    LOG_INFO(Core, "VR rifle spear: the shot hit the wound: {:.0f} damage x3", damage);
+    g_spear_shot_actor = target;
+    g_spear_shot_ns = fired;
+    g_spear_shot_bid = bid;
+    damage = std::min(damage * 3.f, 2.e9f);
+    g_spear_kick_ns.store(fired, std::memory_order_release);
+    return true;
 }
 
 // Main-player adapter: physical tip contacts and static-map checks here; native
@@ -4665,6 +6115,26 @@ static void AmygdalanHookProbe(u8* chr, const TickState& t, const MeleeBody& bod
         if (trial)
             return; // scripted input owns this isolated fixture, never live controller input
     }
+    ArmHookPlayerTick();
+    auto status = ArmHookNow();
+    if (status.target != H::NoTarget && !ItemBladeTarget(status.target)) {
+        ForgetArmHook(status.target);
+        status = {};
+    }
+    // Player stamina belongs to Game:Main. The enemy physics callback only posts a receipt.
+    H::YankDebit debit{};
+    if (H::yank_debit_ready.load(std::memory_order_acquire) && H::yank_debit.Load(debit)) {
+        H::yank_debit_ready.store(false, std::memory_order_relaxed);
+        if (debit.player == reinterpret_cast<u64>(chr) && debit.start >= VR::LastPlayerArrivalNs()) {
+            if (auto* data = Module(chr, L::OffsetDataModule)) {
+                const s32 current = Read<s32>(data + OffsetStamina);
+                if (current > 0) {
+                    const s32 remaining = std::max(0, current - debit.points);
+                    std::memcpy(data + OffsetStamina, &remaining, sizeof(remaining));
+                }
+            }
+        }
+    }
     if (!H::ProbeEnabled() && !H::Active())
         return;
     static H::Catch probe;
@@ -4674,13 +6144,17 @@ static void AmygdalanHookProbe(u8* chr, const TickState& t, const MeleeBody& bod
     static s64 last_grip_ns{};
     // The latch (every hit, the enemy still on its feet): its handle, the contact point in its own
     // frame, the rope's length, when it took hold and the last strain tick; whether a yank may
-    // pull it (light enough, a ragdoll), the throw's swing is over, a yank was refused (logged).
+    // pull it (light enough, a ragdoll) and whether a yank was refused (logged).
     struct Latch {
         u32 handle{H::NoTarget};
+        const u8* actor{};
+        const u8* ctrl{};
         B::Vec3 local{};
-        float rope{};
-        s64 start{}, strain{};
-        bool movable{}, settled{}, refused{};
+        float rope{}, kg{};
+        s64 start{}, strain{}, deadline{};
+        B::Vec3 catch_grip{};
+        H::YankGesture gesture{};
+        bool movable{}, refused{}, warned{};
     };
     static Latch latch{};
     B::HandsSample hands{};
@@ -4699,15 +6173,22 @@ static void AmygdalanHookProbe(u8* chr, const TickState& t, const MeleeBody& bod
     input.variation = t.variation;
     input.transformed = t.form_b;
     input.tracked = have_hands && B::IsTracked(hands.hand[1]);
-    input.trigger = hands.hand[1].trigger;
-    input.ready = g_physical && body.body && body.driven && body.right_ik && !body.held &&
+    const auto intent = t.variation == 2500 && t.form_b
+                            ? VR::Whip::LatestSwingInput(now, H::MaxAgeNs)
+                            : VR::Whip::SwingInput{};
+    const auto trigger = intent.arm_trigger;
+    input.trigger = trigger == VR::Whip::ArmTrigger::Held ? 1.f : 0.f;
+    input.ready = trigger != VR::Whip::ArmTrigger::Unavailable &&
+                  g_physical && body.body && body.driven && body.right_ik && !body.held &&
                   have_anchor && VR::IsImmersive() && !VR::IsGameMenuOpen() &&
                   !VR::MenuPanelActive() && !TransformRun().active &&
                   TransformSwingBlock() == nullptr && VR::Whip::GetWhipSettings().physical &&
                   t.variation == 2500 && t.form_b && DummyAt(chr, RightWeaponDummy, grip) &&
                   DummyAt(chr, 12100, tip) && B::IsFinite(grip) && B::IsFinite(tip) &&
-                  B::Length(tip - grip) <= H::MaxTetherM * scale;
+                  B::Length(tip - grip) <= (H::MaxTetherM +
+                      (probe.Target() != H::NoTarget ? H::HandoffOvershootM : 0.f)) * scale;
     input.tip = tip * (1.f / scale);
+    input.grip = grip * (1.f / scale);
     const u32 before = probe.Target();
     if (!std::isfinite(body.base_yaw) ||
         (had_yaw &&
@@ -4716,7 +6197,18 @@ static void AmygdalanHookProbe(u8* chr, const TickState& t, const MeleeBody& bod
     }
     yaw = body.base_yaw;
     had_yaw = input.ready;
+    static s64 next_catch{};
+    static H::GrabRecovery recovery{};
+    static s64 arrival{};
+    const auto current_arrival = VR::LastPlayerArrivalNs();
+    if (current_arrival != arrival) {
+        recovery = {};
+        arrival = current_arrival;
+        H::recovery_until.store(0, std::memory_order_relaxed);
+    }
+    if (now < recovery.until && input.trigger > 0.f) input.ready = false;
     const bool search = probe.Step(input);
+    if (before != H::NoTarget && probe.Target() == H::NoTarget) next_catch = now + 300'000'000;
     if (before != H::NoTarget && probe.Target() == H::NoTarget && !H::Enabled())
         LOG_INFO(Core, "VR Arm hook PROBE: released candidate {:#x}; no enemy state changed",
                  before);
@@ -4742,38 +6234,62 @@ static void AmygdalanHookProbe(u8* chr, const TickState& t, const MeleeBody& bod
     if (Plausible(player_data))
         native.strength = Read<s32>(player_data + 0x58);
     if (H::Enabled()) {
-        const auto status = ArmHookNow();
         const bool fresh = status.ns > 0 && now >= status.ns && now - status.ns <= H::MaxAgeNs &&
                            status.player == input.player;
+        static s64 played_fling{};
+        if (fresh && status.fling_ns > played_fling && now >= status.fling_ns &&
+            now - status.fling_ns <= H::MaxAgeNs) {
+            played_fling = status.fling_ns;
+            VR::ItemAudio::Play(VR::ItemAudio::Insect, played_fling);
+        }
         // The latch: the contact point carried with the enemy as it moves and turns; it lets go
-        // with the trigger, a blocked line, a tether stretched past the lash's reach, or after 10 s.
+        // with the trigger, a blocked or overextended tether, or the standing enemy's escape.
         bool latched = false, yank = false;
         u8* held = nullptr;
         B::Vec3 point{};
         if (latch.handle != H::NoTarget) {
+            bool map_blocked = false;
+            bool escaped = false;
             held = probe.Target() == latch.handle ? ItemBladeTarget(latch.handle) : nullptr;
+            if (held && (held != latch.actor || Read<const u8*>(held + L::OffsetChrCtrl) != latch.ctrl ||
+                         latch.start < VR::LastPlayerArrivalNs())) {
+                probe.Cancel();
+                held = nullptr;
+            }
             u8* const held_data = held ? Module(held, L::OffsetDataModule) : nullptr;
             B::Vec3 pos{};
             std::array<B::Vec3, 3> axes{};
-            if (held_data && Read<s32>(held_data + L::OffsetHp) > 0 && ChrFrame(held, pos, axes)) {
+            if (held_data && Read<s32>(held_data + L::OffsetHp) > 0 && CtrlFrame(latch.ctrl, pos, axes)) {
                 point = pos + axes[0] * latch.local.x + axes[1] * latch.local.y +
                         axes[2] * latch.local.z;
                 const B::Vec3 chest = ChrPos(chr) + B::Vec3{0, 1.2f * scale, 0};
                 const float stretch = B::Length(point - grip);
-                latched = input.ready && now - latch.start < 10'000'000'000 &&
-                          B::IsFinite(point) &&
-                          stretch <= std::min(latch.rope + 1.2f * scale, H::MaxTetherM * scale) &&
-                          MapSpherePathClear(chest, grip, .04f * scale) &&
-                          MapSpherePathClear(grip, point, .04f * scale);
+                const float inv_scale = 1.f / scale;
+                const auto to = (point - grip) * inv_scale;
+                const auto travel = (grip - latch.catch_grip) * inv_scale;
+                const auto speed = velocity * inv_scale;
+                latched = input.ready && B::IsFinite(point) &&
+                          H::StandingInReach(stretch * inv_scale, latch.rope * inv_scale,
+                              latch.movable, latch.gesture.settled, speed,
+                              travel - latch.gesture.last_slow_travel, to, travel);
                 if (latched) {
-                    // The yank (H::Yanked): pulled or swung away once the throw's own swing has
-                    // slowed, or a step back stretching the tether.
-                    yank = H::Yanked({velocity * (1.f / scale), (point - grip) * (1.f / scale),
-                                      latch.rope / scale,
-                                      static_cast<float>(now - latch.start) * 1e-9f, latch.movable},
-                                     latch.settled);
+                    map_blocked = !MapSpherePathClear(chest, grip, .04f * scale) ||
+                                  !MapSpherePathClear(grip, point, .04f * scale);
+                    latched = !map_blocked;
                 }
-                if (latched && stretch > latch.rope + .05f * scale &&
+                if (latched) {
+                    const auto action = H::StandingStep(latch.gesture, latch.start, latch.deadline,
+                        input.sample, latch.movable, speed, travel, to, latch.rope * inv_scale,
+                        intent.arm_speed);
+                    yank = action == H::StandingAction::Pull;
+                    escaped = action == H::StandingAction::Escape;
+                    if (escaped) {
+                        latched = false;
+                        probe.Cancel(); // another catch needs a fresh squeeze
+                    }
+                }
+                if (latched && input.sample < latch.deadline - H::WarningLeadNs &&
+                    stretch > latch.rope + .05f * scale &&
                     now - latch.strain > 250'000'000) {
                     // Straining against it: the rope taut, a tick now and then.
                     Combat::PushMeleeEvent(
@@ -4782,11 +6298,13 @@ static void AmygdalanHookProbe(u8* chr, const TickState& t, const MeleeBody& bod
                 }
             }
             if (!latched) {
-                LOG_INFO(Core, "VR Arm hook: latch on {:#x} let go after {:.1f} s", latch.handle,
-                         static_cast<float>(now - latch.start) * 1e-9f);
+                next_catch = now + 300'000'000;
+                LOG_INFO(Core, "VR Arm hook: latch on {:#x} let go after {:.1f} s{}", latch.handle,
+                         static_cast<float>(now - latch.start) * 1e-9f,
+                         escaped ? " (enemy broke free)" : map_blocked ? " (map blocked rope)" : "");
                 latch = {};
             }
-            H::latch_status.Store({now, input.player, point, latched});
+            H::latch_status.Store({now, input.player, point, latched, escaped, latch.deadline});
         }
         if (probe.Target() != H::NoTarget && (!fresh || !status.attached) && !latched)
             probe.Cancel();
@@ -4807,29 +6325,59 @@ static void AmygdalanHookProbe(u8* chr, const TickState& t, const MeleeBody& bod
             lever_way0 = turn_fresh ? B::Normalize(point - grip, B::Vec3{}) : B::Vec3{};
             lever_q0 = turn.q;
             in.lever = lever_way0;
-            yanked = BeginArmHook(held, in, point, latch.rope / scale);
+            const auto stroke = velocity * (1.f / scale);
+            const auto* data = Module(chr, L::OffsetDataModule);
+            const auto budget = data ? H::PriceYank(B::Length(stroke), Read<s32>(data + OffsetStamina),
+                                                    Read<s32>(data + OffsetStaminaMax))
+                                     : H::YankBudget{0, 0.f};
+            if (budget.cost == 0) {
+                probe.Cancel();
+                latched = native.held = false;
+                native.target = H::NoTarget;
+                next_catch = now + 300'000'000;
+                latch = {};
+                H::latch_status.Store({now, input.player, point, false});
+            } else {
+                yanked = BeginArmHook(held, in, point, latch.rope / scale,
+                                      H::ThrowVelocity(stroke, latch.kg), false, budget);
+            }
             if (yanked) {
                 LOG_INFO(Core, "VR Arm hook: yanked {:#x} after {:.1f} s: limp, pulled{}",
                          latch.handle, static_cast<float>(now - latch.start) * 1e-9f,
                          turn_fresh ? ", swung by the hand's turn" : "");
                 latch = {};
                 H::latch_status.Store({now, input.player, point, false});
-            } else if (!latch.refused) {
+            } else if (latched && !latch.refused) {
                 LOG_INFO(Core, "VR Arm hook: yanked {:#x}, but it could not go limp now: still "
                                "latched", latch.handle);
                 latch.refused = true;
             }
         }
+        // (Held still only if a yank can pull it: a boss, or anything else too heavy or with no
+        // ragdoll, stays hooked and keeps moving and fighting. The user, 2026-11-30: "it's ok if
+        // we can hook a boss but ... it shouldn't freeze, it should keep moving".)
+        if (!g_pin.hit.charge)
+            SetArmStandingTarget(latched && !yanked && latch.movable ? held : nullptr, latch.ctrl,
+                                 latch.handle, now);
+        if (latched && !yanked && H::WarnBeforeEscape(input.sample, latch.deadline, latch.warned))
+            Combat::PushMeleeEvent({Combat::MeleeEventKind::ArmEscapeWarning, 1, 0.f, 0.f,
+                                    latch.deadline - H::WarningLeadNs});
         native.lever = turn_fresh && (yanked || (fresh && status.attached))
                            ? H::LeverWay(lever_q0, turn.q, lever_way0)
                            : B::Vec3{};
         const B::Vec3 chest = ChrPos(chr) + B::Vec3{0, 1.2f * scale, 0};
-        native.clear = native.held &&
+        const bool released = fresh && status.attached && status.target != H::NoTarget &&
+                              probe.ReleasedTarget() == status.target;
+        if (released) native.target = status.target;
+        native.clear = (native.held || released) &&
                        (yanked || (fresh && MapSpherePathClear(chest, grip, .04f * scale) &&
                                    MapSpherePathClear(grip, status.point, .04f * scale)));
         UpdateArmHook(native);
-        if (status.target != H::NoTarget && !ItemBladeTarget(status.target))
-            ForgetArmHook(status.target);
+    }
+    if (before != H::NoTarget && probe.Target() == H::NoTarget && recovery.second) {
+        recovery.Released(now);
+        H::recovery_until.store(recovery.until, std::memory_order_relaxed);
+        probe.Cancel();
     }
     // The tentacle's outer half sweeps too, not only its tip: swung out, the tip runs a 3 m circle
     // round the hand and passes behind an enemy nearer than that while the tentacle goes through
@@ -4839,45 +6387,91 @@ static void AmygdalanHookProbe(u8* chr, const TickState& t, const MeleeBody& bod
     static B::Vec3 last_mid{}, last_half{};
     static s64 last_mid_ns{};
     B::Vec3 mid{};
-    const bool have_mid = DummyAt(chr, 12130, mid) && B::IsFinite(mid) &&
+    const bool have_mid = input.ready && DummyAt(chr, 12130, mid) && B::IsFinite(mid) &&
                           B::Length(mid - grip) <= H::MaxTetherM * scale;
-    const bool mid_fresh = have_mid && last_mid_ns > 0 && input.sample > last_mid_ns &&
+    const bool mid_fresh = probe.Continuous() && have_mid && last_mid_ns > 0 && input.sample > last_mid_ns &&
                            input.sample - last_mid_ns <= H::MaxAgeNs;
     const B::Vec3 half = (mid + tip) * .5f, was_mid = last_mid, was_half = last_half;
+    B::Vec3 root{};
+    const bool have_root = have_mid && DummyAt(chr, 12110, root) && B::IsFinite(root) &&
+                           B::LengthSq(root - grip) <= H::MaxTetherM * H::MaxTetherM * scale * scale;
+    static ArmStroke previous{};
+    if (!have_root || !input.tracked) {
+        if (previous.dt > 0.f) g_arm_stroke.Store({});
+        previous = {};
+    } else if (!body.hands_reused && input.sample != previous.sample) {
+        ArmStroke s{input.player, input.space, input.sample, scale, 0.f, root, mid, tip};
+        if (trigger == VR::Whip::ArmTrigger::Open && intent.arm_speed >= 3.f &&
+            previous.sample && input.sample > previous.sample && input.sample - previous.sample <= H::MaxAgeNs &&
+            previous.player == input.player && previous.space == input.space && previous.scale == scale &&
+            B::LengthSq(tip - previous.tip) <= 2.25f * scale * scale &&
+            B::LengthSq(mid - previous.middle) <= 2.25f * scale * scale &&
+            B::LengthSq(root - previous.root) <= 2.25f * scale * scale) {
+            s.dt = static_cast<float>(input.sample - previous.sample) * 1e-9f;
+            s.old_root = previous.root;
+            s.old_middle = previous.middle;
+            s.old_tip = previous.tip;
+            g_arm_stroke.Store(s);
+        } else if (previous.dt > 0.f) {
+            g_arm_stroke.Store({});
+        }
+        previous = s;
+    }
     if (have_mid && !body.hands_reused) {
         last_mid = mid;
         last_half = half;
         last_mid_ns = input.sample;
+    } else if (!have_mid) {
+        last_mid_ns = 0; // A missing joint breaks the sweep; the next pose still tests for contact.
     }
-    if (!search || body.hands_reused)
+    if (!search || body.hands_reused || now < recovery.until || now < next_catch ||
+        ArmHookTargetSlot()->load(std::memory_order_acquire) != 0)
         return;
     const B::Vec3 from = probe.PreviousTip() * scale;
-    constexpr float TipRadius = .04f;
-    const float radius = TipRadius * scale;
+    const float enemy_radius = .065f * scale;
+    const float wall_radius = .04f * scale;
     const B::Vec3 chest = ChrPos(chr) + B::Vec3{0, 1.2f * scale, 0};
-    if (!MapSpherePathClear(chest, grip, radius))
+    if (!MapSpherePathClear(chest, grip, wall_radius))
         return;
+    // All five checks use the same hunter and enemy poses. Gather the live hurtboxes once.
+    static EnemyCapsules hook_caps; // Game:Main only
+    if (!GatherEnemyCapsules(grip, H::MaxTetherM * scale, scale, hook_caps)) return;
     // Also test the actual outer capsule (the native row uses 12130 -> 12100).
     // Three moving points alone leave gaps along it when the jab stops on an enemy.
-    const std::array<std::pair<B::Vec3, B::Vec3>, 4> sweeps{
-        {{from, tip}, {was_half, half}, {was_mid, mid}, {mid, tip}}};
+    const std::array<std::pair<B::Vec3, B::Vec3>, 5> sweeps{
+        {{from, tip}, {was_half, half}, {was_mid, mid}, {mid, tip}, {root, mid}}};
     float fraction{};
+    float catch_rope{};
     B::Vec3 away{}, swept_from{}, swept_to{};
     u32 handle = H::NoTarget;
     bool hit = false;
-    for (std::size_t s = 0; s < sweeps.size() && !hit; ++s) {
+    // Test the tip first so a brush cannot preempt a precise catch.
+    const auto lash_pose = ArmLashNow(now);
+    if (lash_pose.refused) return;
+    bool tip_hit = false, precise_tip = false;
+    const auto sweep_count = sweeps.size();
+    for (std::size_t s = 0; s < sweep_count && !hit; ++s) {
         if ((s == 1 || s == 2) && !mid_fresh) continue;
         if (s == 3 && !have_mid) continue;
+        if (s == 4 && !have_root) continue;
         const auto& [a, b] = sweeps[s];
         if ((s == 1 || s == 2) && B::Length(b - a) > 1.5f * scale)
             continue; // a jump (a load, a recentre), not a sweep through the world between
-        hit = ItemSphereEnemyHit(a, b, radius, scale, fraction, away, &handle);
+        // A section of the current lash is real geometry. The thrown-item step limit
+        // still applies to sweeps between samples, where a long chord could be a jump.
+        const float limit = s >= 3 ? 2.f * H::MaxTetherM : 2.f;
+        hit = SphereHitsCapsulesWithin(a, b, enemy_radius, scale, hook_caps, fraction, away,
+                                       &handle, limit, s == 0 ? &precise_tip : nullptr);
         if (hit) {
             const B::Vec3 contact = a + (b - a) * fraction;
             // Occlusion is needed up to the contact, not beyond the enemy to the missed tip.
-            hit = MapSpherePathClear(grip, contact, radius) &&
-                  (B::LengthSq(contact - a) <= 1e-10f || MapSpherePathClear(a, contact, radius));
+            catch_rope = B::Length(contact - grip);
+            const float rope = catch_rope / scale;
+            hit = rope >= H::MinRopeM && rope <= H::MaxRopeM &&
+                  MapSpherePathClear(grip, contact, wall_radius) &&
+                  (B::LengthSq(contact - a) <= 1e-10f || MapSpherePathClear(a, contact, wall_radius));
         }
+        tip_hit = s == 0;
         swept_from = a;
         swept_to = b;
     }
@@ -4888,39 +6482,59 @@ static void AmygdalanHookProbe(u8* chr, const TickState& t, const MeleeBody& bod
     if (!data || Read<s32>(data + L::OffsetHp) <= 0)
         return;
     if (H::Enabled()) {
-        // Every hit latches: the tip holds on and follows it, the enemy stays on
+        // After an accepted contact the tip follows the enemy, which stays on
         // its feet. A yank (above) makes one light enough with a ragdoll go limp and be pulled
         // (core/vr/bloodborne_ragdoll.cpp); anything heavier, or with no ragdoll (bosses too),
-        // never moves.
+        // keeps its own movement.
         const B::Vec3 contact = swept_from + (swept_to - swept_from) * fraction;
         const s32 model = Read<s32>(target + 0x74);
-        const float kg = CapsuleKg(handle, contact, scale);
+
         const bool ragdoll = VR::Ragdoll::ChrCanRagdoll(model);
         B::Vec3 pos{};
         std::array<B::Vec3, 3> axes{};
-        if (!ChrFrame(target, pos, axes))
+        const u8* const ctrl = Read<const u8*>(target + L::OffsetChrCtrl);
+        if (input.sample < VR::LastPlayerArrivalNs() || !CtrlFrame(ctrl, pos, axes))
             return;
         // Commit the catch before feedback: overlapping capsules and later held frames
         // cannot repeat either the puncture or its sound.
+        if (!(tip_hit && precise_tip)) {
+            if (!tip_hit && !lash_pose.casting && !lash_pose.lashing) return;
+            static H::BrushAttempt brush{};
+            if (!brush.Try(arrival, lash_pose.stroke, H::ContactBits(input.sample, handle), tip_hit)) return;
+        }
         if (!probe.Contact(handle, true, true))
             return;
+        const float kg = CapsuleKg(target, handle, scale, &hook_caps);
+        recovery.Caught(now);
         const B::Vec3 d = contact - pos;
         latch = {};
         latch.handle = handle;
+        latch.actor = target;
+        latch.ctrl = ctrl;
         latch.local = {B::Dot(d, axes[0]), B::Dot(d, axes[1]), B::Dot(d, axes[2])};
-        latch.rope = B::Length(contact - grip);
-        latch.start = latch.strain = now;
+        latch.rope = catch_rope;
+        latch.kg = kg;
+        latch.catch_grip = grip;
+        latch.start = input.sample;
+        latch.deadline = latch.start + H::BreakawayDelayNs(latch.start, handle);
+        latch.strain = now;
         latch.movable = ragdoll && kg > 0.f && kg <= H::AnchoredKg;
-        H::latch_status.Store({now, input.player, contact, true});
+        SetArmStandingTarget(latch.movable ? target : nullptr, ctrl, handle, now);
+        H::latch_status.Store({now, input.player, contact, true, false, latch.deadline});
+        if (latch.movable)
+            Combat::PushMeleeEvent({Combat::MeleeEventKind::ArmLatch, 0, 0.f, 0.f, now});
+        else
+            Combat::PushMeleeEvent({Combat::MeleeEventKind::Corpse, 1, 1.f, 0.f, now, "Arm anchored"});
         if (!g_dry_run) {
             const s32 hp = Read<s32>(data + L::OffsetHp);
             const s32 remaining = H::CatchHp(hp);
             if (remaining != hp)
                 std::memcpy(data + L::OffsetHp, &remaining, sizeof(remaining));
-            // Existing native blood-impact event (s820); no extra mixer or decoded buffer.
-            Sound(820, contact, 5);
+            VR::ItemAudio::Play(VR::ItemAudio::Splash, now, .72f, .92f);
+            if (VR::Whip::GetWhipSettings().arm_latch_blood) {
+                H::StorePuncture(now, grip, contact); // its spurt of blood (AddArmGush)
+            }
         }
-        Combat::PushMeleeEvent({Combat::MeleeEventKind::Corpse, 1, 1.f, 0.f, now, "Arm hook"});
         LOG_INFO(Core, "VR Arm hook: the lash hit c{} {:#x} hp {}, about {:.0f} kg by its capsules: {}",
                  model, handle, Read<s32>(data + L::OffsetHp), kg,
                  latch.movable ? "latched, a yank pulls it"
@@ -4936,47 +6550,88 @@ static void AmygdalanHookProbe(u8* chr, const TickState& t, const MeleeBody& bod
     }
 }
 
+void ClearTrackedBlade(TickState& t) {
+    if (t.blade_ns) {
+        std::scoped_lock lock{g_attack_mutex};
+        g_blade.valid = false;
+        g_spear_stroke = {};
+        g_spear_motion = {};
+        t.blade_ns = 0;
+    }
+    g_blade_reach.valid = false;
+}
+
 // The right weapon's blade (MeleeBladeSegment: its hit capsule, base -> tip) this update and its
 // velocity since the last one, for the kill ragdoll's push and the weapon against the walls. A
 // weapon or form change, a gap or a snap turn starts over; the hands reused (a stereo pair's
 // second eye) wait for the next sample, the velocity then over both updates.
 void TrackBlade(u8* chr, TickState& t, const MeleeBody& body, s64 now) {
-    if (body.hands_reused) {
+    if (t.blade_ns) {
+        const bool continuous_yaw = body.base_yaw == t.blade_yaw ||
+            std::abs(std::remainder(body.base_yaw - t.blade_yaw, 2.f * 3.14159265f)) <= BladeTurnRad;
+        if (!continuous_yaw || t.blade_variation != t.variation || t.blade_style != t.style ||
+            now < t.blade_ns || now - t.blade_ns > BladeTickMaxNs) {
+            ClearTrackedBlade(t);
+        }
+    }
+    if (body.hands_reused || now == t.blade_ns) {
         return;
     }
     B::Vec3 base{}, tip{}, grip{};
     const char* how = nullptr;
     if (!MeleeBladeSegment(chr, base, tip, how, &grip)) {
-        t.blade_ns = 0;
-        g_blade_reach.valid = false;
+        ClearTrackedBlade(t);
         return;
     }
     // Its reach from the grip (weapon_wall's solid blade, the body's: along R_Weapon -Y).
     g_blade_reach = {true, B::Length(base - grip), B::Length(tip - grip)};
-    const float turn = std::remainder(body.base_yaw - t.blade_yaw, 2.0f * 3.14159265f);
-    const bool same = t.blade_ns != 0 && now > t.blade_ns && now - t.blade_ns <= BladeTickMaxNs &&
-                      t.blade_variation == t.variation && t.blade_style == t.style &&
-                      std::abs(turn) <= BladeTurnRad;
     bool posted = false;
-    if (same) {
+    if (t.blade_ns) {
         const float inv_dt = 1e9f / static_cast<float>(now - t.blade_ns);
         const B::Vec3 base_vel = (base - t.blade_base) * inv_dt;
         const B::Vec3 tip_vel = (tip - t.blade_tip) * inv_dt;
         if (B::IsFinite(base_vel) && B::IsFinite(tip_vel)) {
+            SpearStroke thrust{};
+            if (t.variation == RifleSpear::Variation && t.form_b) {
+                const auto full = RifleSpear::charge.stamp.load(std::memory_order_acquire);
+                if (full > 0) {
+                    const auto chord = RifleSpear::both_held_ns.load(std::memory_order_acquire);
+                    B::HandsSample hands{};
+                    if (chord && B::LatestHands(hands) && B::IsTracked(hands.hand[1])) {
+                        const auto observed = NowNs();
+                        const auto& hand = hands.hand[1];
+                        if (RifleSpear::Fresh(observed, chord) && RifleSpear::Fresh(observed, hands.steady_ns)) {
+                            const auto velocity = g_spear_motion.Velocity(hand.p, hand.v, hand.velocity_valid,
+                                hands.steady_ns, full, hands.space_serial);
+                            if (RifleSpear::Thrust(B::Normalize(tip - base),
+                                                  B::TrackingToWorld(velocity, body.base_yaw, 1.f), 1.f))
+                                thrust = {full, hands.steady_ns, tip, hands.space_serial};
+                        } else {
+                            g_spear_motion = {};
+                        }
+                    } else {
+                        g_spear_motion = {};
+                    }
+                }
+            }
             {
                 std::scoped_lock lock{g_attack_mutex};
                 g_blade = {true, base, tip, base_vel, tip_vel, now};
+                if (thrust.charge) g_spear_stroke = thrust;
             }
             // A blow at a Chalice lever (core/vr/lever_smack.h; the lever side reads it; outside
             // the Chalice Dungeons the post returns at once).
             VR::Lever::Smack::Posted().PostBlade({base, tip, base_vel, tip_vel, now, true});
             posted = true;
+        } else {
+            ClearTrackedBlade(t);
         }
     }
     if (!posted) // a gap, a turn or a weapon change: the next sample's path starts from here
         VR::Lever::Smack::Posted().PostBlade({base, tip, {}, {}, now, false});
     t.blade_ns = now;
     t.blade_base = base;
+    if (t.variation == RifleSpear::Variation && t.form_b) t.spear_grip = grip;
     t.blade_tip = tip;
     t.blade_yaw = body.base_yaw;
     t.blade_variation = t.variation;
@@ -5239,6 +6894,16 @@ void MeleePoseTick(u8* chr, const MeleeBody& body) {
     // attack rows installed.
     DeflectRegenTick(chr);
     if (!g_installed || chr == nullptr) {
+        if (g_saw.live) {
+            const auto now = NowNs();
+            EndSawAttack(now);
+            EndSawBite(now);
+            g_saw.clock = {};
+        }
+        RifleSpear::charge.Unpin(TakePendingSpearCharge());
+        EndSpearPin();
+        g_tick.chikage_wave.serial = 0;
+        ClearTrackedBlade(g_tick);
         ClearWeaponShape();
         SetSawWeaponPose(nullptr, 0.0f, false);
         g_part_blade = {};
@@ -5252,9 +6917,16 @@ void MeleePoseTick(u8* chr, const MeleeBody& body) {
     auto& t = g_tick;
     const s64 now = NowNs();
     BloodBlastFfxTick(chr, t, now); // the Bloodletter's blast: its blood, and the enemy at its head
+    if (t.chikage_wave.serial && now - t.last_ns > WindowMaxAgeNs) {
+        t.chikage_wave.serial = 0; // no late follow-through across a pause in hunter updates
+    }
     const float dt = StepSeconds(t, now);
     if (chr != t.chr) {
+        RifleSpear::charge.Unpin(TakePendingSpearCharge());
+        EndSpearPin();
+        g_spear_blood_until = 0;
         // A new character object (a load): nothing of the old one carries over.
+        ClearTrackedBlade(t);
         ClearWeaponShape();
         const M::LatchState latch = t.latch;
         t = {};
@@ -5342,11 +7014,18 @@ void MeleePoseTick(u8* chr, const MeleeBody& body) {
     // The blade's motion for the kill ragdoll (melee_kill_ragdoll) and its reach for the solid
     // weapons (weapon_wall, the body's): every update, swing or not; and in the Chalice Dungeons
     // for their levers whatever those say (lever_smack.h; asked only when both are off).
-    if (VR::GetSettings().melee_kill_ragdoll || VR::Tricks::GetTrickSettings().weapon_wall ||
+    if (((t.variation == VR::Push::KirkhammerVariation || t.variation == RifleSpear::Variation) && t.form_b && g_physical) ||
+        VR::GetSettings().melee_kill_ragdoll || VR::Tricks::GetTrickSettings().weapon_wall ||
         VR::Lever::Smack::InChalice()) {
         TrackBlade(chr, t, body, now);
+    } else if (t.blade_ns) {
+        ClearTrackedBlade(t);
     }
     TrackPartBlades(chr, t);
+    g_spear_arm_ok.store(body.driven && body.right_ik && !body.held, std::memory_order_release);
+    const s64 pending_spear = TakePendingSpearCharge();
+    if (pending_spear || t.variation == RifleSpear::Variation || g_pin.hit.charge || g_spear_blood_until)
+        SpearTick(chr, t, body, now, pending_spear);
     AmygdalanHookProbe(chr, t, body, now);
     WeaponShapeTick(chr, t, now);
     WeaponShapeTick(chr, t, now, true);
@@ -5376,6 +7055,7 @@ void MeleePoseTick(u8* chr, const MeleeBody& body) {
     if (SawAttackTick(chr, body, t, gate, dt, now)) {
         gate = "the saw's grinding attack"; // never create an ordinary swing alongside the spin
     }
+    WheelGrindTick(chr, body, t, gate, dt, now); // Logarius' Wheel grinds while it spins
     g_gate_block.store(gate, std::memory_order_relaxed); // (a telegraph needs a swing possible)
     {
         // Which clip takes the right arm (2026-11-08: "the game's R1 seeps in").
@@ -5387,8 +7067,34 @@ void MeleePoseTick(u8* chr, const MeleeBody& body) {
         }
         last_gate = gate;
     }
+    const bool stale_close = !w.open && w.close_ns != 0 && now - w.close_ns > StaleCloseNs;
+    const auto chikage_wave_step = [&] {
+        auto& wave = t.chikage_wave;
+        const u32 serial = wave.serial;
+        if (!serial) return;
+        const bool own = w.serial == serial;
+        const bool fresh = have && (own ? !stale_close
+                                        : w.open_ns > 0 && now - w.open_ns <= StaleCloseNs);
+        const bool allowed = fresh && gate == nullptr && t.cur_live && t.cur.serial == serial &&
+                             t.variation == 200 && !t.form_b && !flick_stroke && !t.cur.transform;
+        B::Vec3 velocity{};
+        bool has_velocity = false;
+        if (allowed && own && w.open && !w.stroke_interrupted && w.tip_speed >= wave.peak) {
+            B::HandsSample hands{};
+            const auto& hand = hands.hand[1];
+            if (B::LatestHands(hands) && hand.velocity_valid && B::IsFinite(hand.v)) {
+                velocity = hand.v;
+                has_velocity = true;
+            }
+        }
+        if (const s64 coat = wave.Advance(w, allowed, has_velocity ? &velocity : nullptr)) {
+            const auto direction = wave.v;
+            FireChikageWave(chr, serial, coat, now, wave.has_v ? direction.data() : nullptr);
+        }
+    };
     // A new window replaces the one served: that one is over.
     if (new_window && t.cur_live) {
+        chikage_wave_step();
         Finalize(chr, t, &w, "a new window", now);
     }
     if (new_window) {
@@ -5409,7 +7115,7 @@ void MeleePoseTick(u8* chr, const MeleeBody& body) {
                              t.air.Holds(now, t.cur.created_ns, plunge_cfg);
     li.open = (w.open && !(whip_slow && t.latch.active)) || (have && WhipHoldsWindow(w, now)) ||
               plunge_hold;
-    li.stale = !w.open && w.close_ns != 0 && now - w.close_ns > StaleCloseNs;
+    li.stale = stale_close;
     li.gates = gate == nullptr;
     li.ready = !g_visceral || !VR::Melee::GetMeleeSettings().visceral ||
                g_visceral_checked.load(std::memory_order_acquire) == w.serial;
@@ -5468,6 +7174,7 @@ void MeleePoseTick(u8* chr, const MeleeBody& body) {
         } else {
             Create(chr, t, w, body.right_weight, now, flick_stroke);
         }
+        chikage_wave_step();
         break;
     case M::LatchStep::Refresh:
         if (flick_stroke && t.flick.phase == FlickPhase::Gap) {
@@ -5482,9 +7189,11 @@ void MeleePoseTick(u8* chr, const MeleeBody& body) {
         } else {
             Refresh(chr, t, w, now);
         }
+        chikage_wave_step();
         break;
     case M::LatchStep::End:
         t.unpaid_live = false;
+        chikage_wave_step();
         Finalize(chr, t, have ? &w : nullptr,
                  !have             ? "no window"
                  : gate != nullptr ? gate
@@ -5505,6 +7214,7 @@ void MeleePoseTick(u8* chr, const MeleeBody& body) {
         break;
     }
     if (step == M::LatchStep::Idle && t.cur_live && !t.latch.active) {
+        chikage_wave_step();
         Finalize(chr, t, have ? &w : nullptr, "over", now);
     }
     if (!t.latch.active) {
@@ -5781,6 +7491,8 @@ struct VisceralTest {
     bool placed{false}; // put in front for this visceral
     bool closed{false}; // put near again for this stagger
     float place_m{VisceralTestPlaceM};
+    float back_m{3.0f}; // VR_VISCERAL_TEST_BACK_M: put back in front once it is this far off (a
+                        // knock-back test sets it high: the put-back would cut the knock-back short)
     int done{0};
     s64 next_ns{0};      // no stagger before this
     s64 staggered_ns{0}; // the SpEffects added (0: not yet for this visceral)
@@ -5803,6 +7515,13 @@ VisceralTest g_vtest = [] {
     }
     if (const char* n = std::getenv("VR_VISCERAL_TEST_MAXHP"); n != nullptr && *n) {
         t.max_hp = std::max(std::atoi(n), 1);
+    }
+    if (const char* n = std::getenv("VR_VISCERAL_TEST_BACK_M"); n != nullptr && *n) {
+        t.back_m = std::clamp(std::strtof(n, nullptr), 1.5f, 100.0f);
+    }
+    // VR_VISCERAL_TEST_PLACE_M: where it is put (a long weapon's point: the Rifle Spear's impale).
+    if (const char* n = std::getenv("VR_VISCERAL_TEST_PLACE_M"); n != nullptr && *n) {
+        t.place_m = std::clamp(std::strtof(n, nullptr), 0.5f, 3.0f);
     }
     const char* spfx = std::getenv("VR_VISCERAL_TEST_SPFX");
     t.spfx = spfx != nullptr && spfx[0] == '1';
@@ -5860,6 +7579,7 @@ void VisceralTestTick(u8* player, bool open, s64 now) {
         }
         if (t.target != nullptr) {
             t.hp_set = false;
+            t.placed = false; // a new target (after a warp, a death): put this one in front too
             LOG_INFO(Core, "VR visceral test: target {} (max HP {}) {:.1f} m away",
                      fmt::ptr(t.target), best_max, B::Length(ChrPos(t.target) - me));
         } else if (report) {
@@ -5885,7 +7605,7 @@ void VisceralTestTick(u8* player, bool open, s64 now) {
     // chr->vtable[0x5F8](chr, &position, &rotation, 1), then chr+0x1E1 |= 2), its rotation kept;
     // VisceralTestPlaceM ahead along the hunter's yaw (his physics rotation at +0x1D0).
     if (t.placed && !open && now - t.placed_ns > 6'000'000'000 &&
-        B::Length(ChrPos(t.target) - me) > 3.0f) {
+        B::Length(ChrPos(t.target) - me) > t.back_m) {
         t.placed = false; // it wandered off: put it back
     }
     using WarpFn = void(PS4_SYSV_ABI*)(u8* chr, float* position, float* rotation, u32);
@@ -6293,11 +8013,56 @@ void MeleeSiteA(u8* player) {
     ReportVisceral(player, w.serial, swing_only_thrust, result, skipped, now);
 }
 
-bool MeleeDamage(u8* res, u8* target, float* damage) {
+// Game:Main final-damage callback. Every capsule on a swing shares its roll and one launch.
+static void TryFreeArmFling(u32 serial, u8* res, u8* target, u32 handle, s32 bid,
+                            float damage, s64 now) {
+    namespace H = AmygdalanHook;
+    static u32 last_fling{};
+    if (g_dry_run || !g_stake_geometry || !H::Active() || !H::WildStrike(serial) ||
+        last_fling == serial || !Plausible(target))
+        return;
+    const auto intent = VR::Whip::LatestSwingInput(now, H::MaxAgeNs);
+    if (intent.arm_trigger != VR::Whip::ArmTrigger::Open || intent.arm_speed < 3.f) return;
+    const auto arm = ArmLashNow(now);
+    ArmStroke s{};
+    if (!arm.lashing || !g_arm_stroke.Load(s) || s.player != reinterpret_cast<u64>(MainPlayer()) ||
+        now < s.sample || now - s.sample > H::MaxAgeNs) return;
+    const u8* entry = HitEntry(handle, bid);
+    if (!entry) return;
+    const auto section = H::Section(Read<s32>(entry + 0x188), Read<s32>(entry + 0x18C));
+    const auto* enemy_data = Module(target, L::OffsetDataModule);
+    if (section == H::LashSection::None || !enemy_data ||
+        static_cast<float>(Read<s32>(enemy_data + OffsetHp)) <= damage) return;
+    const B::Vec3 hit{Read<float>(res + ResPosition), Read<float>(res + ResPosition + 4),
+                      Read<float>(res + ResPosition + 8)};
+    if (!B::IsFinite(hit)) return;
+    const bool outer = section == H::LashSection::Outer;
+    const auto velocity = H::ContactVelocity(hit, s.middle, outer ? s.tip : s.root,
+                                             s.old_middle, outer ? s.old_tip : s.old_root, s.dt);
+    ArmHookInput flight{};
+    flight.ns = now;
+    flight.player = s.player;
+    flight.space = s.space;
+    flight.target = Read<u32>(target + 8);
+    flight.scale = s.scale;
+    flight.grip = arm.grip;
+    flight.clear = true;
+    const float kg = CapsuleKg(target, flight.target, s.scale);
+    const auto launch = H::ThrowVelocity(velocity * (1.f / s.scale), kg);
+    if (B::LengthSq(launch) <= 0.f || !BeginArmHook(target, flight, hit, -1.f, launch, true)) return;
+    last_fling = serial;
+    // Physics owns this flight; preserve the damage while suppressing the row's flinch.
+    const s32 no_level{};
+    const float no_knock{};
+    std::memcpy(res + ResDamageLevel, &no_level, sizeof(no_level));
+    std::memcpy(res + ResKnockback, &no_knock, sizeof(no_knock));
+}
+
+bool MeleeDamage(u8* res, u8* target, float* damage, DualBlades::LeanHit& blade_hit) {
     if (!g_physical || res == nullptr || damage == nullptr) {
         return false;
     }
-    if (Read<s32>(res + ResBullet) == -1 && LeftMeleeHit(res, *damage, NowNs())) {
+    if (Read<s32>(res + ResBullet) == -1 && LeftMeleeHit(res, *damage, NowNs(), blade_hit)) {
         return true; // a left swing's hit (reported; its damage the game's, x a split blade's)
     }
     if (Read<s32>(res + ResHand) != HandRight || Read<s32>(res + ResBullet) != -1) {
@@ -6329,19 +8094,76 @@ bool MeleeDamage(u8* res, u8* target, float* damage) {
                          data != nullptr ? Read<s32>(data + OffsetHp) : -1, *damage,
                          static_cast<double>(now - g_boom.hit_ns) * 1e-6);
             }
+            if (g_ai_log) {
+                // TEST (VR_MELEE_AI_LOG): a right-hand hit that is no swing's, beside the swings
+                // of the last seconds.
+                std::string known;
+                for (const Attack& k : g_attacks) {
+                    if (k.serial != 0 && now - k.created_ns < 3'000'000'000) {
+                        known += fmt::format(
+                            " [#{} bid {} handle {:#x} made {} ms ago, {}]", k.serial, k.bid,
+                            k.handle, (now - k.created_ns) / 1'000'000,
+                            k.ended_ns == 0 ? std::string{"live"}
+                                            : fmt::format("ended {} ms ago",
+                                                          (now - k.ended_ns) / 1'000'000));
+                    }
+                }
+                LOG_INFO(Core, "VR melee: TEST a right-hand hit matched no swing: bid {} handle "
+                               "{:#x} atk {}; swings:{}",
+                         bid, handle, Read<s32>(res + ResAtkParam),
+                         known.empty() ? " none" : known);
+            }
             return false;
         }
+        // A wound-up swing that lands before its verdict: this hit is a heavy's only once the
+        // hand has reached its weapon's own heavy speed in the stroke so far (M::HitIsLight);
+        // slower, this hit is a light's. Nothing of that is kept: a later hit of the same swing
+        // asks again with the peak by then, and the classifier's verdict stays the swing's own
+        // (the window's heavy wait and charges follow that alone).
+        bool early_light = false;
+        if (!found->transform && !found->verdict_light && found->kind == M::MoveKind::Heavy) {
+            Combat::MeleeWindow live{};
+            const bool same = Combat::LatestMeleeWindow(live) && live.serial == found->serial;
+            if (same && live.verdict_known) {
+                // (The verdict can be a frame ahead of the game's update, which syncs it.)
+                found->verdict_known = true;
+                found->verdict_light = live.verdict == 0;
+            }
+            const float peak = std::max(found->force_peak, same ? live.force_peak : 0.0f);
+            early_light = !found->verdict_light &&
+                          M::HitIsLight(found->kind, found->verdict_known, peak,
+                                        found->heavy_speed, found->armed,
+                                        static_cast<float>(now - found->created_ns) * 1e-9f);
+            if (early_light) {
+                LOG_INFO(Core, "VR melee: #{} lands before its verdict, the hand at {:.2f} m/s of "
+                               "the {:.2f} its heavy takes: this hit is a light's",
+                         found->serial, peak, found->heavy_speed);
+            }
+        }
+        if (found->sense_saw_contact && !found->ended_ns && Plausible(target) &&
+            std::isfinite(*damage) && *damage > 0.0f) {
+            const u32 victim = Read<u32>(target + 0x08);
+            if (VR::ShamanBlade::CharacterHandle(victim))
+                g_saw_hit_receipt.store(VR::Tricks::SawHitReceipt(found->serial, victim),
+                                        std::memory_order_relaxed);
+        }
+        found->hit_light = early_light;
         // A whip form's move (whip_pace, core/vr/whip_damage.h PaceMeter): the window's share of a
         // full hit at the game's own pace (less the share of its move's recovery it came early by);
         // set by its first hit that deals damage, the same for every enemy and capsule after it.
         if (found->whip_variation >= 0 && found->pace < 0.0f && VR::Whip::GetWhipSettings().pace &&
             std::isfinite(*damage) && *damage > 0.0f) {
+            // (The attack's own kind: one pace for all its hits, so not this hit's early light.)
             const M::MoveKind kind = found->verdict_light ? M::MoveKind::Light : found->kind;
             found->pace = g_whip_pace.Pay(
                 VR::Whip::PaceTime(found->contact_hold, found->created_ns, now),
                 VR::Whip::WhipPaceRecover(found->whip_variation, static_cast<std::size_t>(kind)));
         }
         a = *found;
+        a.verdict_light = a.verdict_light || early_light; // (this hit's own copy)
+    }
+    if (a.form_b && !a.transform && DualBlades::IsDualBlades(a.weapon_variation)) {
+        blade_hit = {a.created_ns, a.weapon_variation, false};
     }
     // The first enemy a lit heavy or charged swing hits arms its explosion (core/vr/boom_blast.h).
     ArmBoomBlast(a,
@@ -6401,16 +8223,27 @@ bool MeleeDamage(u8* res, u8* target, float* damage) {
     // can therefore take different damage, even with the tip fully extended.
     // The attack's behavior id also identifies its weapon, including upgrade levels.
     const s32 attack_variation = a.bid >= 100000000 ? (a.bid - 100000000) / 1000 : -1;
-    if (chain.applies && chain.variation == 2400 && attack_variation == 2400) {
+    const bool arm_range = !a.transform && ArmWhipForm(attack_variation, a.form_b);
+    const bool arm_attack = !a.transform && a.form_b && a.weapon_variation == 2500;
+    const auto arm = (arm_range || arm_attack) ? ArmLashNow(now) : ArmLashState{};
+    // The Beast Cutter's chain: 10 points a metre beyond 1.5 m. A heavy or charged hit of the
+    // Cutter's or the Threaded Cane's whip: 20 points a metre, floor 40% (whip_damage.h; the
+    // user, 2026-12-01: a whip's heavies come easily, so they pay more for reach; the 40% floor
+    // and the charged attacks counting as heavies approved the same day; 16% was tried on paper
+    // and 20% kept). The Cane's lights have no falloff, so they never enter here.
+    const bool whip_heavy = !a.verdict_light &&
+                            (a.kind == M::MoveKind::Heavy || a.kind == M::MoveKind::Charged);
+    if (chain.applies && chain.variation == attack_variation &&
+        (attack_variation == 2400 || (attack_variation == 2200 && whip_heavy))) {
         const B::Vec3 contact{Read<float>(res + ResPosition), Read<float>(res + ResPosition + 4),
                               Read<float>(res + ResPosition + 8)};
         if (B::IsFinite(contact) && B::IsFinite(chain.grip)) {
             contact_distance = B::Length(contact - chain.grip);
-            range_factor = VR::Whip::ContactDamageFactor(attack_variation, true, contact_distance);
+            range_factor = VR::Whip::ContactDamageFactor(attack_variation, true, contact_distance,
+                                                         whip_heavy);
         }
-    } else if (!a.transform && ArmWhipForm(attack_variation, a.form_b)) {
+    } else if (arm_range) {
         // The Arm's whip form: the same falloff, from its hand (ArmWhipForm).
-        const ArmLashState arm = ArmLashNow(now);
         const B::Vec3 contact{Read<float>(res + ResPosition), Read<float>(res + ResPosition + 4),
                               Read<float>(res + ResPosition + 8)};
         if (arm.valid && B::IsFinite(contact)) {
@@ -6418,19 +8251,21 @@ bool MeleeDamage(u8* res, u8* target, float* damage) {
             range_factor = VR::Whip::ContactDamageFactor(attack_variation, true, contact_distance);
         }
     }
-    // Holding the hook trigger reserves the flexible sections for catching. A real controller
-    // swing still opens an attack and the rigid club keeps its damage. Read the per-instance
-    // capsule only with the same verified layout used for Stake Driver; never edit shared params.
-    if (a.weapon_variation == 2500 && a.form_b && !a.transform &&
-        (a.arm_hook || VR::Whip::LatestSwingInput(now, AmygdalanHook::MaxAgeNs).arm_lash)) {
+    // A cast reserves both flexible sections. On a swing the inner section deals
+    // ordinary damage. Unknown capsules remain catch-only.
+    if (arm_attack &&
+        VR::Whip::LatestSwingInput(now, AmygdalanHook::MaxAgeNs).arm_trigger ==
+            VR::Whip::ArmTrigger::Held) {
         const u8* const entry = g_stake_geometry ? HitEntry(handle, bid) : nullptr;
-        const bool club = entry && AmygdalanHook::ClubHit(Read<s32>(entry + 0x188),
-                                                        Read<s32>(entry + 0x18C));
+        const s32 first = entry ? Read<s32>(entry + 0x188) : -1;
+        const s32 second = entry ? Read<s32>(entry + 0x18C) : -1;
+        const bool ordinary = arm.refused || now < AmygdalanHook::recovery_until.load(std::memory_order_relaxed) || AmygdalanHook::ClubHit(first, second) ||
+            (arm.lashing && !arm.casting &&
+             AmygdalanHook::Section(first, second) == AmygdalanHook::LashSection::Inner);
         if (g_log >= 1)
             LOG_INFO(Core, "VR Arm hook impact: {} (native dummies {} / {})",
-                     club ? "club damage" : "catch only", entry ? Read<s32>(entry + 0x188) : -1,
-                     entry ? Read<s32>(entry + 0x18C) : -1);
-        if (!club) {
+                     ordinary ? "ordinary damage" : "catch only", first, second);
+        if (!ordinary) {
             *damage = 0.0f;
             return true; // no ordinary impact/hitstop from a catch-only section
         }
@@ -6448,10 +8283,17 @@ bool MeleeDamage(u8* res, u8* target, float* damage) {
     if (std::isfinite(before) && before > 0.0f) {
         felt = before * factor * row_factor * plunge_factor * range_factor;
         after = felt * whip_pace;
-        if (a.chikage_coat && Combat::SpendChikageBlood(a.chikage_coat, now, after)) {
-            const float bonus = VR::Chikage::BloodScale(VR::Tricks::GetTrickSettings().chikage_blood_pct);
+        if (a.chikage_coat && Combat::ChikageBloodBonus(a.chikage_coat, now, after, a.serial)) {
+            // The first swing that lands after the draw (the user, 2026-12-02: "the first attack
+            // after the scabbard pull, do 10% more dmg, but only once and without losing the
+            // blood visual effect").
+            const float pct = VR::Tricks::GetTrickSettings().chikage_first_hit_pct;
+            const float bonus = VR::Chikage::BloodScale(pct);
             after *= bonus;
             felt *= bonus;
+            if (g_log >= 1)
+                LOG_INFO(Core, "VR chikage: #{} the first hit after the draw: +{:.0f}% ({:.0f} -> {:.0f})",
+                         a.serial, pct, after / bonus, after);
         }
         *damage = after;
     }
@@ -6462,10 +8304,48 @@ bool MeleeDamage(u8* res, u8* target, float* damage) {
             if (r.serial == a.serial && r.created_ns == a.created_ns) {
                 ++r.hits;
                 r.damage += after;
+                r.heavy_hit = r.heavy_hit || (!a.verdict_light && a.kind != M::MoveKind::Light);
             }
         }
     }
     g_stats.hits.fetch_add(1, std::memory_order_relaxed);
+    if (g_ai_god_lives) {
+        // TEST (VR_MELEE_AI_GOD=2): the enemy lives through this hit, whatever it deals.
+        if (u8* const cd = Module(target, L::OffsetDataModule); cd != nullptr) {
+            const s32 hp = Read<s32>(cd + OffsetHp);
+            if (hp > 1 && std::isfinite(*damage) && *damage >= static_cast<float>(hp)) {
+                *damage = static_cast<float>(hp - 1);
+            }
+        }
+    }
+    if (a.spear_charge && !a.plunge && !a.flick && !a.transform)
+        TrySpearHit(a, target, res, *damage, now);
+    if (a.weapon_variation == 2500 && a.form_b && !a.transform && *damage > 0.f)
+        TryFreeArmFling(a.serial, res, target, handle, bid, *damage, now);
+    if (a.grind) {
+        // The spinning wheel drives it back a little (the final-damage detour's HitPush, after
+        // this: core/vr/bloodborne_push.h). The hit's own reaction off (the user, 2026-11-29: "I
+        // do not want to stagger just to push them back a bit"): the record carries the row's
+        // damage level and knock-back; both 0, the enemy's own clip carries on and only our push
+        // moves it. Only when the record reads as the row (else left as the game made it, said
+        // once).
+        const s32 level = Read<s32>(res + ResDamageLevel);
+        const float knock = Read<float>(res + ResKnockback);
+        if (level == VR::WheelRev::GrindRowLevel &&
+            std::abs(knock - VR::WheelRev::GrindRowKnockbackM) < 1e-4f) {
+            const s32 no_level = 0;
+            const float no_knock = 0.0f;
+            std::memcpy(res + ResDamageLevel, &no_level, sizeof(no_level));
+            std::memcpy(res + ResKnockback, &no_knock, sizeof(no_knock));
+        } else {
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true)) {
+                LOG_WARNING(Core, "VR wheel grind: the hit record does not read as the grinding "
+                                  "row (level {} knock-back {:.2f}): its reaction left as it is",
+                            level, knock);
+            }
+        }
+    }
     // The Chikage's blood off the blade in the enemy (chikage.h NoteHit).
     if (a.weapon_variation == 200 && !a.transform) {
         VR::Chikage::NoteHit(now, a.kind == M::MoveKind::Charged ? 3
@@ -6478,8 +8358,10 @@ bool MeleeDamage(u8* res, u8* target, float* damage) {
     g_bite_wall.store(false, std::memory_order_relaxed);
     g_bite_hold.store(std::clamp(hitstop * 0.8f, 0.05f, 0.1f), std::memory_order_relaxed);
     g_bite_ns.store(now, std::memory_order_release);
-    Combat::PushMeleeEvent(
-        {Combat::MeleeEventKind::Hit, a.serial, felt, hitstop, now, "", a.damage_scale});
+    const auto event = a.saw ? Combat::MeleeEventKind::GrindHit : Combat::MeleeEventKind::Hit;
+    Combat::PushMeleeEvent({event, a.serial, felt, hitstop, now, "",
+                            a.damage_scale,
+                            !a.verdict_light && a.kind != M::MoveKind::Light});
     const u8* data = Plausible(target) ? Module(target, L::OffsetDataModule) : nullptr;
     LOG_INFO(Core,
              "VR melee: #{} HIT {}{} bid={} atk={} tgt={} tgtHp={} dmg {:.2f}->{:.2f} x{:.3f} (tip "
@@ -6577,7 +8459,30 @@ void MeleeBiteAtLeast(float seconds) {
     }
 }
 
+namespace {
+bool HitInfoOf(u8* res, MeleeHitInfo& out, bool by_row);
+} // namespace
+
+bool ShieldBashHitOf(const u8* res, ShieldBashHit& out) {
+    const BashMark mark = std::exchange(t_bash, BashMark{}); // once: never a later hit's
+    if (res == nullptr || res != mark.res || Read<s32>(res + ResBid) != mark.bid ||
+        Read<u32>(res + ResHandle) != mark.handle) {
+        return false;
+    }
+    out = mark.hit;
+    return true;
+}
+
 bool MeleeHitInfoOf(u8* res, MeleeHitInfo& out) {
+    return HitInfoOf(res, out, false);
+}
+
+bool MeleeHitInfoByRowOf(u8* res, MeleeHitInfo& out) {
+    return HitInfoOf(res, out, true);
+}
+
+namespace {
+bool HitInfoOf(u8* res, MeleeHitInfo& out, bool by_row) {
     out = {};
     if (!g_installed || res == nullptr) {
         return false;
@@ -6588,7 +8493,7 @@ bool MeleeHitInfoOf(u8* res, MeleeHitInfo& out) {
     const s64 now = NowNs();
     {
         std::scoped_lock lock{g_attack_mutex};
-        if (g_blade.valid && now - g_blade.ns <= BladeTickMaxNs) {
+        if (g_blade.valid && now >= g_blade.ns && now - g_blade.ns <= BladeTickMaxNs) {
             out.blade = true;
             out.base = g_blade.base;
             out.tip = g_blade.tip;
@@ -6608,7 +8513,7 @@ bool MeleeHitInfoOf(u8* res, MeleeHitInfo& out) {
         Attack* found = FindAttack(bid, handle, now);
         if (found == nullptr) {
             found = FindAttack(bid, 0, now); // a whip's capsules down the chain (as MeleeDamage)
-            if (found != nullptr && !IsWhipRow(found->row) &&
+            if (found != nullptr && !by_row && !IsWhipRow(found->row) &&
                 !(found->weapon_variation == 2500 && found->form_b)) {
                 found = nullptr;
             }
@@ -6627,16 +8532,21 @@ bool MeleeHitInfoOf(u8* res, MeleeHitInfo& out) {
     out.serial = a.serial;
     out.kind = M::MoveKindName(a.kind);
     out.transform = a.transform;
-    // (A charged window the classifier judged light deals the light row: no charged kill.)
-    out.charged = a.kind == M::MoveKind::Charged && !a.transform && !a.verdict_light;
+    // (A charged window the classifier judged light deals the light row: no charged kill. A hit
+    // that landed before the verdict without the force was paid as a light's: its push, its sever
+    // and its kill are a light's too.)
+    const bool light = a.verdict_light || a.hit_light;
+    out.charged = a.kind == M::MoveKind::Charged && !a.transform && !light;
     out.heavy = a.kind == M::MoveKind::Heavy || a.kind == M::MoveKind::Charged;
-    out.judged_light = a.verdict_light;
+    out.judged_light = light;
     out.chikage_draw = a.chikage_draw;
+    out.grind = a.grind;
     out.tip_speed = std::max(have_w ? w.tip_speed : 0.0f, a.tip);
     out.tip_peak = std::max({out.tip_speed, have_w ? w.tip_peak : 0.0f, a.tip_peak});
     out.arc_deg = std::max(have_w ? w.arc_peak : 0.0f, a.arc_peak) / M::Deg;
     return true;
 }
+} // namespace
 
 void MeleeBite(VR::Body::ModelTarget& right_target, s64 now_ns) {
     static s64 anchor_for = 0;

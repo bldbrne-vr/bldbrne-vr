@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -617,9 +617,9 @@ ModelError InflateDcx(std::span<const std::uint8_t> file, std::vector<std::uint8
     return Inflate(file, out);
 }
 
-ModelError LoadNpcDispMasks(std::span<const std::uint8_t> file,
-                            std::unordered_map<std::int32_t, std::uint32_t>& out) {
-    out.clear();
+// Every row of the gameparam's NpcParam: fn(row id, the row's first 332 bytes).
+template <class Fn>
+static ModelError ForEachNpcRow(std::span<const std::uint8_t> file, Fn&& fn) {
     std::vector<std::uint8_t> bnd;
     if (const ModelError e = Inflate(file, bnd); e != ModelError::None) {
         return e;
@@ -690,13 +690,33 @@ ModelError LoadNpcDispMasks(std::span<const std::uint8_t> file,
             if (data < 0 || static_cast<std::uint64_t>(data) + 332 > p.size()) {
                 continue;
             }
-            const std::uint8_t* const row = p.data() + data;
-            out[id] = std::uint32_t{row[326]} | std::uint32_t{row[327]} << 8 |
-                      std::uint32_t{row[330]} << 16 | std::uint32_t{row[331]} << 24;
+            fn(id, p.data() + data);
         }
-        return out.empty() ? ModelError::Layout : ModelError::None;
+        return ModelError::None;
     }
     return ModelError::Layout;
+}
+
+ModelError LoadNpcDispMasks(std::span<const std::uint8_t> file,
+                            std::unordered_map<std::int32_t, std::uint32_t>& out) {
+    out.clear();
+    const ModelError e = ForEachNpcRow(file, [&out](std::int32_t id, const std::uint8_t* row) {
+        out[id] = std::uint32_t{row[326]} | std::uint32_t{row[327]} << 8 |
+                  std::uint32_t{row[330]} << 16 | std::uint32_t{row[331]} << 24;
+    });
+    return e != ModelError::None ? e : out.empty() ? ModelError::Layout : ModelError::None;
+}
+
+ModelError LoadNpcSizes(std::span<const std::uint8_t> file,
+                        std::unordered_map<std::int32_t, NpcSize>& out) {
+    out.clear();
+    const ModelError e = ForEachNpcRow(file, [&out](std::int32_t id, const std::uint8_t* row) {
+        NpcSize s{};
+        std::memcpy(&s.height, row + 0x10, sizeof(s.height));
+        std::memcpy(&s.radius, row + 0x14, sizeof(s.radius));
+        out[id] = s;
+    });
+    return e != ModelError::None ? e : out.empty() ? ModelError::Layout : ModelError::None;
 }
 
 ModelError LoadModel(std::span<const std::uint8_t> file, Model& out) {

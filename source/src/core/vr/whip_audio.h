@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 #pragma once
 
 #include <algorithm>
@@ -92,12 +92,20 @@ struct RecallSound {
 // its closed shape (Chain::ClosedDeviation); a blade that never settles clinks at the timeout.
 // The drag runs on (at its last level) while the links settle, straight into the clink: no
 // silent gap between the chain coming in and its closing.
+// A chain that only slipped out a little comes back in silence (the user, 2026-11-30: running,
+// "naturally shaking my arms ... the whip unrolls and makes the sound of it rolling back"): the
+// reel-in sounds once the chain has been out past `loud_extension` (vr.ini
+// whip_recall_sound_min_m), or when a button brings it in (`button`: the trigger that holds the
+// Cutter compact), however little is out. In the user's recorded sessions the slips reach 1.08 to
+// 1.4 (10 to 35 cm of chain) and real swings 3 and more, with almost nothing between.
 class RecallSoundGate {
 public:
     static constexpr float SettledM = 0.02f;
     static constexpr float SettleTimeoutS = 0.15f;
+    static constexpr float OutExtension = 1.08f; // out at all (as before: every reel-in from here)
 
-    RecallSound Step(bool enabled, bool returning, float extension, float deviation, float dt) {
+    RecallSound Step(bool enabled, bool returning, float extension, float deviation, float dt,
+                     float loud_extension = OutExtension, bool button = false) {
         RecallSound out{};
         if (!enabled || !std::isfinite(extension) || !std::isfinite(dt) || dt < 0 || dt > 0.1f) {
             Reset();
@@ -115,7 +123,10 @@ public:
             armed_ = false;
             drag_ = 0.0f;
         }
-        if (extension > 1.08f) armed_ = true;
+        if (extension > std::max(loud_extension, OutExtension) ||
+            (button && extension > OutExtension)) {
+            armed_ = true;
+        }
         if (returning && armed_) {
             const float rate = (previous_ - extension) / dt;
             if (closed) {
@@ -132,6 +143,9 @@ public:
                 out.drag = drag_ = std::clamp(rate / 10.0f, 0.25f, 1.0f);
             }
         }
+        // Closed with no clink owed: the next outing earns its own sound. (A swing asked for on
+        // the very frame the chain closed left it armed, and a slip after it would have sounded.)
+        if (closed && !waiting_) armed_ = false;
         previous_ = extension;
         return out;
     }

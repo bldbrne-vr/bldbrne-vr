@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 #include "core/vr/bloodborne_woods_shadows.h"
 
@@ -306,6 +306,9 @@ bool FogChange(Bytes& msb, u16 map, std::string& what, bool silence, bool add_pl
         const F::Weight w = weigh ? F::WeightOf(f.emitter.effect) : F::Weight{1.0f, 1.0f};
         patches.push_back(Patches::Patch{map, f.emitter.x, f.emitter.y, f.emitter.z, s.rx * w.size, s.ry, s.rz * w.size,
                                          s.density * w.density, s.fall, s.edge, false, s.noise, s.glow, 0.0f, s.clear});
+        if (map == 0x1500 && f.emitter.effect == 921002 && Shader::Optimization::AirLight::Mist::RollingFog()) {
+            patches.back().motion = Patches::Patch::Motion::GroundRoll;
+        }
         ++added;
     }
     // The Shadows of Yharnam's room (the Forbidden Woods; the tester, 2026-11-17: "add some fog patches
@@ -793,10 +796,22 @@ bool FogPatchFitOne(float x, float y, float z, u16 map) {
 static void MistGroundTick(float x, float y, float z) {
     namespace G = VR::MistGround;
     // (Only where the area has the mist at all, air_light.h Mist::AreaShare: elsewhere no cast.)
-    if (!G::On() || !(Shader::Optimization::AirLight::Mist::AreaShare(VR::GameArea::Area()) > 0.0f)) {
+    namespace Mist = Shader::Optimization::AirLight::Mist;
+    const u32 map = VR::GameArea::Slot().load(std::memory_order_relaxed);
+    // (The confirmed-ground mode of the channels: Hemwick's and the Fishing Hamlet's.)
+    const bool hemwick = (map >> 16) == 0x1600 || (map >> 16) == 0x2400;
+    static G::Lattice lattice;
+    static bool was_hemwick = false;
+    const bool changed_ground_mode = hemwick != was_hemwick;
+    if (changed_ground_mode) {
+        lattice.Forget();
+        was_hemwick = hemwick;
+    }
+    if (!VR::GetSettings().ground_mist || !G::On() ||
+        (Mist::AreaShare(map) <= 0.0f &&
+         !(Mist::RibbonArea(map >> 16) != 0u && Shader::Optimization::FogGrid::Enabled()))) {
         return;
     }
-    static G::Lattice lattice; // (the loop thread's own)
     static std::chrono::steady_clock::time_point last{};
     static int shown_x = 1 << 30, shown_z = 1 << 30;
     static constexpr float Radius = 0.1f;
@@ -821,11 +836,13 @@ static void MistGroundTick(float x, float y, float z) {
     };
     // (Whether he stands on a floor: asked only where the lattice's ground is not his own.)
     bool on_floor = false;
+    u32 casts = 0;
     if (float ground = 0.0f; lattice.Ground(x, z, ground) && std::abs(ground - y) > G::LevelM) {
         float hit = y;
         on_floor = cast(x, y + 0.5f, y - 0.6f, z, hit) == G::Cast::Hit;
+        ++casts;
     }
-    const bool changed = G::Grow(lattice, x, y, z, on_floor, dt, cast);
+    const bool changed = G::Grow(lattice, x, y, z, on_floor, dt, cast, hemwick, casts);
     const int cx = G::CellOf(x), cz = G::CellOf(z);
     if constexpr (Common::Log::Enabled) {
         // (Once each time the lattice round him has come to rest: how much of it is known.)
@@ -851,10 +868,10 @@ static void MistGroundTick(float x, float y, float z) {
         }
         growing = changed;
     }
-    if (changed || cx != shown_x || cz != shown_z) {
+    if (changed_ground_mode || changed || cx != shown_x || cz != shown_z) {
         shown_x = cx;
         shown_z = cz;
-        G::Publish(lattice, x, z);
+        G::Publish(lattice, x, z, hemwick);
     }
 }
 

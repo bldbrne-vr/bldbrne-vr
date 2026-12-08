@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 #pragma once
 
 #include <algorithm>
@@ -10,8 +10,8 @@
 #include <vector>
 #include "core/vr/clip_audio.h"
 
-// Two short sounds of an item used at once, played by us where the game's PlaySound could only
-// play a whole recording (the tester's 2026-11-04 "a splash sound when the augur is squeezed. A gulp
+// Short sounds of an item used at once, played by us where the game's PlaySound could only
+// play a whole recording (the user's 2026-11-04 "a splash sound when the augur is squeezed. A gulp
 // when it is swallowed (or other items like antidote pills) ... reuse our existing custom mixers
 // ... SUPER PERFORMANT and memory safe", then "too long, we need it much shorter", "just a 'gulp'
 // ... short and not too crazy" and, of the audition, "I like the D gulp ... and
@@ -22,13 +22,16 @@
 //    hit;
 //  - Gulp: the swallow inside the game's drinking sound (drink_01, c100050), alone: an item eaten
 //    at the mouth, the eaten Augur.
+// The Arm's free-fling uses a third, embedded CC0 insect clip (arm_insect_pcm.h).
 // Started by the render tick's use cue (bloodborne_quickitems.cpp PlayUseSounds: a use sound of
 // type Quick::OwnSoundType), played to its end by the shared clip player (core/vr/clip_audio.h),
 // mixed centred into the main port, quietly. Each is one fixed buffer for the process's life;
 // nothing is allocated as it plays and a silent mixer is a few compares.
 namespace VR::ItemAudio {
 
-enum Clip : std::uint8_t { Splash = 0, Gulp = 1, ClipCount = 2 };
+// (Fizz: the Great Cold One's hiss, made in code: core/vr/cold_one_audio.h.)
+// (Smash: the Great Cold One thrown, breaking on the floor: a recorded glass impact.)
+enum Clip : std::uint8_t { Splash, Gulp, Insect, Fizz, Smash, ShieldSplit, ShieldCrush, ClipCount };
 
 // Which part of which recording (24 kHz mono S16LE, as decoded): from..to, faded in and out.
 struct CutSpec {
@@ -40,6 +43,9 @@ constexpr CutSpec GulpCut{"drink_01", 155, 390, 4, 50};
 // Quiet (blood1 peaks at full scale, the swallow at -7 dBFS), before the game's master volume.
 constexpr float SplashGain = 0.35f;
 constexpr float GulpGain = 0.5f;
+constexpr float FizzGain = 0.30f;
+constexpr float SmashGain = 0.55f;
+constexpr float ShieldGain = 0.85f;
 
 // The cut: its samples as decoded, the first fade_in_ms rising from silence (linear) and the last
 // fade_out_ms falling to it (cos^2): no click at either end. Ends early with the recording; empty
@@ -85,7 +91,10 @@ ClipAudio::Frame Latest(Clip clip);
 
 class Mixer : public ClipAudio::Player {
 public:
-    explicit Mixer(Clip clip) : ClipAudio::Player({clip == Splash ? SplashGain : GulpGain}) {}
+    explicit Mixer(Clip clip)
+        : ClipAudio::Player({clip == Gulp ? GulpGain : clip == Fizz ? FizzGain : clip == Smash ? SmashGain
+                             : (clip == ShieldSplit || clip == ShieldCrush) ? ShieldGain
+                                                                          : SplashGain}) {}
 };
 
 } // namespace VR::ItemAudio

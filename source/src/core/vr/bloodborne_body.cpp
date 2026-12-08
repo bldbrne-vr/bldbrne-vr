@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #include <chrono>
 #include <algorithm>
@@ -61,6 +61,7 @@
 #include "core/vr/bloodborne_layout.h"
 #include "core/vr/bloodborne_facing.h"
 #include "core/vr/bloodborne_melee.h"
+#include "core/vr/pick_hook.h"
 #include "core/vr/bloodborne_transform.h"
 #include "core/vr/bloodborne_motion.h"
 #include "core/vr/bloodborne_skeleton.h"
@@ -76,6 +77,7 @@
 #include "core/vr/feature_cost.h"
 #include "core/vr/grip_adjust.h"
 #include "core/vr/gun_aim.h"
+#include "core/vr/finger_touch.h"
 #include "core/vr/hand_grip.h"
 #include "core/vr/hunter_relics.h"
 #include "core/vr/hand_rig.h"
@@ -95,12 +97,15 @@
 #include "core/vr/solid_weapon.h"
 #include "core/vr/blood_blast.h"
 #include "core/vr/torch_collision.h"
+#include "core/vr/item_audio.h"
 #include "core/vr/left_clash_data.h"
 #include "core/vr/bloodborne_sever.h"
 #include "core/vr/bloodborne_wheelchair.h"
 #include "core/vr/trick_weapons.h"
 #include "core/vr/two_hand_channel.h"
 #include "core/vr/weapon_wall.h"
+#include "core/vr/ludwig_scrape.h"
+#include "core/vr/transform.h"
 
 namespace VR::Bloodborne {
 
@@ -493,6 +498,7 @@ struct SolidSide {
     B::Vec3 clash_side{}; // the two weapons' touch normal last update (they keep to its side)
     float clash_share{0.5f}; // right hand's share of the separation
     bool clash_met{false};
+    bool passing_logged{false}; // (the pass-through log line's last state)
     // Each weapon's pose as last solved (apart from the other, or just touching): where each pair
     // of the fitted capsules lay, the side it touches from (Solid::Separate).
     std::array<VR::Solid::Pose, 2> solved{};
@@ -500,7 +506,26 @@ struct SolidSide {
     bool active{false}; // on last update (off: let go once, then nothing runs)
     std::array<int, 2> shape_logged{-1, -1}; // (logs) 0 the hand, 1 its line, 2+ fitted capsules
     std::array<bool, 2> touch_logged{};
+    int give_logs{0};         // (logs) the presses whose give was told (3 at most)
+    bool give_latched{false}; // ... this contact's was
+    u8 meet_logged{0};        // (logs) what the two last met as: WeaponWall::Meet + 1 (0: never)
     VR::WeaponWall::State state{};
+    // hand_touch (core/vr/finger_touch.h; ApplyFingerRig reads it the same update): each hand's
+    // shape against the other where it was solved (world), whether it is a bare hand, and the wall
+    // its ball touches.
+    struct Fingers {
+        std::array<std::array<VR::Body::FingerTouch::Capsule, VR::Solid::MaxMore + 1>, 2> caps{};
+        std::array<int, 2> cap_count{};
+        std::array<bool, 2> bare{};
+        std::array<bool, 2> walled{};
+        std::array<bool, 2> through{}; // not reached yet (a crevice): no walls looked for
+        std::array<VR::Body::FingerTouch::Wall, 2> wall{};
+        bool fresh_motion{};
+        // The two are passing through each other (Solid::Separate past CrossM) and one is a bare
+        // hand: its fingers go through with it, nothing of them solid, until it is out again.
+        bool passing{};
+        s64 ns{0};
+    } fingers{};
 };
 
 // Blade sounds (vr.ini blade_sounds, BladeSounds): the two weapons meeting, whether they are solid
@@ -582,6 +607,20 @@ struct PoseSide {
     std::array<bool, 2> have_target{};
     std::array<B::BlendWeight, 2> arm_w{};
     std::array<float, 2> arm_weight{};
+    // hand_touch: each bare hand's fingers on what they meet, between updates (finger_touch.h Hug:
+    // where each was drawn, the side it met its thing on, whether it is part of the hand's solid
+    // shape; SolidWeapons reads it the next update for that shape).
+    std::array<VR::Body::FingerTouch::Hug, 2> finger_hug{};
+    std::array<bool, 2> finger_solid_logged{};
+    s64 finger_touch_ns{0};
+    // ... as drawn for the pair's first eye, for its second (the same hand sample: one hand).
+    std::array<VR::Body::Grip::Shape, 2> finger_touch_shape{};
+    std::array<bool, 2> finger_touch_drawn{};
+    std::array<bool, 2> finger_touch_logged{};
+    // ... and what the hand feels of it (SolidWeapons sends it with the next update's WeaponWall
+    // state): the fingers' landings, and the hand's speed while they trail along a wall.
+    std::array<VR::Body::FingerTouch::Feedback, 2> finger_feel{};
+    std::array<bool, 2> finger_feel_logged{};
     // corpse_hands: how much each drawn hand sits on the corpse it holds (eased 0..1), and when.
     std::array<float, 2> corpse_grip_w{};
     std::array<B::Vec3, 2> corpse_palm{}; // model space, kept while it eases off
@@ -1165,6 +1204,7 @@ B::GateSignals ReadGate(PoseSide& s, const u8* chr) {
     // VR_TUNE_FILE body.keep_torso=0 (A/B tests): a kept clip's torso plays the game's animation.
     g.keep_torso = VR::Tune::Get("body.keep_torso", 1.0f) != 0.0f;
     g.dodge_attack = VR::GetSettings().dodge_attack;
+    g.hit_shoot = VR::GetSettings().hit_shoot;
     {
         const auto& vs = VR::GetSettings(); // the grab's arms come back with the cinematic's VR
         g.throw_release = vs.cinematic_release;
@@ -1417,13 +1457,8 @@ G::Shape TunedShape(G::Kind kind, s32 goods = -1) {
 // the last update), eased in and out over GripBlendS, over whatever the animation does with them
 // (vr.ini held_grip). Written after the arms, into the same pose; RestoreGame puts the game's back.
 void ApplyGrip(PoseSide& s, B::HkQsTransform* local, float dt, const u8* player,
-               bool holding_scabbard) {
-    // The decorated case is about 6 cm across here, wider than a knife handle.
-    const auto held = holding_scabbard ? HeldGripState{static_cast<u8>(G::Kind::Flask), -1}
-                                       : HeldGrip();
+               HeldGripState held, bool on) {
     const u8 want = held.kind;
-    const bool on = want != 0 && want < static_cast<u8>(G::Kind::Count) &&
-                    VR::Quick::GetQuickSettings().held_grip;
     if (on) {
         s.grip_kind = want;
         s.grip_goods = held.goods;
@@ -1521,22 +1556,225 @@ void ApplyMusicBoxGrip(PoseSide& s, B::HkQsTransform* local, s64 now) {
 // arm's (the game's own clips keep theirs). Before the other finger grips: a held item's grip, a
 // lever or the music box then blends from these fingers (no jump back to the game's), and the
 // game's own locals are what is kept for RestoreGame.
-void ApplyFingerRig(PoseSide& s, B::HkQsTransform* local, s64 now) {
+// hand_touch (core/vr/finger_touch.h): bare hand `h`'s shape with each finger fitted to what the
+// hand meets this update: the other hand's weapon or palm where SolidWeapons solved it, the wall
+// its ball touches, and the walls found ahead of its fingers and under its palm (two of the game's
+// sphere casts from its grip, which the solid hand keeps out of the map). The fingers hug what
+// they are on and never pass through it (HugStep); what is kept of them between updates
+// (s.finger_hug) also tells the next update's SolidWeapons which of them are part of the hand's
+// solid shape.
+G::Shape FingerTouchShape(PoseSide& s, int h, const VR::Body::Rig::Curl& curl, float dt) {
+    namespace FT = VR::Body::FingerTouch;
+    const auto i = static_cast<size_t>(h);
+    const auto side = static_cast<C::Side>(h);
+    const auto& fingers = side == C::Right ? G::RightFingers : G::LeftFingers;
+    const std::array<float, 5> want = FT::SharesOf(curl);
+    std::array<FT::Joints, 5> joints{}; // each finger's joints to draw: the rig's until fitted
+    for (int f = 0; f < 5; ++f) {
+        joints[static_cast<size_t>(f)] = FT::JointsOf(f, want[static_cast<size_t>(f)]);
+    }
+    std::array<bool, 5> on{}; // each finger on something
+    int on_wall = 0;          // ... those on a wall
+    unsigned touched_walls = 0;
+    FT::Near near_by{};
+    const float scale = std::max(s.anchor.world_scale, 1e-3f);
+    B::Vec3 from{};
+    bool have_grip = false;
+    const SolidSide::Fingers& in = s.solid.fingers;
+    const C::Skeleton* const sk = C::Active();
+    const auto root = B::ModelOf(s.locals.data(), C::Parents.data(), C::BoneCount,
+                                 side == C::Right ? C::R_Hand : C::L_Hand);
+    // A hand holding a corpse keeps its grip (CorpseGripPresent).
+    if (sk != nullptr && root && !(s.corpse_grip_w[i] > 0.0f)) {
+        const B::Vec3 grip =
+            B::Compose(*root, s.locals[static_cast<size_t>(side == C::Right ? C::R_Weapon
+                                                                            : C::L_Weapon)])
+                .t;
+        const auto finger_of = [&](int f) {
+            FT::Finger out{};
+            out.root = *root;
+            for (size_t j = 0; j < 3; ++j) {
+                out.offset[j] =
+                    s.locals[static_cast<size_t>(fingers[static_cast<size_t>(f)][j])].t;
+            }
+            out.r = f == 0 ? FT::ThumbR : FT::FingerR;
+            return out;
+        };
+        // The other hand's shape, where the fingers could reach it from the grip.
+        constexpr float Reach = 0.16f;
+        const size_t o = 1 - i;
+        for (int k = 0; k < in.cap_count[o]; ++k) {
+            const FT::Capsule& c = in.caps[o][static_cast<size_t>(k)];
+            const B::Vec3 a = B::ToModel(s.frame, c.a), b = B::ToModel(s.frame, c.b);
+            const float len2 = B::LengthSq(b - a);
+            const float t =
+                len2 > 1e-12f ? std::clamp(B::Dot(grip - a, b - a) / len2, 0.0f, 1.0f) : 0.0f;
+            const float reach = Reach + c.r;
+            if (B::LengthSq(grip - B::Lerp(a, b, t)) <= reach * reach) {
+                near_by.Add(FT::Capsule{a, b, c.r});
+            }
+        }
+        // The walls: ahead of the open fingers and under the palm, then the one the ball touches.
+        std::array<FT::Chain, 5> chains;
+        for (int f = 0; f < 5; ++f) {
+            chains[static_cast<size_t>(f)] = FT::ChainOf(finger_of(f), f, *sk, side);
+        }
+        from = B::ToWorld(s.frame, grip);
+        const auto probe = [&](B::Vec3 to_model) {
+            constexpr float ProbeR = 0.012f;
+            const B::Vec3 to = B::ToWorld(s.frame, to_model);
+            const float a[3] = {from.x, from.y, from.z};
+            const float b[3] = {to.x, to.y, to.z};
+            float hit[3]{};
+            float n[3]{};
+            float f = 1.0f;
+            if (CastMapSphere(a, b, ProbeR, hit, n, f)) {
+                const B::Vec3 normal{n[0], n[1], n[2]};
+                near_by.Add(FT::Wall{
+                    B::ToModel(s.frame, B::Vec3{hit[0], hit[1], hit[2]} - normal * ProbeR),
+                    B::RotateToModel(s.frame, normal)});
+            }
+        };
+        if (!in.through[i] && VR::Tricks::GetTrickSettings().weapon_wall_map) {
+            const FT::Points open = FT::PointsOf(chains[2], FT::JointsOf(2, 0.0f));
+            const B::Vec3 along = B::Normalize(open[3] - open[0]);
+            const auto bent = FT::PointsOf(chains[2], FT::JointsOf(2, 0.4f));
+            const B::Vec3 palm_way = B::Normalize(B::Perp(bent[3] - open[3], along));
+            if (B::LengthSq(along) > 0.5f && B::LengthSq(palm_way) > 0.5f) {
+                probe(open[3] + along * 0.02f);
+                probe(grip + palm_way * (FT::BareHandR * scale + 0.035f));
+            }
+        }
+        if (in.walled[i]) {
+            near_by.Add(FT::Wall{B::ToModel(s.frame, in.wall[i].point),
+                                 B::RotateToModel(s.frame, in.wall[i].n)});
+        }
+        // Each finger on what it can reach (finger_touch.h HugStep: it hugs, gives the way a
+        // finger does and never passes through; one that could reach nothing costs one distance
+        // per thing near and no pose). Passing through the other weapon (held past CrossM), the
+        // fingers as before the hug until the hand is out.
+        FT::Hug& hug = s.finger_hug[i];
+        hug.passing = hug.passing || in.passing;
+        const FT::Hugged fitted = hug.passing ? FT::PassStep(hug, chains, want, near_by, dt)
+                                               : FT::HugStep(hug, chains, want, near_by, dt);
+        hug.passing = hug.passing && (in.passing || !fitted.clear);
+        joints = fitted.joints;
+        on = fitted.on;
+        bool changed = false;
+        for (size_t fi = 0; fi < 5; ++fi) {
+            changed = changed || std::abs(joints[fi][0] - want[fi]) > 1e-3f ||
+                      std::abs(joints[fi][2] - joints[fi][0]) > 1e-3f;
+            if (in.fresh_motion && on[fi] && near_by.wall_count > 0) {
+                const auto points = FT::PointsOf(chains[fi], joints[fi]);
+                unsigned faces = 0;
+                for (int j = 0; j < near_by.wall_count; ++j) {
+                    if (FT::WallDepth(points, chains[fi].r, near_by.walls[j]) > -FT::TouchNear)
+                        faces |= 1u << j;
+                }
+                touched_walls |= faces;
+                on_wall += faces != 0;
+            }
+        }
+        if (!s.finger_touch_logged[i] && changed) {
+            s.finger_touch_logged[i] = true;
+            LOG_INFO(Core,
+                     "VR hand touch: the {} hand's fingers meet something for the first time "
+                     "({} capsule(s) of the other hand, {} wall(s)): shares of the fist "
+                     "{:.2f} {:.2f} {:.2f} {:.2f} {:.2f} (the rig's {:.2f} {:.2f} {:.2f} "
+                     "{:.2f} {:.2f}), {} finger poses tried",
+                     side == C::Right ? "right" : "left", near_by.cap_count, near_by.wall_count,
+                     joints[0][0], joints[1][0], joints[2][0], joints[3][0], joints[4][0], want[0],
+                     want[1], want[2], want[3], want[4], fitted.posed);
+        }
+        if (!s.finger_solid_logged[i] && hug.AnySolid() && near_by.cap_count > 0) {
+            s.finger_solid_logged[i] = true;
+            const auto as = [&hug](size_t f) {
+                return !hug.solid[f] ? "-" : hug.side[f] > 0 ? "bent back" : "curled in";
+            };
+            LOG_INFO(Core,
+                     "VR hand touch: the {} hand's fingers pressed on the other hand's thing have "
+                     "run out of give: solid with the palm from here (thumb {}, index {}, middle "
+                     "{}, ring {}, little {}){}",
+                     side == C::Right ? "right" : "left", as(0), as(1), as(2), as(3), as(4),
+                     hug.passing ? "; passing through it" : "");
+        }
+        have_grip = true;
+    } else {
+        s.finger_hug[i].Reset(); // no hand to fit, or it holds a corpse: the rig's own
+    }
+    // What the hand feels of it (the presenter's, with the next update's WeaponWall state).
+    const int landed = s.finger_feel[i].Sample(
+        in.fresh_motion, s.finger_touch_ns, on, have_grip ? &from : nullptr, s.frame, scale,
+        near_by, touched_walls, VR::WeaponWall::GlitchSpeed);
+    if (landed > 0 && !s.finger_feel_logged[i]) {
+        s.finger_feel_logged[i] = true;
+        LOG_INFO(Core,
+                 "VR hand touch: the {} hand feels its fingers land for the first time ({} "
+                 "at once, {} on a wall): a tick in that hand",
+                 side == C::Right ? "right" : "left", landed, on_wall);
+    }
+    return FT::ShapeOf(joints);
+}
+
+// hand_touch off for hand `i` (armed, untracked, the setting): its fingers' easing and feel start
+// over, and nothing of them is solid.
+void ResetFingerTouch(PoseSide& s, size_t i) {
+    s.finger_hug[i].Reset();
+    s.finger_feel[i].Reset();
+    s.finger_touch_drawn[i] = false;
+}
+
+void ApplyFingerRig(PoseSide& s, B::HkQsTransform* local, s64 now, bool left_gripping) {
     const auto& fingers_in = s.used.fingers;
-    if ((fingers_in[0].weight <= 0.0f && fingers_in[1].weight <= 0.0f) ||
-        now - s.used.steady_ns > 250'000'000) {
-        return; // the usual case: both hands armed
+    constexpr s64 stale_ns = 250'000'000;
+    const bool inactive = (fingers_in[0].weight <= 0.0f && fingers_in[1].weight <= 0.0f) ||
+                          now - s.used.steady_ns > stale_ns;
+    // A solve may also have skipped the finger rig for the entire tracking gap.
+    if (s.finger_touch_ns && (inactive || now - s.finger_touch_ns > stale_ns)) {
+        ResetFingerTouch(s, 0);
+        ResetFingerTouch(s, 1);
+        s.finger_touch_ns = 0;
+    }
+    if (inactive) return;
+    // hand_touch: only with what SolidWeapons found this update (weapon_wall on, the hand bare).
+    const bool touch = VR::GetSettings().hand_touch && s.solid.fingers.ns == now;
+    const float touch_dt =
+        s.finger_touch_ns != 0
+            ? std::clamp(static_cast<float>(now - s.finger_touch_ns) * 1e-9f, 0.0f, 0.1f)
+            : 0.0f;
+    // A pair's second eye (the same hand sample, a later clock): the first eye's fingers again,
+    // not eased a step further, so both eyes draw one hand; and no casts or fits a second time.
+    const bool second_eye = s.reused && s.finger_touch_ns != 0;
+    if (!second_eye) {
+        s.finger_touch_ns = now;
     }
     for (int h = 0; h < 2; ++h) {
         const auto i = static_cast<size_t>(h);
         const B::FingerCurl& c = fingers_in[i];
         const float w = std::clamp(c.weight, 0.0f, 1.0f) * std::clamp(s.arm_weight[i], 0.0f, 1.0f);
-        if (!(w > 0.0f) || !B::IsTracked(s.used.hand[i])) {
+        // (A hand held in place through a short tracking gap, HandUse::Held, is still that hand.)
+        if (!(w > 0.0f) || s.use[i] == B::HandUse::Lost) {
+            ResetFingerTouch(s, i);
             continue;
         }
         const auto side = static_cast<C::Side>(h);
         const auto& fingers = side == C::Right ? G::RightFingers : G::LeftFingers;
-        const G::Shape shape = VR::Body::Rig::ShapeOf({c.thumb, c.index, c.grip});
+        G::Shape shape = VR::Body::Rig::ShapeOf({c.thumb, c.index, c.grip});
+        // A hand closed round something it holds (the left's vial or quick item, ApplyGrip; the
+        // right's music box) draws that grip: nothing fitted, cast or felt for fingers not drawn.
+        const bool holding = h == C::Left ? left_gripping || s.grip_weight > 0.0f
+                                          : s.used.music_box_weight > 0.0f;
+        if (touch && s.solid.fingers.bare[i] && !holding) {
+            if (second_eye && s.finger_touch_drawn[i]) {
+                shape = s.finger_touch_shape[i];
+            } else {
+                shape = FingerTouchShape(s, h, {c.thumb, c.index, c.grip}, touch_dt);
+                s.finger_touch_shape[i] = shape;
+                s.finger_touch_drawn[i] = true;
+            }
+        } else {
+            ResetFingerTouch(s, i);
+        }
         const float k = w * w * (3.0f - 2.0f * w);
         for (int f = 0; f < 5; ++f) {
             for (int j = 0; j < 3; ++j) {
@@ -1729,9 +1967,10 @@ bool FittedShape(int hand, float scale, VR::Solid::Shape& sh) {
 }
 
 // corpse_hands (bloodborne_corpse.cpp): each bare hand where its controller holds it (its weapon
-// bone, the palm) with its squeeze, for the corpses near. Bare: unarmed at its shoulder (that hand's
-// weapon family 10 and the shoulder's empty slot, as the finger rig's), tracked and yours (not a
-// clip's), not on a lever.
+// bone, the palm) with its squeeze, for the corpses near. Bare: that hand's weapon family 10, the
+// bare fists (unarmed at its shoulder or on the game's own empty slot, as the finger rig's: the
+// user, 2026-12-01, "I want the game's default unarmed mode to be same as when B is held"),
+// tracked and yours (not a clip's), not on a lever.
 void CorpseHandsUpdate(PoseSide& s, const u8* chr, const B::BodyInput& in, bool driven,
                        int lever_hand, s64 now) {
     VR::Bloodborne::CorpseHandsIn c{};
@@ -1745,8 +1984,7 @@ void CorpseHandsUpdate(PoseSide& s, const u8* chr, const B::BodyInput& in, bool 
         const int family =
             i == C::Right ? s.weapon_family : B::Weapons::FamilyOf(s.left_weapon_id);
         if (!on || family != 10 || i == lever_hand || !in.target[i].has_value() ||
-            !(s.arm_weight[h] >= B::DetachWatch::OwnedWeight) || !B::IsTracked(s.used.hand[h]) ||
-            !VR::Bloodborne::ShoulderUnarmed(static_cast<unsigned>(i))) {
+            !(s.arm_weight[h] >= B::DetachWatch::OwnedWeight) || !B::IsTracked(s.used.hand[h])) {
             continue;
         }
         const B::ModelTarget& t = *in.target[i];
@@ -1851,8 +2089,11 @@ bool LeftClashShape(const PoseSide& s, const C::Skeleton& sk, int attach,
 // else the bare hand.
 // `fitted` (SolidWeapons against the other weapon): the held weapon's fitted capsules when there
 // are (FittedShape), else the same; true when it is those.
+// `wood`: set true when the hand's own item is wood (WeaponWall::WoodenFamily, a torch or the
+// Wooden Shield: no steel where it meets the other weapon or a wall; it counts where the shape has
+// a line, the item held up); else untouched.
 bool HandShape(const PoseSide& s, const u8* chr, int i, float scale,
-               VR::Solid::Shape& sh, bool fitted = false) {
+               VR::Solid::Shape& sh, bool fitted = false, bool* wood = nullptr) {
     namespace S = VR::Solid;
     sh.hand_r = 0.05f * scale;
     sh.line_r = 0.02f * scale;
@@ -1868,6 +2109,10 @@ bool HandShape(const PoseSide& s, const u8* chr, int i, float scale,
         S::BladeOrPartLine(have_reach, base, tip, 0.05f * scale, part, sh);
     } else if (!PairedPartLine(C::Left, sh)) {
         const int family = B::Weapons::FamilyOf(s.left_weapon_id);
+        // (The left hand's own item here, never the right weapon's part in it.)
+        if (wood != nullptr && VR::WeaponWall::WoodenFamily(family)) {
+            *wood = true;
+        }
         if (fitted && VR::Tricks::GetTrickSettings().weapon_wall_shape) {
             const auto caps = VR::LeftClash::Find(family);
             if (!caps.empty()) {
@@ -1903,6 +2148,20 @@ bool HandShape(const PoseSide& s, const u8* chr, int i, float scale,
     return false;
 }
 
+// Ludwig's scrape is ready (core/vr/ludwig_scrape.h; the presenter's cue): the game's own steel
+// tap (blade_sounds' first tap, off with it) where the sword touches. At most one per cooldown.
+void LudwigReadySound(const B::Vec3& point) {
+    const VR::BladeSound::Settings& set = VR::BladeSound::GetSettings();
+    if (!set.on || set.tap.n <= 0 || g_play_sound == nullptr) {
+        return;
+    }
+    alignas(16) std::array<float, 4> pos{point.x, point.y, point.z, 1.0f};
+    u64 handle = 0;
+    g_play_sound(&handle, pos.data(), 1, set.tap.id[0]); // (SoundType 1: as BladeSounds)
+    LOG_INFO(Core, "VR ludwig: the scrape is ready: c{} where the sword touches, h={:#x}",
+             set.tap.id[0], handle);
+}
+
 // Before the arms are solved: each hand's weapon against the static map (the game's own sweep,
 // CastMapSphere) and the two weapons against each other; the arms then hold the weapons where they
 // are (their targets moved there) while the controllers go on. The right weapon is its blade along
@@ -1924,11 +2183,13 @@ void SolidWeapons(PoseSide& s, const u8* chr, B::BodyInput& in, bool driven, int
     namespace S = VR::Solid;
     namespace WW = VR::WeaponWall;
     SolidSide& w = s.solid;
+    auto& scrape = VR::Melee::ludwig_surface;
     if (!VR::Tricks::GetTrickSettings().weapon_wall) {
         // Off: nothing runs. Turned off, it lets go once: on again, the weapons start from the
         // hunter's chest and the hands' motion afresh (the strikes' count kept: no late thud).
         if (w.active) {
             w.active = false;
+            scrape.Cancel();
             for (int i = 0; i < 2; ++i) {
                 w.weapon[i].Reset();
                 w.touch[i] = {};
@@ -1939,10 +2200,24 @@ void SolidWeapons(PoseSide& s, const u8* chr, B::BodyInput& in, bool driven, int
             w.clash_met = false;
             w.have_yaw = false;
             w.last_ns = 0;
+            w.fingers = {};
         }
         return;
     }
     w.active = true;
+    w.fingers.cap_count = {};
+    w.fingers.bare = {};
+    w.fingers.walled = {};
+    w.fingers.through = {};
+    w.fingers.passing = false;
+    w.fingers.ns = now;
+    // hand_touch: a bare hand is its palm against the other hand's weapon, a smaller ball at the
+    // walls, and its fingers meet what it touches (ApplyFingerRig).
+    const bool hand_touch = VR::GetSettings().hand_touch && VR::GetSettings().hand_rig;
+    std::array<bool, 2> bare{};
+    // A bare hand's own capsules in its clash shape (its palm's; its solid fingers follow them).
+    std::array<int, 2> own_caps{};
+    std::array<bool, 2> wood{}; // a torch or the Wooden Shield held up in that hand: no steel
     VR::FeatureCost::Scope cost{VR::FeatureCost::SolidWeapons};
     const float turn =
         w.have_yaw ? std::remainder(s.anchor.base_yaw - w.yaw, 2.0f * 3.14159265f) : 0.0f;
@@ -1950,6 +2225,10 @@ void SolidWeapons(PoseSide& s, const u8* chr, B::BodyInput& in, bool driven, int
     w.yaw = s.anchor.base_yaw;
     w.have_yaw = true;
     const bool feel = !s.reused && !snap;
+    w.fingers.fresh_motion = feel;
+    if (snap) {
+        for (auto& hand : s.finger_feel) hand.Reset(true);
+    }
     const float dt = feel && w.last_ns != 0
                          ? std::clamp(static_cast<float>(now - w.last_ns) * 1e-9f, 0.0f, 0.1f)
                          : 0.0f;
@@ -2005,9 +2284,18 @@ void SolidWeapons(PoseSide& s, const u8* chr, B::BodyInput& in, bool driven, int
     std::array<bool, 2> mine{};
     std::array<bool, 2> solid{};
     const float two = s.have_used ? std::clamp(s.used.two_hand, 0.0f, 1.0f) : 0.0f;
+    if (scrape.tracking && (snap || s.weapon_family != 81 || !walls)) scrape.Cancel();
     if (snap) {
         w.clash_met = false;
     }
+    // The Church Pick carrying him (its drive or its vault: the user, 2026-12-03: "once we start
+    // the slide, we should compute the collision but shouldn't make the weapon get stuck ... it
+    // can get stuck in a wall in a weird position while I jump ... And it also might impact my
+    // next slide"): the walls are met as ever (the pick's anchor, the sparks, the feel), but the
+    // weapon is held where the controller has it, and met afresh from the chest each update, so
+    // nothing it met is carried on. Only while it really moves him (PickCarrying: a drive's
+    // stretch or the vault's, the last 100 ms), not the whole time it is anchored and still.
+    const bool pick_carried = s.weapon_family == VR::PickHook::Family && PickCarrying(now);
     for (int i = 0; i < 2; ++i) {
         own[i] = on && in.target[i].has_value() && s.arm_weight[i] >= B::DetachWatch::OwnedWeight;
         mine[i] = own[i] && !(i == C::Left && two > 0.0f) && i != lever_hand;
@@ -2018,11 +2306,59 @@ void SolidWeapons(PoseSide& s, const u8* chr, B::BodyInput& in, bool driven, int
             w.have_last[i] = false;
             w.have_solved[i] = false;
             out.scraping = false;
+            out.touching = false;
+            if (i == C::Right && scrape.tracking) scrape.Cancel();
             continue;
         }
         S::Shape& sh = shape[i];
-        HandShape(s, chr, i, scale, sh);
+        bool wooden = false;
+        HandShape(s, chr, i, scale, sh, false, &wooden);
         fitted[i] = HandShape(s, chr, i, scale, clash_shape[i], true);
+        // (The shield has no line against the walls, only its planks against the other weapon.)
+        wood[i] = wooden && (sh.line || clash_shape[i].line);
+        // The bare hand (as the finger rig's and corpse_hands': the bare fists, however the hand
+        // came to them, tracked): its palm from its own bones, where the other hand's weapon stops
+        // as at a weapon. (Held in place through a short tracking gap, HandUse::Held, it is still
+        // bare: by the raw sample a one-frame dropout took the palm away, and the pressed hands
+        // jumped.)
+        if (hand_touch && !sh.line && !clash_shape[i].line && s.have_used &&
+            s.use[static_cast<size_t>(i)] != B::HandUse::Lost &&
+            (i == C::Right ? s.weapon_family : B::Weapons::FamilyOf(s.left_weapon_id)) == 10) {
+            namespace FT = VR::Body::FingerTouch;
+            bare[i] = true;
+            sh.hand_r = clash_shape[i].hand_r = FT::BareHandR * scale;
+            const auto& bones = i == C::Right ? G::RightFingers : G::LeftFingers;
+            std::array<B::Vec3, 5> knuckle{};
+            for (size_t f = 0; f < 5; ++f) {
+                knuckle[f] = s.locals[static_cast<size_t>(bones[f][0])].t;
+            }
+            const B::QsTransform& weapon_bone =
+                s.locals[static_cast<size_t>(i == C::Right ? C::R_Weapon : C::L_Weapon)];
+            fitted[i] = FT::Palm(weapon_bone, knuckle, clash_shape[i]);
+            own_caps[static_cast<size_t>(i)] = 1 + clash_shape[i].extra;
+            // ... and with it the fingers that have run out of give (bent right back, a fist, or
+            // wedged), where ApplyFingerRig left them last update (finger_touch.h SolidFingers).
+            // A hand in the open, or one whose fingers are still giving, has none: nothing is
+            // read or posed for it.
+            const FT::Hug& hug = s.finger_hug[static_cast<size_t>(i)];
+            const C::Skeleton* const sk = C::Active();
+            if (fitted[i] && sk != nullptr && hug.AnySolid()) {
+                std::array<FT::Chain, 5> chains;
+                for (size_t f = 0; f < 5; ++f) {
+                    if (!hug.solid[f]) {
+                        continue;
+                    }
+                    FT::Finger finger{};
+                    for (size_t j = 0; j < 3; ++j) {
+                        finger.offset[j] = s.locals[static_cast<size_t>(bones[f][j])].t;
+                    }
+                    finger.r = f == 0 ? FT::ThumbR : FT::FingerR;
+                    chains[f] = FT::ChainOf(finger, static_cast<int>(f), *sk,
+                                            static_cast<C::Side>(i));
+                }
+                FT::SolidFingers(hug, chains, weapon_bone, clash_shape[i]);
+            }
+        }
         // The transformed left beast hand is articulated: read its current
         // fingers once, then share those capsules between walls and clashes.
         // No pose work for other weapons, unavailable hands or the setting off.
@@ -2095,7 +2431,17 @@ void SolidWeapons(PoseSide& s, const u8* chr, B::BodyInput& in, bool driven, int
         had[i] = w.have_last[i];
         const S::Result r = w.weapon[i].Step(target[i], safe, sh, cfg, cast);
         pose[i] = r.pose;
+        if (pick_carried) {
+            pose[i] = target[i];
+            w.weapon[i].Reset();
+        }
         solid[i] = !r.through;
+        out.touching = r.contact.any && r.contact.line && !r.through && !bare[i];
+        w.fingers.through[static_cast<size_t>(i)] = r.through;
+        if (bare[i] && r.contact.any && !r.contact.line && !r.through) {
+            w.fingers.walled[static_cast<size_t>(i)] = true;
+            w.fingers.wall[static_cast<size_t>(i)] = {r.contact.point, r.contact.normal};
+        }
         if (r.back) {
             LOG_INFO(Core, "VR solid: the {} hand's weapon was caught far from the controller: "
                            "back at it (clear from the chest)",
@@ -2123,7 +2469,7 @@ void SolidWeapons(PoseSide& s, const u8* chr, B::BodyInput& in, bool driven, int
             sample.contact = true;
             sample.normal = r.contact.normal;
             sample.v = v;
-            out.steel = r.contact.line;
+            out.steel = r.contact.line && !wood[i]; // (wood throws no sparks)
             put(out.point, track(r.contact.point));
             put(out.normal, B::WorldToTracking(r.contact.normal, s.anchor.base_yaw, 1.0f));
             put(out.slide,
@@ -2138,6 +2484,25 @@ void SolidWeapons(PoseSide& s, const u8* chr, B::BodyInput& in, bool driven, int
             }
         }
         const WW::Out o = w.touch[i].Step(sample);
+        if (i == C::Right && s.weapon_family == 81 && (o.scraping || scrape.tracking)) {
+            // Either form (the greatsword in two hands too), not the transform between them.
+            const s32 style = ReadArmStyle(chr);
+            if (!walls || r.replaced || r.through ||
+                (style != VR::Transform::StyleFormA && !VR::Transform::IsFormB(style))) {
+                scrape.Cancel();
+            } else {
+                scrape.Measure(now, sample.contact && r.contact.line && !wood[i], o.scraping);
+            }
+        }
+        if (i == C::Right && s.weapon_family == 81 && scrape.Hear(now)) {
+            LudwigReadySound(r.contact.any ? r.contact.point : r.pose.p);
+        }
+        // A bare hand's touch is skin: the presenter's softer feel, and a tick for a slow landing.
+        out.skin = bare[i] ? 1 : 0;
+        if (o.landed && bare[i]) {
+            ++out.land_serial;
+            out.land_speed = o.land_speed;
+        }
         if (o.strike) {
             ++out.strike_serial;
             out.strike_speed = o.strike_speed;
@@ -2154,6 +2519,8 @@ void SolidWeapons(PoseSide& s, const u8* chr, B::BodyInput& in, bool driven, int
     // The two weapons against each other (the right blade's capsules or line, the left gun's line),
     // each kept to its side. With the fitted capsules, each pair of them touches from the side it
     // lay on where the two were last solved; the lines alone keep the contact's side as in 0.7.0.
+    // What they meet as: steel on steel sparks and rings; a bare hand or wood in it does not.
+    const WW::Meet meet = WW::MeetOf(bare[0], bare[1], wood[0], wood[1]);
     WW::Sample clash{};
     clash.dt = dt;
     bool met = false;
@@ -2162,25 +2529,88 @@ void SolidWeapons(PoseSide& s, const u8* chr, B::BodyInput& in, bool driven, int
         clash_shape[1].line) {
         const std::array<S::Pose, 2> was = pose;
         const bool sides = (fitted[0] || fitted[1]) && w.have_solved[0] && w.have_solved[1];
+        // One bare hand against a weapon: the hand is solid and takes the whole push, the weapon
+        // only its give (the user, 2026-12-01: "it should hug it and do the 2cm push"). Picked
+        // afresh at each new contact from one update's wrist motion, the split jumped the weapon
+        // or the hand by up to half the press whenever contact broke and caught again (2026-12-04).
+        const bool one_bare = bare[C::Right] != bare[C::Left];
+        const float share = one_bare ? (bare[C::Right] ? 1.0f : 0.0f)
+                                     : (w.clash_met ? w.clash_share : 0.5f);
         const S::Touch k =
             S::Separate(pose[C::Right], clash_shape[C::Right], pose[C::Left], clash_shape[C::Left],
                         w.clash_met ? &w.clash_side : nullptr, S::CrossM * scale,
                         had[0] && had[1] ? &prev[C::Right] : nullptr,
-                        had[0] && had[1] ? &prev[C::Left] : nullptr,
-                        w.clash_met ? w.clash_share : 0.5f,
-                        sides ? &w.solved[C::Right] : nullptr, sides ? &w.solved[C::Left] : nullptr);
+                        had[0] && had[1] ? &prev[C::Left] : nullptr, share,
+                        sides ? &w.solved[C::Right] : nullptr, sides ? &w.solved[C::Left] : nullptr,
+                        one_bare);
         met = k.any;
         w.clash_side = k.normal;
         w.clash_share = k.a_share;
+        w.fingers.passing = k.passing && (bare[0] || bare[1]);
+        // (Logs: when the two are let through each other, pressed past CrossM, once a crossing.)
+        if (k.passing != w.passing_logged) {
+            w.passing_logged = k.passing;
+            if (k.passing) {
+                LOG_INFO(Core, "VR solid: the two hands' things pass through each other (pressed "
+                               "past {:.1f} cm)", S::CrossM * 100.0f);
+            }
+        }
         if (k.any) {
             // Each pushed only where the map lets it (never into a wall); one that cannot move
             // leaves the whole push to the other, else they stay where they were.
-            const std::array<B::Vec3, 2> push{pose[0].p - was[0].p, pose[1].p - was[1].p};
+            std::array<B::Vec3, 2> push{pose[0].p - was[0].p, pose[1].p - was[1].p};
+            // The weapon underneath, pressed far out along it, tips about its grip (below).
+            S::GiveTurned tip{};
+            int tipped = -1;
+            // The one pressed on gives a little under the other, once they are pressed in a
+            // little (weapon_wall_give_cm, weapon_wall_give_after_cm; the share kept for the
+            // contact stays Separate's own).
+            if (const float give = VR::Tricks::GetTrickSettings().weapon_wall_give_m; give > 0.0f) {
+                S::Give g{};
+                g.most = give * scale;
+                g.after = VR::Tricks::GetTrickSettings().weapon_wall_give_after_m * scale;
+                S::GivePushes(push[C::Right], push[C::Left], k.a_share, g);
+                const int under = k.a_share >= 0.5f ? C::Left : C::Right;
+                const auto u = static_cast<size_t>(under);
+                // It knows where it is pressed (weapon_wall_give_turn_cm; the user, 2026-12-01:
+                // "make the tip go down, or near the hilt ... the zone of pressure"): a weapon
+                // (not a bare hand), by the lever arm of the touch about its grip.
+                if (const float half = VR::Tricks::GetTrickSettings().weapon_wall_give_turn_m;
+                    half > 0.0f && !bare[u]) {
+                    tip = S::GiveTurn(push[u], was[u].p, k.point, half * scale);
+                    tipped = tip.angle > 0.0f ? under : -1;
+                }
+                // (logs) the first few presses: how far the one underneath dips.
+                const float dip = B::Length(push[u]) / scale;
+                if (dip >= 0.005f && !w.give_latched && w.give_logs < 3) {
+                    w.give_latched = true;
+                    ++w.give_logs;
+                    LOG_INFO(Core,
+                             "VR solid: pressed {:.1f} cm into each other, the {} hand's {} dips "
+                             "{:.1f} cm under the other (weapon_wall_give_cm {:.1f}, starting "
+                             "{:.1f} cm in){}",
+                             B::Length(push[0] - push[1]) * 100.0f / scale,
+                             under == C::Right ? "right" : "left", bare[u] ? "palm" : "weapon",
+                             dip * 100.0f, give * 100.0f, g.after * 100.0f / scale,
+                             tipped < 0 ? std::string{}
+                                        : fmt::format("; pressed {:.0f} cm from its grip, {:.1f} "
+                                                      "deg of that is a tip about the grip",
+                                                      B::Length(k.point - was[u].p) * 100.0f / scale,
+                                                      tip.angle / B::Deg));
+                }
+            }
             std::array<bool, 2> moved{};
             for (int i = 0; i < 2; ++i) {
-                const B::Vec3 by = push[i];
                 pose[i] = was[i];
-                moved[i] = w.weapon[i].Push(by, shape[i], cfg, cast, pose[i]);
+                if (i == tipped) {
+                    const B::Quat turn = B::AxisAngle(tip.axis, tip.angle);
+                    moved[i] = w.weapon[i].Push(tip.slide, shape[i], cfg, cast, pose[i], &turn);
+                    if (moved[i]) {
+                        continue;
+                    }
+                    // (Something in the way of the turn: it moves whole, as before.)
+                }
+                moved[i] = w.weapon[i].Push(push[i], shape[i], cfg, cast, pose[i]);
             }
             if (moved[0] != moved[1]) {
                 const int i = moved[0] ? 0 : 1;
@@ -2197,14 +2627,20 @@ void SolidWeapons(PoseSide& s, const u8* chr, B::BodyInput& in, bool driven, int
             clash.normal = k.normal;
             clash.v = v;
             s.blade.solid_point = k.point;
-            w.state.clash.steel = true;
+            w.state.clash.steel = WW::SteelOnSteel(meet); // a bare hand, wood: no sparks
+
             put(w.state.clash.point, track(k.point));
             put(w.state.clash.normal, B::WorldToTracking(k.normal, s.anchor.base_yaw, 1.0f));
             put(w.state.clash.slide,
                 B::WorldToTracking(B::Perp(v, k.normal), s.anchor.base_yaw, 1.0f));
         }
     }
+    if (met && w.meet_logged != static_cast<u8>(meet) + 1) {
+        w.meet_logged = static_cast<u8>(static_cast<u8>(meet) + 1);
+        LOG_INFO(Core, "VR solid: the two hands' things meet: {}", WW::MeetText(meet));
+    }
     w.clash_met = met;
+    w.give_latched = w.give_latched && met;
     for (int i = 0; i < 2; ++i) {
         if (mine[i]) {
             w.solved[i] = pose[i];
@@ -2212,9 +2648,17 @@ void SolidWeapons(PoseSide& s, const u8* chr, B::BodyInput& in, bool driven, int
         }
     }
     s.blade.solid_fresh = feel;
-    s.blade.solid = {clash.dt, clash.contact, clash.normal, clash.v};
+    s.blade.solid = {clash.dt, clash.contact && meet != WW::Meet::Skin, clash.normal, clash.v};
+    if (meet == WW::Meet::Wood) {
+        s.blade.solid.surface = VR::BladeSound::ImpactSurface(B::Weapons::FamilyOf(s.left_weapon_id));
+    }
     if (feel) {
         const WW::Out oc = w.clash.Step(clash);
+        w.state.clash.skin = static_cast<u8>((bare[0] ? 1 : 0) + (bare[1] ? 1 : 0));
+        if (oc.landed && (bare[0] || bare[1])) {
+            ++w.state.clash.land_serial;
+            w.state.clash.land_speed = oc.land_speed;
+        }
         if (oc.strike) {
             ++w.state.clash.strike_serial;
             w.state.clash.strike_speed = oc.strike_speed;
@@ -2232,9 +2676,31 @@ void SolidWeapons(PoseSide& s, const u8* chr, B::BodyInput& in, bool driven, int
             {pose[C::Right].p, pose[C::Right].q}, {p, s.frame.q * t.q}, two);
         pose[C::Left] = {attached.p, attached.q};
     }
+    // hand_touch: each hand's shape against the other where it is now, for the other hand's fingers.
+    for (int i = 0; i < 2; ++i) {
+        const auto h = static_cast<size_t>(i);
+        w.fingers.bare[h] = bare[h];
+        const S::Shape& sh = clash_shape[h];
+        if (!hand_touch || !mine[h] || !sh.line) {
+            continue;
+        }
+        int n = 0;
+        w.fingers.caps[h][static_cast<size_t>(n++)] = {S::At(pose[h], sh.base),
+                                                       S::At(pose[h], sh.tip), sh.line_r};
+        // (A bare hand: its palm only, as before. Its solid fingers are only the ones out of
+        // give, there one update and gone the next: not for the other hand's fingers to meet.)
+        const int more = bare[h] ? std::min(sh.extra, own_caps[h] - 1) : sh.extra;
+        for (int k = 0; k < std::min(more, S::MaxMore); ++k) {
+            const S::Capsule& c = sh.more[static_cast<size_t>(k)];
+            w.fingers.caps[h][static_cast<size_t>(n++)] = {S::At(pose[h], c.a),
+                                                           S::At(pose[h], c.b), c.r};
+        }
+        w.fingers.cap_count[h] = n;
+    }
     // melee_deflect: the right weapon's capsules where it is now (the clash shape: fitted to its
     // model when ready; not the hand's sphere), for the enemies' bullets (bloodborne_deflect.h).
-    if (mine[C::Right] && clash_shape[C::Right].line) {
+    // A bare hand's palm deflects nothing.
+    if (mine[C::Right] && clash_shape[C::Right].line && !bare[C::Right]) {
         const S::Shape& sh = clash_shape[C::Right];
         const S::Pose& at = pose[C::Right];
         VR::Deflect::Blade blade{};
@@ -2308,13 +2774,27 @@ void SolidWeapons(PoseSide& s, const u8* chr, B::BodyInput& in, bool driven, int
         put(out.normal, B::WorldToTracking(k.normal, s.anchor.base_yaw, 1.0f));
         put(out.slide, B::Vec3{});
     }
+    // hand_touch: what the fingers felt on the last update (ApplyFingerRig runs after this).
+    for (size_t h = 0; h < 2; ++h) {
+        const auto& hand = s.finger_feel[h];
+        w.state.finger_serial[h] = hand.serial;
+        w.state.finger_count[h] = bare[h] && now - hand.tap_ns < 100'000'000
+                                      ? static_cast<u8>(hand.count) : 0;
+        w.state.finger_drag[h] =
+            bare[h] && now - hand.sample_ns < 100'000'000 ? hand.drag : 0.0f;
+    }
     w.state.ns = now;
+    put(w.state.anchor_head, s.anchor.head_k);
+    put(w.state.anchor_eye, eye);
+    w.state.anchor_yaw = s.anchor.base_yaw;
+    w.state.anchor_scale = scale;
     WW::Channel().Store(w.state);
 }
 
 // blade_sounds (core/vr/blade_sounds.h), after SolidWeapons: the two weapons' lines (HandShape)
 // meeting, heard through BladeSound::Director and played with the game's PlaySound where they
-// meet. With weapon_wall on, its solid clash is what is heard; off, the weapons pass through each
+// meet. Torches tap, the Wooden Shield plays its recorded strikes, and only steel grinds.
+// With weapon_wall on, its solid clash is what is heard; off, the weapons pass through each
 // other and their lines meet here: closer than their thicknesses, or crossed over since the last
 // update (a quick hit goes through in one), with the motion of the controllers where they meet.
 // A left hand on the right weapon's handle (the two-handed grip) is one weapon. A snap turn and a
@@ -2387,13 +2867,21 @@ void BladeSounds(PoseSide& s, const u8* chr, B::BodyInput& in, bool driven, int 
     } else {
         std::array<S::Shape, 2> shape{};
         std::array<S::Pose, 2> pose{};
+        bool wood = false;
         for (int i = 0; i < 2; ++i) {
-            HandShape(s, chr, i, scale, shape[i]);
+            HandShape(s, chr, i, scale, shape[i], false, &wood);
             const B::ModelTarget& t = *in.target[i];
             pose[i] = {B::ToWorld(s.frame, t.p), B::Normalize(s.frame.q * t.q)};
         }
         const S::Shape& sr = shape[C::Right];
         const S::Shape& sl = shape[C::Left];
+        if (wood) {
+            sample.surface = BS::ImpactSurface(B::Weapons::FamilyOf(s.left_weapon_id));
+            // Shields have a fitted clash shape but no barrel or wall-contact line.
+            if (sample.surface == BS::Surface::WoodenShield && !sl.line) {
+                HandShape(s, chr, C::Left, scale, shape[C::Left], true);
+            }
+        }
         if (!sr.line || !sl.line) {
             b.have_last = false;
             b.have_side = false;
@@ -2453,6 +2941,11 @@ void BladeSounds(PoseSide& s, const u8* chr, B::BodyInput& in, bool driven, int 
         const B::Vec3 right = B::TrackingToWorld(
             B::Rotate(B::Normalize(s.used.head_q), {1.0f, 0.0f, 0.0f}), s.anchor.base_yaw, 1.0f);
         b.grind_pan = std::clamp(B::Dot(B::Normalize(point - eye), right), -0.85f, 0.85f);
+    }
+    if (o.kind == BS::Kind::ShieldSplit || o.kind == BS::Kind::ShieldCrush) {
+        VR::ItemAudio::Play(o.kind == BS::Kind::ShieldCrush ? VR::ItemAudio::ShieldCrush
+                                                           : VR::ItemAudio::ShieldSplit, now);
+        return;
     }
     if (o.id < 0) {
         return;
@@ -3283,6 +3776,32 @@ void SolveBody(PoseSide& s, const u8* chr, const u8* pose, B::HkQsTransform* loc
     if (!s.levelup_pose) s.standing_player = chr;
     // The hand on a lever (its fist on the handle, its weapon hidden): neither solid nor ringing.
     const int lever_held = lever_present ? lever_hand.hand : -1;
+    // VR_UNARMED_TEST (tests: the mock cannot hold a button at a shoulder): bit 0 the left hand,
+    // bit 1 the right go unarmed through the shoulder's own request, as soon as the game takes it.
+    // Bits 2 and 3 (4: the left hand, 8: the right): the same, and then the shoulder forgets the
+    // weapon it put away, which leaves that hand on the game's own empty slot (bare fists with
+    // nothing remembered, what a tap to a slot with nothing in it gives): the bare hand there
+    // must be the same bare hand (the user, 2026-12-01).
+    static const int unarmed_test = [] {
+        const char* v = std::getenv("VR_UNARMED_TEST");
+        return v != nullptr ? std::atoi(v) & 15 : 0;
+    }();
+    static std::array<bool, 2> unarmed_forgot{};
+    for (unsigned side = 0; unarmed_test != 0 && driven && !dead && side < 2; ++side) {
+        const bool forget = (unarmed_test >> (side + 2) & 1) != 0;
+        if (unarmed_forgot[side] || !((unarmed_test >> side & 1) != 0 || forget)) {
+            continue;
+        }
+        if (!VR::Bloodborne::ShoulderUnarmed(side)) {
+            VR::Bloodborne::RequestShoulderEquipment(side, true);
+        } else if (forget && VR::Bloodborne::ForgetShoulderEquipment(side)) {
+            unarmed_forgot[side] = true;
+            LOG_INFO(Core,
+                     "VR test: the {} hand's shoulder forgets the weapon it put away: that hand "
+                     "is on the game's own empty slot now (bare fists, nothing remembered)",
+                     side == 0 ? "left" : "right");
+        }
+    }
     SolidWeapons(s, chr, in, driven && !dead, lever_held, now); // weapon_wall: the weapons against the
                                                            // walls (off: returns at once)
     BladeSounds(s, chr, in, driven && !dead, lever_held, now); // blade_sounds: the two weapons ring
@@ -3377,8 +3896,12 @@ void SolveBody(PoseSide& s, const u8* chr, const u8* pose, B::HkQsTransform* loc
     }
     s.edited = s.out.written;
     LogFingers(s, local, now);
-    ApplyFingerRig(s, local, now);
-    ApplyGrip(s, local, dt, chr, g_scabbard.grab.held && g_scabbard.last_ns == now);
+    const auto held_grip = g_scabbard.grab.held && g_scabbard.last_ns == now
+                               ? HeldGripState{static_cast<u8>(G::Kind::Flask), -1} : HeldGrip();
+    const bool left_gripping = held_grip.kind && held_grip.kind < static_cast<u8>(G::Kind::Count) &&
+                               VR::Quick::GetQuickSettings().held_grip;
+    ApplyFingerRig(s, local, now, left_gripping);
+    ApplyGrip(s, local, dt, chr, held_grip, left_gripping);
     ApplyLeverGrip(s, local, now);
     ApplyMusicBoxGrip(s, local, now);
     std::memcpy(s.written_locals.data(), local, sizeof(s.written_locals));
@@ -4280,11 +4803,13 @@ void PS4_SYSV_ABI OnPoseWritten(u8* chr) {
     // shot, flash and status (core/vr/bloodborne_gun.h).
     // A weapon switch keeps both arms yours, but the game takes no shot or swing until it takes
     // R1 again (AnimGate's swing lock): the gun and the melee see the arm as the game's.
-    // A kept dodge with dodge_attack takes the swing and the shot at once (GateOut::dodge_attack).
+    // A kept dodge with dodge_attack takes the swing and the shot at once (GateOut::dodge_attack);
+    // a kept hit reaction with hit_shoot takes the shot (GateOut::hit_shoot; the swing waits).
     GunPoseTick(chr, {body, body && s.inactive == nullptr && !DryRun(),
-                      g.ik[C::Left] && (g.attack_ok[C::Left] || g.dodge_attack),
+                      g.ik[C::Left] && (g.attack_ok[C::Left] || g.dodge_attack || g.hit_shoot),
                       body ? s.arm_weight[C::Left] : 0.0f, g.reason,
-                      body && g.dodge_attack && g.ik[C::Left]});
+                      body && g.dodge_attack && g.ik[C::Left],
+                      body && g.hit_shoot && !g.attack_ok[C::Left]});
     // Physical melee: the swing's attack on the IK blade (core/vr/bloodborne_melee.h).
     const bool chair_grip = GehrmanChairGrabAvailable(0, s.last_pose_call_ns) || GehrmanChairGrabAvailable(1, s.last_pose_call_ns);
     MeleePoseTick(chr, {body, body && s.inactive == nullptr && !DryRun() && !chair_grip,

@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <bit>
+
 #include "common/assert.h"
 #include "common/thread.h"
 #ifdef _WIN32
@@ -883,9 +885,9 @@ bool Pthread::IsSignalBlocked(s32 sig) const {
 }
 
 void Pthread::QueueSignal(s32 sig) {
-    pending_signal_counts[sig - 1].fetch_add(1, std::memory_order_release);
+    pending_signal_counts[sig - 1].fetch_add(1, std::memory_order_seq_cst);
 
-    if (in_sigwait.load(std::memory_order_acquire)) {
+    if (in_sigwait.load(std::memory_order_seq_cst)) {
         signal_sema.release();
     }
 }
@@ -903,14 +905,15 @@ bool Pthread::ConsumeSignal(s32 sig) {
     return false;
 }
 
-s32 Pthread::FindPendingSignal(const Sigset& set) const {
-    for (s32 sig = 1; sig <= 128; sig++) {
-        if (posix_sigismember(const_cast<Sigset*>(&set), sig) == 0) {
-            continue;
-        }
-
-        if (pending_signal_counts[sig - 1].load(std::memory_order_acquire) != 0) {
-            return sig;
+s32 Pthread::TakePendingSignal(const Sigset& set) {
+    // Visit only signals in this wait set, in the original lowest-number-first order.
+    for (s32 word = 0; word < 4; ++word) {
+        for (u32 bits = set.bits[word]; bits; bits &= bits - 1) {
+            const s32 index = word * 32 + std::countr_zero(bits);
+            if (pending_signal_counts[index].load(std::memory_order_seq_cst) != 0 &&
+                ConsumeSignal(index + 1)) {
+                return index + 1;
+            }
         }
     }
 

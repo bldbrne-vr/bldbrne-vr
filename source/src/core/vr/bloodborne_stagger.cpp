@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #include <array>
 #include <algorithm>
@@ -20,6 +20,7 @@
 #include "common/logging/log.h"
 #include "core/vr/amygdalan_hook.h"
 #include "core/vr/bloodborne_layout.h"
+#include "core/vr/bloodborne_melee.h"
 #include "core/vr/bloodborne_ragdoll.h"
 #include "core/vr/bloodborne_stagger.h"
 #include "core/vr/bloodborne_visceral_pull.h"
@@ -114,7 +115,7 @@ void EmitAbsoluteJump(Xbyak::CodeGenerator& c, u64 target) {
 
 // The game's state of the update before this one: the TimeAct ring's newest clip and the
 // requests it accepts. False when a module does not look right (nothing is sped up).
-bool ReadState(const u8* chr, S::In& in) {
+bool ReadState(const u8* chr, S::In& in, bool& move_allowed) {
     const u8* const bag = Read<const u8*>(chr + OffsetChrModules);
     if (!Plausible(bag)) {
         return false;
@@ -136,8 +137,8 @@ bool ReadState(const u8* chr, S::In& in) {
         return false;
     }
     const u64 allow = Read<u64>(requests + OffsetRequestAllow);
-    const bool move = (Read<u8>(requests + OffsetRequestMove) & RequestMoveBit) != 0;
-    in.window = (allow & 0xB) != 0 || move; // R1, R2, L2 or a move
+    move_allowed = (Read<u8>(requests + OffsetRequestMove) & RequestMoveBit) != 0;
+    in.window = (allow & 0xB) != 0 || move_allowed; // R1, R2, L2 or a move
     return true;
 }
 
@@ -277,9 +278,7 @@ void PS4_SYSV_ABI StaggerHook(u8* chr, u8* saved_ymm) {
     std::memcpy(&dt, saved_ymm, sizeof(dt)); // xmm0: the frame time about to be stored
     const u8* const world = Read<const u8*>(g_base + WorldChrManRva);
     if (!Plausible(world) || Read<u8*>(world + OffsetMainPlayer) != chr) {
-        // Not the main player: the interactive visceral's held target (the entry lets only it
-        // through besides him) runs at the hold's speed with him; while freehand's catch holds
-        // the world still (the entry lets every character through) everyone else at its rate.
+        // Compose the visceral's time scale with the Arm's standing hold or ragdoll recovery.
         const float partner = VisceralPullPartnerRate(chr) * ArmHookAnimationRate(chr);
         if (partner != 1.0f && std::isfinite(dt)) {
             const float scaled = dt * partner;
@@ -295,10 +294,11 @@ void PS4_SYSV_ABI StaggerHook(u8* chr, u8* saved_ymm) {
     S::In in{};
     in.dt = dt;
     in.shorten_s = shorten_s;
-    const bool state_ok = ReadState(chr, in);
+    bool move_allowed = false;
+    const bool state_ok = ReadState(chr, in, move_allowed);
     // The interactive visceral: his throw's clip and time (read before the request check).
     const float hold = VisceralPullMain(chr, state_ok ? in.anim_id : -1, in.clip_time, dt,
-                                        state_ok && in.window);
+                                        state_ok && in.window, move_allowed);
     if (!state_ok) {
         in.anim_id = -1;
     }
@@ -357,7 +357,9 @@ void InstallStaggerSpeed(VAddr base, u64 size) {
     // The ladder skip's pace rides on it too (cinematic_ladder_skip_speed).
     const bool ladder = VR::GetSettings().cinematic_ladder_skip &&
                         VR::GetSettings().cinematic_ladder_skip_speed > 1.0f;
-    if (!(shorten > 0.0f) && !pull && !ladder && !AmygdalanHook::Enabled()) {
+    const bool living_ragdoll = AmygdalanHook::Enabled() ||
+                                (MeleePhysicalWanted() && RagdollUpdateHooked());
+    if (!(shorten > 0.0f) && !pull && !ladder && !living_ragdoll && !MeleePhysicalWanted()) {
         LOG_INFO(Core, "VR stagger: stagger_shorten_ms=0, the game's staggers (not installed)");
         return;
     }
@@ -389,19 +391,21 @@ void InstallStaggerSpeed(VAddr base, u64 size) {
         void* const host =
             Hook::EmitHostCallStub(c, reinterpret_cast<void*>(&StaggerHook), HostReplay.data(),
                                    HostReplay.size(), resume, r13);
-        // Entry: only the main player goes through the host call (rax is dead here: the next
-        // use loads it; the flags are rewritten by the replayed `and`), and the interactive
-        // visceral's held target while a hold runs (its slot is null otherwise), and every
-        // character while freehand's catch holds the world still (its qword is 0 otherwise);
-        // everyone else replays the two instructions and goes on.
+        // Admit the hunter and the affected actors. The freehand world hold admits everyone.
+        // RAX is dead here and the replayed AND rewrites the flags.
         c.align(16);
         auto* const entry = const_cast<u8*>(c.getCurr());
         Xbyak::Label skip, main_player, to_host;
         c.mov(rax, reinterpret_cast<u64>(VisceralPullWorldSlot()));
         c.cmp(qword[rax], 0);
         c.jne(to_host, Xbyak::CodeGenerator::T_NEAR);
-        if (AmygdalanHook::Enabled()) {
+        if (living_ragdoll) {
             c.mov(rax, reinterpret_cast<u64>(ArmHookTargetSlot()));
+            c.cmp(r13, qword[rax]);
+            c.je(to_host, Xbyak::CodeGenerator::T_NEAR);
+        }
+        { // Both the Arm and the spear use the standing-target slot.
+            c.mov(rax, reinterpret_cast<u64>(ArmStandingTargetSlot()));
             c.cmp(r13, qword[rax]);
             c.je(to_host, Xbyak::CodeGenerator::T_NEAR);
         }

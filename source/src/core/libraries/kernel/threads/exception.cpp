@@ -502,8 +502,16 @@ s32 PS4_SYSV_ABI posix_sigwait(const Sigset* set, s32* sig) {
         return POSIX_EINVAL;
     }
 
+    // Already queued: claim the signal directly without registering a sleeper.
+    if (const s32 queued = thread->TakePendingSignal(*set)) {
+        *sig = queued;
+        return ORBIS_OK;
+    }
+
     thread->sigwait_set = *set;
-    thread->in_sigwait.store(true, std::memory_order_release);
+    // Register before rechecking the counters. With QueueSignal's matching ordering,
+    // either this check sees the signal or the sender sees the registered waiter.
+    thread->in_sigwait.store(true, std::memory_order_seq_cst);
 
     auto finish = [&] {
         thread->in_sigwait.store(false, std::memory_order_release);
@@ -511,9 +519,7 @@ s32 PS4_SYSV_ABI posix_sigwait(const Sigset* set, s32* sig) {
     };
 
     while (true) {
-        const s32 pending = thread->FindPendingSignal(*set);
-
-        if (pending != 0 && thread->ConsumeSignal(pending)) {
+        if (const s32 pending = thread->TakePendingSignal(*set)) {
             *sig = pending;
             finish();
             return ORBIS_OK;

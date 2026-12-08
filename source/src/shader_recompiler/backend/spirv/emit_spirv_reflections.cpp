@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 // VrReflection (ir/passes/reflections.h, ReflectionsPass): this pixel's reflection, weighted
 // (rgb * a, a), in place of the game's trace, from the game's own buffer (each eye's, as

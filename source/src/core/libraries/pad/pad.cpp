@@ -9,6 +9,8 @@
 #include "core/libraries/libs.h"
 #include "core/libraries/pad/pad_errors.h"
 #include "core/user_settings.h"
+#include "core/vr/bloodborne_menu.h"
+#include "core/vr/menu_exit_input.h"
 #include "core/vr/pad_menu.h"
 #include "core/vr/page_pad.h"
 #include "core/vr/vr_page_runtime.h"
@@ -36,6 +38,15 @@ static_assert(static_cast<u32>(OrbisPadButtonDataOffset::Cross) == VR::PagePad::
               static_cast<u32>(OrbisPadButtonDataOffset::Right) == VR::PagePad::Bit::Right &&
               static_cast<u32>(OrbisPadButtonDataOffset::TouchPad) == VR::PagePad::Bit::TouchPad &&
               static_cast<u32>(OrbisPadButtonDataOffset::Options) == VR::PagePad::Bit::Options);
+static_assert(static_cast<u32>(OrbisPadButtonDataOffset::Options) ==
+                  VR::MenuInput::PadHold::Options &&
+              static_cast<u32>(OrbisPadButtonDataOffset::Triangle) ==
+                  VR::MenuInput::PadHold::Triangle &&
+              static_cast<u32>(OrbisPadButtonDataOffset::Circle) ==
+                  VR::MenuInput::PadHold::Circle &&
+              static_cast<u32>(OrbisPadButtonDataOffset::Cross) == VR::MenuInput::PadHold::Cross &&
+              static_cast<u32>(OrbisPadButtonDataOffset::Square) ==
+                  VR::MenuInput::PadHold::Square);
 
 using Input::GameController;
 using Input::GameControllers;
@@ -417,6 +428,37 @@ int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num,
             page_gate.Update(VR::Page::Runtime::Get().IsOpen() && menu_taken, physical_held);
     }
     VR::PagePad::SetGateShut(page_has_pad);
+    // The menus' item buttons (the grips: Triangle, Square) are not shown to the game from a
+    // press that can close its menu until the menu is gone, and nothing the presenter held in
+    // a menu is a gameplay press after it (core/vr/menu_exit_input.h PadHold: a grip down as
+    // the Options grid closed was a Blood Vial). A button the gamepad holds too is the
+    // gamepad's, as ever.
+    u32 menu_drop = 0;
+    {
+        using Hold = VR::MenuInput::PadHold;
+        static std::mutex menu_hold_mutex;
+        static Hold menu_hold;
+        std::scoped_lock lock{menu_hold_mutex};
+        const bool open_was = menu_hold.open_was;
+        const u32 muted_was = menu_hold.muted;
+        const int since = menu_hold.since;
+        const bool menu_now = VR::Bloodborne::MenuOpenNow();
+        menu_drop = menu_hold.Step(menu_now, injected) & ~physical.buttons;
+        if ((menu_hold.muted & ~muted_was) != 0) {
+            LOG_INFO(Lib_Pad, "VR menu: buttons {:#x} (items, D-pad) down {} of the game's pad reads "
+                              "after a press that can close its menu{}: not shown to the game "
+                              "until let go (no vial, no item, no blood bullets)",
+                     menu_hold.muted & ~muted_was, menu_hold.since,
+                     menu_now ? "" : ", pressed as it closed");
+        }
+        if (open_was && !menu_now) {
+            // How long closes take, for QuietReads (a close past it is not covered).
+            LOG_INFO(Lib_Pad, "VR menu: the game's menu closed {} pad reads after the last press "
+                              "that can close one (-1: none; item buttons stay hidden {} reads); "
+                              "held through the close and kept from the game until let go: {:#x}",
+                     since, Hold::QuietReads, menu_drop);
+        }
+    }
     for (int i = 0; i < num; i++) {
         pData[i] = {};
         if (gamepad_input_intercepted) {
@@ -473,6 +515,15 @@ int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num,
             pData[i].rightStick = {128,128};
             pData[i].analogButtons = {};
             pData[i].touchData = {};
+        }
+        if (menu_drop != 0) {
+            pData[i].buttons &= ~static_cast<OrbisPadButtonDataOffset>(menu_drop);
+            if (menu_drop & VR::PagePad::Bit::L2) {
+                pData[i].analogButtons.l2 = static_cast<u8>(a[4]);
+            }
+            if (menu_drop & VR::PagePad::Bit::R2) {
+                pData[i].analogButtons.r2 = static_cast<u8>(a[5]);
+            }
         }
         if (page_has_pad) {
             // The VR page has the gamepad (core/vr/page_pad.h): only the presenter's own presses.

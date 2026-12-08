@@ -1,15 +1,16 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 #pragma once
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 
 namespace VR::MenuInput {
 
@@ -100,6 +101,91 @@ private:
     bool blocked_hold_was{};
     float grip_hold_left{};
     bool grip_caught{};
+};
+
+// The game acts on a button that is down as its menu closes: at once, as a gameplay press, and
+// from a pad sample it read while the menu was still open. Measured 2026-12-01 with the guard
+// above off: Triangle (the menus' right grip) down as the Options grid closed was a Blood Vial,
+// Square (the left grip) the quick item, whether pressed before the Back that closed it or
+// after; keeping the button from the game only once the menu had closed changed nothing. The
+// presenter learns of the close afterwards, so its GripHoldSeconds is a guess at how long a
+// close takes, in seconds, after Back only: the game saves as that menu closes and can take
+// longer (the user, 2026-12-01: "Sometimes closing menus with B triggers a blood vial to be
+// used ... usually it happens when we close the vr game menu, then the main menu by tapping B
+// quickly"), and a menu also closes by Confirm or by Menu.
+//
+// So where the game reads the pad (scePadRead), against its own menu state at that read: from
+// the read that shows the game a new press of a button that can close a menu (Back, Confirm,
+// Options), the menus' item buttons are not shown to it for QuietReads of its reads, or until
+// the menu has closed. Counted in the game's own reads, a close that stalls (the save, a
+// hitch) does not outrun it. One hidden in that time stays hidden until let go, and after a
+// close nothing the presenter held in the menu is shown until let go either.
+//
+// Nor is a new press of an item button or the D-pad in the AfterCloseReads after a close (the
+// user, 2026-12-03: "I closed the equipment menu pressing B and a vial was used"; the log: HP
+// 1745 -> 1118 and five Blood Bullets, the game's blood bullets clip 100141, right after the
+// close, nothing held through it). The presenter learns of a close after the game: in a menu the
+// left stick is the D-pad, so a push to walk off as B is pressed goes on stepping the menu's
+// cursor up a few frames after it closed, and the game takes that D-pad up as a gameplay press:
+// blood bullets (down: the next quick item; left / right: a weapon). Gameplay's own D-pad presses
+// come later than that.
+struct PadHold {
+    static constexpr std::uint32_t Options = 0x8, Triangle = 0x1000, Circle = 0x2000,
+                                   Cross = 0x4000, Square = 0x8000;
+    static constexpr std::uint32_t Closers = Circle | Cross | Options;
+    static constexpr std::uint32_t Items = Triangle | Square;
+    static constexpr std::uint32_t DPad = 0x10 | 0x20 | 0x40 | 0x80; // up, right, down, left
+    // About half a second at 60 reads a second.
+    static constexpr int AfterCloseReads = 30;
+    // About 1.5 s at 60 reads a second: the Options grid closes 6 to 10 reads after its Back in
+    // the mock. An item button is only late by this in a menu that stayed open.
+    static constexpr int QuietReads = 90;
+
+    std::uint32_t held{};  // the presenter's buttons at the last read with the menu open
+    std::uint32_t muted{}; // an item button down in the quiet reads: hidden until let go
+    std::uint32_t prev{};  // the presenter's buttons at the last read
+    int quiet{};           // quiet reads left
+    int since{-1};         // reads since the last closing press in this menu (-1: none)
+    int after{};           // reads left after a close in which a new item or D-pad press is hidden
+    bool open_was{};
+
+    // `menu_open`: the game's menu state at this read. `injected`: the buttons the presenter
+    // holds now. Returns the buttons to keep from the game on this read.
+    constexpr std::uint32_t Step(bool menu_open, std::uint32_t injected) {
+        const std::uint32_t pressed = injected & ~prev;
+        prev = injected;
+        muted &= injected;
+        if (!menu_open) {
+            if (open_was) {
+                after = AfterCloseReads;
+            }
+            open_was = false;
+            quiet = 0;
+            if (after > 0) {
+                --after;
+                muted |= pressed & (Items | DPad);
+            }
+            held &= injected;
+            return held | muted;
+        }
+        if (!open_was) {
+            open_was = true;
+            after = 0;
+            since = -1; // the press that opened it is none of this menu's
+        }
+        if ((pressed & Closers) != 0) {
+            quiet = QuietReads;
+            since = 0;
+        } else {
+            quiet = quiet > 0 ? quiet - 1 : 0;
+            since = since >= 0 && since < 100000 ? since + 1 : since;
+        }
+        if (quiet > 0) {
+            muted |= injected & Items;
+        }
+        held = injected;
+        return muted;
+    }
 };
 
 } // namespace VR::MenuInput

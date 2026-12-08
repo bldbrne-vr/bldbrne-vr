@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #include <algorithm>
 #include <array>
@@ -186,6 +186,8 @@ u8* g_base = nullptr;
 u64 g_size = 0;
 bool g_enabled = false;
 bool g_open = false;
+// The menu system MenuUpdate last found (null: none, or refused): MenuOpenNow's.
+std::atomic<u8*> g_live_system{nullptr};
 u64 g_serial = 0;
 const char* g_refusal = nullptr; // the last reason detection is off (logged on change)
 bool g_ui_log = false;
@@ -193,6 +195,7 @@ bool g_talking = false; // the last published NPC talk state (logged on change)
 u32 g_talk_logs = 0;
 
 void Refuse(const char* why) {
+    g_live_system.store(nullptr, std::memory_order_release);
     if (g_refusal != why) {
         g_refusal = why;
         LOG_INFO(Core, "VR menu: detection off ({}); gameplay controls stay", why);
@@ -445,6 +448,24 @@ void TestTextEffect() {
 
 } // Anonymous namespace
 
+bool MenuOpenNow() {
+    u8* const system = g_live_system.load(std::memory_order_acquire);
+    if (system == nullptr) {
+        return false;
+    }
+    // `system` is what the last player update found, and there is none with no hunter (the
+    // title, a loading screen), while the pad is read all the time: it is read through only
+    // while it is still the game's own menu system, by MenuUpdate's own checks (its two globals
+    // in the eboot's data, always mapped, then its vtable). Otherwise no menu.
+    // (g_base: set before the first MenuUpdate, which the load above orders this read after.)
+    if (Read<u8*>(g_base + MenuSystemRva) != system ||
+        Read<u8*>(g_base + MenuSystemCopyRva) != system ||
+        Read<u8*>(system) != g_base + MenuSystemVtableRva) {
+        return false;
+    }
+    return Read<u64>(system + OffsetModalMenu) != 0;
+}
+
 bool MenuIsMessageBox(u64 serial) {
     return serial == g_named_serial.load(std::memory_order_acquire) &&
            g_named_box.load(std::memory_order_relaxed);
@@ -499,6 +520,7 @@ void MenuUpdate(u8* /*player*/) {
         g_refusal = nullptr;
         LOG_INFO(Core, "VR menu: detection on");
     }
+    g_live_system.store(system, std::memory_order_release);
     const bool open = Read<u64>(system + OffsetModalMenu) != 0;
     const u64 serial = Read<u64>(system + OffsetMenuSerial);
     if (open != g_open || (open && serial != g_serial)) {

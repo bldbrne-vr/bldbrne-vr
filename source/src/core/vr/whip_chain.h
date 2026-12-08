@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #pragma once
 
@@ -92,6 +92,7 @@ struct ChainConfig {
     float mass_ramp_end{1.0f}; // normalized position where the mass reaches tip_mass
     int constraint_iters{64};
     int handle_links{0}; // proximal links coupled to the handle; the remaining chain stays free
+    bool cane_hilt_flex{false};
     // Bounded, damped drive on the chain during a deliberate swing. It fades
     // toward the tip and switches off with hand motion; resting weight stays gravitational.
     float swing_drive{0.0f}; // angular frequency (1/s), zero disables the assistance
@@ -245,6 +246,7 @@ inline ChainConfig ConfigFor(std::int32_t variation) {
         c.t_in = variation == 2400 ? 0.35f : 0.25f;
         c.payout_momentum = 1.0f;
         if (variation == 2200) {
+            c.cane_hilt_flex = true;
             c.launch_drive = 10.0f;
         }
         if (variation == 2400) {
@@ -1035,8 +1037,30 @@ private:
         }
         if (c.weighted) {
             const int pinned = std::clamp(c.handle_links, 0, n_ - 2);
-            for (int i = 1; i <= pinned; ++i) {
-                p[i] = root + B::Rotate(f.q, rest_[i] - rest_[0]) * s;
+            if (c.cane_hilt_flex && !c.lock_closed && e > 0.f) {
+                // Let the paid-out base trail wrist rotation by 12 ms. Carry each
+                // bend into the next joint. Cone slopes are tan(6°, 6°, 12°, 18°).
+                constexpr std::array slopes{.10510424f, .10510424f, .21255656f, .32491970f};
+                const float lag_scale = s * .012f / h;
+                auto basis = f.q;
+                for (int i = 1; i <= pinned; ++i) {
+                    const auto link = rest_[i] - rest_[i - 1];
+                    const auto axis = B::Rotate(basis, link) * (1.f / len_[i]);
+                    const float slope = slopes[std::min(i - 1, 3)];
+                    const auto lag = (B::Rotate(previous.q, link) - B::Rotate(f.q, link)) * lag_scale;
+                    const auto wish = lag * (slope / slopes[0]);
+                    const auto side = wish - axis * B::Dot(wish, axis);
+                    const float length = len_[i] * s;
+                    const float limit = length * e * slope;
+                    const float side_sq = B::LengthSq(side);
+                    const auto bounded = side_sq > limit * limit ? side * (limit / std::sqrt(side_sq)) : side;
+                    const auto dir = B::Normalize(axis * length + bounded, axis);
+                    p[i] = p[i - 1] + dir * length;
+                    basis = B::Normalize(B::FromTo(axis, dir) * basis);
+                }
+            } else {
+                for (int i = 1; i <= pinned; ++i)
+                    p[i] = root + B::Rotate(f.q, rest_[i] - rest_[0]) * s;
             }
             const float unfold = std::clamp(c.unfold, 0.0f, 0.95f) * e;
             std::array<float, MaxPoints> inv_mass{};

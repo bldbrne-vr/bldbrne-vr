@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 #include "core/vr/write_watch.h"
 
@@ -153,7 +153,7 @@ bool Arm(const std::array<const void*, Slots>& addresses, const std::array<u64, 
     return SetAll(addresses);
 #else
     (void)addresses;
-    (void)stride;
+    (void)strides;
     (void)module;
     (void)size;
     return false;

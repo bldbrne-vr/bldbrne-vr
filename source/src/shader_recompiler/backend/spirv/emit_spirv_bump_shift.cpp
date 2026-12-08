@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 // Raised brickwork (ir/passes/parallax.h BumpGaps, BumpHeightPass): parallax occlusion on the
 // bump maps whose blue is a height map, without a tangent frame. The pixel's world position

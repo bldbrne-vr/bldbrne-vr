@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 #pragma once
 
 // The Chikage's scabbard, played by hand (2026-11-19: "align it to the player hip (so
@@ -13,9 +13,10 @@
 //  - the blade's tip put to the scabbard's mouth, along it, goes in (Entered); from then the
 //    worn scabbard swivels on the belt, or the blade follows the case fixed to the left fist;
 //  - once 74% of the blade has gone in, it is seated: it comes out bloodied
-//    (2026-11-19: "it is put in the blade, it gets bloodied, it just doesn't become
-//    larger"): the same blade, the game's blood on it for BloodS, and the next hit that lands
-//    deals chikage_blood_pct more and spends it. The form does not change: the blooded form is
+//    (the user, 2026-11-19: "it is put in the blade, it gets bloodied, it just doesn't become
+//    larger"): the same blade, the game's blood on it for BloodS, and the first swing that lands
+//    with it deals chikage_first_hit_pct more, once (the blood stays on: only a charged swing's
+//    wave spends it). The form does not change: the blooded form is
 //    both hands on the handle, as the other two-handed weapons (core/vr/trick_weapons.h);
 //  - leaving the mouth (Left) faster than draw_speed after being seated is the quick draw ("it
 //    does the cool charged attack": the form's charged row at once, with a step forward); slower
@@ -39,6 +40,7 @@
 #include <cstdint>
 
 #include "core/vr/arm_ik.h"
+#include "core/vr/combat_channel.h"
 
 namespace VR::Chikage {
 
@@ -720,8 +722,61 @@ inline float SlideRasp(float speed) {
     return std::clamp(std::abs(speed) * 0.22f, 0.0f, 0.32f);
 }
 
-// The scabbard's blood on the clean blade: it lasts this long, or until a hit lands with it.
+// The scabbard's blood on the clean blade: it lasts this long, every hit while it lasts takes its
+// bonus, and only a charged swing's blood wave spends it (the user, 2026-12-02: "the blood
+// shouldn't go away after an attack. The blood should go away after a charged attack").
 inline constexpr float BloodS = 12.0f;
+inline constexpr std::int32_t WaveBehavior = 100200890;
+inline constexpr std::int32_t WaveBullet = 890200;
+inline constexpr std::int32_t WaveAttack = 200890;
+inline std::atomic<bool> wave_rows_ready{false};
+inline std::atomic<std::int64_t> last_wave_ns{};
+inline constexpr bool WaveSwing(bool charged, bool armed, bool powered, bool flick, bool quick_draw) {
+    return charged && armed && !powered && !flick && !quick_draw;
+}
+// The wave leaves as the swing's momentum stops (the user, 2026-12-02: "the blood we spawn should
+// fly when we stop the momentum of the swing not when we start"): once the stroke has passed the
+// swing gate, on the first frame its blade's far end has slowed to WaveStopShare of the stroke's
+// peak or under WaveStopMps, or when its window closes. It flies the way the stroke went at its
+// fastest (the hand's velocity at the blade's peak), not the way the slowing hand drifts.
+inline constexpr float WaveStopShare = 0.35f;
+inline constexpr float WaveStopMps = 2.0f;
+constexpr bool SwingStopped(float tip_speed, float tip_peak) {
+    return tip_peak > 0.0f && (tip_speed <= WaveStopMps || tip_speed <= tip_peak * WaveStopShare);
+}
+struct PendingWave {
+    std::uint32_t serial{};
+    std::int64_t coat{};
+    float peak{};
+    std::array<float, 3> v{}; // hand velocity at the peak, in tracking space
+    bool has_v{};
+
+    // The presenter publishes the previous window's verdict in case its close was
+    // replaced before the game thread saw it. Never borrow the next swing's motion.
+    std::int64_t Advance(const Combat::MeleeWindow& window, bool allowed, const Vec3* hand_v) {
+        if (!serial) return 0;
+        const bool own = window.serial == serial;
+        const bool eligible =
+            allowed && (own ? !window.stroke_interrupted && !window.aborted && !window.unpaid
+                            : window.prev_completed == serial);
+        if (eligible && own && window.open) {
+            if (std::isfinite(window.tip_speed) && window.tip_speed >= peak) {
+                peak = window.tip_speed;
+                if (hand_v) {
+                    v = {hand_v->x, hand_v->y, hand_v->z};
+                    has_v = true;
+                }
+            }
+            if (!window.committed || !SwingStopped(window.tip_speed, peak)) return 0;
+        }
+        const bool committed = !own || window.committed;
+        serial = 0;
+        return eligible && committed ? coat : 0;
+    }
+};
+inline constexpr int CoatingHpCost(int hp, int maximum) {
+    return hp > 1 && maximum >= hp ? std::min(hp - 1, std::max(1, maximum / 50)) : 0;
+}
 inline float BloodScale(float pct) {
     return 1.0f + std::clamp(pct, 0.0f, 100.0f) * 0.01f;
 }

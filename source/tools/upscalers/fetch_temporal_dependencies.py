@@ -44,7 +44,7 @@ def fetch_set(name, source, paths):
         if path.is_absolute() or ".." in path.parts or "\\" in relative:
             raise RuntimeError("Invalid dependency path")
         entry = entries[upstream]
-        if entry.get("mode") != "100644":
+        if entry.get("mode") not in ("100644", "100755"):
             raise RuntimeError(f"Expected regular file: {upstream}")
         output = base.joinpath(*path.parts)
         data = output.read_bytes() if output.exists() else read(
@@ -102,8 +102,13 @@ def fsr41_files(entries):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--provider", choices=("all", "dlss", "fsr4", "fsr41"), default="all")
+    parser.add_argument("--provider", choices=("all", "dlss", "dlss-linux", "fsr4", "fsr41"), default="all")
     args = parser.parse_args()
+    if args.provider == "dlss-linux":
+        fetch_set("dlss-linux", DLSS, lambda entries: [(p,p) for p in
+            ["LICENSE.txt", "lib/Linux_x86_64/libnvsdk_ngx.a",
+             "lib/Linux_x86_64/rel/libnvidia-ngx-dlss.so.310.9.1",
+             *sorted(k for k in entries if k.startswith("include/"))]])
     if args.provider in ("all", "dlss"):
         fetch_set("dlss-sdk", DLSS, dlss_files)
     if args.provider in ("all", "fsr4"):

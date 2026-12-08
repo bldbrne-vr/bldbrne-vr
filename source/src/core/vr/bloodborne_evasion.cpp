@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #include <algorithm>
 #include <array>
@@ -30,7 +30,9 @@
 #include "core/vr/visceral_clearance.h"
 #include "core/vr/hook_util.h"
 #include "core/vr/player_body.h"
+#include "core/vr/pick_slide.h"
 #include "core/vr/seqlock.h"
+#include "core/vr/trick_weapons.h"
 
 namespace VR::Bloodborne {
 
@@ -619,29 +621,6 @@ E::Config ConfigFromSettings(const VR::Settings& s) {
     return cfg;
 }
 
-// The hknp body positions the hurtboxes are at now (logs).
-bool ReadBodyPosition(u8* ragdoll, size_t bone, std::array<float, 3>& out) {
-    u8* const system = Read<u8*>(ragdoll + OffsetRagdollSystem);
-    if (!Plausible(system) || Read<s32>(system + OffsetSystemBodyCount) != E::BodyCount) {
-        return false;
-    }
-    u8* const ids = Read<u8*>(system + OffsetSystemBodyIds);
-    u8* const world = Read<u8*>(g_base + PhysWorldRva);
-    u8* const a = Plausible(world) ? Read<u8*>(world + 0x28) : nullptr;
-    u8* const b = Plausible(a) ? Read<u8*>(a + 0x08) : nullptr;
-    u8* const bodies = Plausible(b) ? Read<u8*>(b + 0x20) : nullptr;
-    if (!Plausible(ids, 4) || !Plausible(bodies, 16)) {
-        return false;
-    }
-    const s32 id = Read<s32>(ids + bone * 4);
-    if (id < 0 || id > 0x100000) {
-        return false;
-    }
-    std::memcpy(out.data(), bodies + static_cast<u64>(id) * BodyStride + BodyTranslation,
-                sizeof(float) * 3);
-    return std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]);
-}
-
 // A ragdoll body's capsule in world space (game units), from the hknp body: transform (rotation
 // columns +0x00/+0x10/+0x20, translation +0x30) and shape (+0x48: hknpCapsuleShape, radius +0x14,
 // a +0x40, b +0x50, body-local).
@@ -650,41 +629,73 @@ struct Capsule {
     float r{};
     std::array<float, 3> origin{}; // the body's translation
 };
-bool ReadCapsule(u8* ragdoll, size_t bone, Capsule& out, u8* module = nullptr) {
-    const bool target = module != nullptr;
-    if (!module) module = g_base;
+// Borrowed only for the current pass over one actor. Body IDs and shape pointers
+// are still checked individually, including when a slot was recycled.
+struct CapsuleBodies {
+    const u8* ids{};
+    const u8* bodies{};
+    s32 count{};
+    u32 world_count{};
+};
+
+CapsuleBodies GetCapsuleBodies(u8* ragdoll, const u8* module) {
     u8* const system = Read<u8*>(ragdoll + OffsetRagdollSystem);
-    if (!Plausible(system)) return false;
+    if (!Plausible(system)) return {};
     const s32 count = Read<s32>(system + OffsetSystemBodyCount);
-    if (count <= 0 || count > 128 || bone >= static_cast<size_t>(count) ||
-        (!target && count != E::BodyCount)) {
-        return false;
-    }
+    if (count <= 0 || count > 128) return {};
     u8* const ids = Read<u8*>(system + OffsetSystemBodyIds);
     u8* const world = Read<u8*>(module + PhysWorldRva);
     u8* const a = Plausible(world) ? Read<u8*>(world + 0x28) : nullptr;
     u8* const b = Plausible(a) ? Read<u8*>(a + 0x08) : nullptr;
     u8* const bodies = Plausible(b) ? Read<u8*>(b + 0x20) : nullptr;
-    if (!Plausible(ids, 4) || !Plausible(bodies, 16)) {
-        return false;
-    }
-    const s32 id = Read<s32>(ids + bone * 4);
-    if (id < 0 || id > 0x100000) {
-        return false;
-    }
-    const u8* const body = bodies + static_cast<u64>(id) * BodyStride;
-    float m[16];
-    std::memcpy(m, body, sizeof(m));
+    if (!Plausible(ids, 4) || !Plausible(bodies, 16)) return {};
+    const u32 world_count = Read<u32>(b + 0x28);
+    if (world_count == 0 || world_count > 0x100001) return {};
+    return {ids, bodies, count, world_count};
+}
+
+// Retail 1.09 hknpBodyManager (RVA 0xB2C760) bounds the ID by the world
+// array length and rejects slots with both body-kind bits clear.
+const u8* AllocatedBody(const CapsuleBodies& table, size_t bone) {
+    if (bone >= static_cast<size_t>(table.count)) return nullptr;
+    const u32 id = Read<u32>(table.ids + bone * sizeof(u32));
+    if (id >= table.world_count) return nullptr;
+    const u8* const body = table.bodies + static_cast<size_t>(id) * BodyStride;
+    return (Read<u8>(body + 0x40) & 3u) ? body : nullptr;
+}
+
+// The hknp body positions the hurtboxes are at now (logs).
+bool ReadBodyPosition(u8* ragdoll, size_t bone, std::array<float, 3>& out) {
+    const auto table = GetCapsuleBodies(ragdoll, g_base);
+    if (table.count != E::BodyCount) return false;
+    const u8* const body = AllocatedBody(table, bone);
+    if (!body) return false;
+    std::memcpy(out.data(), body + BodyTranslation, sizeof(float) * 3);
+    return std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]);
+}
+
+template<bool ForPickSlide = false>
+bool ReadCapsuleBody(const CapsuleBodies& table, size_t bone, Capsule& out,
+                     const u8* module, bool target, const PickHook::SlideSweep* sweep = nullptr) {
+    const u8* const body = AllocatedBody(table, bone);
+    if (!body) return false;
     u8* const shape = Read<u8*>(body + BodyShape);
     if (!Plausible(shape)) return false;
-    const bool sphere = target && Read<u8*>(shape) == module + SphereVtableRva;
-    if (!sphere && Read<u8*>(shape) != module + CapsuleVtableRva) {
-        return false;
-    }
+    const auto* vtable = Read<const u8*>(shape);
+    const bool sphere = target && vtable == module + SphereVtableRva;
+    if (!sphere && vtable != module + CapsuleVtableRva) return false;
+    float m[16];
+    std::memcpy(m, body, sizeof(m));
     float la[4], lb[4];
     std::memcpy(la, shape + (sphere ? SphereCenter : CapsuleA), sizeof(la));
     std::memcpy(lb, shape + (sphere ? SphereCenter : CapsuleB), sizeof(lb));
     out.r = Read<float>(shape + ShapeRadius);
+    if constexpr (ForPickSlide) {
+        const int k = sweep->ShortAxis();
+        const float a = m[k] * la[0] + m[4+k] * la[1] + m[8+k] * la[2] + m[12+k];
+        const float b = m[k] * lb[0] + m[4+k] * lb[1] + m[8+k] * lb[2] + m[12+k];
+        if (sweep->OutsideSlab(a, b, out.r)) return false;
+    }
     for (int k = 0; k < 3; ++k) {
         out.origin[k] = m[12 + k];
         out.a[k] = m[k] * la[0] + m[4 + k] * la[1] + m[8 + k] * la[2] + m[12 + k];
@@ -696,6 +707,12 @@ bool ReadCapsule(u8* ragdoll, size_t bone, Capsule& out, u8* module = nullptr) {
         }
     }
     return std::isfinite(out.r) && out.r > 0.0f && out.r < (target ? 3.0f : 1.0f);
+}
+
+bool ReadCapsule(u8* ragdoll, size_t bone, Capsule& out) {
+    const auto table = GetCapsuleBodies(ragdoll, g_base);
+    return table.count == E::BodyCount &&
+           ReadCapsuleBody(table, bone, out, g_base, false);
 }
 
 // Once per ragdoll (logs): each hurtbox capsule's radius and length (the HKX has Pelvis01 0.123,
@@ -1560,29 +1577,85 @@ bool MapSpherePathClear(Body::Vec3 from, Body::Vec3 to, float radius) {
 // The render-camera hook reads the same live Havok bodies as physical evasion.
 // Restrict the query to the verified victim's ragdoll; a camera-layer world cast
 // cannot distinguish the hunter, another enemy, and the intended victim.
-size_t VictimCapsules(const u8* victim, Body::Vec3 root, float scale,
-                      std::span<GrabCamera::CollisionCapsule> out) {
-    if (!g_map_base || !Plausible(victim)) return 0;
+static CapsuleBodies VictimBodies(const u8* victim) {
+    if (!g_map_base || !Plausible(victim)) return {};
     u8* const ctrl = Read<u8*>(victim + OffsetChrCtrl);
-    if (!Plausible(ctrl) || Read<const u8*>(ctrl + OffsetCtrlOwner) != victim) return 0;
+    if (!Plausible(ctrl) || Read<const u8*>(ctrl + OffsetCtrlOwner) != victim) return {};
     u8* const ragdoll = Read<u8*>(ctrl + OffsetRagdoll);
     if (!Plausible(ragdoll) || Read<u8*>(ragdoll) != g_map_base + RagdollVtableRva ||
-        Read<const u8*>(ragdoll + OffsetRagdollOwner) != victim) return 0;
-    u8* const system = Read<u8*>(ragdoll + OffsetRagdollSystem);
-    if (!Plausible(system)) return 0;
-    const s32 count = Read<s32>(system + OffsetSystemBodyCount);
-    if (count <= 0 || count > 128) return 0;
+        Read<const u8*>(ragdoll + OffsetRagdollOwner) != victim) return {};
+    return GetCapsuleBodies(ragdoll, g_map_base);
+}
+
+template<class Visit>
+static size_t VisitVictimCapsules(const u8* victim, Body::Vec3 root, float scale, size_t limit,
+                                 Visit visit) {
+    const auto table = VictimBodies(victim);
     size_t used = 0;
-    for (s32 i = 0; i < count && used < out.size(); ++i) {
+    for (s32 i = 0; i < table.count && used < limit; ++i) {
         Capsule c{};
-        if (!ReadCapsule(ragdoll, i, c, g_map_base)) continue;
+        if (!ReadCapsuleBody(table, i, c, g_map_base, true)) continue;
         const Body::Vec3 a{c.a[0], c.a[1], c.a[2]}, b{c.b[0], c.b[1], c.b[2]};
         // Reject stale/reused body IDs and obviously unrelated transforms.
         if (Body::Length(a - root) > 6.0f * scale ||
             Body::Length(b - root) > 6.0f * scale) continue;
-        out[used++] = {a, b, c.r};
+        if (!visit(used++, a, b, c.r)) break;
     }
     return used;
+}
+
+// Stream this victim's validated live shapes. A zero-distance block ends the whole query.
+bool ClipPickSlide(const u8* victim, Body::Vec3 root, PickHook::SlideSweep& sweep) {
+    const auto table = VictimBodies(victim);
+    for (int i = 0; i < table.count; ++i) {
+        Capsule c{};
+        if (!ReadCapsuleBody<true>(table, i, c, g_map_base, true, &sweep)) continue;
+        const Body::Vec3 a{c.a[0], c.a[1], c.a[2]}, b{c.b[0], c.b[1], c.b[2]};
+        if (Body::LengthSq(a - root) > 36.f || Body::LengthSq(b - root) > 36.f) continue;
+        sweep.Clip(a, b, c.r);
+        if (sweep.Travel() <= 0.f) return false;
+    }
+    return true;
+}
+
+size_t VictimCapsules(const u8* victim, Body::Vec3 root, float scale,
+                      std::span<GrabCamera::CollisionCapsule> out) {
+    return VisitVictimCapsules(victim, root, scale, out.size(),
+        [&](size_t i, Body::Vec3 a, Body::Vec3 b, float r) {
+            out[i] = {a, b, r};
+            return true;
+        });
+}
+
+// Keep the same first 64 validated hurtboxes as the original contact query.
+float VictimSawBiteDepth(const u8* victim, Body::Vec3 root, Body::Vec3 blade) {
+    float depth = -1.f;
+    VisitVictimCapsules(victim, root, 1.f, 64, [&](size_t, Body::Vec3 a, Body::Vec3 b, float r) {
+        if (r > 2.f) return true;
+        const auto ab = b - a;
+        const float len2 = Body::LengthSq(ab);
+        const float t = len2 > 1e-8f ? std::clamp(Body::Dot(blade - a, ab) / len2, 0.f, 1.f) : 0.f;
+        const float d2 = Body::LengthSq(blade - (a + ab * t));
+        const float reach = r + Tricks::BiteReachM;
+        if (d2 > reach * reach) return true;
+        const float deep = r + Tricks::BiteDeepM;
+        if (d2 <= deep * deep) {
+            depth = 1.f;
+            return false;
+        }
+        depth = std::max(depth, Tricks::BiteDepth(std::sqrt(d2) - r));
+        return true;
+    });
+    return depth;
+}
+
+float VictimCapsuleVolume(const u8* victim, Body::Vec3 root, size_t limit) {
+    float volume = 0.f;
+    VisitVictimCapsules(victim, root, 1.f, limit, [&](size_t, Body::Vec3 a, Body::Vec3 b, float r) {
+        volume += 3.14159265f * r * r * (Body::Length(b - a) + 4.f * r / 3.f);
+        return true;
+    });
+    return volume;
 }
 
 GrabCamera::SurfaceRay CastVisceralSurface(const u8* victim, Body::Vec3 eye,

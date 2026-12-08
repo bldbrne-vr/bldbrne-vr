@@ -18,8 +18,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
-      - name: Fetch UI and JSON dependencies
-        run: git submodule update --init externals/dear_imgui externals/json
+      - name: Fetch launcher dependencies
+        run: git submodule update --init externals/dear_imgui externals/json externals/miniz externals/pugixml externals/vulkan-headers externals/xxhash
       - name: Configure
         run: cmake -S launcher -B build/launcher -A x64
       - name: Build

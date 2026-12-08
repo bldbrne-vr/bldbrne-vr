@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 // The riposte burst's brightness meter (vr.ini riposte_style; renderer_vulkan/vr_riposte_meter.cpp):
 // one group of 256 reads a 16 x 16 grid of texels in each eye's rect and writes their mean

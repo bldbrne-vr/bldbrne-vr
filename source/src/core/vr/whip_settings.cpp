@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #include <algorithm>
 #include <atomic>
@@ -27,6 +27,7 @@ void ParseCutterLab(const std::string& value, CutterLab& out) {
     // it must not turn the lash off - whip_cutter_lash does); else the lab's names, from the
     // built-in dials (names this chain has no use for are left out).
     CutterLab lab{};
+    lab.pstart = out.pstart; // whip_cutter_unroll_speed's, unless the lab names its own
     bool guided = false; // the lab's model=guided keeps its guide vector; any other, none
     std::size_t at = 0;
     const bool pairs = !(value == "0" || value == "1" || value == "off" || value.empty());
@@ -80,6 +81,7 @@ void ParseCutterLab(const std::string& value, CutterLab& out) {
         else if (k == "pkeep") lab.pkeep = std::clamp(v, 0.0f, 1.0f);
         else if (k == "pout") lab.pout = std::clamp(v, 0.5f, 20.0f);
         else if (k == "pin") lab.pin = std::clamp(v, 0.0f, 10.0f);
+        else if (k == "pstart") lab.pstart = std::clamp(v, 0.0f, 15.0f);
         else if (k == "pmin") lab.pmin = std::clamp(v, 0.0f, 1.0f);
         else if (k == "pturn") lab.pturn = std::clamp(v, 0.0f, 0.5f);
         else if (k == "pslow") lab.pslow = std::clamp(v, 0.0f, 3.0f);
@@ -112,6 +114,8 @@ bool ParseWhipSetting(const std::string& key, const std::string& value) {
     } else if (key == "whip_flick_recall") {
         s.flick_any = value == "any";
         s.flick_recall = s.flick_any || value == "1" || value == "true";
+    } else if (key == "whip_recall_sound_min_m") {
+        s.recall_sound_min_m = std::clamp(std::stof(value), 0.0f, 5.0f);
     } else if (key == "whip_cutter_start") {
         s.cutter_start = std::clamp(std::stof(value), 0.2f, 1.2f);
     } else if (key == "whip_cutter_keep") {
@@ -135,6 +139,12 @@ bool ParseWhipSetting(const std::string& key, const std::string& value) {
         s.cutter_lab.on = value == "1" || value == "true" || value == "on";
     } else if (key == "whip_cutter_lab") {
         ParseCutterLab(value, s.cutter_lab);
+    } else if (key == "whip_cutter_unroll_speed") {
+        s.cutter_lab.pstart = std::clamp(std::stof(value), 0.0f, 15.0f);
+    } else if (key == "cutter_unroll_28_seen") {
+        s.cutter_unroll_28_seen = value == "1" || value == "true" || value == "on";
+    } else if (key == "cutter_unroll_305_seen") {
+        s.cutter_unroll_305_seen = value == "1" || value == "true" || value == "on";
     } else if (key == "whip_cutter_reel_s") {
         const float v = std::stof(value);
         s.cutter_reel_s = v <= 0.0f ? 0.0f : std::clamp(v, 0.08f, 1.0f);
@@ -143,6 +153,22 @@ bool ParseWhipSetting(const std::string& key, const std::string& value) {
         s.cutter_full = v <= 0.0f ? 0.0f : std::clamp(v, 3.0f, 25.0f);
     } else if (key == "whip_pace") {
         s.pace = value == "1" || value == "true";
+    } else if (key == "whip_arm_latch_blood") {
+        // (vr.ini only, as whip_arm_heavy_speed.)
+        s.arm_latch_blood = value == "1" || value == "true";
+    } else if (key == "whip_arm_heavy_speed") {
+        // (vr.ini only, as whip_heavy_speed.)
+        const float v = std::stof(value);
+        s.arm_heavy_speed = v <= 0.0f ? 0.0f : std::clamp(v, 1.0f, 20.0f);
+    } else if (key == "whip_cutter_heavy_speed") {
+        // (vr.ini only, as whip_heavy_speed. 0: the whips' own.)
+        const float v = std::stof(value);
+        s.cutter_heavy_speed = v <= 0.0f ? 0.0f : std::clamp(v, 2.5f, 15.0f);
+    } else if (key == "whip_heavy_speed") {
+        // (vr.ini only, as whip_pace: not written into a new file. The default, 8.3, is set
+        // from the user's recorded sessions, still to be tuned by feel in the headset.)
+        const float v = std::stof(value);
+        s.heavy_speed = v <= 0.0f ? 0.0f : std::clamp(v, 2.5f, 15.0f);
     } else {
         return false;
     }
@@ -180,6 +206,9 @@ void WriteWhipDefaults(std::ostream& out) {
         << "whip_cutter_throw=" << (d.cutter_throw ? 1 : 0) << "\n"
         << "# a throw's front follows the hand: 0 as before .. 1 (very stiff)\n"
         << "whip_cutter_follow=" << d.cutter_follow << "\n"
+        << "# the Beast Cutter's roll-back sound only once this much chain has been out (m; 0 = "
+           "always);\n# the trigger rolling it back always sounds\n"
+        << "whip_recall_sound_min_m=" << d.recall_sound_min_m << "\n"
         << "# 1 = a stroke turning back brings the chain in, the next throws it out again\n"
         << "whip_cutter_turn=" << (d.cutter_turn ? 1 : 0) << "\n"
         << "# m/s: out, its tip faster than this keeps it out (0 = only your hand's speed)\n"
@@ -197,6 +226,13 @@ void WriteWhipDefaults(std::ostream& out) {
         << "# its dials (0: the built-in ones; else name=value,... pairs, as the Cutter Chain Lab "
            "copies them)\n"
         << "whip_cutter_lab=0\n"
+        << "# m/s: how fast a swing must be to start unrolling the Beast Cutter's chain (read 40 "
+           "cm out along\n# the weapon: the arm's swing and the wrist's). Higher: it stays shut "
+           "while you run or shake\n# your arms, and a soft flick no longer throws it. Out, it "
+           "stays out as before. 0 = 2.5, as before\n"
+        << "whip_cutter_unroll_speed=" << d.cutter_lab.pstart << "\n"
+        << "cutter_unroll_28_seen=1\n"
+        << "cutter_unroll_305_seen=1\n"
         << "# s: the reel-in once it starts (0 = 0.40)\n"
         << "whip_cutter_reel_s=" << d.cutter_reel_s << "\n";
 }
@@ -238,7 +274,8 @@ std::string WhipSettingsText() {
                                                                "pkeep={} pout={} pin={} pfollow={} "
                                                                "prate={} pground={} pspin={} "
                                                                "pspinacc={} pgrav={} pmin={} "
-                                                               "pturn={} pslow={} paccel={}",
+                                                               "pturn={} pslow={} paccel={} "
+                                                               "pstart={}",
                                                                s.cutter_lab.path, s.cutter_lab.ptaper,
                                                                s.cutter_lab.pzeta, s.cutter_lab.pdelay,
                                                                s.cutter_lab.pcurl, s.cutter_lab.pkeep,
@@ -247,7 +284,9 @@ std::string WhipSettingsText() {
                                                                s.cutter_lab.pground, s.cutter_lab.pspin,
                                                                s.cutter_lab.pspinacc, s.cutter_lab.pgrav,
                                                                s.cutter_lab.pmin, s.cutter_lab.pturn,
-                                                               s.cutter_lab.pslow, s.cutter_lab.paccel)
+                                                               s.cutter_lab.pslow,
+                                                               s.cutter_lab.paccel,
+                                                               s.cutter_lab.pstart)
                                                          : std::string{})
                                          : std::string{"0"});
 }

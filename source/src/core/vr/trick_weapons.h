@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #pragma once
 
@@ -14,17 +14,19 @@
 #include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <ostream>
 #include <string>
 #include <string_view>
 
 #include "core/vr/arm_ik.h"
+#include "core/vr/pick_hook.h"
 
 // Trick weapons played by hand (2026-10-12, not yet tried in the game).
 //
 // hand_transform (2026-10-12): what
 // the right grip does depends on the weapon (GripUseOf, RightGrip):
-//  - the Chikage, Hunter Axe, Burial Blade, Kirkhammer, Ludwig's Holy Blade and Rifle Spear: the
+//  - weapons such as Ludwig's Holy Blade and the Holy Moonlight Sword share a handle grab: the
 //    right grip frees the left hand; the left grip on the handle (core/vr/two_hand_grip.h) turns
 //    it into its two-handed form, which lasts only while both hands hold it (HoldForm);
 //  - the Blade of Mercy and Rakuyo: the right grip frees the left hand; take the hilt with it
@@ -69,6 +71,7 @@ struct Settings {
     bool kos_visions{true};    // the Kos ritual's vision (KosRitualAt; vr_kos_ritual.glsl)
     bool saw_spin{true};       // the transformed Whirligig Saw held in both hands: left trigger
                                // spins it (right in the optimized scheme) (SawSpin)
+    bool saw_bite{true};       // ... and bites while its blade is in an enemy (SawBite)
     bool tool_aim{true};       // the tools that fire something fly where you aim (ToolAims)
     bool melee_left{true};     // a left-hand swing attacks with the left hand's blade, claw, fist
     bool weapon_wall{true};    // solid weapons: they stop at walls and each other, thud, buzz,
@@ -80,6 +83,17 @@ struct Settings {
     bool weapon_wall_shape{true}; // ... the right weapon's shape against the other weapon fitted
                                   // to its own model (core/vr/weapon_fit.h, 2026-10-25; the walls
                                   // meet the line); 0: the line along its blade as in 0.7.0
+    float weapon_wall_give_m{0.03f}; // ... the weapon pressed on by the other dips under it, at
+                                     // most this far (solid_weapon.h Give; the user 2026-11-29);
+                                     // 0: it never moves, as before
+    float weapon_wall_give_after_m{0.02f}; // ... once they are pressed this far into each other
+                                           // (a light touch moves nothing); 0: from the first
+                                           // touch
+    float weapon_wall_give_turn_m{0.20f}; // ... and it knows where it is pressed: this far out
+                                          // from its grip half of that give is a turn about the
+                                          // grip (its tip dips), further out more of it, near the
+                                          // grip all of it moves (solid_weapon.h GiveTurn; the
+                                          // user 2026-12-01); 0: it only moves whole, as before
     bool haptics{true};
     float pull_m{0.15f};   // a split: the hands this much further apart than at the grab
                            // (18 cm until the tester, 2026-11-10: "15cm")
@@ -120,7 +134,8 @@ struct Settings {
     std::string l2_canned{"bloodletter,kos_parasite"};
     // chikage_scabbard (core/vr/chikage.h; the tester, 2026-11-19): the Chikage's scabbard on the
     // hip, or taken in the left hand. The blade slid into it comes out bloodied (the same blade:
-    // its next hit that lands deals chikage_blood_pct more); a seated blade drawn faster than
+    // the first swing that lands with it deals chikage_first_hit_pct more, once; the blood stays
+    // on till its time is up or a charged swing throws it); a seated blade drawn faster than
     // chikage_draw_speed (m/s) is the quick draw, the charged attack at once with a step forward
     // (the left stick ahead for chikage_draw_step_ms; 0: none). Its blooded form is both hands on
     // the handle, as the other grab weapons, now without the hunter's animation. 0: no scabbard
@@ -133,7 +148,16 @@ struct Settings {
     // (0 from that night: the dash, chikage.h DashM, is the draw's movement; the stick's step
     // after it felt like "a slow one after which feels bad".)
     float chikage_draw_step_ms{0.0f};
-    float chikage_blood_pct{30.0f};
+    // (chikage_blood_pct, 30, until 2026-12-02: then every hit; the user: "the first attack after
+    // the scabbard pull, do 10% more dmg, but only once")
+    float chikage_first_hit_pct{10.0f};
+    // pick_hook (core/vr/pick_hook.h; the user, 2026-12-02 and 12-03): the Church Pick held in
+    // both hands is an anchor: the hands haul the hunter to where it bites, his speed carries
+    // on, and thrust down on it he vaults. vr.ini only for now (a prototype: not written into a
+    // new file): pick_hook, pick_hook_gain, pick_hook_launch, pick_hook_glide_ms,
+    // pick_hook_slide_m, pick_hook_stamina, pick_hook_vault_stamina, pick_hook_vault_up_cm,
+    // pick_hook_vault_cm.
+    PickHook::Settings pick_hook{};
 };
 
 inline Settings& GetTrickSettings() {
@@ -169,12 +193,34 @@ inline bool ParseTrickSetting(const std::string& key, const std::string& value) 
         std::from_chars(value.data(), value.data() + value.size(), v);
         s.chikage_draw_step_ms =
             std::isfinite(v) ? std::clamp(v, 0.0f, 600.0f) : s.chikage_draw_step_ms;
-    } else if (key == "chikage_blood_pct") {
-        float v = s.chikage_blood_pct;
+    } else if (key == "chikage_first_hit_pct") {
+        float v = s.chikage_first_hit_pct;
         std::from_chars(value.data(), value.data() + value.size(), v);
-        s.chikage_blood_pct = std::isfinite(v) ? std::clamp(v, 0.0f, 100.0f) : s.chikage_blood_pct;
+        s.chikage_first_hit_pct =
+            std::isfinite(v) ? std::clamp(v, 0.0f, 100.0f) : s.chikage_first_hit_pct;
+    } else if (key == "pick_hook") {
+        s.pick_hook.enabled = on;
+    } else if (key == "pick_hook_slide_m") {
+        s.pick_hook.slide_m = std::clamp(std::stof(value), 0.5f, PickHook::MaxSlideM);
+    } else if (key == "pick_hook_gain") {
+        s.pick_hook.gain = std::clamp(std::stof(value), 0.25f, 4.0f);
+    } else if (key == "pick_hook_launch") {
+        s.pick_hook.launch = std::clamp(std::stof(value), 0.0f, 4.0f);
+    } else if (key == "pick_hook_glide_ms") {
+        s.pick_hook.glide_s = std::clamp(std::stof(value), 50.0f, 3000.0f) * 0.001f;
+    } else if (key == "pick_hook_stamina") {
+        s.pick_hook.stamina = std::clamp(static_cast<int>(std::lround(std::stof(value))), 0, 200);
+    } else if (key == "pick_hook_vault_stamina") {
+        s.pick_hook.vault_stamina =
+            std::clamp(static_cast<int>(std::lround(std::stof(value))), 0, 200);
+    } else if (key == "pick_hook_vault_up_cm") {
+        s.pick_hook.vault_up_m = std::clamp(std::stof(value), 20.0f, 300.0f) * 0.01f;
+    } else if (key == "pick_hook_vault_cm") {
+        s.pick_hook.vault_m = std::clamp(std::stof(value), 0.0f, 600.0f) * 0.01f;
     } else if (key == "saw_spin") {
         s.saw_spin = on;
+    } else if (key == "saw_bite") {
+        s.saw_bite = on;
     } else if (key == "kos_visions") {
         s.kos_visions = on;
     } else if (key == "tool_aim") {
@@ -186,6 +232,12 @@ inline bool ParseTrickSetting(const std::string& key, const std::string& value) 
         s.weapon_wall_map = value != "2";
     } else if (key == "weapon_wall_shape") {
         s.weapon_wall_shape = on;
+    } else if (key == "weapon_wall_give_cm") {
+        s.weapon_wall_give_m = std::clamp(std::stof(value), 0.0f, 6.0f) * 0.01f;
+    } else if (key == "weapon_wall_give_after_cm") {
+        s.weapon_wall_give_after_m = std::clamp(std::stof(value), 0.0f, 6.0f) * 0.01f;
+    } else if (key == "weapon_wall_give_turn_cm") {
+        s.weapon_wall_give_turn_m = std::clamp(std::stof(value), 0.0f, 100.0f) * 0.01f;
     } else if (key == "trick_haptics") {
         s.haptics = on;
     } else if (key == "hand_transform_pull_cm") {
@@ -233,8 +285,9 @@ inline void WriteTrickDefaults(std::ostream& out) {
     const auto b = [](bool v) { return v ? 1 : 0; };
     out << "# ---- Trick weapons played by hand ----\n"
         << "# 1 = transform by hand: for the Chikage, Hunter Axe, Burial Blade, Kirkhammer, "
-           "Ludwig's and Rifle\n# Spear the right grip frees the left hand, the left grip on the "
-           "handle transforms it, letting\n# go turns it back; the Blade of Mercy / Rakuyo: the "
+           "Ludwig's Holy Blade,\n# Holy Moonlight Sword and Rifle Spear the right grip frees the "
+           "left hand. Grab the handle with the\n# left grip to transform it. Releasing the hold "
+           "turns it back. The Blade of Mercy / Rakuyo: the "
            "right grip, then pull them apart; the\n# Bloodletter: hold the right grip, stab it "
            "into your chest; Tonitrus: hold the right grip\n# and lift it up; the Boom Hammer, the "
            "Beast Claw and Simon's Bowblade (into the bow): hold the right\n# grip (the Boom "
@@ -296,19 +349,23 @@ inline void WriteTrickDefaults(std::ostream& out) {
            "up as you swing\n"
         << "weapon_hum=" << b(d.weapon_hum) << "\n"
         << "# 1 = the Chikage's scabbard: slide the blade into the scabbard on your left hip (or "
-           "take the\n# scabbard in your left hand) and it comes out bloodied: its next hit that "
-           "lands deals this\n# much more (%); a seated blade pulled out fast (m/s) is the quick "
-           "draw, a charged attack\n# with a step forward (the left stick ahead this long, ms; 0: "
+           "take the\n# scabbard in your left hand) and it comes out bloodied: the first swing that "
+           "lands with it\n# deals this much more (%), once; a seated blade pulled out fast (m/s) "
+           "is the quick draw, a charged attack\n# with a step forward (the left stick ahead this long, ms; 0: "
            "none). Both hands on the handle:\n# its blooded form. (0: no scabbard play)\n"
         << "chikage_scabbard=" << b(d.chikage_scabbard) << "\n"
         << "chikage_draw_speed=" << d.chikage_draw_speed << "\n"
         << "chikage_draw_step_ms=" << d.chikage_draw_step_ms << "\n"
-        << "chikage_blood_pct=" << d.chikage_blood_pct << "\n"
+        << "chikage_first_hit_pct=" << d.chikage_first_hit_pct << "\n"
         << "# 1 = the transformed Whirligig Saw held with both hands (the left grip on its "
            "handle): left trigger\n# (right in the optimized scheme) held spins it up, let go it "
            "spins down (never the "
            "game's canned special)\n"
         << "saw_spin=" << b(d.saw_spin) << "\n"
+        << "# 1 = the spinning Whirligig Saw bites while its blade is in an enemy: a stronger, "
+           "rougher,\n# slower vibration in both hands for as long as it touches (0 = the "
+           "spin's own alone)\n"
+        << "saw_bite=" << b(d.saw_bite) << "\n"
         << "# 1 = the Kos Parasite's ritual (the left trigger held in form B, with the Milkweed "
            "rune) folds\n# the edge of your view into a kaleidoscope of flesh and eyes until its "
            "burst (the centre stays\n# clear); 0 = the game's ritual alone\n"
@@ -334,6 +391,17 @@ inline void WriteTrickDefaults(std::ostream& out) {
            "(read from\n# your game files: the folded Saw Cleaver's blade, an axe's head, the "
            "scythe; the walls meet a\n# line along its blade); 0 = a line along its blade\n"
         << "weapon_wall_shape=" << b(d.weapon_wall_shape) << "\n"
+        << "# press one weapon on the other and the one underneath dips a little, more the harder "
+           "you press,\n# at most this many cm (0 .. 6; 0 = it never moves)\n"
+        << "weapon_wall_give_cm=" << d.weapon_wall_give_m * 100.0f << "\n"
+        << "# ... starting once they are pressed this many cm into each other: a light touch moves "
+           "nothing\n# (0 .. 6; 0 = from the first touch)\n"
+        << "weapon_wall_give_after_cm=" << d.weapon_wall_give_after_m * 100.0f << "\n"
+        << "# ... and the weapon knows where it is pressed: pressed this many cm out from its "
+           "grip, half of\n# that dip is the weapon tipping about its grip (its tip goes down, the "
+           "grip stays); further out\n# more of it, near the grip the whole weapon gives (0 .. "
+           "100; 0 = it only moves whole)\n"
+        << "weapon_wall_give_turn_cm=" << d.weapon_wall_give_turn_m * 100.0f << "\n"
         << "trick_haptics=" << b(d.haptics) << "\n";
 }
 
@@ -368,11 +436,14 @@ constexpr bool UsesL1(std::int32_t family) {
 
 // Form B only while both hands hold the handle (HoldForm): the Chikage (20), the Hunter Axe (50),
 // the Burial Blade (51), the Kirkhammer (80), Ludwig's Holy Blade (81), the Rifle Spear (100),
-// Logarius' Wheel (120: its second handle, across the wheel; the tester, 2026-11-06) and the
-// Whirligig Saw (310; its grab does not need a right-grip squeeze first).
+// Logarius' Wheel (120: its second handle, across the wheel), the Holy Moonlight Sword (260), the
+// Whirligig Saw (310; its grab does not need a right-grip squeeze first) and the Church Pick
+// (300, since 2026-12-03: the user, after the first headset session with its hook: "the church
+// pick has a bug where if I leave the grip buttons it doesn't transform to its default
+// non-transformed mode"; the grip alone transformed it until then, and it stayed transformed).
 constexpr bool GrabFamily(std::int32_t family) {
     return family == 20 || family == 50 || family == 51 || family == 80 || family == 81 ||
-           family == 100 || family == 120 || family == 310;
+           family == 100 || family == 120 || family == 260 || family == 300 || family == 310;
 }
 
 // The Chikage played with its scabbard (Settings::chikage_scabbard, core/vr/chikage.h): its
@@ -633,6 +704,112 @@ inline constexpr bool SawSpinTrigger(bool optimized, bool left, bool right) {
     return optimized ? right : left;
 }
 
+// The Whirligig's cutting rumble follows the last enemy hit by a live grinding row.
+// Measure its current hurtboxes in native game units; the row has a 0.5 m sphere.
+constexpr float BiteReachM = 0.55f; // the blade's centre this near an enemy's body: touching
+constexpr float BiteDeepM = 0.20f;  // ... and this near: fully in
+constexpr float BiteTouch = 0.6f;   // the load of a bare touch (the rest by depth)
+constexpr float BiteRiseS = 0.05f;
+constexpr float BiteFallS = 0.10f;
+// A long cut eases to this share of its load over BiteSettleS, so it does not numb the hand.
+constexpr float BiteSettle = 0.75f;
+constexpr float BiteSettleS = 3.0f;
+constexpr float BiteRumble = 0.25f;   // added to SpinRumble at full load
+constexpr float BiteGrain = 0.14f;    // added to SpinGrain
+constexpr float BiteSlow = 0.35f;     // the teeth's rate, this share slower (14 -> about 9 a second)
+constexpr float BiteCatchHz = 5.3f;   // the second catch (not a multiple of the teeth's rate)
+constexpr float BiteCatch = 0.07f;
+constexpr float BiteCap = 0.9f;       // the level never over this
+// The game's word on the contact is this fresh (it comes once a game frame; older: no contact).
+constexpr std::int64_t BiteFreshNs = 120'000'000;
+constexpr bool BiteFresh(std::int64_t ns, std::int64_t now) {
+    return ns > 0 && now >= ns && now - ns < BiteFreshNs;
+}
+
+// How deep the blade is in a body `distance_m` from its centre to the body's surface (negative
+// inside it): < 0 not touching, 0 just touching .. 1 fully in.
+constexpr float BiteDepth(float distance_m) {
+    if (!(distance_m <= BiteReachM)) {
+        return -1.0f; // (a broken number too)
+    }
+    const float d = (BiteReachM - distance_m) / (BiteReachM - BiteDeepM);
+    return d > 1.0f ? 1.0f : d;
+}
+
+// Retain a confirmed victim across one native hit interval so a sustained cut does not pulse
+// off between rows 931 and 932. No guest pointers are retained.
+constexpr std::uint64_t SawHitReceipt(std::uint32_t serial, std::uint32_t victim) {
+    return (std::uint64_t{serial} << 32) | victim;
+}
+
+class SawContactProbe {
+public:
+    template<class Measure>
+    std::optional<float> Step(std::uint32_t serial, std::uint64_t receipt, std::int64_t now,
+                              Measure measure) {
+        if (serial != current) {
+            previous = current;
+            current = serial;
+        }
+        const auto hit = static_cast<std::uint32_t>(receipt >> 32);
+        const auto victim = static_cast<std::uint32_t>(receipt);
+        if (!victim || !hit || (hit != current && hit != previous)) return ClearTouch();
+        if (now < next) return {};
+        constexpr std::int64_t period = 1'000'000'000 / 30;
+        // Keep cadence across small frame-time variations without catching up after a hitch.
+        next = (next && now - next < period ? next : now) + period;
+        const float depth = measure(victim);
+        if (!(depth >= 0.0f)) return ClearTouch();
+        touching = true;
+        return depth;
+    }
+
+    bool Stop() {
+        if (!current) return false;
+        const bool notify = touching;
+        *this = {};
+        return notify;
+    }
+
+private:
+    std::optional<float> ClearTouch() {
+        if (!touching) return {};
+        touching = false;
+        return -1.0f;
+    }
+    std::uint32_t current{}, previous{};
+    std::int64_t next{};
+    bool touching{};
+};
+
+// The load on the saw (0 free .. 1 fully in), following the contact.
+class SawBite {
+public:
+    // `depth`: BiteDepth, < 0 for no contact.
+    float Step(float depth, float dt) {
+        dt = std::isfinite(dt) ? std::clamp(dt, 0.0f, 0.1f) : 0.0f;
+        const bool in = depth >= 0.0f;
+        held = in ? held + dt : 0.0f;
+        const float settle =
+            1.0f - (1.0f - BiteSettle) * std::clamp(held / BiteSettleS, 0.0f, 1.0f);
+        const float goal =
+            in ? (BiteTouch + (1.0f - BiteTouch) * std::min(depth, 1.0f)) * settle : 0.0f;
+        const float step = dt / (goal > load ? BiteRiseS : BiteFallS);
+        load += std::clamp(goal - load, -step, step);
+        return load;
+    }
+    float Load() const {
+        return load;
+    }
+    void Reset() {
+        *this = SawBite{};
+    }
+
+private:
+    float load{0.0f};
+    float held{0.0f}; // s of unbroken contact
+};
+
 class SawSpin {
 public:
     enum class Event : std::uint8_t {
@@ -648,9 +825,11 @@ public:
         float level{0.0f}; // the feel's level in the hands (0: none)
     };
 
-    Out Step(bool trigger, bool both_hands, float dt) {
+    // `load`: the blade in an enemy (SawBite, 0 free .. 1): none changes nothing.
+    Out Step(bool trigger, bool both_hands, float dt, float load = 0.0f) {
         Out out{};
         dt = std::max(dt, 0.0f);
+        load = std::isfinite(load) ? std::clamp(load, 0.0f, 1.0f) : 0.0f;
         const bool want = trigger && both_hands;
         if (want != wanted) {
             wanted = want;
@@ -663,10 +842,16 @@ public:
         } else if (out.event == Event::None && !want && was > 0.0f && rev <= 0.0f) {
             out.event = Event::Still;
         }
-        phase = std::fmod(phase + dt * SpinTeethHz * rev, 1.0f);
-        const float grain = phase < 0.5f ? SpinGrain : -SpinGrain;
+        phase = std::fmod(phase + dt * SpinTeethHz * rev * (1.0f - BiteSlow * load), 1.0f);
+        const float grain_size = SpinGrain + BiteGrain * load;
+        const float grain = phase < 0.5f ? grain_size : -grain_size;
+        // The bite's second catch: a short push and a longer ease, under the teeth.
+        catch_phase = load > 0.0f ? std::fmod(catch_phase + dt * BiteCatchHz * rev, 1.0f) : 0.0f;
+        const float caught = (catch_phase < 0.35f ? BiteCatch : -0.5f * BiteCatch) * load;
         out.rev = rev;
-        out.level = rev > 0.0f ? rev * (SpinRumble + grain) : 0.0f;
+        out.level = rev > 0.0f
+                        ? std::min(rev * (SpinRumble + BiteRumble * load + grain + caught), BiteCap)
+                        : 0.0f;
         return out;
     }
 
@@ -681,6 +866,7 @@ private:
     bool wanted{false};
     float rev{0.0f};
     float phase{0.0f};
+    float catch_phase{0.0f};
 };
 
 // Verified against CUSA03173 v1.09: WP_A_1707_2.anibnd contains a148_052910_2.hkx.
@@ -1044,6 +1230,26 @@ inline Vec3 HeadingAt(Vec3 heading, float pitch) {
     flat = Body::Normalize(flat, Vec3{0.0f, 0.0f, -1.0f});
     return flat * std::cos(pitch) + Vec3{0.0f, std::sin(pitch), 0.0f};
 }
+// Retail Bullet.param: the three Moonlight emitters (1100, 1110, 1120) each release a
+// travelling crescent at 20 m/s. Extend only the crescent so its spawn and speed stay native.
+constexpr bool IsMoonWaveCrescent(std::int32_t bullet) {
+    return bullet == 1101 || bullet == 1111 || bullet == 1121;
+}
+inline float MoonWaveFlightLife(float life) {
+    constexpr float ExtraFlightS = 1.2f / 20.0f;
+    return life > 0.0f && std::isfinite(life) ? life + ExtraFlightS : life;
+}
+
+// Inventory lookup returns -1 for an unreadable stack. Either known positive stack suffices.
+constexpr bool MoonWaveHasAmmo(int quicksilver, int blood) {
+    return quicksilver > 0 || blood > 0;
+}
+
+template <typename RollPercent>
+int MoonWaveBulletCost(bool launched, RollPercent roll_percent) {
+    return launched && roll_percent() < 64 ? 1 : 0; // roll_percent returns 0..99
+}
+
 // The crossing's flight: your view's heading (the forward when you look straight up or down), the
 // sword's up/down toward the horizon (a chop: level).
 inline Vec3 MoonWaveLine(Vec3 gaze, Vec3 blade_axis, Vec3 forward, bool chop) {

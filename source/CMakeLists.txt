@@ -995,12 +995,18 @@ set(CORE src/core/aerolib/stubs.cpp
          src/core/vr/bloodborne_gun.h
          src/core/vr/bloodborne_givekit.cpp
          src/core/vr/bloodborne_givekit.h
+         src/core/vr/bloodborne_cold_one.cpp
+         src/core/vr/bloodborne_cold_one.h
          src/core/vr/bloodborne_kos_lights.cpp
          src/core/vr/bloodborne_kos_lights.h
          src/core/vr/bloodborne_ebrietas.cpp
          src/core/vr/bloodborne_ebrietas.h
          src/core/vr/ebrietas_effect.h
          src/core/vr/ebrietas_effect_codec.h
+         src/core/vr/bloodborne_star_sheet.cpp
+         src/core/vr/bloodborne_star_sheet.h
+         src/core/vr/star_sheet.h
+         src/core/vr/star_sheet_codec.h
          src/core/vr/bloodborne_lamp_light.cpp
          src/core/vr/bloodborne_lamp_light.h
          src/core/vr/bloodborne_woods_shadows.cpp
@@ -1012,6 +1018,8 @@ set(CORE src/core/aerolib/stubs.cpp
          src/core/vr/door_knock.h
          src/core/vr/dual_blades.h
          src/core/vr/lamp_light.h
+         src/core/vr/cold_one.h
+         src/core/vr/cold_one_audio.h
          src/core/vr/kos_lights_data.h
          src/core/vr/kos_lights_icon.h
          src/core/vr/bloodborne_heal.cpp
@@ -1080,6 +1088,9 @@ set(CORE src/core/aerolib/stubs.cpp
          src/core/vr/bloodborne_menu.h
          src/core/vr/bloodborne_enemy_bars.cpp
          src/core/vr/bloodborne_enemy_bars.h
+         src/core/vr/bloodborne_push.cpp
+         src/core/vr/bloodborne_push.h
+         src/core/vr/push_policy.h
          src/core/vr/bloodborne_lights.cpp
          src/core/vr/bloodborne_shadow_cascades.cpp
          src/core/vr/bloodborne_shadow_cascades.h
@@ -1109,6 +1120,7 @@ set(CORE src/core/aerolib/stubs.cpp
          src/core/vr/respec_feel.h
          src/core/vr/bloodborne_lamps.h
          src/core/vr/vial_refill.h
+         src/core/vr/rolling_mist.h
          src/core/vr/soft_save.cpp
          src/core/vr/soft_save.h
          src/core/vr/soft_save_channel.h
@@ -1485,6 +1497,7 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/buffer_cache/upload_staging_state.h
                src/video_core/buffer_cache/fault_manager.cpp
                src/video_core/buffer_cache/fault_manager.h
+               src/video_core/buffer_cache/fill_notes.h
                src/video_core/buffer_cache/read_barrier_logic.h
                src/video_core/buffer_cache/memory_tracker.h
                src/video_core/buffer_cache/range_set.h
@@ -1828,6 +1841,8 @@ cmrc_add_resource_library(embedded-resources
         src/resources/vr/shaman_blade.dds
         src/resources/vr/sangiran17.bin
         src/resources/vr/messenger_skull.bin
+        src/resources/vr/cold_one_label_l.bin
+        src/resources/vr/cold_one_label_r.bin
         src/resources/vr/messenger_chunks.bin)
 
 if(NOT ENABLE_TESTS)

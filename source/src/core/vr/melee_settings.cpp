@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #include <algorithm>
 #include <ostream>
@@ -108,6 +108,12 @@ bool ParseMeleeSetting(const std::string& key, const std::string& value) {
         s.trail = Flag(value);
     } else if (key == "melee_charge_s") {
         s.charge_s = std::clamp(f(), 0.5f, 2.5f);
+    } else if (key == "charge_135_seen") {
+        s.charge_135_seen = Flag(value);
+    } else if (key == "charge_148_seen") {
+        s.charge_148_seen = Flag(value);
+    } else if (key == "charge_146_seen") {
+        s.charge_146_seen = Flag(value);
     } else if (key == "swing_buffer_ms") {
         s.swing_buffer_ms = std::clamp(f(), 0.0f, 400.0f);
     } else if (key == "melee_stamina_pct") {
@@ -240,8 +246,11 @@ void WriteMeleeDefaults(std::ostream& out) {
         << "melee_bite=" << (d.bite ? 1 : 0) << "\n"
         << "melee_whoosh=" << (d.whoosh ? 1 : 0) << "\n"
         << "melee_trail=" << (d.trail ? 1 : 0) << "\n"
-        << "# right trigger held this long: the next swing is charged (0.36 s: heavy)\n"
+        << "# right trigger held this long: the next swing is charged (0.22 s: heavy)\n"
         << "melee_charge_s=" << d.charge_s << "\n"
+        << "charge_135_seen=1\n"
+        << "charge_148_seen=1\n"
+        << "charge_146_seen=1\n"
         << "# a swing begun just before a stagger hands the attack back waits this long (ms) for "
            "it, then\n# its attack opens on the swing under way; later = refused (the deny tick); "
            "0 = refused at once\n"
@@ -298,11 +307,8 @@ void WriteMeleeDefaults(std::ostream& out) {
         << "melee_plunge_min_drop_m=" << d.plunge_min_drop_m << "\n"
         << "melee_plunge_damage=" << d.plunge_damage << "\n"
         << "melee_plunge_hold_s=" << d.plunge_hold_s << "\n"
-        << "# bullet deflection: an enemy's bullet that meets the right weapon bounces off it "
-           "(your swing\n# turns it) and hurts enemies. A swing's bounce within this many degrees "
-           "of the shooter goes\n# back at him 8 times in 10 (a still blade never; a bullet not "
-           "sent back keeps this far off him).\n# Caught this much short of the blade (cm); never "
-           "projectiles wider than this (m)\n"
+        << "# Hold the right weapon in a shot's path to block eligible ballistic shots.\n"
+           "# Swing into a projectile to deflect it. A well-aimed swing can return it to the shooter.\n"
         << "melee_deflect=" << (d.deflect ? 1 : 0) << "\n"
         << "# stamina per passive bullet block (0 = free); deliberate swats cost no extra.\n"
            "# Pellets launched together share a charge; a paid block pauses regeneration 0.35 s.\n"

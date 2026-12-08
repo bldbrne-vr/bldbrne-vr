@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 // The Kos ritual's peripheral vision (kos_visions): bruised, wet tissue and a few partly
 // concealed eyes. One small glance, then stillness. The forward view stays untouched;

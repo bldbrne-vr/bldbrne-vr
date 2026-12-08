@@ -1,0 +1,145 @@
+// SPDX-FileCopyrightText: 2026 BB-VR contributors
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
+#pragma once
+
+#include <atomic>
+#include "common/types.h"
+#include "core/vr/dual_blades.h"
+#include "core/vr/iframe_extend.h"
+#include "core/vr/lean_dodge.h"
+
+namespace VR::DualBlades {
+
+struct LeanHit {
+    s64 swing_ns{}; // creation of the matched physical attack; survives window serial resets
+    s32 variation{};
+    bool left{};
+};
+
+constexpr bool IsBladeFamily(s32 family) {
+    return family == 40 || family == 270;
+}
+
+constexpr bool SwingBlocksLean(bool blade_equipped, bool follow_through, bool busy,
+                              float seconds_since_attack) {
+    if (blade_equipped) return busy && !follow_through;
+    return busy || seconds_since_attack < 0.20f;
+}
+
+constexpr u32 LeanWindowMs = 900;
+// An earned full lean takes 0.731 m/s at the default setting and scales with custom speeds.
+constexpr float LeanSpeedScale = 0.731f / Lean::DefaultSpeed;
+constexpr float LeanDistanceScale = 0.85f;
+constexpr u32 LeanExtraMs = 80;
+
+constexpr u32 EarlyGrantMs(u32 configured_ms, bool boosted) {
+    return std::min(configured_ms, Lean::EarlyMs + (boosted ? 10u : 0u));
+}
+
+inline void EaseFullLean(Lean::Config& config) {
+    config.speed *= LeanSpeedScale;
+    config.dist_m *= LeanDistanceScale;
+}
+
+constexpr u32 LongBonusMs(u32 full_ms) {
+    return std::min(Lean::ExtraMs, Iframes::LeanGrant::MaxMs -
+                                      std::min(full_ms, Iframes::LeanGrant::MaxMs));
+}
+
+constexpr float RimFadeS = 0.060f;
+// The sample's top bit: this update's protection is an earned full lean's (LeanOutput::blade_hit).
+// The expiry under it has 55 bits of microseconds: a thousand years.
+constexpr u64 RimEarnedBit = u64{1} << 63;
+
+// Only the game writes this sample. The presenter checks the setting and the equipped weapon.
+// The headset can present between game updates. Only advertise the interval the game
+// actually confirmed, even if the last update stalls just before the grant expires.
+inline u64 RimSample(u64 now_us, float dt, float remaining, bool earned = false) {
+    const float window = std::max(remaining + dt, 0.f);
+    const u64 duration_us = static_cast<u64>(std::min(dt, window) * 1'000'000.f);
+    if (!duration_us) return 0;
+    const auto intensity = static_cast<u64>(255 * std::min(window / RimFadeS, 1.f));
+    const u64 expiry = now_us + duration_us;
+    return (((expiry << 8) | intensity) & ~RimEarnedBit) | (earned ? RimEarnedBit : 0);
+}
+
+constexpr float RimStrength(u64 sample, u64 now_us) {
+    return now_us < ((sample & ~RimEarnedBit) >> 8)
+               ? static_cast<float>(sample & 255) / 255.f : 0.f;
+}
+
+// The sample is an earned lean's (only meaningful while RimStrength is above zero).
+constexpr bool RimEarned(u64 sample) {
+    return (sample & RimEarnedBit) != 0;
+}
+
+// A single charge shared by the hands. Refresh its deadline without changing its identity:
+// an offhand hit can land between the headset's lean request and the game's protected update.
+// Keep the last identity after spending/clearing so a delayed request cannot take a new charge.
+class LeanCharge {
+public:
+    void Hit(LeanHit hit, u64 now_ms) {
+        if (hit.swing_ns <= 0 || !IsDualBlades(hit.variation)) return;
+        auto& last = swings[hit.left];
+        s64 previous = last.load(std::memory_order_relaxed);
+        do {
+            if (hit.swing_ns <= previous) return;
+        } while (!last.compare_exchange_weak(previous, hit.swing_ns, std::memory_order_relaxed));
+        u64 state = latest.load(std::memory_order_relaxed);
+        for (;;) {
+            const u64 time = state >> TokenBits;
+            const u64 token = state & TokenMask;
+            const u64 hit_time = now_ms + 1;
+            if (time > hit_time) return;
+            u64 id = token;
+            if (!time || hit_time - time >= LeanWindowMs || Weapon(token) != hit.variation) {
+                const u64 sequence = ((token >> 2) + 1) & (TokenMask >> 2);
+                id = ((sequence ? sequence : 1) << 2) | (hit.variation == 2700 ? 2u : 0u);
+            }
+            if (latest.compare_exchange_weak(state, (hit_time << TokenBits) | id,
+                                             std::memory_order_relaxed)) return;
+        }
+    }
+
+    u64 Available(s32 equipped, u64 now_ms) {
+        u64 state = latest.load(std::memory_order_relaxed);
+        if (!(state >> TokenBits)) return 0;
+        const u64 token = state & TokenMask;
+        if (Weapon(token) == equipped) {
+            // The damage thread can publish just after this reader sampled its clock.
+            if (now_ms + 1 < (state >> TokenBits)) return 0;
+            if (Fresh(state, now_ms)) return token;
+        }
+        latest.compare_exchange_strong(state, token, std::memory_order_relaxed);
+        return 0;
+    }
+
+    bool Claim(u64 token, u64 now_ms) {
+        u64 state = latest.load(std::memory_order_relaxed);
+        while (token && (state & TokenMask) == token && Fresh(state, now_ms)) {
+            if (latest.compare_exchange_weak(state, token, std::memory_order_relaxed)) return true;
+        }
+        return false;
+    }
+    void Clear() { latest.fetch_and(TokenMask, std::memory_order_relaxed); }
+    u64 Latest() const {
+        const u64 state = latest.load(std::memory_order_relaxed);
+        return (state >> TokenBits) ? state & TokenMask : 0;
+    }
+
+private:
+    static constexpr unsigned TokenBits = 24;
+    static constexpr u64 TokenMask = (u64{1} << TokenBits) - 1;
+    static s32 Weapon(u64 token) { return (token & 2) ? 2700 : 400; }
+    static bool Fresh(u64 state, u64 now_ms) {
+        const u64 time = state >> TokenBits;
+        // A concurrent refresh can be newer than the hook's sampled clock.
+        return time && (now_ms + 1 < time || now_ms + 1 - time < LeanWindowMs);
+    }
+    std::atomic<s64> swings[2]{};
+    std::atomic<u64> latest{};
+};
+
+inline LeanCharge lean_charge;
+
+} // namespace VR::DualBlades

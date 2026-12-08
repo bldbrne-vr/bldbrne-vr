@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #pragma once
 
@@ -14,6 +14,7 @@
 #include <cstdint>
 
 #include "core/vr/melee_moves.h"
+#include "core/vr/melee_settings.h"
 #include "core/vr/swing_detector.h"
 
 // Physical melee: the swing IS the attack (melee=physical). No attack animation plays: the hunter
@@ -25,7 +26,7 @@
 //
 // This header is the pure part, unit-tested in tests/test_melee_window.cpp:
 //  - ChooseMove: which of the weapon's rows (core/vr/melee_moves.h) a swing opens: light, heavy
-//    (a wound-up stroke, or the right trigger held 0.36 s) or charged (the trigger held
+//    (a wound-up stroke, or the right trigger held 0.22 s) or charged (the trigger held
 //    melee_charge_s), in the weapon's current form; a missing heavier move falls back to a lighter
 //    one of the same form.
 //  - WindowTracker (the presenter, every XR frame): when a swing's window opens and closes. It
@@ -492,9 +493,11 @@ private:
 // ---- The presenter's window ---------------------------------------------------------------------
 
 // The right hand's wound-up heavies at most one in this many seconds (TrackerConfig::
-// heavy_cooldown_s; the tester, 2026-11-01: wide, large swings may be heavies, "but in that case
-// that needs to have a cooldown so not all of them count"). The whip forms keep theirs.
-constexpr float HeavyCooldownS = 4.0f;
+// heavy_cooldown_s; the user, 2026-11-01: wide, large swings may be heavies, "but in that case
+// that needs to have a cooldown so not all of them count"). The whip forms keep theirs. 3 s since
+// 2026-12-03 (4 before; the user, with the heavy's speed check doing the rest: "shorten it to 3s":
+// in a 2 minute session it had turned 20 of 59 wound-up swings into lights).
+constexpr float HeavyCooldownS = 3.0f;
 
 struct TrackerConfig {
     bool onset{true};            // melee_open=onset (else the window opens at the commit)
@@ -528,12 +531,46 @@ struct TrackerConfig {
     float carried_lash_gap_s{0.3f};
     float min_interval{0.35f};   // between windows that counted (melee_budget=0 only)
     float merge_s{0.5f};         // a commit this soon after a window that hit stays that window
-    float charge_heavy_s{0.36f}; // right trigger held: heavy
-    float charge_full_s{1.25f};  // ... charged (melee_charge_s)
+    // Holding the right trigger this long arms the heavy and gives its ready tick.
+    float charge_heavy_s{0.22f};
+    float charge_full_s{MeleeSettings::DefaultChargeS};
     float charge_keep_s{0.9f};   // armed this long after it is let go (a fresh squeeze restarts)
     BudgetConfig budget{};       // the swing rate (melee_budget; replaces min_interval)
     float hold_s{0.15f};         // melee_left's counter-motion window (TrackerInput::hold_ago)
 };
+
+// A wound-up swing that lands before the classifier's verdict (it comes with the stroke's end, up
+// to 0.3 s after the commit; a close enemy is hit in the first milliseconds): a heavy only once
+// the weapon hand has reached its weapon's own heavy speed (`heavy_speed`, m/s; 0: no rule), else
+// a light (the user, 2026-12-01: "a heavy should be hard to happen (unless we actually hold the
+// trigger then it's easy), it should feel exhilarating and with force"). A trigger-armed heavy
+// or charged swing has its verdict from its opening (`verdict_known`), so the trigger's is never
+// asked. `force_peak`: the hand's peak in its stroke so far (m/s, from the head;
+// Window::force_peak). Each hit asks for itself: nothing is kept from one hit to the next, and the
+// classifier's verdict, once it is there, is the swing's own.
+// Loosened a bit (the user, 2026-12-01 night: "losen a bit the early check. Eg if trigger
+// (250ms) + early maybe always heavy. And for no trigger then just relax it a tiny bit"): a swing
+// armed by the trigger is not asked for a hit in its first ArmedEarlyS (an enemy at arm's length
+// is touched before the hand is up to speed; `since_open_s`, from its attack's opening), and
+// without the trigger the hit asks EarlyHitShare of the weapon's speed.
+inline constexpr float EarlyHitShare = 0.95f;
+inline constexpr float ArmedEarlyS = 0.15f;
+inline constexpr float ArmedVerdictWaitS = 0.1f; // (WindowTracker: its light verdict after a close)
+constexpr bool HitIsLight(MoveKind kind, bool verdict_known, float force_peak, float heavy_speed,
+                          bool armed = false, float since_open_s = 0.0f) {
+    if (kind != MoveKind::Heavy || verdict_known || !(heavy_speed > 0.0f)) {
+        return false;
+    }
+    return armed ? since_open_s > ArmedEarlyS && !(force_peak >= heavy_speed)
+                 : !(force_peak >= heavy_speed * EarlyHitShare);
+}
+
+// The game's attack is over: a heavy's stamina goes back down to a light's when no hit of it was
+// paid as a heavy's and it was judged light or did hit (every hit landed without the force). A
+// heavy that hit nothing and was not judged light keeps its cost: a missed heavy is a heavy.
+constexpr bool HeavyCostBack(MoveKind kind, bool heavy_hit, bool verdict_light, int hits) {
+    return kind == MoveKind::Heavy && !heavy_hit && (verdict_light || hits > 0);
+}
 
 struct TrackerInput {
     float dt{0.0f};
@@ -542,6 +579,17 @@ struct TrackerInput {
     bool stroke_live{false};
     unsigned stroke{0};
     bool cocked{false};
+    // m/s: the hand speed the weapon's heavy takes (0: none, as it was; core/vr/windup_weapon.h).
+    float heavy_speed{0.0f};
+    // ... and the classifier's stroke in progress (`stroke`): its hand's peak so far (it began
+    // before a window that opens at the commit; Classifier::CurrentHandPeak) and whether the
+    // hand's tracking was lost in it (the benefit of the doubt, as the classifier's own).
+    float stroke_hand_peak{0.0f};
+    bool stroke_hand_lost{false};
+    float fired_hand_peak{0.0f}; // ... and the committed stroke's own peak (with `fired`)
+    // m/s: the hand speed a swing armed by the trigger as a heavy still takes (0: none, as it
+    // was; core/vr/windup_weapon.h TriggerHeavySpeed).
+    float armed_speed{0.0f};
     bool recovery{false};    // the stroke brings the weapon back (Classifier::Recovery)
     float blade_rate{0.0f};  // rad/s
     float stroke_peak{0.0f}; // rad/s
@@ -560,6 +608,8 @@ struct TrackerInput {
     bool trigger{false};   // the right trigger held
     // The game: the newest window serial that hit an enemy (Hit events).
     std::uint32_t hit_serial{0};
+    // ... and the newest whose hit the game paid as a heavy's (MeleeEvent::heavy).
+    std::uint32_t heavy_hit_serial{0};
     // ... and the last few Hit events' serials, any order (0: none): a hit of a window given back
     // as a miss, reported after a newer window's (the newest alone hid it).
     std::array<std::uint32_t, MissPending> recent_hits{};
@@ -575,6 +625,7 @@ struct TrackerInput {
     // ... and the heaviest move it has in that form (ChooseMove's fallback: a heavy swing of a
     // weapon without a heavy row opens its light row, and costs a light's charge).
     MoveKind top{MoveKind::Charged};
+    bool scrape_ready{false};
     // melee_left: an off-hand stroke that holds a charge started this long ago (s; < 0: none).
     // Within TrackerConfig::hold_s of a swing's own start (either first) it may be that swing's
     // counter-motion: a wound-up swing one short waits (unpaid) for its commit or that charge back
@@ -591,9 +642,11 @@ struct Window {
     bool open{false};
     bool committed{false}; // through the swing gate (an onset window until then)
     bool aborted{false};   // closed without committing: no stamina for it unless it hit
+    bool interrupted{false}; // a context reset or swings disabled, even if already committed
     bool cocked{false};    // the stroke started wound up
     // The classifier's light / heavy for a heavy window opened on a wound-up stroke (a lighter
-    // verdict: the game's update gives the stamina difference back if nothing was hit yet).
+    // verdict: its hits from then on are lights, and the game's update gives the stamina
+    // difference back when no hit of it was a heavy's; before it, HitIsLight).
     bool verdict_known{false};
     MoveKind verdict{MoveKind::Light};
     unsigned stroke{0};
@@ -602,9 +655,15 @@ struct Window {
     float tip_speed{0.0f};      // now
     float tip_peak{0.0f};       // the window's peak so far
     float hand_peak{0.0f};      // m/s: the weapon hand's peak (head-relative) so far
+    float force_peak{0.0f};     // m/s: ... of its whole stroke so far, for its heavy (HitIsLight)
+    // m/s: armed by the trigger as a heavy, the hand speed it still takes (TrackerInput::
+    // armed_speed; 0: none). Its verdict is open until the hand has had that speed (then a
+    // heavy), or its window closes without (then a light, as a wound-up swing judged light).
+    float armed_speed{0.0f};
     float arc_peak{0.0f};       // rad: the widest its stroke swept while it was open
     float since_counted{10.0f}; // from the last window that counted to this one's opening (s)
     bool hit{false};            // the game reported an enemy hit by it
+    bool heavy_hit{false};      // ... and paid one as a heavy's (TrackerInput::heavy_hit_serial)
     bool carried{false};       // this attack has followed a contact-held chain
     // The lashes it carried after its own (TrackerConfig::carried_lash_gap_s): the count, when the
     // last was counted (tracker clock, s; its opening at first) and the last stroke counted.
@@ -621,7 +680,9 @@ struct Window {
     bool unpaid{false};
     bool late{false};         // paid at its commit (nothing was free at the stroke's start)
     bool downgraded{false};   // wound up with one charge left: a light swing
+    bool own_recovery{false}; // opened on a stroke previously marked as a recovery
     bool flurry{false};       // wound up right after the last lash (TrackerConfig::flurry_s): light
+    bool wait_back{false};    // judged light without the force of a heavy: no heavy's wait from it
     bool cooled{false};       // wound up within heavy_cooldown_s of the last heavy: light
     std::uint8_t charges{0};  // the charges it holds (0: none, given back, or no budget)
     std::uint8_t left{0};     // free after it was paid (or when it could not be)
@@ -636,9 +697,11 @@ struct Window {
     // at its commit, no empty buzz (what it paid at its start comes back from the game when the
     // transform attack takes over and its own attack had hit nothing).
     bool flick{false};
+    bool scrape_heavy{false};
 };
 
 struct TrackerOutput {
+    bool scrape_spent{false};
     bool opened{false};
     bool committed{false}; // this frame
     bool closed{false};
@@ -667,6 +730,12 @@ class WindowTracker {
 public:
     const Window& Current() const {
         return w;
+    }
+    std::uint32_t PreviousCompletedStroke() const {
+        return previous_completed;
+    }
+    bool InFollowThrough(float seconds) const {
+        return w.committed && (w.open || t - w.close_t < seconds);
     }
     Charge ChargeState() const {
         return charge;
@@ -814,6 +883,7 @@ public:
         }
         TrackerInput r = in;
         r.cocked = false; // a revolution is light (heavy / charged: the trigger's charge)
+        r.armed_speed = 0.0f; // ... and no swing of the hand: the trigger's heavy is not asked
         Open(r, cfg, out, true, in.stroke, why);
         out.charge = charge;
         return out;
@@ -842,6 +912,7 @@ public:
         if (move == PoweredMove::CuttingDraw) draw_stroke = std::max(in.stroke, in.fired_stroke);
         w.powered = true;
         charge_used = Charge::None; // a refused discharge never arms a later ordinary swing
+        charge_hold_used = 0.0f;    // ... or gives a hold back
         return out;
     }
 
@@ -849,11 +920,13 @@ public:
     // committed) and drops the charge.
     TrackerOutput Reset(const char* why) {
         TrackerOutput out{};
+        w.interrupted = true;
+        previous_completed = 0;
         if (w.open) {
             Close(out, why);
         }
         charge = charge_used = Charge::None;
-        charge_hold = 0.0f;
+        charge_hold = charge_hold_used = 0.0f;
         charge_trigger_down = false;
         return out;
     }
@@ -868,6 +941,8 @@ public:
         draw_stroke = 0;
         onset_stroke = 0;
         refused_stroke = 0;
+        recovery_stroke = 0;
+        w.own_recovery = false;
     }
 
     TrackerOutput Step(const TrackerInput& in, const TrackerConfig& cfg) {
@@ -884,6 +959,9 @@ public:
         }
         refund_misses = cfg.budget.miss_refund;
         StepCharge(in, cfg, out);
+        if (in.heavy_hit_serial != 0 && in.heavy_hit_serial == w.serial) {
+            w.heavy_hit = true;
+        }
         if (in.hit_serial != 0 && in.hit_serial == w.serial && !w.hit) {
             w.hit = true;
             w.hit_t = t;
@@ -922,14 +1000,39 @@ public:
         if (in.gate == Kind::Ignored || (in.gate == Kind::Rejected && cfg.commit_tip <= 0.0f)) {
             refused_stroke = in.stroke;
         }
+        if (in.stroke_live && in.recovery) {
+            recovery_stroke = in.stroke;
+        }
+        // A window opened on a recovery can follow through once, on the gate's explicit
+        // commit for the very next stroke. Speed or a change of live stroke alone is not proof.
+        // The gate can report a stroke just after it ends, so use its ID, not the live ID.
+        if (in.fired && in.swings && w.open && w.own_recovery &&
+            in.fired_stroke != 0 && in.fired_stroke == w.stroke + 1u &&
+            !w.hit && !w.heavy_hit && !w.armed && !w.verdict_known && !w.contact_hold &&
+            cfg.commit_tip <= 0.0f) {
+            w.stroke = in.fired_stroke;
+            onset_stroke = w.stroke; // already represented by this window
+            w.own_recovery = false;
+        }
         if (w.open) {
             w.tip_speed = in.tip_speed;
             w.tip_peak = std::max(w.tip_peak, in.tip_speed);
             w.hand_peak = std::max(w.hand_peak, in.hand_speed);
+            w.force_peak = std::max(
+                w.force_peak, ForcePeak(in, w.stroke, w.contact_hold, w.lash_stroke));
             w.arc_peak = std::max(w.arc_peak, in.stroke_arc);
+            if (w.armed_speed > 0.0f && !w.verdict_known && w.force_peak >= w.armed_speed) {
+                w.verdict_known = true; // the trigger's heavy, swung for real
+                w.verdict = w.kind;
+                out.verdict = true;
+            }
         }
-        if (w.open && !in.swings) {
-            Close(out, "swings off");
+        if (!in.swings) {
+            previous_completed = 0;
+            w.interrupted = true;
+            if (w.open) {
+                Close(out, "swings off");
+            }
         }
         if (w.powered) {
             // Give the stationary capsule time to reach the game thread. Motion during this
@@ -1067,29 +1170,18 @@ public:
         }
         // The classifier's light / heavy for this window's stroke (a wound-up stroke's decision
         // comes up to 0.3 s after its commit, or with it).
-        if ((in.kind == Kind::Light || in.kind == Kind::Heavy) && w.serial != 0 &&
-            !w.verdict_known && (in.kind_stroke == w.stroke || in.kind_stroke == 0) &&
-            (w.open || t - w.close_t < 0.35f)) {
-            w.verdict_known = true;
-            w.verdict = in.kind == Kind::Heavy ? MoveKind::Heavy : MoveKind::Light;
+        // ... and the trigger's heavy whose hand never had a real swing's speed (armed_speed): a
+        // light, once its window has closed (the classifier's verdict is never its own).
+        // (Held ArmedVerdictWaitS after the close: the game's report of a hit paid as a heavy's
+        // comes a tick and a frame after the hit, and a tap that hits may close at once.)
+        const bool armed_light = w.serial != 0 && !w.open && w.armed_speed > 0.0f &&
+                                 !w.verdict_known && t - w.close_t >= ArmedVerdictWaitS;
+        if (armed_light ||
+            ((in.kind == Kind::Light || in.kind == Kind::Heavy) && w.serial != 0 && !w.armed &&
+             !w.verdict_known && (in.kind_stroke == w.stroke || in.kind_stroke == 0) &&
+             (w.open || t - w.close_t < 0.35f))) {
+            Settle(in, cfg, out, armed_light);
             out.verdict = true;
-            // A wound-up swing judged light holds a light's charges and refill (from when it was
-            // used; a heavy of one charge too, BudgetConfig::heavy_cost 1: its refill is a light's).
-            if (cfg.budget.enabled && w.kind == MoveKind::Heavy && w.verdict == MoveKind::Light &&
-                !w.armed && w.charges == 0) {
-                // Given back as a miss already: a late hit pays a light's (RebillMiss).
-                RebillMiss(w.serial, BudgetRefill(w_recover[0], cfg.budget) * w_refill_mult);
-            }
-            if (cfg.budget.enabled && w.kind == MoveKind::Heavy && w.verdict == MoveKind::Light &&
-                !w.armed && w.charges > 0) {
-                const float refill = BudgetRefill(w_recover[0], cfg.budget) * w_refill_mult;
-                if (Pool().Rebill(Key(w.serial), 1, refill, Clock())) {
-                    w.charges = 1;
-                    w.refill_s = refill;
-                    w.left = static_cast<std::uint8_t>(Pool().Available(Clock()));
-                    out.refunded = true;
-                }
-            }
         }
         if (CarriesContact(in, cfg) && w.unpaid && PayLate(cfg)) {
             out.paid_late = true;
@@ -1143,7 +1235,7 @@ private:
                 // A fresh squeeze starts over, even inside the release grace. An older
                 // unconfirmed swing must not refund its charge into this new squeeze.
                 charge = charge_used = Charge::None;
-                charge_hold = 0.0f;
+                charge_hold = charge_hold_used = 0.0f;
             }
             charge_hold += dt;
             if (charge_hold >= cfg.charge_full_s && charge != Charge::Full) {
@@ -1163,16 +1255,72 @@ private:
         charge_trigger_down = in.trigger;
     }
 
+    // The window's verdict is in (`armed_light`: the trigger's heavy whose hand never had a real
+    // swing's speed, else the classifier's `in.kind`): its heavy wait and its charges follow it.
+    void Settle(const TrackerInput& in, const TrackerConfig& cfg, TrackerOutput& out,
+                bool armed_light) {
+        w.verdict_known = true;
+        // (The trigger's heavy that hit in its first moments was paid as one, HitIsLight: the
+        // game says which, so the budget ends as the hit was paid. A code review found a guess
+        // from this clock keeping two charges for a hit paid as a light's.)
+        const bool armed_hit = armed_light && w.heavy_hit;
+        w.verdict = armed_hit ? w.kind
+                    : !armed_light && in.kind == Kind::Heavy ? MoveKind::Heavy
+                                                             : MoveKind::Light;
+        // A wound-up swing judged light whose hand never reached its weapon's heavy speed dealt
+        // no heavy hit (HitIsLight): the heavy's wait is as it was before it, so a gentle swing
+        // from a raised blade does not use up the next forceful one's heavy.
+        // (One that was fast and then judged light, too short an arc, keeps the wait: its hit may
+        // have been a heavy's. One judged heavy whose hits all landed before the hand had the
+        // speed keeps it too, with its charges: the swing was a heavy, only its contact came too
+        // early, and the game gives the stamina's difference back.)
+        if (w.kind == MoveKind::Heavy && w.verdict == MoveKind::Light && !w.armed &&
+            in.heavy_speed > 0.0f && w.force_peak < in.heavy_speed * EarlyHitShare) {
+            w.wait_back = true;
+            GiveBackHeavy(w.serial);
+        }
+        // A wound-up swing judged light holds a light's charges and refill (from when it was
+        // used; a heavy of one charge too, BudgetConfig::heavy_cost 1: its refill is a light's).
+        if (cfg.budget.enabled && w.kind == MoveKind::Heavy && w.verdict == MoveKind::Light &&
+            w.charges == 0) {
+            // Given back as a miss already: a late hit pays a light's (RebillMiss).
+            RebillMiss(w.serial, BudgetRefill(w_recover[0], cfg.budget) * w_refill_mult);
+        }
+        if (cfg.budget.enabled && w.kind == MoveKind::Heavy && w.verdict == MoveKind::Light &&
+            w.charges > 0) {
+            const float refill = BudgetRefill(w_recover[0], cfg.budget) * w_refill_mult;
+            if (Pool().Rebill(Key(w.serial), 1, refill, Clock())) {
+                w.charges = 1;
+                w.refill_s = refill;
+                w.left = static_cast<std::uint8_t>(Pool().Available(Clock()));
+                out.refunded = true;
+            }
+        }
+    }
+
     void Open(const TrackerInput& in, const TrackerConfig& cfg, TrackerOutput& out, bool committed,
               unsigned stroke, const char* why) {
+        // The trigger's heavy still waiting for its verdict (ArmedVerdictWaitS after its close,
+        // or closed this frame by this very swing) is settled now, as the game has paid it so
+        // far: once this swing takes its place nothing settles it, and it kept a heavy's two
+        // charges, so a swing begun within 0.1 s of it found the budget empty and passed
+        // through (found in review, 2026-12-01). The game ends its attack the same way
+        // (bloodborne_melee.cpp: "the light it was"). Its own recovery is still in w_recover.
+        if (w.serial != 0 && !w.open && w.armed_speed > 0.0f && !w.verdict_known) {
+            Settle(in, cfg, out, true);
+        }
         const float since = t - last_counted_t;
         if (w_counted) {
             // The last counted lash, as it ended (flurry_s): a wound-up one the classifier
             // judged light is a light.
-            last_counted_kind = w.verdict_known && w.verdict == MoveKind::Light && !w.armed
+            last_counted_kind = w.verdict_known && w.verdict == MoveKind::Light &&
+                                        (!w.armed || w.armed_speed > 0.0f)
                                     ? MoveKind::Light
                                     : w.kind;
         }
+        // Preserve the actual close verdict, including a commit and close within one Step.
+        previous_completed =
+            !w.open && w.committed && !w.interrupted && !w.unpaid && !w.flick ? w.serial : 0;
         w = {};
         w.serial = ++serial;
         w.open = true;
@@ -1182,10 +1330,12 @@ private:
         w.committed = committed;
         w.stroke = stroke;
         w.cocked = in.cocked;
+        w.own_recovery = recovery_stroke != 0 && recovery_stroke == stroke;
         w.open_t = t;
         w.tip_speed = in.tip_speed;
         w.tip_peak = in.tip_speed;
         w.hand_peak = in.hand_speed;
+        w.force_peak = ForcePeak(in, stroke, w.contact_hold);
         w.arc_peak = in.stroke_arc;
         w.since_counted = std::min(since, 10.0f);
         w.why = why;
@@ -1198,13 +1348,24 @@ private:
                  : charge == Charge::Heavy || cocked ? MoveKind::Heavy
                                                      : MoveKind::Light;
         if (charge != Charge::None) {
-            // Trigger-armed: the classifier's light / heavy does not change it.
+            // Trigger-armed: the classifier's light / heavy does not change it. The trigger's
+            // heavy still takes a real swing (armed_speed): its verdict is open until the hand
+            // has had that speed. The charged attack is not asked.
             w.armed = true;
-            w.verdict_known = true;
+            w.armed_speed = w.kind == MoveKind::Heavy ? in.armed_speed : 0.0f;
+            w.verdict_known = !(w.armed_speed > 0.0f) || w.force_peak >= w.armed_speed;
             w.verdict = w.kind;
+            charge_used = charge;
+            charge_hold_used = charge_hold;
             if (!in.trigger) {
-                charge_used = charge;
-                charge = Charge::None; // used up (held: every swing keeps it)
+                charge = Charge::None; // used up
+            } else {
+                // Held through the swing: the next swings stay heavies, and the full charge
+                // builds from nothing again (the user, 2026-12-01: "every swing while trigger is
+                // held, resets the charged charging (so it needs 1.35s of no swing charging)").
+                // Until then a held full charge made every swing after it a charged attack.
+                charge = Charge::Heavy;
+                charge_hold = 0.0f;
             }
         } else if (!cocked) {
             w.verdict_known = true; // a stroke that did not start wound up is light at once
@@ -1218,6 +1379,14 @@ private:
             w.verdict = MoveKind::Light;
             w.flurry = true;
         }
+        if (!w.armed && in.trigger) {
+            // Held but not yet armed: this swing restarts the build-up too, so the full charge
+            // is its whole time of holding with no swing after it (a code review: a swing 0.17 s
+            // into the hold left the full charge 1.19 s away). A window that never commits gives
+            // the hold back (Close).
+            charge_hold_used = charge_hold;
+            charge_hold = 0.0f;
+        }
         w_peak = in.stroke_peak;
         w_counted = false;
         slow = 0.0f;
@@ -1227,6 +1396,13 @@ private:
         w.flick = t - flick_t <= flick_attach;
         if (w.flick) {
             flick_t = -10.0f; // that transform's stroke (one)
+        }
+        if (in.scrape_ready && !w.flick && w.kind != MoveKind::Charged &&
+            in.top >= MoveKind::Heavy && !draw_free_) {
+            w.scrape_heavy = true;
+            w.kind = w.verdict = MoveKind::Heavy;
+            w.verdict_known = true;
+            w.armed_speed = 0.0f;
         }
         Bill(cfg);
         out.opened = true;
@@ -1259,11 +1435,12 @@ private:
         // The move the game will open (ChooseMove: no heavier row, the lighter one): its cost. A
         // wound-up swing the classifier already judged light (paid late: nothing opened yet) is
         // the light it is.
-        if (w.verdict_known && w.verdict == MoveKind::Light && !w.armed) {
+        if (w.verdict_known && w.verdict == MoveKind::Light &&
+            (!w.armed || w.armed_speed > 0.0f)) {
             w.kind = MoveKind::Light;
         }
         MoveKind kind = std::min(w.kind, w_top);
-        int need = BudgetCost(kind, pay.Capacity(), b.heavy_cost);
+        int need = w.scrape_heavy ? 1 : BudgetCost(kind, pay.Capacity(), b.heavy_cost);
         const bool hold = hold_ago >= 0.0f && std::abs(hold_ago - (t - w.open_t)) < hold_s;
         if (free < need && kind == MoveKind::Heavy && !w.armed && free >= 1 && !hold) {
             kind = MoveKind::Light; // wound up with one charge left: a light swing
@@ -1317,13 +1494,16 @@ private:
             out.paid_late = !w.unpaid;
             out.empty = w.unpaid;
         }
+        if (w.scrape_heavy && !w.unpaid) out.scrape_spent = true;
         // A wound-up heavy that registered as one starts the next one's wait (heavy_cooldown_s):
         // not one the budget could not pay or made light, or a transform's flick. The classifier's
-        // later light (it stopped short of the arc) never gives it back: its hits land in the
-        // first milliseconds, as the heavy (the 2026-11-02 headset log: two short heavy chops
-        // that hit 1 ms after their open, the next heavy 1.8 and 2.6 s later). Only the game's
-        // stamina, making it light before it opens, does (ResolveLightAttack).
-        if (w.kind == MoveKind::Heavy && !w.armed && !w.unpaid && !w.flick &&
+        // later light (it stopped short of the arc) does not give it back when the hand had the
+        // weapon's heavy speed: its hits land in the first milliseconds, as the heavy (the
+        // 2026-11-02 headset log: two short heavy chops that hit 1 ms after their open, the next
+        // heavy 1.8 and 2.6 s later). Given back: by the game's stamina making it light before it
+        // opens (ResolveLightAttack), and by a light verdict on a swing that never had the force
+        // (`wait_back`: no hit of it was a heavy's).
+        if (w.kind == MoveKind::Heavy && !w.armed && !w.unpaid && !w.flick && !w.wait_back &&
             heavy_serial != w.serial) {
             heavy_prev_t = last_heavy_t;
             last_heavy_t = t;
@@ -1333,12 +1513,44 @@ private:
     }
 
     // The window that started the heavy's wait was made light by the game's stamina before its
-    // attack opened (ResolveLightAttack): the wait is as it was before it.
+    // attack opened (ResolveLightAttack), or judged light without ever having a heavy's force
+    // (Window::wait_back): the wait is as it was before it.
     void GiveBackHeavy(std::uint32_t serial) {
         if (serial != 0 && heavy_serial == serial) {
             last_heavy_t = heavy_prev_t;
             heavy_serial = 0;
         }
+    }
+
+    // The hand's peak for a heavy's force: its own stroke's alone. While the classifier is in
+    // that stroke: the hand's speed now and the stroke's peak so far (a hand whose tracking was
+    // lost in it is taken as fast enough); at its commit, when the classifier may have moved on:
+    // the committed stroke's own peak. Another stroke's motion is not this swing's force: a fast
+    // way back must not make a gentle swing's late hit a heavy's, or its trigger heavy a real
+    // swing (found by a code review, 2026-12-01). A window with no stroke of its own takes the
+    // hand as it is.
+    // `carried`: a whip's window that takes later lashes in (TrackerConfig::contact_hold): a
+    // later lash is its own once it commits (the swing gate's own tests: a way back, which the
+    // classifier stops calling a recovery from 3 m/s, never does), and from then on for as long
+    // as the classifier is still in it (`lash`: Window::lash_stroke, the newest lash taken in).
+    // The commit comes early in a stroke, as the hand passes the swing gate's speed: its peak at
+    // that moment alone left a hard lash after a gentle first one under the trigger's floor.
+    static float ForcePeak(const TrackerInput& in, unsigned stroke, bool carried,
+                           unsigned lash = 0) {
+        if (stroke == 0) {
+            return in.hand_speed;
+        }
+        float peak = 0.0f;
+        if (in.stroke == stroke || (carried && lash != 0 && in.stroke == lash)) {
+            peak = std::max(in.hand_speed, in.stroke_hand_peak);
+            if (in.stroke_hand_lost) {
+                peak = std::max(peak, std::max(in.heavy_speed, in.armed_speed));
+            }
+        }
+        if (in.fired && (in.fired_stroke == stroke || carried)) {
+            peak = std::max(peak, in.fired_hand_peak);
+        }
+        return peak;
     }
 
     void Close(TrackerOutput& out, const char* why) {
@@ -1377,14 +1589,23 @@ private:
                 out.miss_refunded = true;
             }
         }
-        if ((w.aborted || w.unpaid) && !w.hit && charge_used != Charge::None &&
-            charge == Charge::None) {
+        if ((w.aborted || w.unpaid) && !w.hit && charge_used == Charge::None &&
+            charge_trigger_down) {
+            charge_hold += charge_hold_used; // (opened before the trigger had armed anything)
+        } else if ((w.aborted || w.unpaid) && !w.hit && charge_used != Charge::None) {
             // A wind-up the gate refused (or a swing the budget could not pay) does not use up
-            // the trigger's charge: the strike does.
-            charge = charge_used;
-            released_t = t;
+            // the trigger's charge: the strike does. Still held through it: nor does it restart
+            // the full charge's build-up.
+            // (Let go inside it: the charge it had, kept from now as from a release.)
+            charge = std::max(charge, charge_used);
+            if (charge_trigger_down) {
+                charge_hold += charge_hold_used;
+            } else {
+                released_t = t;
+            }
         }
         charge_used = Charge::None;
+        charge_hold_used = 0.0f;
     }
 
     // The budget this tracker pays from (PayFrom), its clock, and a window's key in it: a pooled
@@ -1404,6 +1625,7 @@ private:
     }
 
     Window w{};
+    std::uint32_t previous_completed{};
     // The windows whose charges came back because they hit nothing, waiting MissLateHitS for a
     // late hit (Close; serial 0: a free slot).
     struct MissRefund {
@@ -1440,8 +1662,10 @@ private:
     unsigned onset_stroke{0};
     unsigned contact_covered_stroke{0};
     unsigned refused_stroke{0}; // the stroke the swing detector turned down (0: none)
+    unsigned recovery_stroke{0}; // the last stroke the classifier called a way back (0: none)
     Charge charge{Charge::None};
     Charge charge_used{Charge::None}; // the charge the open window used up
+    float charge_hold_used{0.0f};     // ... and the hold it restarted (a swing with the trigger held)
     bool charge_trigger_down{false};
     float charge_hold{0.0f};
     float released_t{-10.0f};
@@ -1800,7 +2024,7 @@ inline float BiteFollow(float since_s, float hold_s, float ease_s, float depth) 
 // ---- The stamina of a physical swing (melee_stamina_pct) ----------------------------------------
 //
 // A physical swing (light, heavy, charged, form B, a flick's transform attack, the physical whip)
-// Light attacks cost `pct` percent (melee_stamina_pct, 50 by default) of what the game's own attack costs:
+// Light attacks cost `pct` percent (melee_stamina_pct, 80 by default) of what the game's own attack costs:
 // - 1 .. 99: InvokeAttack's CreateAttack takes the row's full stamina, exactly as for the game's own
 //   attack (down to -50), and in the same call all but pct% of that drop goes back (PartialSwing;
 //   nothing reads the stamina in between, so the gauge only ever shows the pct% dip). A swing at 0

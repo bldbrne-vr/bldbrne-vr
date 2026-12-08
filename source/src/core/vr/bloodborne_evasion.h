@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #pragma once
 
@@ -38,6 +38,8 @@
 // the wall, keyframe targets vs the bodies' positions), 2 adds every frame for 2 s after the MARK
 // combo, 3 every frame. VR_EVADE_WALL=sphere|ray|off picks the wall casts. VR_EVADE_HITLOG=1 logs
 // each attack near the player and a summary every second, 2 also every cast.
+namespace VR::PickHook { class SlideSweep; }
+
 namespace VR::Bloodborne {
 
 // OnEbootLoaded (VR enabled; before guest threads exist): checks the site and installs the patch.
@@ -71,6 +73,11 @@ MapSweep SweepMapSphere(Body::Vec3 from, Body::Vec3 to, float radius,
 // of `root`. Returned endpoints are finite and radii are finite and positive. Returns the count written.
 size_t VictimCapsules(const u8* victim, Body::Vec3 root, float scale,
                       std::span<GrabCamera::CollisionCapsule> out);
+// Whirligig contact against a single confirmed victim. Negative means no contact.
+float VictimSawBiteDepth(const u8* victim, Body::Vec3 root, Body::Vec3 blade);
+bool ClipPickSlide(const u8* victim, Body::Vec3 root, PickHook::SlideSweep& sweep);
+// Volume of the same accepted capsules in native units, without storing the shapes.
+float VictimCapsuleVolume(const u8* victim, Body::Vec3 root, size_t limit);
 
 // Horizontal eye-level ray against only this character's live collision body.
 // Eye-level misses use its horizontal silhouette; missing/unsupported bodies return no hit.

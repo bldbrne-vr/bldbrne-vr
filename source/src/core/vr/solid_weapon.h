@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #pragma once
 
@@ -52,7 +52,8 @@ struct Capsule {
     bool sweep_tip{false}; // a separate prong: also sweep its free tip (Beast Claw only)
 };
 
-constexpr int MaxMore = 6;
+// Palm's wrist capsule plus two per solid finger. Fitted weapons use at most six extras.
+constexpr int MaxMore = 1 + 2 * 5;
 
 // The weapon in a hand, on its weapon bone (R_Weapon / L_Weapon): the hand, a sphere at the bone's
 // origin; the weapon's line, a capsule from `base` to `tip` (none: the hand alone); and, fitted to
@@ -237,13 +238,16 @@ public:
         return have_;
     }
 
-    // Moved `by` from where Step left it (the other weapon pushing it, Separate): only when the
+    // Moved `by` from where Step left it (the other weapon pushing it, Separate), and turned by
+    // `turn` about its grip where one is given (GiveTurn: pressed far out, it tips): only when the
     // way is clear, all or nothing; `pose` where it is then. False (not moved) when something is
     // in the way.
     template <class Cast>
-    bool Push(Vec3 by, const Shape& s, const Config& c, Cast&& cast, Pose& pose) {
+    bool Push(Vec3 by, const Shape& s, const Config& c, Cast&& cast, Pose& pose,
+              const Quat* turn = nullptr) {
         Probe<Cast> probe{s, cast, c.back_m};
-        const Pose to{solved_.p + by, solved_.q};
+        const Pose to{solved_.p + by,
+                      turn != nullptr ? Body::Normalize(*turn * solved_.q) : solved_.q};
         Hit h{};
         Vec3 at{};
         if (!have_ || !probe.Clear(solved_, to, h, at)) {
@@ -794,9 +798,14 @@ struct Touch {
     Vec3 normal{}; // from b's line toward a's
     float depth{0.0f};
     float a_share{0.5f}; // fraction of the separation assigned to a
+    bool passing{false}; // not held apart (`any` false) because they are passing through each
+                         // other: held past `cross`, or a pair still inside the other from it
 };
 
-constexpr float CrossM = 0.15f; // pressed this far across each other, they let each other pass
+// Pressed this far across each other, they let each other pass (0.15 until 2026-11-29: the user
+// wanted them to hold out 2 cm longer, with the give starting 2 cm in; 0.17 until 2026-12-01: the
+// user, "can we make that 18.5cm?").
+constexpr float CrossM = 0.185f;
 
 // Capsule `k` of a weapon in its hand's frame: 0 its line, 1.. its further capsules (fitted to its
 // model). False past the last, or for the bare hand.
@@ -835,12 +844,12 @@ constexpr int SeparateSteps = 8;  // walked from where they were solved: at most
 //
 // Each hand yields in proportion to its inward motion at first contact (including rotation, from
 // the controllers' previous poses); while touching (`side` given) the split is kept (`a_share`)
-// until separation. Without history it is equal.
-inline Touch Separate(Pose& a, const Shape& sa, Pose& b, const Shape& sb,
-                      const Vec3* side = nullptr, float cross = CrossM,
-                      const Pose* previous_a = nullptr, const Pose* previous_b = nullptr,
-                      float a_share = 0.5f, const Pose* solved_a = nullptr,
-                      const Pose* solved_b = nullptr) {
+// until separation. Without history it is equal. `fixed_share`: `a_share` is the split, always
+// (a bare hand against a weapon: the hand takes the push, the weapon only its give).
+inline Touch SeparateSweep(Pose& a, const Shape& sa, Pose& b, const Shape& sb, const Vec3* side,
+                           float cross, const Pose* previous_a, const Pose* previous_b,
+                           float a_share, const Pose* solved_a, const Pose* solved_b,
+                           bool fixed_share, const Vec3* support) {
     Touch out{};
     if (!sa.line || !sb.line) {
         return out;
@@ -867,7 +876,7 @@ inline Touch Separate(Pose& a, const Shape& sa, Pose& b, const Shape& sb,
     const auto first_contact = [&](const Pair& p) {
         out.any = true;
         out.a_share = std::clamp(a_share, 0.0f, 1.0f);
-        if (!history || continuing) {
+        if (!history || continuing || fixed_share) {
             return;
         }
         // Choose which hand yields on approach, then retain that choice for this contact.
@@ -999,6 +1008,7 @@ inline Touch Separate(Pose& a, const Shape& sa, Pose& b, const Shape& sb,
     // A pair inside the other where last solved, by more than a quarter of their thickness (a
     // solved touch is within a fraction of a millimetre): it lets them pass this update.
     std::array<bool, Pairs> inside{};
+    bool any_inside = false;
     for (int i = 0; i < na; ++i) {
         for (int j = 0; j < nb; ++j) {
             Capsule ca{}, cb{};
@@ -1006,6 +1016,7 @@ inline Touch Separate(Pose& a, const Shape& sa, Pose& b, const Shape& sb,
             CapsuleOf(sb, j, cb);
             inside[index(i, j)] = !(Body::Length(gap(*solved_a, ca, *solved_b, cb)) >=
                                     0.75f * (ca.r + cb.r));
+            any_inside = any_inside || inside[index(i, j)];
         }
     }
     // The steps: no capsule moving further than half the thinnest pair's thickness in one.
@@ -1018,6 +1029,11 @@ inline Touch Separate(Pose& a, const Shape& sa, Pose& b, const Shape& sb,
         step > 0.0f && moved > step
             ? std::min(SeparateSteps, static_cast<int>(std::ceil(moved / step)))
             : 1;
+    // Only keep an old separation when one short step can verify the final pose. A fast
+    // turn, a newly embedded capsule or a wall correction gets the ordinary full sweep.
+    if (support && (steps != 1 || any_inside)) {
+        return {};
+    }
     Vec3 push_a{}, push_b{};
     bool touched = false;
     for (int k = 1; k <= steps; ++k) {
@@ -1117,6 +1133,35 @@ inline Touch Separate(Pose& a, const Shape& sa, Pose& b, const Shape& sb,
                     push = qn * q.depth; // out of the other clears the deepest too
                 }
             }
+            // During a rub, resolve the small remaining pressure along the direction already
+            // supporting the hands. The changing nearest capsule then cannot steal their
+            // sideways travel. Check all nearby faces before redirecting the push.
+            if (support) {
+                float facing = Body::Dot(best.normal, *support);
+                if (facing <= 0.5f) return {};
+                float distance = best.depth / facing;
+                for (int c = 0; c < count; ++c) {
+                    if (c == deepest) continue;
+                    const Pressed& q = pressed[static_cast<std::size_t>(c)];
+                    const float along = Body::Dot(q.n(), *support);
+                    if (along <= 0.0f) return {}; // this support could push into another face
+                    if (q.depth <= 0.0f) continue;
+                    facing = std::min(facing, along);
+                    if (facing <= 0.5f) return {};
+                    distance = std::max(distance, q.depth / along);
+                }
+                // Fade to the ordinary contact as the surface turns away.
+                const float blend = std::min(1.0f, (facing - 0.5f) * 4.0f);
+                push = Body::Lerp(push, *support * distance, blend);
+                out.normal = Body::Normalize(push, best.normal);
+                // Keep the lever arm for the weapon's give on the shared capsule as it
+                // rubs from one neighboring face to the next.
+                if (na == 1) {
+                    out.point = Body::Lerp(out.point, best.pa - out.normal * best.ca.r, blend);
+                } else if (nb == 1) {
+                    out.point = Body::Lerp(out.point, best.pb + out.normal * best.cb.r, blend);
+                }
+            }
             const Vec3 pa = push * out.a_share;
             const Vec3 pb = push * -(1.0f - out.a_share);
             x.p = x.p + pa;
@@ -1126,11 +1171,151 @@ inline Touch Separate(Pose& a, const Shape& sa, Pose& b, const Shape& sb,
         }
     }
     if (!touched || Body::Length(push_a) + Body::Length(push_b) > cross) {
-        return {}; // apart all the way, or held too far from the controllers: they pass
+        // Apart all the way, or passing: held too far from the controllers, or a pair still
+        // inside the other from when they were.
+        Touch none{};
+        none.passing = touched || any_inside;
+        return none;
     }
     a.p = a.p + push_a;
     b.p = b.p + push_b;
     return out;
+}
+
+inline Touch Separate(Pose& a, const Shape& sa, Pose& b, const Shape& sb,
+                      const Vec3* side = nullptr, float cross = CrossM,
+                      const Pose* previous_a = nullptr, const Pose* previous_b = nullptr,
+                      float a_share = 0.5f, const Pose* solved_a = nullptr,
+                      const Pose* solved_b = nullptr, bool fixed_share = false) {
+    // A held controller may be several centimetres inside the weapon it is rubbing. Start
+    // just inside the last supported pose, so each frame pays only for new controller motion.
+    // On release or loss of support the regular sweep starts from the original inputs.
+    if (side && previous_a && previous_b && solved_a && solved_b && (sa.extra || sb.extra) &&
+        sa.line && sb.line) {
+        const Vec3 last = (solved_a->p - previous_a->p) - (solved_b->p - previous_b->p);
+        const float reach = sa.line_r + sb.line_r;
+        const float skin = reach * 0.04f;
+        const float sq = Body::LengthSq(last);
+        const float aligned = Body::Dot(last, *side);
+        if (sq > skin * skin && aligned > 0.0f && aligned * aligned > 0.5f * sq &&
+            Body::LengthSq(a.p - previous_a->p) + Body::LengthSq(b.p - previous_b->p) <
+                reach * reach * 0.1f) {
+            const Vec3 axis = last * (1.0f / std::sqrt(sq));
+            const Vec3 seed = last - axis * skin;
+            const float share = std::clamp(a_share, 0.0f, 1.0f);
+            Pose x{a.p + seed * share, a.q}, y{b.p - seed * (1.0f - share), b.q};
+            const Touch t = SeparateSweep(x, sa, y, sb, side, cross, previous_a, previous_b,
+                                          share, solved_a, solved_b, fixed_share, &axis);
+            if (t.any && Body::LengthSq((x.p - a.p) - (y.p - b.p)) <= cross * cross) {
+                a = x;
+                b = y;
+                return t;
+            }
+        }
+    }
+    return SeparateSweep(a, sa, b, sb, side, cross, previous_a, previous_b, a_share, solved_a,
+                         solved_b, fixed_share, nullptr);
+}
+
+// A weapon pressed on by the other gives a little (the user, 2026-11-29: "when we push two weapons
+// together ... a gently push down thing (as if one is exerting a tiny bit of pressure on the
+// other)"). Separate leaves the hand that came in all of the way out, so the one it met never
+// moved. With the give the one that yields less takes some of it too: `rate` of the first of the
+// press, levelling off at `most` (pressed harder it dips further, never past that; eased off it
+// comes back up). The press is how far the controllers hold the two into each other: nothing is
+// kept between updates, so nothing lags, swings on or drifts.
+// It starts only once they are pressed in by `after` (the user, 2026-11-29, of the give from the
+// first millimetre: "should happen after pushing down a little bit.. right now it's almost instant
+// and feels finicky"): a touch, a brush or the controllers' own shake moves nothing, the two just
+// stop each other as before the give. Past that it comes in over the next half of `after`, from
+// nothing to its rate (no kink to feel), then goes on as above.
+struct Give {
+    float most{0.03f};  // the caller's units (metres times the world scale); 0: none
+    float rate{0.4f};   // of the press at its lightest (at most half: never more than the other)
+    float after{0.02f}; // the press it starts at (the caller's units); 0: from the first touch
+};
+
+// The part of a `press` that the give goes by: none of its first `after`, then all but a quarter
+// of `after` more (the start eased in over half of `after`, its slope from 0 to 1).
+inline float GivePress(float press, const Give& g) {
+    const float after = g.after > 0.0f ? g.after : 0.0f;
+    const float past = press - after;
+    if (!(past > 0.0f)) {
+        return 0.0f;
+    }
+    const float ease = 0.5f * after;
+    return past < ease ? past * past / (2.0f * ease) : past - 0.5f * ease;
+}
+
+inline float GiveOf(float press, const Give& g) {
+    if (!(press > 0.0f) || !(g.most > 0.0f) || !(g.rate > 0.0f)) {
+        return 0.0f;
+    }
+    const float counted = GivePress(press, g);
+    if (!(counted > 0.0f)) {
+        return 0.0f;
+    }
+    return g.most * (1.0f - std::exp(-std::min(g.rate, 0.5f) * counted / g.most));
+}
+
+// Separate's share of a `press` for a, with the give: the one that yields less up to its give.
+inline float GiveShare(float a_share, float press, const Give& g) {
+    const float s = std::isfinite(a_share) ? std::clamp(a_share, 0.0f, 1.0f) : 0.5f;
+    if (!(press > 0.0f) || !std::isfinite(press)) {
+        return s;
+    }
+    const float least = std::min(s, 1.0f - s);
+    const float given = std::min(GiveOf(press, g) / press, 0.5f);
+    return given <= least ? s : s >= 0.5f ? 1.0f - given : given;
+}
+
+// Where a give is pressed (the user, 2026-12-01: "make it know where it is being pushed, eg make
+// the tip go down, or near the hilt ... the zone of pressure. But in a super lightweight and
+// performant way"). A weapon held at its grip and pressed far out along it tips about the grip:
+// its tip dips and the grip stays. Pressed near the grip, the whole of it gives. So the give's
+// push on the weapon underneath is shared by the lever arm of the pressed point about the grip
+// (`arm`, across the push): arm / (arm + half) of it is a turn about the grip, the rest moves the
+// weapon whole (`half`: the arm at which they are even; 0: no turn, as before). The pressed point
+// moves by the same push either way, so the two still just touch. One cross product and one small
+// angle, only while something is pressed.
+struct GiveTurned {
+    Vec3 slide{};      // the part of the push that moves the weapon whole
+    Vec3 axis{};       // ... the rest turns it about its grip: about this (unit) ...
+    float angle{0.0f}; // ... by this (rad; 0: no turn)
+};
+
+constexpr float GiveTurnMost = 0.15f; // rad (the give is 3 cm at most: never near this)
+
+[[nodiscard]] inline GiveTurned GiveTurn(Vec3 push, Vec3 grip, Vec3 point, float half) {
+    GiveTurned out{};
+    out.slide = push;
+    const float press = Body::Length(push);
+    if (!(press > 1e-6f) || !(half > 0.0f) || !std::isfinite(press)) {
+        return out;
+    }
+    const Vec3 turn = Body::Cross(point - grip, push * (1.0f / press));
+    const float arm = Body::Length(turn);
+    if (!(arm > 1e-3f) || !std::isfinite(arm)) {
+        return out; // pressed at the grip, or along the push: all of it moves
+    }
+    const float share = arm / (arm + half);
+    out.slide = push * (1.0f - share);
+    out.axis = turn * (1.0f / arm);
+    out.angle = std::min(press * share / arm, GiveTurnMost);
+    return out;
+}
+
+// The two pushes of one Separate (a's and b's, opposite along what parts them) shared again with
+// the give. What parts them is kept whole: they still just touch, wherever the pair then is.
+inline void GivePushes(Vec3& push_a, Vec3& push_b, float a_share, const Give& g) {
+    const Vec3 apart = push_a - push_b;
+    const float press = Body::Length(apart);
+    const float s = GiveShare(a_share, press, g);
+    if (!(press > 0.0f) || !std::isfinite(press)) {
+        return;
+    }
+    push_a = apart * s;
+    push_b = apart * -(1.0f - s);
 }
 
 } // namespace VR::Solid

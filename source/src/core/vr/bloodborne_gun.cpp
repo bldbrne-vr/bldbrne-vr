@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #include <algorithm>
 #include <array>
@@ -17,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <random>
 #include <span>
 #include <string>
 #include <vector>
@@ -41,8 +42,10 @@
 #include "core/vr/fog_impulse.h"
 #include "core/vr/game_area.h"
 #include "core/vr/bow_channel.h"
+#include "core/vr/bow_volley.h"
 #include "core/vr/combat_channel.h"
 #include "core/vr/gun_aim.h"
+#include "core/vr/chikage.h"
 #include "core/vr/gun_settings.h"
 #include "core/vr/hook_util.h"
 #include "core/vr/melee_settings.h"
@@ -428,7 +431,7 @@ bool HasEffect(const u8* chr, s32 id) {
     return false;
 }
 
-// How many of a goods the hunter carries (logs), -1 when unreadable.
+// How many of a goods the hunter carries, -1 when unreadable.
 s32 GoodsCount(const u8* chr, s32 goods) {
     if (g_find_item == nullptr) {
         return -1;
@@ -438,10 +441,12 @@ s32 GoodsCount(const u8* chr, s32 goods) {
         return -1;
     }
     u8* const inv = pgd + OffsetInventory;
+    if (Read<u32>(inv + OffsetInvCapacity) == 0) {
+        return 0;
+    }
     const u32 item = GoodsCategory | static_cast<u32>(goods);
     const s32 index = g_find_item(inv, &item);
-    if (index < 0 || Read<u32>(inv + OffsetInvCapacity) == 0 ||
-        static_cast<u32>(index) > Read<u32>(inv + OffsetInvHighest)) {
+    if (index < 0 || static_cast<u32>(index) > Read<u32>(inv + OffsetInvHighest)) {
         return 0;
     }
     const u32 key_cap = Read<u32>(inv + OffsetInvKeyCap);
@@ -2799,6 +2804,10 @@ void GunPoseTick(u8* chr, const GunBody& body) {
                 LOG_INFO(Core, "VR gun: pull {} fired during the dodge", t.pull.serial);
                 IframesAttackCut("shot", t.pull.serial);
             }
+            if (body.hit_shoot && t.can_fire) {
+                // A shot out of a stagger (hit_shoot): the hit reaction plays on.
+                LOG_INFO(Core, "VR gun: pull {} fired during the hit reaction", t.pull.serial);
+            }
             break;
         case G::PullAction::Deny:
             t.pending = false;
@@ -3001,6 +3010,675 @@ void MoonTurnTick(s64 now) {
     }
 }
 
+// ---- The over-drawn arrow and its volley (bow_overdraw / bow_volley, core/vr/bow_volley.h) ------
+// An over-drawn arrow (BladeShot::over) leaves as the charged shot; its projectile gets a private
+// copy of its BulletParam row that goes through characters (BowOverLaunch, the launch tail), and
+// each enemy it hits after the first takes less (GunBowOverDamage, the damage hook). Shot at the
+// sky, that arrow is looked at Bow::ClearS later (BowOverTick, every update): still flying, high
+// enough, the volley comes: each arrow at its own uneven moment, the bow's quick shot launched from that
+// arrow's path in the sky (BladeAim moves it there) down onto whoever stands near the hunter, the
+// rest onto the rings round him. All on the game's update thread but the damage's scale (atomics).
+namespace {
+constexpr u32 OffsetPHandle = 0x08;
+constexpr u32 OffsetPMode = 0x2E0;
+constexpr std::array<u32, 3> OffsetPModes = {0x7F8, 0x820, 0x848};
+constexpr u32 OffsetModeId = 0x08;
+constexpr u32 OffsetModeRow = 0x10;
+
+struct VolleyUnder {
+    u8* chr{nullptr};
+    u32 handle{0};
+    int burst{-1}; // which of the volley's bursts it stands under (Bow::BurstUnder)
+};
+struct BowOver {
+    s64 ns{0}; // the over-drawn shot's launch call (0: nothing to follow)
+    u32 serial{0};
+    u32 owner{0};
+    bool taken{false}; // its arrow launched (BowOverLaunch)
+    bool sky{false};   // shot at the sky: looked at Bow::ClearS later
+    u8* p{nullptr};    // that arrow, its handle, where it started
+    u32 handle{0};
+    B::Vec3 start{};
+    // The volley, once it comes: paid for when its arrow is seen clear, falling from
+    // Settings::volley_delay_s later.
+    s64 paid_ns{0};
+    s64 volley_ns{0};
+    s32 bid{-1};
+    s32 dummy{300};
+    int count{0};
+    int next{0};
+    int fired{0};
+    B::Vec3 apex{}; // where its arrows start (Bow::VolleyApex)
+    B::Vec3 feet{};
+    bool rained{false}; // the hands were told (MeleeEventKind::Shot, b = 2)
+    bool charged{false}; // its bullets were taken (by its first arrow the game launched)
+    // The lane it falls down (Bow::Bursts): where the hunter stood and the way his body faced as
+    // the arrow left (level, unit), how much of the lane is clear of walls (Bow::LaneScale), and
+    // the floor's height under each burst.
+    bool posed{false};
+    B::Vec3 origin{};
+    B::Vec3 lane{0.0f, 0.0f, 1.0f};
+    float lane_scale{1.0f};
+    std::array<float, Bow::Bursts> ground{};
+    std::array<VolleyUnder, Bow::MaxTargets> under{}; // who it falls on (VolleyTargets)
+    int unders{0};
+    u32 hits_seen{0}; // VR_GUN_LOG: the hits already reported on its flight
+    float flown{0.0f}; // ... and how far from its start it was last seen (m)
+    bool plain{false}; // ... an ordinary arrow, followed for the log alone
+};
+BowOver g_bow_over{};
+// VR_GUN_LOG (tests): the volley's arrows, followed to where each one ends.
+struct VolleySeen {
+    u8* p{nullptr};
+    u32 handle{0};
+    B::Vec3 at{};
+    bool ended{false};
+};
+std::array<VolleySeen, 24> g_volley_seen{};
+// What the hunter's next arrow gets at its launch (the launch tail), and until when.
+// (Plain: VR_GUN_LOG only, an ordinary arrow followed for the log, its row its own.)
+enum class BowRow : u8 { None, Pierce, Volley, Plain };
+BowRow g_bow_row = BowRow::None;
+s64 g_bow_row_until = 0;
+// The damage hook's (any thread): until when a hit of the bow's is the over-drawn arrow's (and
+// how many it has made) or the volley's.
+std::atomic<s64> g_pierce_until{0};
+std::atomic<u32> g_pierce_hits{0};
+// ... and whom (Bow::PierceOrder), under its lock: taken only inside that window.
+std::mutex g_pierce_mutex;
+std::array<const u8*, 4> g_pierce_seen{};
+std::atomic<bool> g_pierce_plain{false}; // VR_GUN_LOG: the window counts an ordinary arrow's hits
+std::atomic<s64> g_volley_until{0};
+std::atomic<s32> g_volley_bid{-1}; // ... the volley's arrows' behaviour (the bow's quick shot)
+// ... and until when an ordinary quick arrow of his may still be flying: the two are one behaviour,
+// so no hit is the volley's meanwhile (its arrows deal a quick arrow's damage: never his arrow the
+// volley's share).
+std::atomic<s64> g_quick_until{0};
+// ... and how many of them: each makes one hit, so that many hits inside the volley's window
+// deal a quick arrow's full damage and every other one the volley's share. (Every hit until
+// g_quick_until until 2026-12-08: a quick arrow shot after a sky shot made the whole volley deal
+// full damage.) Whichever arrows land first take them: the sum is the same.
+std::atomic<s32> g_quick_hits{0};
+// The over-drawn arrow's private rows, one per arrow bullet (940-944), made at its first launch and
+// kept for the process: no projectile can outlive its row.
+alignas(16) std::array<std::array<u8, 0xB0>, 5> g_bow_rows{};
+std::array<bool, 5> g_bow_rows_made{};
+
+// The launch tail: an arrow of the hunter's Bowblade inside the window BowOverShot / BowOverTick
+// opened takes its private row.
+void BowOverLaunch(u8* p) {
+    if (g_bow_row == BowRow::None || p == nullptr) {
+        return;
+    }
+    const s64 now = NowNs();
+    if (now > g_bow_row_until) {
+        g_bow_row = BowRow::None;
+        return;
+    }
+    BowOver& o = g_bow_over;
+    const s32 bullet = Read<s32>(p + OffsetPBullet);
+    if (!Bow::IsArrowProjectile(bullet) || !Bow::IsBowbladeBehavior(Read<s32>(p + OffsetPBehavior)) ||
+        Read<u32>(p + OffsetPOwner) != o.owner || g_dry_run) {
+        return;
+    }
+    const BowRow kind = g_bow_row;
+    g_bow_row = BowRow::None; // one arrow a window
+    const s32 mode = Read<s32>(p + OffsetPMode);
+    u8* const object = mode >= 1 && mode <= 3 ? p + OffsetPModes[static_cast<size_t>(mode - 1)]
+                                              : nullptr;
+    u8* const row = object != nullptr ? Read<u8*>(object + OffsetModeRow) : nullptr;
+    const bool row_ok = Plausible(row, 4) && Read<s32>(object + OffsetModeId) == bullet;
+    if (kind == BowRow::Plain) {
+        o.taken = true;
+        o.p = p;
+        o.handle = Read<u32>(p + OffsetPHandle);
+        o.start = Read3(p + OffsetPPos);
+        return;
+    }
+    if (kind == BowRow::Pierce && row_ok) {
+        const size_t i = static_cast<size_t>(bullet - 940);
+        u8* const copy = g_bow_rows[i].data();
+        if (!g_bow_rows_made[i]) {
+            std::memcpy(copy, row, Bow::RowSize);
+            copy[Bow::RowPenetrate] = 1;
+            g_bow_rows_made[i] = true;
+            LOG_INFO(Core, "VR bow: bullet {} (mode {}) private row for the over-drawn arrow: goes "
+                           "through {} -> {} (the game's row at {})",
+                     bullet, mode, row[Bow::RowPenetrate], copy[Bow::RowPenetrate],
+                     fmt::ptr(row));
+        }
+        std::memcpy(object + OffsetModeRow, &copy, sizeof(copy));
+    }
+    if (kind == BowRow::Pierce) {
+        o.taken = true;
+        o.p = p;
+        o.handle = Read<u32>(p + OffsetPHandle);
+        o.start = Read3(p + OffsetPPos);
+        g_pierce_hits.store(0, std::memory_order_relaxed);
+        {
+            std::scoped_lock lock{g_pierce_mutex};
+            g_pierce_seen = {};
+        }
+        g_pierce_plain.store(false, std::memory_order_relaxed);
+        g_volley_until.store(0, std::memory_order_relaxed); // (a new shot: the volley's is over)
+        g_pierce_until.store(now + static_cast<s64>(Bow::PierceHitS * 1e9f),
+                             std::memory_order_release);
+        LOG_INFO(Core, "VR bow: #{} the over-drawn arrow launched (bullet {}{}){}", o.serial, bullet,
+                 row_ok ? ", goes through" : ", ITS ROW NOT FOUND: a plain charged arrow",
+                 o.sky ? ", at the sky" : "");
+    } else {
+        if (g_log >= 1 && o.fired >= 0 && static_cast<size_t>(o.fired) < g_volley_seen.size()) {
+            g_volley_seen[static_cast<size_t>(o.fired)] = {p, Read<u32>(p + OffsetPHandle),
+                                                           Read3(p + OffsetPPos), false};
+        }
+        ++o.fired;
+    }
+}
+
+// VR_GUN_LOG (tests): each volley arrow's end, from the hunter's feet (m). True while any flies.
+bool VolleyTrace(const BowOver& o, s64 now) {
+    bool flying = false;
+    const size_t n = std::min(static_cast<size_t>(std::max(o.fired, 0)), g_volley_seen.size());
+    for (size_t i = 0; i < n; ++i) {
+        VolleySeen& v = g_volley_seen[i];
+        if (v.ended) {
+            continue;
+        }
+        const bool there = Plausible(v.p, 4) && Read<u32>(v.p + OffsetPHandle) == v.handle &&
+                           Read<u32>(v.p + OffsetPOwner) == o.owner &&
+                           (Read<u8>(v.p + OffsetPAlive) & 1) != 0;
+        if (there) {
+            v.at = Read3(v.p + OffsetPPos);
+            flying = true;
+            continue;
+        }
+        v.ended = true;
+        const B::Vec3 d = v.at - o.feet;
+        LOG_INFO(Core, "VR bow: #{} volley arrow {} last seen ({:+.2f}, {:+.2f}) m from the hunter, "
+                       "{:+.2f} m above his feet, {:.0f} ms after the volley began",
+                 o.serial, i + 1, d.x, d.z, d.y, static_cast<float>(now - o.volley_ns) * 1e-6f);
+    }
+    return flying;
+}
+
+// Where a character stands (W's translation).
+bool ChrFeet(const u8* chr, B::Vec3& feet) {
+    const u8* const ctrl = Read<u8*>(chr + OffsetChrCtrl);
+    if (!Plausible(ctrl)) {
+        return false;
+    }
+    const u8* const w = ctrl + OffsetCtrlWorld;
+    feet = {Read<float>(w + 0x0C), Read<float>(w + 0x1C), Read<float>(w + 0x2C)};
+    return B::IsFinite(feet);
+}
+
+// Who is under the volley (Bow::ReachM round the hunter's feet, alive, no hunter, nearest first): WorldChrMan's
+// characters, as bloodborne_corpse.cpp's Scan walks them (the blocks below [[mgr+0x08]+0x18] + 2,
+// each block's set [mgr + 0x850 + 8 x block] {s32 count, +0x08 entries of 0x38 bytes, each
+// starting with its ChrIns}). Once a volley: a few reads a character. Friend or foe: whoever
+// stands there is under the rain, as under anything else that falls round the hunter.
+int VolleyTargets(const u8* player, B::Vec3 feet, float reach_m,
+                  std::array<VolleyUnder, Bow::MaxTargets>& out) {
+    const u8* const mgr = Read<const u8*>(g_base + WorldChrManRva);
+    const u8* const blocks = Plausible(mgr) ? Read<const u8*>(mgr + 0x08) : nullptr;
+    if (!Plausible(blocks)) {
+        return 0;
+    }
+    std::array<float, Bow::MaxTargets> d2s{};
+    int n = 0;
+    const s32 nblocks = std::clamp(Read<s32>(blocks + 0x18) + 2, 0, 64);
+    for (s32 b = 0; b < nblocks; ++b) {
+        const u8* const set = Read<const u8*>(mgr + 0x850 + 8 * static_cast<u32>(b));
+        const u8* const entries = Plausible(set) ? Read<const u8*>(set + 0x08) : nullptr;
+        if (!Plausible(entries)) {
+            continue;
+        }
+        const s32 count = std::clamp(Read<s32>(set), 0, 4096);
+        for (s32 i = 0; i < count; ++i) {
+            u8* const chr = Read<u8*>(entries + 0x38 * static_cast<u32>(i));
+            // (ChrIns +0x74: its character id. 0 is a hunter: another player, a summoned or an
+            // enemy one. Never aimed at, as bloodborne_corpse.cpp's Scan leaves them alone: a
+            // stray arrow on the rings may still find one.)
+            if (!Plausible(chr) || chr == player || Read<s32>(chr + 0x74) == 0) {
+                continue;
+            }
+            const u8* const data = DataModule(chr);
+            B::Vec3 at{};
+            if (data == nullptr || Read<s32>(data + OffsetHp) <= 0 || !ChrFeet(chr, at)) {
+                continue;
+            }
+            const float dx = at.x - feet.x, dz = at.z - feet.z;
+            const float d2 = dx * dx + dz * dz;
+            if (d2 > reach_m * reach_m || std::abs(at.y - feet.y) > Bow::ReachUpM) {
+                continue;
+            }
+            int k = n; // nearest first
+            while (k > 0 && d2s[static_cast<size_t>(k - 1)] > d2) {
+                --k;
+            }
+            if (k >= Bow::MaxTargets) {
+                continue;
+            }
+            for (int m = std::min(n, Bow::MaxTargets - 1); m > k; --m) {
+                out[static_cast<size_t>(m)] = out[static_cast<size_t>(m - 1)];
+                d2s[static_cast<size_t>(m)] = d2s[static_cast<size_t>(m - 1)];
+            }
+            out[static_cast<size_t>(k)] = {chr, Read<u32>(chr + OffsetHandle), -1};
+            d2s[static_cast<size_t>(k)] = d2;
+            n = std::min(n + 1, Bow::MaxTargets);
+        }
+    }
+    return n;
+}
+
+// The arrow shot at the sky: is it there and flying, where, and how far up it got (m).
+bool BowSkyArrow(const BowOver& o, B::Vec3& at, float& rise) {
+    rise = 0.0f;
+    u8* const p = o.p;
+    if (!o.taken || !Plausible(p, 4) || Read<u32>(p + OffsetPHandle) != o.handle ||
+        Read<u32>(p + OffsetPOwner) != o.owner ||
+        !Bow::IsArrowProjectile(Read<s32>(p + OffsetPBullet))) {
+        return false; // never launched, or gone (it hit something)
+    }
+    at = Read3(p + OffsetPPos);
+    rise = at.y - o.start.y;
+    return (Read<u8>(p + OffsetPAlive) & 1) != 0 && B::IsFinite(at);
+}
+
+// VR_GUN_LOG (tests): the over-drawn arrow's flight: where it is at each hit it makes (going on
+// through: further each time) and where it ends. False once it is over.
+bool BowOverTrace(BowOver& o, s64 now) {
+    u8* const p = o.p;
+    const bool there = o.taken && Plausible(p, 4) && Read<u32>(p + OffsetPHandle) == o.handle &&
+                       Read<u32>(p + OffsetPOwner) == o.owner &&
+                       Bow::IsArrowProjectile(Read<s32>(p + OffsetPBullet));
+    const bool flying = there && (Read<u8>(p + OffsetPAlive) & 1) != 0;
+    if (there) {
+        o.flown = B::Length(Read3(p + OffsetPPos) - o.start);
+    }
+    const float gone = o.flown;
+    const float age = static_cast<float>(now - o.ns) * 1e-6f;
+    const u32 hits = g_pierce_hits.load(std::memory_order_relaxed);
+    if (hits != o.hits_seen) {
+        o.hits_seen = hits;
+        LOG_INFO(Core, "VR bow: #{} {} arrow: {} hit(s) by {:.0f} ms, the arrow {} {:.1f} m from its "
+                       "start",
+                 o.serial, o.plain ? "ordinary" : "over-drawn", hits, age, flying ? "still flying," : there ? "stopped" : "gone,", gone);
+    }
+    if (flying && age < 2000.0f) {
+        return true;
+    }
+    LOG_INFO(Core, "VR bow: #{} {} arrow ended after {:.0f} ms, {:.1f} m from its start, {} hit(s)",
+             o.serial, o.plain ? "ordinary" : "over-drawn", age, gone, hits);
+    return false;
+}
+
+// Why a volley cannot fall now (nullptr: it can): the hunter must be alive, in play, and still
+// carry the Bowblade (folded back to its sword or not: the arrows are already in the sky, as a
+// hit's stagger does not stop them either).
+const char* VolleyStopped(const u8* chr, const BladeBody& body, const BowOver& o, s64 now) {
+    const GunBody gb{true, body.driven, body.arm_free, 1.0f, body.reason, false};
+    if (const char* hard = HardReason(chr, gb); hard != nullptr) {
+        return hard;
+    }
+    Combat::MeleeStatus ms{};
+    if (!Combat::LatestMeleeStatus(ms) || now - ms.ns > StatusMaxAgeNs ||
+        ms.variation != BowbladeVariation) {
+        return "the Bowblade is not in hand";
+    }
+    return Read<u32>(chr + OffsetHandle) != o.owner ? "another hunter" : nullptr;
+}
+
+// Every update (BladeShotTick): nothing to follow is one compare.
+void BowOverTick(u8* chr, const BladeBody& body, s64 now) {
+    BowOver& o = g_bow_over;
+    if (o.ns == 0) {
+        return;
+    }
+    const auto& bs = Bow::GetBowSettings();
+    if (o.paid_ns == 0) {
+        if (!o.sky) {
+            if (g_log >= 1 && BowOverTrace(o, now)) {
+                return; // VR_GUN_LOG: its flight is reported to its end
+            }
+            o = {}; // a level shot: its arrow has its row, nothing more to do
+            return;
+        }
+        const float age = static_cast<float>(now - o.ns) * 1e-9f;
+        if (age < Bow::ClearS) {
+            return;
+        }
+        B::Vec3 at{};
+        float rise = 0.0f;
+        const bool flying = BowSkyArrow(o, at, rise);
+        const Bow::Sky sky = Bow::SkyCheck(flying, rise, age);
+        if (sky == Bow::Sky::Wait) {
+            return; // flying, not high enough yet: looked at again next update
+        }
+        const char* why = sky == Bow::Sky::Stopped ? "its arrow hit something"
+                          : sky == Bow::Sky::Low   ? "its arrow did not get high enough"
+                                                   : VolleyStopped(chr, body, o, now);
+        const s32 cost = std::clamp(bs.volley_bullets, 0, 10);
+        const s32 quick = GoodsCount(chr, QuicksilverBullets);
+        const s32 blood = GoodsCount(chr, BloodBullets);
+        B::Vec3 feet{};
+        if (why == nullptr && !ChrFeet(chr, feet)) {
+            why = "no place to fall around";
+        } else if (why == nullptr && cost > 0 && quick >= 0 && blood >= 0 && quick + blood < cost) {
+            why = "not enough bullets";
+        }
+        // (Its bullets are taken by its first arrow that falls, below: called off before that, it
+        // costs nothing.
+        // Taken here until 2026-12-08: a menu, a grab, a ladder or a hitch in the 0.8 s between
+        // lost them with no volley.)
+        if (why != nullptr) {
+            LOG_INFO(Core, "VR bow: #{} no volley ({}; its arrow {:.1f} m up after {:.0f} ms)",
+                     o.serial, why, rise, age * 1000.0f);
+            Combat::PushMeleeEvent({Combat::MeleeEventKind::Shot, o.serial,
+                                    static_cast<float>(VR::Tricks::Shot::Bow), 3.0f, now,
+                                    "no volley"});
+            o = {};
+            return;
+        }
+        const Bow::V3 apex =
+            Bow::VolleyApex({o.start.x, o.start.y, o.start.z}, {at.x, at.y, at.z});
+        o.paid_ns = now;
+        o.count = std::clamp(bs.volley_arrows, 1, 24);
+        o.apex = {apex.x, apex.y, apex.z};
+        o.p = nullptr;
+        LOG_INFO(Core,
+                 "VR bow: #{} the volley comes: {} arrows from {} in {:.0f} ms (its arrow {:.1f} m "
+                 "up, flying, after {:.0f} ms), {} bullets with its first arrow (has {} + {})",
+                 o.serial, o.count, V3(o.apex), bs.volley_delay_s * 1000.0f, rise, age * 1000.0f,
+                 cost, quick, blood);
+    }
+    // The hands are told once: the patter if any arrow fell, else the soft no.
+    const auto tell = [&o, now] {
+        if (!o.rained) {
+            o.rained = true;
+            Combat::PushMeleeEvent({Combat::MeleeEventKind::Shot, o.serial,
+                                    static_cast<float>(VR::Tricks::Shot::Bow),
+                                    o.fired > 0 ? 2.0f : 3.0f, now,
+                                    o.fired > 0 ? "volley" : "no volley"});
+        }
+    };
+    if (const char* stopped = VolleyStopped(chr, body, o, now); stopped != nullptr) {
+        LOG_INFO(Core, "VR bow: #{} the volley called off ({}): {} of {} arrows launched", o.serial,
+                 stopped, o.fired, o.count);
+        tell();
+        o = {};
+        g_bow_row = BowRow::None;
+        return;
+    }
+    if (o.volley_ns == 0) {
+        // Paid, still on its way down: it falls round where the hunter stands as it arrives, on
+        // whoever is near him then.
+        if (now - o.paid_ns < static_cast<s64>(std::clamp(bs.volley_delay_s, 0.0f, 3.0f) * 1e9f)) {
+            return;
+        }
+        if (!ChrFeet(chr, o.feet)) {
+            LOG_INFO(Core, "VR bow: #{} the volley called off (no place to fall around)", o.serial);
+            tell();
+            o = {};
+            return;
+        }
+        // Its bullets are taken by its first arrow that the game launches (below), so a volley
+        // of which nothing fell never costs any. They may have been shot away since it was
+        // looked at: then no volley.
+        if (const s32 cost = std::clamp(bs.volley_bullets, 0, 10), quick = GoodsCount(chr, QuicksilverBullets),
+            blood = GoodsCount(chr, BloodBullets);
+            cost > 0 && quick >= 0 && blood >= 0 && quick + blood < cost) {
+            LOG_INFO(Core, "VR bow: #{} the volley called off (not enough bullets any more: {} + {} "
+                           "of {})",
+                     o.serial, quick, blood, cost);
+            tell();
+            o = {};
+            g_bow_row = BowRow::None;
+            return;
+        }
+        // Its lane (Bow::Bursts): from where he stood, the way he faced, as the arrow left (his
+        // place and facing now, if those could not be read then). `feet` is the lane's start
+        // from here on.
+        if (o.posed) {
+            o.feet = o.origin;
+        } else {
+            const B::Vec3 forward = ChrForward(chr);
+            o.lane = B::Normalize(B::Vec3{forward.x, 0.0f, forward.z}, {0.0f, 0.0f, 1.0f});
+        }
+        // A wall across it draws the bursts in (one sweep at chest height), and each burst falls
+        // on the floor under it (one sweep down each): once a volley. No answer from the game's
+        // collision: the whole lane, level with his feet.
+        {
+            const B::Vec3 up{0.0f, 1.0f, 0.0f};
+            B::Vec3 normal{};
+            float fraction = 0.0f;
+            const B::Vec3 chest = o.feet + up * 1.0f;
+            o.lane_scale = 1.0f;
+            if (SweepMapSphere(chest, chest + o.lane * Bow::LaneTestM, 0.15f, normal, fraction) ==
+                MapSweep::Hit) {
+                o.lane_scale = Bow::LaneScale(std::clamp(fraction, 0.0f, 1.0f) * Bow::LaneTestM);
+            }
+            for (int b = 0; b < Bow::Bursts; ++b) {
+                const B::Vec3 mid = o.feet + o.lane * Bow::BurstAlong(b, o.lane_scale);
+                // (From 1.8 m over his feet's height: stairs up to that much higher along the
+                // lane are found; higher, or a drop of more than 3 m: his feet's height.)
+                constexpr float FromM = 1.8f, ToM = -3.0f, BallM = 0.10f;
+                float ground = o.feet.y;
+                if (SweepMapSphere(mid + up * FromM, mid + up * ToM, BallM, normal, fraction) ==
+                        MapSweep::Hit &&
+                    fraction > 0.02f && fraction <= 1.0f) {
+                    ground = mid.y + FromM + (ToM - FromM) * fraction - BallM;
+                }
+                o.ground[static_cast<size_t>(b)] = ground;
+            }
+        }
+        o.volley_ns = now;
+        // Who is under it: looked for once, round the lane's middle, each given the burst it
+        // stands under (none: not aimed at).
+        {
+            const float first = Bow::BurstAlong(0, o.lane_scale),
+                        last = Bow::BurstAlong(Bow::Bursts - 1, o.lane_scale);
+            const B::Vec3 middle = o.feet + o.lane * (0.5f * (first + last));
+            const int found =
+                VolleyTargets(chr, middle, 0.5f * (last - first) + Bow::BurstReachM, o.under);
+            int kept = 0;
+            for (int i = 0; i < found; ++i) {
+                VolleyUnder u = o.under[static_cast<size_t>(i)];
+                B::Vec3 at{};
+                if (!ChrFeet(u.chr, at)) {
+                    continue;
+                }
+                const float dx = at.x - o.feet.x, dz = at.z - o.feet.z;
+                u.burst = Bow::BurstUnder(dx * o.lane.x + dz * o.lane.z,
+                                          dx * o.lane.z - dz * o.lane.x, o.lane_scale);
+                if (u.burst >= 0) {
+                    o.under[static_cast<size_t>(kept++)] = u;
+                }
+            }
+            o.unders = kept;
+        }
+        g_volley_bid.store(o.bid, std::memory_order_relaxed);
+        LOG_INFO(Core, "VR bow: #{} VOLLEY: {} arrows from {} ({:.1f} m above the hunter's place at "
+                       "{}) in {} bursts down the lane ({:.2f}, {:.2f}), {:.2f} of it clear, the "
+                       "floor under them {:+.2f} / {:+.2f} / {:+.2f} m, onto {} under them, {:.0f} "
+                       "ms after it was taken up{}",
+                 o.serial, o.count, V3(o.apex), o.apex.y - o.feet.y, V3(o.feet), Bow::Bursts,
+                 o.lane.x, o.lane.z, o.lane_scale, o.ground[0] - o.feet.y, o.ground[1] - o.feet.y,
+                 o.ground[2] - o.feet.y, o.unders, static_cast<float>(now - o.paid_ns) * 1e-6f,
+                 o.posed ? "" : " (his place and facing now: not read at the release)");
+    }
+    // Its patter in the hands as the first arrows land (their fall is about 0.4 s).
+    if (o.fired > 0 && now - o.volley_ns >= 300 * Ms) {
+        tell();
+    }
+    const bool traced = g_log >= 1 && VolleyTrace(o, now) && now - o.volley_ns < 3'000'000'000;
+    if (o.next >= o.count) {
+        // Its last arrow has left: done once the launches' window closed and the hands were told
+        // (the game refused every one: the soft no at once).
+        if (now > g_bow_row_until && !traced && (o.rained || o.fired == 0)) {
+            LOG_INFO(Core, "VR bow: #{} the volley: {} of {} arrows launched", o.serial, o.fired,
+                     o.count);
+            tell();
+            o = {};
+        }
+        return;
+    }
+    // Each arrow at its own moment (Bow::BurstTime): its burst's beat, and within the burst a
+    // ragged handful, never one arrow a tick. The moments are the clock's, whatever the game's
+    // update rate; two that fall in one update leave together (each launch is a call of its own).
+    // Onto one of those under its burst (where that one stands now, if still alive), else its
+    // own place in the burst's circle, on the floor under that burst.
+    const u32 seed = o.serial * 2654435761u;
+    const float since = static_cast<float>(now - o.volley_ns) * 1e-9f;
+    for (int burst = 0; burst < Bow::VolleyPerUpdate && o.next < o.count &&
+                        since >= Bow::BurstTime(o.next, o.count, seed, bs.volley_spread_s);
+         ++burst) {
+        const int in = Bow::BurstOf(o.next, o.count);
+        const float along = Bow::BurstAlong(in, o.lane_scale);
+        const Bow::Landing place = Bow::BurstLanding(o.next, o.count, seed);
+        Bow::Landing land{o.lane.x * along + place.x, o.lane.z * along + place.z};
+        const float ground = o.ground[static_cast<size_t>(in)];
+        float aim_up = 0.0f;
+        // (Those under this burst, in the list's order: nearest the lane's middle first.)
+        std::array<int, Bow::MaxTargets> here{};
+        int heres = 0;
+        for (int u = 0; u < o.unders; ++u) {
+            if (o.under[static_cast<size_t>(u)].burst == in) {
+                here[static_cast<size_t>(heres++)] = u;
+            }
+        }
+        const int pick = Bow::BurstTarget(o.next - Bow::BurstFirst(in, o.count),
+                                          Bow::BurstCount(in, o.count), heres);
+        const int onto = pick >= 0 ? here[static_cast<size_t>(pick)] : -1;
+        bool aimed = false;
+        if (onto >= 0) {
+            const VolleyUnder& u = o.under[static_cast<size_t>(onto)];
+            const u8* const data = Plausible(u.chr) && Read<u32>(u.chr + OffsetHandle) == u.handle
+                                       ? DataModule(u.chr)
+                                       : nullptr;
+            B::Vec3 at{};
+            if (data != nullptr && Read<s32>(data + OffsetHp) > 0 && ChrFeet(u.chr, at)) {
+                const Bow::Landing miss = Bow::AimJitter(o.next, seed);
+                land = {at.x - o.feet.x + miss.x, at.z - o.feet.z + miss.z};
+                aim_up = at.y - ground + Bow::AimUpM;
+                aimed = true;
+            }
+        }
+        const Bow::Fall fall = Bow::VolleyFall({o.feet.x, ground, o.feet.z},
+                                               {o.apex.x, o.apex.y, o.apex.z}, land, aim_up);
+        ++o.next;
+        const B::Vec3 origin{fall.start.x, fall.start.y, fall.start.z};
+        const B::Vec3 dir{fall.dir.x, fall.dir.y, fall.dir.z};
+        g_blade_aim = {o.serial, o.bid, now, origin, dir, {}};
+        g_bow_row = BowRow::Volley;
+        g_bow_row_until = now + DirectMaxAgeNs;
+        g_volley_until.store(now + static_cast<s64>(Bow::VolleyHitS * 1e9f), std::memory_order_release);
+        if (g_dry_run) {
+            continue;
+        }
+        // The game's call takes a shot's stamina: the volley is paid in bullets, not in that.
+        u8* const data = DataModule(chr);
+        const s32 stamina = data != nullptr ? Read<s32>(data + OffsetStamina) : 0;
+        const u8 ok = g_invoke_gun(chr, o.bid, o.dummy, 0, HandRight, HandRight, 1, 1);
+        if (data != nullptr) {
+            std::memcpy(data + OffsetStamina, &stamina, sizeof(stamina));
+        }
+        // Paid by the first arrow the game launched (2026-12-08; as the volley began, 8 to 33 ms
+        // before its first arrow, until then: a menu opened in between, or every launch refused,
+        // cost its bullets with no arrow). The game would not take them: the rest does not fall.
+        if (ok != 0 && !o.charged) {
+            o.charged = true;
+            if (const s32 cost = std::clamp(bs.volley_bullets, 0, 10);
+                cost > 0 && g_consume(chr, cost) == 0) {
+                LOG_INFO(Core, "VR bow: #{} the game would not take the volley's {} bullets: its "
+                               "other {} arrows do not fall",
+                         o.serial, cost, o.count - o.next);
+                o.count = o.next;
+            }
+        }
+        if (g_log >= 1 || ok == 0) {
+            LOG_INFO(Core, "VR bow: #{} volley arrow {} of {} at {:.0f} ms from {} down {} ({:+.2f}, "
+                           "{:+.2f}) m: {}",
+                     o.serial, o.next, o.count, since * 1000.0f, V3(origin),
+                     aimed ? fmt::format("onto the one at #{}", onto + 1) : std::string{"to"},
+                     land.x, land.z,
+                     fmt::format("burst {}: {}", in + 1, ok != 0 ? "launched" : "the game refused it"));
+        }
+    }
+}
+
+// An over-drawn arrow is about to leave (BladeShotTick, just before the game's call that
+// launches it): its launch tail finds the record.
+void BowOverShot(u8* chr, const Combat::BladeShot& req, const BladeRows& rows, s32 variation,
+                 s32 dummy, B::Vec3 dir, s64 now) {
+    const auto& bs = Bow::GetBowSettings();
+    BowOver o{};
+    o.ns = now;
+    o.serial = req.serial;
+    o.owner = Read<u32>(chr + OffsetHandle);
+    o.sky = rows.shot >= 0 && Bow::IsSkyShot(dir.y, bs);
+    o.bid = 100000000 + variation * 1000 + rows.shot;
+    o.dummy = dummy;
+    // The volley's lane is his as the arrow leaves: a step or a turn after does not move it.
+    if (B::Vec3 feet{}; ChrFeet(chr, feet)) {
+        const B::Vec3 forward = ChrForward(chr);
+        const B::Vec3 level{forward.x, 0.0f, forward.z};
+        if (B::Length(level) > 0.2f) {
+            o.origin = feet;
+            o.lane = B::Normalize(level, {0.0f, 0.0f, 1.0f});
+            o.posed = true;
+        }
+    }
+    g_bow_over = o;
+}
+} // namespace
+
+float GunBowOverDamage(s32 behavior, bool bullet, bool his, bool other, const u8* target) {
+    const s64 pierce = g_pierce_until.load(std::memory_order_acquire);
+    const s64 volley = g_volley_until.load(std::memory_order_acquire);
+    if ((pierce | volley) == 0 || !bullet || !his || !other || !Bow::IsBowbladeBehavior(behavior)) {
+        return 1.0f;
+    }
+    const s64 now = NowNs();
+    const auto& bs = Bow::GetBowSettings();
+    if (now <= volley && behavior == g_volley_bid.load(std::memory_order_relaxed)) {
+        if (now <= g_quick_until.load(std::memory_order_relaxed)) {
+            s32 left = g_quick_hits.load(std::memory_order_relaxed);
+            while (left > 0 && !g_quick_hits.compare_exchange_weak(left, left - 1,
+                                                                   std::memory_order_relaxed)) {
+            }
+            if (left > 0) {
+                return 1.0f; // a quick arrow's own hit (or one in its place)
+            }
+        }
+        return Bow::VolleyDamageScale(bs);
+    }
+    if (now <= pierce) {
+        u32 n = 0;
+        {
+            std::scoped_lock lock{g_pierce_mutex};
+            n = Bow::PierceOrder(g_pierce_seen, target);
+        }
+        g_pierce_hits.fetch_add(1, std::memory_order_relaxed);
+        if (g_pierce_plain.load(std::memory_order_relaxed)) {
+            return 1.0f; // (VR_GUN_LOG: an ordinary arrow's hits counted for the log)
+        }
+        if constexpr (Common::Log::Enabled) {
+            LOG_INFO(Core, "VR bow: the over-drawn arrow's hit on enemy {}: x{:.2f}", n + 1,
+                     Bow::PierceScale(n));
+        }
+        return Bow::PierceScale(n);
+    }
+    // (Only a window that has run out is closed: another arrow's hit inside it is not its end.)
+    if (volley != 0 && now > volley) {
+        g_volley_until.store(0, std::memory_order_relaxed);
+    }
+    if (pierce != 0 && now > pierce) {
+        g_pierce_until.store(0, std::memory_order_relaxed);
+    }
+    return 1.0f;
+}
+
 void BladeShotTick(u8* chr, const BladeBody& body) {
     namespace T = VR::Tricks;
     if (g_base == nullptr || chr == nullptr || !g_fire) {
@@ -3018,6 +3696,8 @@ void BladeShotTick(u8* chr, const BladeBody& body) {
         t.chr = chr;
         t.handled = handled;
         t.last_ns = now;
+        g_bow_over = {}; // another hunter (a load, a death): no arrow of the old one's to follow
+        g_bow_row = BowRow::None;
     }
     t.cooldown_left = std::max(t.cooldown_left - dt, 0.0f);
     if (t.flash_left > 0.0f) {
@@ -3026,6 +3706,7 @@ void BladeShotTick(u8* chr, const BladeBody& body) {
             RequestBladeFlash(chr, t);
         }
     }
+    BowOverTick(chr, body, now);
     Combat::BladeShot req{};
     if (!Combat::LatestBladeShot(req) || req.serial == t.handled) {
         return;
@@ -3109,7 +3790,11 @@ void BladeShotTick(u8* chr, const BladeBody& body) {
             why = "no hand";
         }
     }
+    if (!why && req.impale_charge &&
+        (ms.variation != 1000 || shot != T::Shot::GunBlade ||
+         !SpearShotAim(chr, req.impale_charge, req.press_ns, NowNs(), origin, dir))) why = "impale ended";
     if (why != nullptr) {
+        if (req.impale_charge) SpearShotRefused(req.impale_charge);
         Combat::PushMeleeEvent({Combat::MeleeEventKind::Shot, req.serial,
                                 static_cast<float>(req.shot), -1.0f, now, why});
         LOG_INFO(Core, "VR blade shot: #{} {} refused ({})", req.serial, static_cast<int>(req.shot),
@@ -3121,12 +3806,15 @@ void BladeShotTick(u8* chr, const BladeBody& body) {
     const s32 stake_cost = shot == T::Shot::StakeBlast ? std::max(BulletCost(chr, 1, HandRight), 1)
                                                        : 0;
     // (An unreadable count, -1, never holds a blast back: the consume below decides.)
-    const s32 quick = shot == T::Shot::StakeBlast ? GoodsCount(chr, QuicksilverBullets) : 0;
-    const s32 blood = shot == T::Shot::StakeBlast ? GoodsCount(chr, BloodBullets) : 0;
+    const bool needs_count = shot == T::Shot::StakeBlast || shot == T::Shot::MoonWave;
+    const s32 quick = needs_count ? GoodsCount(chr, QuicksilverBullets) : 0;
+    const s32 blood = needs_count ? GoodsCount(chr, BloodBullets) : 0;
     const bool dry = (shot == T::Shot::GunBlade && g_can_fire(chr, 1) == 0) ||
+                     (shot == T::Shot::MoonWave && !T::MoonWaveHasAmmo(quick, blood)) ||
                      (shot == T::Shot::StakeBlast && quick >= 0 && blood >= 0 &&
                       quick + blood < stake_cost);
     if (dry) {
+        if (req.impale_charge) SpearShotRefused(req.impale_charge);
         Sound(w->dry, tip);
         t.cooldown_left = DryCooldownS;
         Combat::PushMeleeEvent({Combat::MeleeEventKind::Shot, req.serial,
@@ -3187,13 +3875,85 @@ void BladeShotTick(u8* chr, const BladeBody& body) {
     const s32 bow_before = bow_data != nullptr ? Read<s32>(bow_data + OffsetStamina) : 0;
     if (!g_dry_run) {
         const s32 start = shot == T::Shot::Bow ? (ms.bow_hand == 0 ? 340 : 300) : w->tip;
+        if (req.impale_charge) SpearPrepareVolley(bid, now);
+        const bool over = shot == T::Shot::Bow && req.over && Bow::GetBowSettings().over;
+        if (over) {
+            if (g_bow_over.paid_ns != 0) {
+                // (Only with the holds set very short: a new over-drawn arrow before the last
+                // one's volley has all fallen. One record: the rest of that volley is lost.)
+                LOG_INFO(Core, "VR bow: #{} the volley dropped for a new over-drawn arrow: {} of {} "
+                               "arrows launched",
+                         g_bow_over.serial, g_bow_over.fired, g_bow_over.count);
+                if (!g_bow_over.rained) {
+                    Combat::PushMeleeEvent({Combat::MeleeEventKind::Shot, g_bow_over.serial,
+                                            static_cast<float>(T::Shot::Bow),
+                                            g_bow_over.fired > 0 ? 2.0f : 3.0f, now, "volley"});
+                }
+            }
+            // Its launch (now, or within the direct shots' window) takes the row that goes through.
+            BowOverShot(chr, req, t.rows, ms.variation, start, dir, now);
+            g_bow_row = BowRow::Pierce;
+            g_bow_row_until = now + DirectMaxAgeNs;
+        } else if (shot == T::Shot::Bow) {
+            // An ordinary arrow. A volley paid for goes on (its launches are calls of their own).
+            // A charged one is told from the volley's arrows by its behaviour; a quick one is
+            // not, so while it may be flying no hit is the volley's (g_quick_until).
+            g_pierce_until.store(0, std::memory_order_relaxed);
+            g_bow_row = BowRow::None;
+            if (bid == 100000000 + ms.variation * 1000 + t.rows.shot) {
+                // (One more hit owed; those of arrows whose time ran out are dropped.)
+                if (now > g_quick_until.load(std::memory_order_relaxed)) {
+                    g_quick_hits.store(0, std::memory_order_relaxed);
+                }
+                g_quick_hits.fetch_add(1, std::memory_order_relaxed);
+                g_quick_until.store(now + static_cast<s64>(Bow::PierceHitS * 1e9f),
+                                    std::memory_order_relaxed);
+            }
+            if (g_bow_over.paid_ns == 0) {
+                g_bow_over = {}; // (a sky arrow not looked at yet: nothing comes of it)
+            }
+            if (g_log >= 1 && g_bow_over.ns == 0) {
+                // VR_GUN_LOG (tests): an ordinary arrow's flight too, against the over-drawn one's.
+                g_bow_over.ns = now;
+                g_bow_over.serial = req.serial;
+                g_bow_over.owner = Read<u32>(chr + OffsetHandle);
+                g_bow_over.plain = true;
+                g_bow_row = BowRow::Plain;
+                g_bow_row_until = now + DirectMaxAgeNs;
+                g_pierce_hits.store(0, std::memory_order_relaxed);
+                {
+                    std::scoped_lock lock{g_pierce_mutex};
+                    g_pierce_seen = {};
+                }
+                g_pierce_plain.store(true, std::memory_order_relaxed);
+                g_pierce_until.store(now + static_cast<s64>(Bow::PierceHitS * 1e9f),
+                                     std::memory_order_release);
+            }
+        }
         ok = g_invoke_gun(chr, bid, start, 0, HandRight, HandRight, 1, 1);
-        if (shot == T::Shot::GunBlade) {
+        if (over && ok == 0) {
+            g_bow_over = {};
+            g_bow_row = BowRow::None;
+        }
+        if (req.impale_charge) {
+            if (ok) SpearShotFired(chr, req.impale_charge, now);
+            else {
+                SpearCancelVolley();
+                SpearShotRefused(req.impale_charge);
+            }
+        }
+        if (shot == T::Shot::GunBlade && (ok || !req.impale_charge)) {
             cost = BulletCost(chr, 1, HandRight);
             consumed = g_consume(chr, cost);
         } else if (shot == T::Shot::StakeBlast && ok != 0) {
             cost = stake_cost;
             consumed = g_consume(chr, cost);
+        } else if (shot == T::Shot::MoonWave) {
+            cost = T::MoonWaveBulletCost(ok != 0, [now] {
+                static thread_local std::minstd_rand random{static_cast<u32>(now)};
+                return std::uniform_int_distribution<int>{0, 99}(random);
+            });
+            if (cost) consumed = g_consume(chr, cost);
         }
     }
     ++t.shots;
@@ -3201,7 +3961,7 @@ void BladeShotTick(u8* chr, const BladeBody& body) {
         g_blade_kick_variation.store(ms.variation, std::memory_order_relaxed);
         g_blade_kick_ns.store(now, std::memory_order_release);
     }
-    if (shot == T::Shot::GunBlade) {
+    if (shot == T::Shot::GunBlade && (ok || !req.impale_charge)) {
         t.cooldown_left = w->cadence_s;
         t.flash_slot = FirstBladeFlashSlot + static_cast<s32>(t.shots % FlashSlots);
         t.flash_ffx = w->flash_ffx;
@@ -3233,11 +3993,64 @@ void BladeShotTick(u8* chr, const BladeBody& body) {
              "VR blade shot: #{} FIRE {} variation {} judge {}{} bid={} ok={} cost={} consumed={} "
              "from {} along {}{} {:.0f} ms after the press{}",
              req.serial, static_cast<int>(req.shot), ms.variation, judge,
-             req.charged ? " (charged)" : "", bid, ok, cost, consumed, V3(origin), YawPitch(dir),
+             req.over ? " (over-drawn)" : req.charged ? " (charged)" : "", bid, ok, cost, consumed, V3(origin), YawPitch(dir),
              req.dir_valid ? " (yours)" : " (the weapon's line)",
              static_cast<float>(now - req.press_ns) * 1e-6f,
              g_dry_run ? " DRY RUN (nothing fired)" : "");
 }
+
+void FireChikageWave(u8* player, u32 serial, s64 coat, s64 now, const float* stroke_v) {
+    namespace C = VR::Chikage;
+    const auto skip = [&](const char* why) {
+        LOG_INFO(Core, "VR chikage: #{} no blood wave ({})", serial, why);
+    };
+    Combat::ChikageBlood active{};
+    if (!GunImpaleReady() || !g_behavior_row || !g_invoke_gun ||
+        !C::wave_rows_ready.load(std::memory_order_acquire)) {
+        return skip("the wave's rows or the fire hook are not ready");
+    }
+    if (coat <= now || !Combat::LatestChikageBlood(active) || active.until_ns != coat) {
+        return skip("the blade's coat ran out or changed");
+    }
+    RowOut row{};
+    g_behavior_row(&row, C::WaveBehavior, 1);
+    if (!Plausible(row.row, 4) || row.row[RowRefType] != 1 ||
+        Read<s32>(row.row + RowRefId) != C::WaveBullet || Read<s32>(row.row + RowStamina) != 0) {
+        return skip("its behaviour row is not the wave's");
+    }
+    B::Anchor anchor{};
+    B::HandsSample hands{};
+    B::Vec3 mid{}, tip{};
+    if (!B::LatestAnchor(anchor) || !anchor.valid || now < anchor.steady_ns ||
+        now - anchor.steady_ns > AnchorMaxAgeNs || !B::LatestHands(hands) ||
+        !hands.head_valid || !B::IsTracked(hands.hand[1]) || now < hands.steady_ns ||
+        now - hands.steady_ns > HandsMaxAgeNs || !DummyAt(player, 10130, mid) ||
+        !DummyAt(player, 10100, tip) || !B::IsFinite(mid) || !B::IsFinite(tip)) {
+        return skip("no fresh head, hand or blade");
+    }
+    const auto gaze = B::TrackingToWorld(GazeOf(hands), anchor.base_yaw, 1.0f);
+    const auto& hand = hands.hand[1];
+    // The stroke's way at its fastest (the hand slows as the wave leaves), else the hand's now.
+    const B::Vec3 stroke = stroke_v != nullptr ? B::Vec3{stroke_v[0], stroke_v[1], stroke_v[2]}
+                           : hand.velocity_valid ? hand.v
+                                                 : B::Vec3{};
+    const auto slash = B::IsFinite(stroke) ? B::TrackingToWorld(stroke, anchor.base_yaw, 1.0f)
+                                           : B::Vec3{};
+    const bool chop = std::abs(slash.y) > std::hypot(slash.x, slash.z);
+    const auto dir = VR::Tricks::MoonWaveLine(gaze, tip - mid, ChrForward(player), chop);
+    if (!B::IsFinite(dir) || !Combat::ReserveChikageWave(coat, now)) {
+        return skip("no direction, or the coat is already in a wave");
+    }
+    g_blade_aim = {serial, C::WaveBehavior, now, mid, dir, {}, slash};
+    const bool fired = g_invoke_gun(player, C::WaveBehavior, 10130, 0, HandRight, HandRight, 1, 1) != 0;
+    Combat::FinishChikageWave(coat, fired);
+    if (fired) C::last_wave_ns.store(now, std::memory_order_relaxed);
+    LOG_INFO(Core, "VR chikage: #{} blood wave {} as the stroke stopped ({}, its way {})", serial,
+             fired ? "fired, the coat spent" : "NOT fired by the game (the coat kept)",
+             chop ? "a chop" : "a slash", stroke_v != nullptr ? "at its peak" : "the hand's now");
+}
+
+bool GunImpaleReady() { return g_aim && g_fire && !g_dry_aim && !g_dry_run; }
 
 bool GunBowDirectOk() {
     return g_fire && !g_bow_no_rows.load();
@@ -3302,24 +4115,36 @@ void MoonWaveTail(u8* p) {
     }
 }
 
-void PS4_SYSV_ABI BowRangeLaunch(u8* p, u8* saved_ymm) {
-    if (!p || !Bow::IsArrowProjectile(Read<s32>(p + OffsetPBullet)) ||
-        !Bow::IsBowbladeBehavior(Read<s32>(p + OffsetPBehavior)) ||
-        !Bow::GetBowSettings().enabled || !g_world_verified || g_dry_run) {
+void PS4_SYSV_ABI WeaponLaunch(u8* p, u8* saved_ymm) {
+    if (!p || !g_world_verified || g_dry_run) {
+        return;
+    }
+    // The parent records the slash orientation and the child inherits it, even when
+    // quick-item throws and projectile deflection are disabled.
+    MoonWaveTail(p);
+    const s32 bullet = Read<s32>(p + OffsetPBullet);
+    const bool wave = Tricks::IsMoonWaveCrescent(bullet);
+    if (wave) {
+        if (!Tricks::GetTrickSettings().moon_wave) return;
+    } else if (!Bow::IsArrowProjectile(bullet) ||
+               !Bow::IsBowbladeBehavior(Read<s32>(p + OffsetPBehavior)) ||
+               !Bow::GetBowSettings().enabled) {
         return;
     }
     const u32 owner = Read<u32>(p + OffsetPOwner);
     const u8* const player = MainPlayer();
     if (player && owner != 0 && owner != 0xFFFFFFFFu && owner == Read<u32>(player + OffsetHandle)) {
         // The detour replays the lifetime store after this call. Adjust only xmm0's low lane.
-        const float life = Bow::ArrowFlightLife(Read<float>(saved_ymm));
+        const float native_life = Read<float>(saved_ymm);
+        const float life = wave ? Tricks::MoonWaveFlightLife(native_life)
+                                : Bow::ArrowFlightLife(native_life);
         std::memcpy(saved_ymm, &life, sizeof(life));
     }
 }
 
 void GunLaunchTail(u8* p, u8* saved_ymm) {
-    BowRangeLaunch(p, saved_ymm);
-    MoonWaveTail(p);
+    WeaponLaunch(p, saved_ymm);
+    BowOverLaunch(p);
     // Almost always one atomic read. Only our short, owner-matched 410 -> 411
     // interval reads the projectile. Publish the real chain origin once per cast.
     if(const s64 until=g_tonitrus_until.load(std::memory_order_acquire);until>0 && p) {

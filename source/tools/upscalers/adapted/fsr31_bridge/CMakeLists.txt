@@ -8,6 +8,7 @@ set(FFX_VK_PORTABLE_BUILD_FSR3_HOST OFF CACHE BOOL "" FORCE)
 set(FFX_VK_PORTABLE_BUILD_FSR3_VK_BACKEND OFF CACHE BOOL "" FORCE)
 set(FFX_VK_PORTABLE_BUILD_FSR4_V07_VULKAN OFF CACHE BOOL "" FORCE)
 set(FFX_VK_PORTABLE_INSTALL OFF CACHE BOOL "" FORCE)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 add_subdirectory("${FSR31_SOURCE}" provider)
 add_library(vr_fsr31_probe SHARED bridge.cpp)
 option(FSR31_PRODUCTION "Name the bridge for normal runtime selection" OFF)
@@ -55,5 +56,10 @@ if(FSR31_ADAPTER_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/fsr31
   "${FSR31_SOURCE}/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/../../../../src"
   "${CMAKE_CURRENT_SOURCE_DIR}/../../../../externals/vulkan-headers/include")
+ if(MSVC)
+  target_compile_options(fsr31_bridge_test PRIVATE /UNDEBUG)
+ else()
+  target_compile_options(fsr31_bridge_test PRIVATE -UNDEBUG)
+ endif()
  add_test(NAME fsr31_bridge_contract COMMAND fsr31_bridge_test)
 endif()

@@ -372,7 +372,12 @@ void *Create(VkDevice device, VkPhysicalDevice physical,
   }
   std::array<std::vector<uint32_t>, FFX_FSR4_VK_PASS_COUNT> code;
   std::vector<uint32_t> initializer, weights;
+#if defined(__linux__)
+  const std::wstring_view wide(directory);
+  const std::filesystem::path base(std::u32string(wide.begin(), wide.end()));
+#else
   const std::filesystem::path base(directory);
+#endif
   auto load = [&](const char *file, std::vector<uint32_t> &data) {
     // bbport's pass 11 writes beyond a row at the 1080 tier. Require the guarded
     // variant; never silently fall back to the original racing shader.
@@ -859,15 +864,20 @@ const char *Problem(void *handle) {
 const VrFsr4Api api{VR_FSR4_ABI, Create, Evaluate, Completed, Release, Problem};
 const VrFsr4PairApi pair_api{VR_FSR4_PAIR_ABI, EvaluatePair};
 } // namespace
-extern "C" __declspec(dllexport) const VrFsr4Api *VrFsr4GetStereoApi() {
+#ifdef _WIN32
+#define VR_FSR_EXPORT __declspec(dllexport)
+#else
+#define VR_FSR_EXPORT __attribute__((visibility("default")))
+#endif
+extern "C" VR_FSR_EXPORT const VrFsr4Api *VrFsr4GetStereoApi() {
   return &api;
 }
 // The flags Create accepts (vr_fsr4_bridge.h); hosts that predate it never request them.
-extern "C" __declspec(dllexport) uint32_t VrFsr4GetStereoFlags() {
+extern "C" VR_FSR_EXPORT uint32_t VrFsr4GetStereoFlags() {
   return VR_FSR4_FLAG_OPTIMIZED_POST | VR_FSR4_FLAG_FENCED_SPD;
 }
 // FAST bit 45 (VR_FSR4_PAIR_EXPORT): optional, so VrFsr4Api keeps ABI 2 and older hosts still
 // load this bridge.
-extern "C" __declspec(dllexport) const VrFsr4PairApi *VrFsr4GetStereoPairApi() {
+extern "C" VR_FSR_EXPORT const VrFsr4PairApi *VrFsr4GetStereoPairApi() {
   return &pair_api;
 }

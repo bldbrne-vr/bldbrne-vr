@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 #pragma once
 
@@ -117,11 +117,23 @@ inline bool HasRow(const std::vector<Row>& rows, s32 id) {
     return false;
 }
 
-// Kos Lights' 108 bytes: the template row with the script's fields set (reference -1, category 0,
-// no effect variation or use animation, our icon, one held, none stored, never sold, kept on use,
-// equippable, not auto-equipped, never dropped or stored, no replacement, no virtual weapon).
-inline std::optional<std::vector<u8>> KosRow(std::span<const u8> p, const std::vector<Row>& rows,
-                                             std::string& why) {
+// The menu icon (EQUIP_PARAM_GOODS_ST iconId) of the goods row `id`, or nullopt when it is not there.
+inline std::optional<s32> IconOfRow(std::span<const u8> p, const std::vector<Row>& rows, s32 id) {
+    for (const auto& r : rows) {
+        u16 icon{};
+        if (r.id == id && ReadAt(p, r.data + 44, icon)) {
+            return icon;
+        }
+    }
+    return std::nullopt;
+}
+
+// One of our goods' 108 bytes: the template row with the script's fields set (reference -1,
+// category 0, no effect variation or use animation, `icon`, one held, none stored, never sold,
+// kept on use, equippable, not auto-equipped, never dropped or stored, no replacement, no virtual
+// weapon). Kos Lights' (KosRow) and the Great Cold One's (core/vr/cold_one.h).
+inline std::optional<std::vector<u8>> GoodsRow(std::span<const u8> p, const std::vector<Row>& rows,
+                                               s32 icon, std::string& why) {
     const Row* from = nullptr;
     u64 next = p.size();
     for (const auto& r : rows) {
@@ -153,7 +165,7 @@ inline std::optional<std::vector<u8>> KosRow(std::span<const u8> p, const std::v
     PutAt<s32>(row, 4, 0);      // sfxVariationId
     PutAt<s32>(row, 16, -1);    // sellValue
     PutAt<s32>(row, 24, -1);    // replaceItemId
-    PutAt<u16>(row, 44, static_cast<u16>(Icon)); // iconId
+    PutAt<u16>(row, 44, static_cast<u16>(icon)); // iconId
     PutAt<u16>(row, 54, 1);     // maxNum
     row[59] = 0;                // refCategory
     row[62] = 0;                // goodsUseAnim
@@ -162,6 +174,10 @@ inline std::optional<std::vector<u8>> KosRow(std::span<const u8> p, const std::v
     PutAt<u16>(row, 72, 0);     // maxRepositoryNum
     PutAt<s32>(row, 92, -1);    // refVirtualWepId
     return row;
+}
+inline std::optional<std::vector<u8>> KosRow(std::span<const u8> p, const std::vector<Row>& rows,
+                                             std::string& why) {
+    return GoodsRow(p, rows, Icon, why);
 }
 
 // The PARAM with `row` appended as `id` (scripts/build_cigarette_patch.py's append_good: the row

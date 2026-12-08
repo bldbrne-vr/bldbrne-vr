@@ -1,13 +1,14 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -22,6 +23,7 @@
 #include "core/vr/vr_session.h"
 #include "core/vr/vial_refill.h"
 
+#include "core/vr/linux_game_memory.h"
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -174,6 +176,8 @@ constexpr std::array<u8, 32> TransferBytes{
 std::unique_ptr<Xbyak::CodeGenerator> refill_code;
 bool refill_failed{};
 bool vial_transfer_ready{};
+// (Its own: a bullet top-up gone wrong never takes the vials' with it.)
+bool bullet_refill_failed{};
 
 // After the game's own refill: `count` vials when it left none carried and none stored.
 void GrantIfOut(u8* storage, int count) {
@@ -210,8 +214,53 @@ void GrantIfOut(u8* storage, int count) {
     }
 }
 
+// After a refill from storage (the game's own at a death or a load, the VR lamp's Rest /
+// Travel): Quicksilver Bullets up to `count` carried when it left fewer carried and none stored
+// (core/vr/vial_refill.h LowBulletGrant; vr.ini low_bullet_refill). Returns how many were given
+// (0: none owed, or not ours to give), below 0 when the game's answer was not the expected one.
+int GrantBulletsIfLow(u8* storage, int count) {
+    if (!ready || bullet_refill_failed || count <= 0)
+        return 0;
+    u8* data = Global(GameData);
+    u8* game = Global(GameMan);
+    if (!Plausible(data) || !Plausible(game) || Read<u8>(game + 0x1590) != 0)
+        return 0;
+    u8* pgd = Read<u8*>(data + 8);
+    if (!Plausible(pgd) || !Plausible(storage) || Read<u8*>(pgd + 0x5b0) != storage)
+        return 0;
+    constexpr u32 bullet = 0x40000384;
+    u8* egd = pgd + 0x1d0;
+    const auto carried = Count(egd, bullet);
+    const auto stored = CountInventory(storage, bullet);
+    // (The game's room for them is asked only when some are owed.)
+    const int room = P::LowBulletGrant(carried, stored, 99, count) > 0
+                         ? Function<RoomFn>(0x1b5ca20)(&bullet) : 0;
+    const int grant = P::LowBulletGrant(carried, stored, room, count);
+    if (!grant) {
+        LOG_INFO(Core,
+                 "VR bullet refill: replenishment finished, carried={} storage={} room={}, no "
+                 "grant (low_bullet_refill {})",
+                 carried.value_or(-1), stored.value_or(-1), room, count);
+        return 0;
+    }
+    const int result = Function<AddItemFn>(0x14cdfd0)(egd, 0x40000000, 900, grant, 1, 0, 1);
+    const auto after = Count(egd, bullet);
+    LOG_INFO(Core,
+             "VR bullet refill: fewer than {} carried and none stored, grant {}: carried {}->{} "
+             "result={}",
+             P::ClampBulletsWhenLow(count), grant, *carried, after.value_or(-1), result);
+    if (result < 0 || after != std::optional<int>{*carried + grant}) {
+        bullet_refill_failed = true; // no automatic retries after an unexpected native result
+        LOG_ERROR(Core,
+                  "VR bullet refill: verification failed; the top-up is off for this session");
+        return -1;
+    }
+    return grant;
+}
+
 void PS4_SYSV_ABI RefillFinished(u8* storage, void*) {
     GrantIfOut(storage, VR::EmptyVialRefillCount());
+    GrantBulletsIfLow(storage, VR::LowBulletRefillCount());
 }
 
 void InstallVialRefill(u64 size) {
@@ -246,6 +295,10 @@ void InstallVialRefill(u64 size) {
         LOG_INFO(Core, "VR vial refill: installed, grant {} (empty_vial_refill) only after native "
                        "refill leaves carried and storage empty (offline)",
                  VR::EmptyVialRefillCount());
+        LOG_INFO(Core, "VR bullet refill: installed, Quicksilver Bullets up to {} "
+                       "(low_bullet_refill) after a refill leaves fewer carried and none stored "
+                       "(offline)",
+                 VR::LowBulletRefillCount());
     } catch (const Xbyak::Error& e) {
         LOG_ERROR(Core, "VR vial refill: OFF, could not generate completion hook: {}", e.what());
     }
@@ -285,7 +338,7 @@ bool Warp(u8* player) {
     }
     // VR Rest/Travel previously created a full vial stack directly. Use the same
     // native storage transfer as automatic replenishment, then the same empty-stock
-    // fallback. Keep the existing bullet refill separate and unchanged.
+    // fallback. The bullets go the same way since 2026-11-30 (below).
     u8* storage = Read<u8*>(Global(GameData) + 8);
     storage = Read<u8*>(storage + 0x5b0);
     const auto stock = CountInventory(storage, items[0]);
@@ -321,17 +374,44 @@ bool Warp(u8* player) {
         Refuse("vial refill verification failed; no warp and no retry");
         return false;
     }
-    for (size_t i = 1; i < items.size(); ++i) {
-        const int id = items[i] & 0x0fffffff;
-        const int result =
-            room[i] ? Function<AddItemFn>(0x14cdfd0)(egd, 0x40000000, id, room[i], 1, 0, 1) : 0;
-        const auto after = Count(egd, items[i]);
-        LOG_INFO(Core, "VR lamp: refill goods {}: {} -> {} (room {}, result {})", id, before[i],
-                 after.value_or(-1), room[i], result);
-        if (result < 0 || !after || *after != before[i] + room[i]) {
-            Refuse("refill verification failed; no warp and no automatic retry");
-            return false;
-        }
+    // The Quicksilver Bullets the same way since 2026-11-30 (the user: "we shouldn't give bullets
+    // out for free like that", "If the player has found bullets they can have more but if they
+    // have less, then we do our" 8): the stored ones first, through the same native transfer, then
+    // the free ones up to low_bullet_refill. Until then Rest / Travel made a full stack here,
+    // whatever was stored.
+    const auto bullet_stock = CountInventory(storage, items[1]);
+    const int bullets_when_low = VR::LowBulletRefillCount();
+    const auto bullets = P::PlanBulletRest(before[1], bullet_stock, room[1], !bullet_refill_failed,
+                                           bullets_when_low);
+    if (!bullets) {
+        Refuse("bullet replenishment unavailable");
+        return false;
+    }
+    const int bullet_index =
+        bullets->take ? Function<FindFn>(0x14d9f60)(storage, &items[1]) : -1;
+    if (bullets->take && bullet_index < 0) {
+        Refuse("stored bullet entry unavailable");
+        return false;
+    }
+    if (bullets->take)
+        Function<TransferFn>(0x14da750)(bullet_index, storage, egd + 0x158, bullets->take);
+    // (Verified before a failed transfer could be mistaken for an empty storage.)
+    const auto bullets_moved = Count(egd, items[1]);
+    const auto bullet_stock_left = CountInventory(storage, items[1]);
+    if (bullets_moved != std::optional<int>{before[1] + bullets->take} ||
+        bullet_stock_left != std::optional<int>{*bullet_stock - bullets->take}) {
+        Refuse("bullet storage transfer verification failed; no warp and no retry");
+        return false;
+    }
+    const int bullets_given = GrantBulletsIfLow(storage, bullets_when_low);
+    const auto bullets_after = Count(egd, items[1]);
+    LOG_INFO(Core, "VR lamp: bullets {} -> {}, storage {} -> {}, transferred {}, free grant {}",
+             before[1], bullets_after.value_or(-1), *bullet_stock, *bullet_stock_left,
+             bullets->take, bullets_given);
+    if (bullets_given < 0 ||
+        bullets_after != std::optional<int>{before[1] + bullets->take + bullets_given}) {
+        Refuse("bullet refill verification failed; no warp and no automatic retry");
+        return false;
     }
     Function<SetRespawnFn>(0x156d110)(request.destination);
     LOG_INFO(Core, "VR lamp: native respawn setter {} -> {} (readback {})", old,
@@ -367,6 +447,8 @@ bool Copy(const u8* address, void* out, size_t size) {
 #ifdef _WIN32
     SIZE_T copied{};
     return ReadProcessMemory(GetCurrentProcess(), address, out, size, &copied) && copied == size;
+#elif defined(__linux__)
+    return VR::LinuxGameMemory::Copy(value, out, size);
 #else
     return false;
 #endif
@@ -499,6 +581,71 @@ void LampsEbootLoaded(VAddr address, u64 size) {
     LOG_INFO(Core, "VR lamp: signatures verified; lamp_travel={} (offline only; no save-file IO)",
              P::Enabled());
 }
+// VR_LAMP_TEST_REST=<seconds> (tests only, the mock): a Rest at the lamp last rested at, that
+// long after the lamp code first sees the hunter idle in the world, through Warp itself (its
+// refills from storage, the free vials and bullets, the respawn setter, the warp effect): no lamp
+// box and no page. Once a session. Unset: two static reads and nothing else. It changes the loaded
+// save as a real Rest does (and the store below moves its bullets): test copies only.
+// VR_LAMP_TEST_STORE=<n> (tests only): 20 s after that first sight, n carried Quicksilver Bullets
+// are put into storage through the game's own transfer, so that a refill (this Rest, or a death's)
+// finds stored ones. The fixture saves have none stored.
+bool TestRest(u8* player, s64 now) {
+    static const s64 after_ns = [] {
+        const char* const value = std::getenv("VR_LAMP_TEST_REST");
+        const long long seconds = value != nullptr ? std::atoll(value) : 0;
+        return seconds > 0 ? static_cast<s64>(std::min(seconds, 86'400LL)) * 1'000'000'000
+                           : s64{0};
+    }();
+    static const int store = [] {
+        const char* const value = std::getenv("VR_LAMP_TEST_STORE");
+        return value != nullptr ? std::atoi(value) : 0;
+    }();
+    static s64 first = 0;
+    static bool done = false;
+    static bool stored = false;
+    if (after_ns == 0 && store <= 0)
+        return false;
+    if (first == 0)
+        first = now;
+    if (store > 0 && !stored && now - first >= 20'000'000'000) {
+        stored = true;
+        constexpr u32 bullet = 0x40000384;
+        u8* const pgd = Read<u8*>(Global(GameData) + 8);
+        u8* const carried = pgd + 0x1d0 + 0x158;
+        u8* const storage = Read<u8*>(pgd + 0x5b0);
+        // (Never more than he carries; only with the transfer's signature verified.)
+        const int count = std::min(store, Count(pgd + 0x1d0, bullet).value_or(0));
+        const int index = vial_transfer_ready && Plausible(storage) && count > 0
+                              ? Function<FindFn>(0x14d9f60)(carried, &bullet) : -1;
+        if (index >= 0)
+            Function<TransferFn>(0x14da750)(index, carried, storage, count);
+        LOG_INFO(Core,
+                 "VR lamp: TEST (VR_LAMP_TEST_STORE): {} bullets into storage: carried {}, "
+                 "stored {}",
+                 store, Count(pgd + 0x1d0, bullet).value_or(-1),
+                 CountInventory(storage, bullet).value_or(-1));
+    }
+    if (after_ns == 0 || done)
+        return false;
+    if (now - first < after_ns)
+        return false;
+    done = true;
+    request = {};
+    request.action = P::Action::Rest;
+    request.destination = Read<s32>(Global(GameMan) + 0x1528);
+    LOG_INFO(Core, "VR lamp: TEST (VR_LAMP_TEST_REST): a Rest at return point {} through Warp",
+             request.destination);
+    const bool warped = Warp(player);
+    LOG_INFO(Core, "VR lamp: TEST rest {}", warped ? "warped" : "refused");
+    if (warped) {
+        // (No box was offered, so no Phase::Warp: its first update would cancel on the offer's
+        // player. The arrival is told as after any warp.)
+        warp_player = player;
+        VR::PublishLampWarp(false);
+    }
+    return true;
+}
+
 void LampsSiteA(u8* player) {
     if (cleanup_arrival.Update(reinterpret_cast<uintptr_t>(player), P::NowNs())) {
         VR::RequestTransitionTextureCleanup(true);
@@ -538,6 +685,8 @@ void LampsSiteA(u8* player) {
     const bool lamp_box =
         modal && MenuIsMessageBox(serial) && Plausible(dialog) && message == LampMessage;
     if (phase == Phase::Idle) {
+        if (TestRest(player, now))
+            return;
         if (serial == seen)
             return;
         if (!lamp_box) {

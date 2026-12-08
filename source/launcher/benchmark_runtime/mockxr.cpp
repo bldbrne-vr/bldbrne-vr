@@ -1,10 +1,9 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed under the General Purpose Training License 1.0 (GPTL 1.0, https://gptl.ai; its text is
+// LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR, offer your
+// changes under the same licence, and release any model trained on this file as it requires.
 // MockXR: a minimal headless OpenXR runtime used to exercise shadPS4's VR presenter
 // without a headset. It creates real Vulkan swapchain images on the application's
 // device, animates a head pose, validates submitted layers, and dumps the submitted eye
@@ -260,7 +259,12 @@
 #define _CRT_SECURE_NO_WARNINGS // std::getenv, std::fopen
 #define XR_USE_GRAPHICS_API_VULKAN
 // Capability marker inspected without executing the DLL by the launcher.
-extern "C" __declspec(dllexport) void BbvrBenchmarkStartupV1() {}
+#if defined(_WIN32)
+#define EXPORT extern "C" __declspec(dllexport)
+#else
+#define EXPORT extern "C" __attribute__((visibility("default")))
+#endif
+EXPORT void BbvrBenchmarkStartupV1() {}
 #include "startup_navigation.h"
 #include <vulkan/vulkan.h>
 #include <openxr/openxr.h>
@@ -288,9 +292,11 @@ extern "C" __declspec(dllexport) void BbvrBenchmarkStartupV1() {}
 #include <zlib.h>
 
 #include "core/vr/body_presets.h"
+#ifdef __linux__
+#include "core/vr/vulkan_device_uuid.h"
+#endif
 #include "file_io.h"
 
-#define EXPORT extern "C" __declspec(dllexport)
 
 namespace {
 
@@ -302,7 +308,7 @@ void Log(const char* fmt, ...) {
     std::lock_guard lk{g_log_mutex};
     if (!g_log) {
         const char* dir = BenchmarkFiles::DumpDirectory();
-        std::string path = std::string(dir ? dir : ".") + "\\mockxr.log";
+        std::string path = std::string(dir ? dir : ".") + "/mockxr.log";
         g_log = BenchmarkFiles::Open(path.c_str(), "w");
     }
     if (!g_log) {
@@ -609,7 +615,208 @@ void LookAt(double s, float& pitch, float& yaw) {
     yaw = g_look.from_yaw + (g_look.to_yaw - g_look.from_yaw) * k;
 }
 
-void HeadPose(int64_t t, XrPosef& pose) {
+// ---- recorded playback (MOCKXR_PLAYBACK) ---------------------------------------------
+// MOCKXR_PLAYBACK=<csv>: a headset session recorded by the emulator's VR_MOTION_REC (core/vr/
+// motion_record.h: per XR frame the head and both grips in LOCAL space, the triggers, grips and
+// the move stick). input.txt `playback <from s> <for s>` (x = where in the recording, y = how
+// long, 0: to its end) plays it from that moment on: the head, both grips (their velocities from
+// the poses around), the two triggers, the two grips and the move stick are the recording's,
+// interpolated, whatever the script or MOCKXR_HANDS say. Before and after it, all as before.
+struct PlaybackRow {
+    double t{};
+    float head_p[3]{}, head_q[4]{0, 0, 0, 1};
+    bool head_ok{}, ok[2]{};
+    float hand_p[2][3]{}, hand_q[2][4]{{0, 0, 0, 1}, {0, 0, 0, 1}};
+    float trigger[2]{}, grip[2]{}, move[2]{};
+};
+const std::vector<PlaybackRow>& PlaybackRows() {
+    static const std::vector<PlaybackRow> rows = [] {
+        std::vector<PlaybackRow> out;
+        const char* path = std::getenv("MOCKXR_PLAYBACK");
+        if (path == nullptr || *path == '\0') {
+            return out;
+        }
+        FILE* f = std::fopen(path, "r");
+        if (f == nullptr) {
+            Log("MOCKXR playback: cannot open %s", path);
+            return out;
+        }
+        std::vector<std::string> names;
+        std::string line;
+        const auto read_line = [&]() {
+            line.clear();
+            int c;
+            while ((c = std::fgetc(f)) != EOF && c != '\n') {
+                if (c != '\r') line.push_back(static_cast<char>(c));
+            }
+            return c != EOF || !line.empty();
+        };
+        const auto split = [](const std::string& text) {
+            std::vector<std::string> v;
+            size_t a = 0;
+            for (size_t i = 0; i <= text.size(); ++i) {
+                if (i == text.size() || text[i] == ',') {
+                    v.push_back(text.substr(a, i - a));
+                    a = i + 1;
+                }
+            }
+            return v;
+        };
+        if (read_line()) names = split(line);
+        const auto col = [&](const char* n) {
+            for (size_t i = 0; i < names.size(); ++i)
+                if (names[i] == n) return static_cast<int>(i);
+            return -1;
+        };
+        const int ns = col("steady_ns");
+        const char* who[3] = {"head", "left", "right"};
+        int pc[3][7], okc[3];
+        const char* ax[7] = {"px", "py", "pz", "qx", "qy", "qz", "qw"};
+        for (int w = 0; w < 3; ++w) {
+            okc[w] = col((std::string(who[w]) + "_ok").c_str());
+            for (int k = 0; k < 7; ++k) pc[w][k] = col((std::string(who[w]) + "_" + ax[k]).c_str());
+        }
+        const int tl = col("trigger_l"), tr = col("trigger_r"), gl = col("grip_l"),
+                  gr = col("grip_r"), mx = col("move_x"), my = col("move_y");
+        double t0 = -1.0;
+        while (read_line()) {
+            const auto v = split(line);
+            if (ns < 0 || v.size() < names.size()) continue; // (a row cut off at the end)
+            const auto num = [&](int i) { return i >= 0 && i < static_cast<int>(v.size()) ? static_cast<float>(std::atof(v[i].c_str())) : 0.0f; };
+            PlaybackRow r{};
+            const double t = std::atof(v[ns].c_str()) * 1e-9;
+            if (!std::isfinite(t) || (!out.empty() && t - t0 <= out.back().t)) continue;
+            if (out.empty()) t0 = t;
+            r.t = t - t0;
+            r.head_ok = (okc[0] < 0 || num(okc[0]) != 0.0f) &&
+                        pc[0][0] >= 0 && pc[0][1] >= 0 && pc[0][2] >= 0;
+            for (int k = 0; k < 3; ++k) r.head_p[k] = num(pc[0][k]);
+            for (int k = 0; k < 4; ++k) r.head_q[k] = num(pc[0][3 + k]);
+            r.head_ok = r.head_ok && std::isfinite(r.head_p[0]) && std::isfinite(r.head_p[1]) &&
+                        std::isfinite(r.head_p[2]);
+            for (int h = 0; h < 2; ++h) {
+                r.ok[h] = num(okc[1 + h]) != 0.0f;
+                for (int k = 0; k < 3; ++k) r.hand_p[h][k] = num(pc[1 + h][k]);
+                for (int k = 0; k < 4; ++k) r.hand_q[h][k] = num(pc[1 + h][3 + k]);
+            }
+            r.trigger[0] = num(tl); r.trigger[1] = num(tr);
+            r.grip[0] = num(gl); r.grip[1] = num(gr);
+            r.move[0] = num(mx); r.move[1] = num(my);
+            out.push_back(r);
+        }
+        std::fclose(f);
+        // The recording's LOCAL space has its origin at the player's head (a headset's own LOCAL);
+        // the mock's floor is y 0 (MOCKXR_FLOOR): the player's usual head height (the median)
+        // goes to MOCKXR_PLAYBACK_HEAD_Y, 1.6 m (else the game sees a hunter crouched on the floor
+        // whose arms cannot reach his weapon).
+        float shift = 0.0f;
+        if (!out.empty()) {
+            std::vector<float> ys;
+            for (const auto& r : out)
+                if (r.head_ok) ys.push_back(r.head_p[1]);
+            if (!ys.empty()) {
+                std::nth_element(ys.begin(), ys.begin() + ys.size() / 2, ys.end());
+                const char* want = std::getenv("MOCKXR_PLAYBACK_HEAD_Y");
+                shift = (want ? static_cast<float>(std::atof(want)) : 1.6f) - ys[ys.size() / 2];
+            }
+            for (auto& r : out) {
+                r.head_p[1] += shift;
+                r.hand_p[0][1] += shift;
+                r.hand_p[1][1] += shift;
+            }
+        }
+        // MOCKXR_PLAYBACK_YAW=<deg>: the recording turned about the vertical by that much (the
+        // recording's view heading less the mock's: the game's base yaw of each, so the hands go
+        // the same way in the game's world as when it was recorded).
+        if (const char* yaw = std::getenv("MOCKXR_PLAYBACK_YAW"); yaw != nullptr && *yaw) {
+            const float d = static_cast<float>(std::atof(yaw)) * 3.14159265f / 180.0f;
+            const float c = std::cos(d), sn = std::sin(d);
+            const XrQuaternionf turn{0.0f, std::sin(-0.5f * d), 0.0f, std::cos(-0.5f * d)};
+            const auto move = [&](float* p3, float* q4) {
+                const float x = p3[0], z = p3[2];
+                p3[0] = c * x - sn * z;
+                p3[2] = sn * x + c * z;
+                const XrQuaternionf q = Multiply(turn, {q4[0], q4[1], q4[2], q4[3]});
+                q4[0] = q.x; q4[1] = q.y; q4[2] = q.z; q4[3] = q.w;
+            };
+            for (auto& r : out) {
+                move(r.head_p, r.head_q);
+                move(r.hand_p[0], r.hand_q[0]);
+                move(r.hand_p[1], r.hand_q[1]);
+            }
+            Log("MOCKXR playback: turned %.1f deg", std::atof(yaw));
+        }
+        Log("MOCKXR playback: %zu rows, %.1f s from %s (heights %+.3f m)", out.size(),
+            out.empty() ? 0.0 : out.back().t, path, shift);
+        return out;
+    }();
+    return rows;
+}
+std::atomic<double> g_playback_start{-1.0}; // NowNs seconds it began (-1: not playing)
+std::atomic<double> g_playback_from{0.0};   // ... from this far into the recording
+std::atomic<double> g_playback_until{0.0};  // ... to this far (0: its end)
+// The recording at display time `time` (false: no playback now).
+bool PlaybackAt(int64_t time, PlaybackRow& out, XrSpaceVelocity* head_velocity = nullptr) {
+    const double start = g_playback_start.load();
+    if (start < 0.0) return false;
+    const auto& rows = PlaybackRows();
+    if (rows.size() < 2) return false;
+    const double elapsed = static_cast<double>(time) * 1e-9 - start;
+    if (elapsed < 0.0) return false;
+    const double rt = g_playback_from.load() + elapsed;
+    const double until = g_playback_until.load() > 0.0 ? g_playback_until.load() : rows.back().t;
+    if (rt < rows.front().t || rt > until || rt > rows.back().t) return false;
+    size_t lo = 0, hi = rows.size() - 1;
+    while (hi - lo > 1) {
+        const size_t mid = (lo + hi) / 2;
+        (rows[mid].t <= rt ? lo : hi) = mid;
+    }
+    const PlaybackRow& a = rows[lo];
+    const PlaybackRow& b = rows[hi];
+    const float k = b.t > a.t ? static_cast<float>((rt - a.t) / (b.t - a.t)) : 0.0f;
+    const auto lerp = [k](const float* x, const float* y, float* o, int n) {
+        for (int i = 0; i < n; ++i) o[i] = x[i] + (y[i] - x[i]) * k;
+    };
+    const auto nlerp = [k](const float* x, const float* y, float* o) {
+        float d = 0.0f;
+        for (int i = 0; i < 4; ++i) d += x[i] * y[i];
+        const float sgn = d < 0.0f ? -1.0f : 1.0f;
+        float n = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            o[i] = x[i] + (sgn * y[i] - x[i]) * k;
+            n += o[i] * o[i];
+        }
+        n = std::sqrt(std::max(n, 1e-12f));
+        for (int i = 0; i < 4; ++i) o[i] /= n;
+    };
+    out = a;
+    out.head_ok = k <= 0.0f ? a.head_ok : k >= 1.0f ? b.head_ok : a.head_ok && b.head_ok;
+    if (head_velocity) {
+        head_velocity->velocityFlags = 0;
+        head_velocity->linearVelocity = {};
+        const double dt = b.t - a.t;
+        if (a.head_ok && b.head_ok && dt > 0.0 && dt <= 0.1) {
+            const float inv_dt = static_cast<float>(1.0 / dt);
+            head_velocity->linearVelocity = {(b.head_p[0] - a.head_p[0]) * inv_dt,
+                                            (b.head_p[1] - a.head_p[1]) * inv_dt,
+                                            (b.head_p[2] - a.head_p[2]) * inv_dt};
+            head_velocity->velocityFlags = XR_SPACE_VELOCITY_LINEAR_VALID_BIT;
+        }
+    }
+    lerp(a.head_p, b.head_p, out.head_p, 3);
+    nlerp(a.head_q, b.head_q, out.head_q);
+    for (int h = 0; h < 2; ++h) {
+        lerp(a.hand_p[h], b.hand_p[h], out.hand_p[h], 3);
+        nlerp(a.hand_q[h], b.hand_q[h], out.hand_q[h]);
+        out.ok[h] = a.ok[h] && b.ok[h];
+    }
+    lerp(a.trigger, b.trigger, out.trigger, 2);
+    lerp(a.grip, b.grip, out.grip, 2);
+    lerp(a.move, b.move, out.move, 2);
+    return true;
+}
+
+void ScriptedHeadPose(int64_t t, XrPosef& pose) {
     const double s = static_cast<double>(t) * 1e-9;
     static const bool frozen = std::getenv("MOCKXR_STATIC") != nullptr;
     const FixedHead& fixed = HeadOverride();
@@ -687,6 +894,52 @@ void HeadPose(int64_t t, XrPosef& pose) {
         pose.position.x += lean[0] * side;
         pose.position.y -= lean[2] * side * side;
     }
+}
+
+// The head's own speed while it sways (MOCKXR_LEAN, input.txt `lean`), m/s. The emulator's lean
+// detector reads the runtime's velocity whenever it is valid (core/vr/lean_dodge.h), so the zero
+// reported until 2026-12-01 hid every sideways lean from it (a duck is read from the position).
+// False without a sway: the speed stays zero, as every other test and the benchmark have it (a
+// `drift` or `recenter` step is no speed).
+bool HeadSwayVelocity(int64_t t, XrVector3f& velocity) {
+    static const bool env_sway = [] {
+        float amp = 0.0f, period = 4.0f, duck = 0.0f;
+        if (const char* text = std::getenv("MOCKXR_LEAN")) {
+            std::sscanf(text, "%f,%f,%f", &amp, &period, &duck);
+        }
+        return (amp != 0.0f || duck != 0.0f) && period > 0.0f;
+    }();
+    const double s = static_cast<double>(t) * 1e-9;
+    // An input.txt `lean` replaces MOCKXR_LEAN from its start on (HeadPose).
+    const bool event = g_lean_t1.load() > g_lean_t0.load() && s >= g_lean_t0.load();
+    if (event ? !(s < g_lean_t1.load()) : !env_sway) {
+        return false;
+    }
+    constexpr int64_t Step = 1'000'000; // 1 ms each way: the sway is smooth
+    XrPosef before{}, after{};
+    ScriptedHeadPose(t - Step, before);
+    ScriptedHeadPose(t + Step, after);
+    constexpr float PerSecond = 1e9f / static_cast<float>(2 * Step);
+    velocity = {(after.position.x - before.position.x) * PerSecond,
+                (after.position.y - before.position.y) * PerSecond,
+                (after.position.z - before.position.z) * PerSecond};
+    return true;
+}
+
+// Return position and velocity from the same recording interval, including at clip boundaries.
+bool HeadPose(int64_t t, XrPosef& pose, XrSpaceVelocity* velocity = nullptr) {
+    if (PlaybackRow r{}; PlaybackAt(t, r, velocity)) {
+        pose.position = {r.head_p[0], r.head_p[1], r.head_p[2]};
+        pose.orientation = {r.head_q[0], r.head_q[1], r.head_q[2], r.head_q[3]};
+        return r.head_ok;
+    }
+    ScriptedHeadPose(t, pose);
+    if (velocity) {
+        velocity->velocityFlags = XR_SPACE_VELOCITY_LINEAR_VALID_BIT;
+        velocity->linearVelocity = {};
+        HeadSwayVelocity(t, velocity->linearVelocity);
+    }
+    return true;
 }
 
 bool QuestFov() {
@@ -891,6 +1144,12 @@ float HandScale() {
 
 // The scripted grip of `side` (0 = left) at `time`: both hands rest until the timeline starts.
 bool ScriptedHand(int side, int64_t time, BP::HandPose& out) {
+    if (PlaybackRow r{}; PlaybackAt(time, r)) {
+        for (int i = 0; i < 3; ++i) out.p[i] = r.hand_p[side][i];
+        for (int i = 0; i < 4; ++i) out.q[i] = r.hand_q[side][i];
+        out.tracked = r.ok[side];
+        return true;
+    }
     if (!ScriptedHandUnshifted(side, time, out)) {
         return false;
     }
@@ -1501,6 +1760,9 @@ XrResult XRAPI_CALL CreateInstance(const XrInstanceCreateInfo* info, XrInstance*
     for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
         g_enabled_exts.insert(info->enabledExtensionNames[i]);
     }
+    // Decode before input.txt events receive their timestamps. The first gesture may be
+    // shorter than it takes to read a full headset session.
+    PlaybackRows();
     g_api_version = api;
     *instance = NewHandle<XrInstance>();
     Log("xrCreateInstance app=%s api %u.%u, extensions:%s", info->applicationInfo.applicationName,
@@ -1544,12 +1806,35 @@ XrResult XRAPI_CALL GetVulkanDeviceExtensions(XrInstance, XrSystemId, uint32_t c
                                               uint32_t* count, char* buf) {
     return FillString("VK_KHR_swapchain", cap, count, buf);
 }
+#ifdef __linux__
+bool MatchesGpuUuid(VkPhysicalDevice device, const char* uuid) {
+    VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+    VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &id};
+    vkGetPhysicalDeviceProperties2(device, &properties);
+    return VR::VulkanDeviceUuid(id.deviceUUID) == uuid;
+}
+#endif
 XrResult XRAPI_CALL GetVulkanGraphicsDevice(XrInstance, XrSystemId, VkInstance vk,
                                             VkPhysicalDevice* pd) {
     uint32_t n = 0;
-    vkEnumeratePhysicalDevices(vk, &n, nullptr);
+    if (vkEnumeratePhysicalDevices(vk, &n, nullptr) != VK_SUCCESS || !n)
+        return XR_ERROR_GRAPHICS_DEVICE_INVALID;
     std::vector<VkPhysicalDevice> devices(n);
-    vkEnumeratePhysicalDevices(vk, &n, devices.data());
+    if (vkEnumeratePhysicalDevices(vk, &n, devices.data()) != VK_SUCCESS || !n)
+        return XR_ERROR_GRAPHICS_DEVICE_INVALID;
+    devices.resize(n);
+#ifdef __linux__
+    if (const char* uuid = std::getenv("MOCKXR_GPU_UUID"); uuid && *uuid) {
+        for (auto d : devices) {
+            if (MatchesGpuUuid(d, uuid)) {
+                *pd = d;
+                return XR_SUCCESS;
+            }
+        }
+        *pd = VK_NULL_HANDLE;
+        return XR_ERROR_GRAPHICS_DEVICE_INVALID;
+    }
+#endif
     *pd = devices.empty() ? VK_NULL_HANDLE : devices[0];
     for (auto d : devices) {
         VkPhysicalDeviceProperties props;
@@ -1573,6 +1858,13 @@ XrResult XRAPI_CALL CreateSession(XrInstance, const XrSessionCreateInfo* info, X
     if (!binding || binding->type != XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR) {
         return XR_ERROR_GRAPHICS_DEVICE_INVALID;
     }
+#ifdef __linux__
+    if (const char* uuid = std::getenv("MOCKXR_GPU_UUID"); uuid && *uuid &&
+        (!binding->physicalDevice || !MatchesGpuUuid(binding->physicalDevice, uuid))) {
+        Log("ERROR: benchmark graphics binding differs from the requested headset GPU");
+        return XR_ERROR_GRAPHICS_DEVICE_INVALID;
+    }
+#endif
     (void)RefreshRates(); // MOCKXR_RATES: the first period
     g_session = new Session{};
     g_session->vk_instance = binding->instance;
@@ -1969,20 +2261,21 @@ XrResult LocateSpaceWorld(XrSpace space, XrTime time, XrSpaceLocation* loc) {
         }
         return XR_SUCCESS;
     }
+    auto* velocity = static_cast<XrSpaceVelocity*>(const_cast<void*>(loc->next));
+    if (velocity && velocity->type != XR_TYPE_SPACE_VELOCITY) velocity = nullptr;
     if (g_spaces[space] == 1) {
-        HeadPose(time, loc->pose);
-    } else {
-        float follow[3];
-        HandFollowOffset(time, follow);
-        loc->pose = {{0, 0, 0, 1}, {0.2f + follow[0], 1.2f + follow[1], -0.3f + follow[2]}};
+        if (!HeadPose(time, loc->pose, velocity)) loc->locationFlags = 0;
+        return XR_SUCCESS;
     }
-    if (auto* v = static_cast<XrSpaceVelocity*>(const_cast<void*>(loc->next));
-        v && v->type == XR_TYPE_SPACE_VELOCITY) {
-        v->velocityFlags = XR_SPACE_VELOCITY_LINEAR_VALID_BIT;
-        v->linearVelocity = {0, 0, 0};
+    float follow[3];
+    HandFollowOffset(time, follow);
+    loc->pose = {{0, 0, 0, 1}, {0.2f + follow[0], 1.2f + follow[1], -0.3f + follow[2]}};
+    if (velocity) {
+        velocity->velocityFlags = XR_SPACE_VELOCITY_LINEAR_VALID_BIT;
+        velocity->linearVelocity = {0, 0, 0};
         const double ph = std::fmod(static_cast<double>(time) * 1e-9, 6.0);
         if (std::getenv("MOCKXR_INPUT") && g_spaces[space] == 2 && ph >= 2.0 && ph < 2.15) {
-            v->linearVelocity = {3.5f, 0, 0};
+            velocity->linearVelocity = {3.5f, 0, 0};
         }
     }
     return XR_SUCCESS;
@@ -2567,7 +2860,7 @@ void FinishTrack(Session& s, TrackSlot& slot, bool wait) {
     auto& r = Tracks();
     if (r.file == nullptr) {
         const char* dir = BenchmarkFiles::DumpDirectory();
-        const std::string path = std::string(dir ? dir : ".") + "\\track.bin";
+        const std::string path = std::string(dir ? dir : ".") + "/track.bin";
         r.file = BenchmarkFiles::Open(path.c_str(), "wb");
         Log("MOCKXR track: %u patches of %ux%u per projection frame into %s", TrackPatches,
             TrackPatch, TrackPatch, path.c_str());
@@ -2853,7 +3146,7 @@ bool TakeDumpRequest(const char* dump_dir, std::string& name) {
         return false;
     }
     last_check = now;
-    const std::string path = std::string(dump_dir) + "\\dump_now";
+    const std::string path = std::string(dump_dir) + "/dump_now";
     FILE* f = BenchmarkFiles::Open(path.c_str(), "r");
     if (f == nullptr) {
         return false;
@@ -2890,7 +3183,7 @@ void DumpLayers(const XrFrameEndInfo* info, const char* dump_dir, const std::str
     for (uint32_t i = 0; i < info->layerCount; ++i) {
         const auto* base = info->layers[i];
         Log("layerdump %s layer %u %s", name.c_str(), i, LayerText(base).c_str());
-        const std::string prefix = std::string(dump_dir) + "\\" + name;
+        const std::string prefix = std::string(dump_dir) + "/" + name;
         if (base->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
             const auto* p = reinterpret_cast<const XrCompositionLayerProjection*>(base);
             const bool overlay = IsOverlay(base);
@@ -3451,7 +3744,12 @@ RightStroke MakeRightStroke(const std::string& action, double start, float secon
     }
     s.T = std::max(1.875f * path / s.speed, 0.05f); // minimum jerk peaks at 1.875 x the mean
     s.stroke_end = s.stroke + s.T;
-    s.hold_end = s.stroke_end + 0.3;
+    // MOCKXR_RSWING_AFTER: how long the hand stays at the stroke's end (default 0.3 s; a Rifle
+    // Spear impale test holds the jab in the wound).
+    static const double after = std::getenv("MOCKXR_RSWING_AFTER") != nullptr
+                                    ? std::clamp(std::atof(std::getenv("MOCKXR_RSWING_AFTER")), 0.0, 30.0)
+                                    : 0.3;
+    s.hold_end = s.stroke_end + after;
     s.back_end = s.hold_end + 0.9;
     return s;
 }
@@ -3539,7 +3837,7 @@ void PollInputFile() {
         return;
     }
     last_check = now;
-    const std::string path = std::string(dir) + "\\input.txt";
+    const std::string path = std::string(dir) + "/input.txt";
     FILE* f = BenchmarkFiles::Open(path.c_str(), "r");
     if (f == nullptr) {
         return;
@@ -3646,10 +3944,18 @@ void ApplyHeadEvents() {
             (e.action != "drift" && e.action != "recenter" && e.action != "lhand" &&
              e.action != "rhand" &&
              e.action != "recenter_pose" && e.action != "laim" && e.action != "lean" &&
-             e.action != "look" && e.action != "head_y")) {
+             e.action != "look" && e.action != "head_y" && e.action != "playback")) {
             continue;
         }
         e.applied = true;
+        if (e.action == "playback") {
+            g_playback_from.store(e.x);
+            g_playback_until.store(e.y > 0.0f ? e.x + e.y : 0.0);
+            g_playback_start.store(e.start);
+            Log("MOCKXR playback: from %.2f s of the recording, %s (%zu rows)", e.x,
+                e.y > 0.0f ? "for a while" : "to its end", PlaybackRows().size());
+            continue;
+        }
         if (e.action == "look") {
             std::lock_guard gk{g_look_mutex};
             if (e.x >= 900.0f) {
@@ -4620,14 +4926,14 @@ XrResult EndFrameInWorld(const XrFrameEndInfo* info) {
                             Log("segment dump %s eye %u%s", seg_name.c_str(), v,
                                 ViewText(p->views[v], v, info->displayTime).c_str());
                             DumpImage(sc, sc.last_released, p->views[v].subImage.imageRect,
-                                      std::string(dump_dir) + "\\" + seg_name +
+                                      std::string(dump_dir) + "/" + seg_name +
                                           (v == 0 ? "_L.png" : "_R.png"),
                                       marks);
                         }
                         if (overlay != nullptr) {
                             DumpOverlay(*overlay, info->displayTime,
                                         "segment ovl dump " + seg_name,
-                                        std::string(dump_dir) + "\\" + seg_name + "_ovl");
+                                        std::string(dump_dir) + "/" + seg_name + "_ovl");
                         } else {
                             Log("segment ovl dump %s: none", seg_name.c_str());
                         }
@@ -4678,12 +4984,12 @@ XrResult EndFrameInWorld(const XrFrameEndInfo* info) {
                     Log("dump %d eye %u%s", s.dumps, v,
                         ViewText(p->views[v], v, info->displayTime).c_str());
                     DumpImage(sc, sc.last_released, rect,
-                              std::string(dump_dir) + "\\eye" + std::to_string(s.dumps) + "_" +
+                              std::string(dump_dir) + "/eye" + std::to_string(s.dumps) + "_" +
                                   (v == 0 ? "L" : "R") + ".png",
                               marks);
                     if (const auto* d = ViewDepth(p->views[v])) {
                         DumpDepth(*d,
-                                  std::string(dump_dir) + "\\eye" + std::to_string(s.dumps) +
+                                  std::string(dump_dir) + "/eye" + std::to_string(s.dumps) +
                                       "_depth_" + (v == 0 ? "L" : "R") + ".png",
                                   "depth dump " + std::to_string(s.dumps) + " eye " +
                                       std::to_string(v));
@@ -4691,7 +4997,7 @@ XrResult EndFrameInWorld(const XrFrameEndInfo* info) {
                 }
                 if (overlay != nullptr) {
                     DumpOverlay(*overlay, info->displayTime, "ovl dump " + std::to_string(s.dumps),
-                                std::string(dump_dir) + "\\ovl" + std::to_string(s.dumps));
+                                std::string(dump_dir) + "/ovl" + std::to_string(s.dumps));
                 } else {
                     Log("ovl dump %d: none", s.dumps);
                 }
@@ -4707,10 +5013,10 @@ XrResult EndFrameInWorld(const XrFrameEndInfo* info) {
                 }
                 Log("quad pose p(%.2f %.2f %.2f) size %.2fx%.2f", q->pose.position.x,
                     q->pose.position.y, q->pose.position.z, q->size.width, q->size.height);
-                DumpImage(sc, sc.last_released, FullRect(sc), std::string(dump_dir) + "\\quad.png");
+                DumpImage(sc, sc.last_released, FullRect(sc), std::string(dump_dir) + "/quad.png");
                 if (overlay != nullptr) {
                     DumpOverlay(*overlay, info->displayTime, "quad ovl dump",
-                                std::string(dump_dir) + "\\quad_ovl");
+                                std::string(dump_dir) + "/quad_ovl");
                 } else {
                     Log("quad ovl dump: none");
                 }
@@ -4749,9 +5055,10 @@ XrResult EndFrameInWorld(const XrFrameEndInfo* info) {
 XrResult XRAPI_CALL LocateViews(XrSession, const XrViewLocateInfo* info, XrViewState* state,
                                 uint32_t cap, uint32_t* count, XrView* views) {
     *count = 2;
-    state->viewStateFlags = XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT;
-    XrPosef head;
-    HeadPose(info->displayTime, head);
+    XrPosef head{};
+    state->viewStateFlags = HeadPose(info->displayTime, head)
+                                ? XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT
+                                : 0;
     for (uint32_t i = 0; i < cap && i < 2; ++i) {
         const float offset = i == 0 ? -0.032f : 0.032f;
         const XrVector3f d = Rotate(head.orientation, {offset, 0, 0});
@@ -5187,6 +5494,25 @@ XrResult XRAPI_CALL GetFloat(XrSession, const XrActionStateGetInfo* info, XrActi
         ThrowGrip(static_cast<double>(NowNs()) * 1e-9)) {
         s->currentState = 1.0f; // a scripted throw holds it until its release
     }
+    if (PlaybackRow r{}; PlaybackAt(NowNs(), r)) {
+        const std::string& n = g_actions[info->action].name;
+        // MOCKXR_PLAYBACK_GRIPS_LATE=<s>: the grips open for that long at the start (a replay
+        // begun after the recorded grab: the game sees a fresh squeeze on the handle).
+        // "<right s>[,<left s>]": each grip its own (a transform on the right first, then the
+        // left hand's grab once the weapon is in its two-handed form).
+        static const std::array<double, 2> late = [] {
+            std::array<double, 2> v{0.0, 0.0};
+            if (const char* e = std::getenv("MOCKXR_PLAYBACK_GRIPS_LATE")) {
+                if (std::sscanf(e, "%lf,%lf", &v[0], &v[1]) < 2) v[1] = v[0];
+            }
+            return v;
+        }();
+        const double since = static_cast<double>(NowNs()) * 1e-9 - g_playback_start.load();
+        if (n == "trigger_left") s->currentState = r.trigger[0];
+        if (n == "trigger_right") s->currentState = r.trigger[1];
+        if (n == "grip_left") s->currentState = since < late[1] ? 0.0f : r.grip[0];
+        if (n == "grip_right") s->currentState = since < late[0] ? 0.0f : r.grip[1];
+    }
     return XR_SUCCESS;
 }
 XrResult XRAPI_CALL GetVector(XrSession, const XrActionStateGetInfo* info,
@@ -5210,6 +5536,13 @@ XrResult XRAPI_CALL GetVector(XrSession, const XrActionStateGetInfo* info,
     if (ScriptedInput(g_actions[info->action].name, x, y) ||
         ScriptedButton(g_actions[info->action].name, &x, &y)) {
         s->currentState = {x, y};
+    }
+    // (MOCKXR_PLAYBACK_NO_MOVE: the recording's hands and head, not its walking: the mock's place
+    // is not where it was recorded, and the walking took him into its walls.)
+    static const bool no_move = std::getenv("MOCKXR_PLAYBACK_NO_MOVE") != nullptr;
+    if (PlaybackRow r{}; !no_move && g_actions[info->action].name == "move" &&
+                         PlaybackAt(NowNs(), r)) {
+        s->currentState = {r.move[0], r.move[1]};
     }
     return XR_SUCCESS;
 }

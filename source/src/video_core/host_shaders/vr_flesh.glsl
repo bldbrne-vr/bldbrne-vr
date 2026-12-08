@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 // The flesh of a Beast Claw cut. Not yet included by a
 // pass: the cut corpse's own draw (the live render step) will. No texture: two value noises and a

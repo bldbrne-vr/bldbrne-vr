@@ -195,7 +195,11 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controller
     Input::ControllerOutput::LinkJoystickAxes();
     Input::ParseInputConfig(std::string(Common::ElfInfo::Instance().GameSerial()));
 
-    if (EmulatorSettings.IsBackgroundControllerInput()) {
+    // In VR always: with the headset on, the desktop's focus is on the launcher, the headset's
+    // own app or a streamer more often than on this window, and a gamepad was then dead or
+    // worked in fits (a player's report of the gamepad play styles, 2026-12-07). The picture and
+    // the sound do not depend on the window's focus; nor does the pad.
+    if (EmulatorSettings.IsBackgroundControllerInput() || VR::IsEnabled()) {
         SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     }
 }

@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #pragma once
 
@@ -326,36 +326,100 @@ struct LeanInput {
     bool alive{};       // HP > 0
     bool interrupted{}; // as Input::interrupted
     bool cut{};         // as Input::cut
+    u32 bonus_ms{};     // additional game time, conditional on this grant still protecting the player
+    u64 blade_hit{};    // a full lean earned by this hit; zero for ordinary leans and ducks
+    bool cancel_blade{}; // input context or weapon changed
+    u32 fallback_ms{};   // ordinary duration remaining if the gesture met its unassisted gates
+    u32 ordinary_bonus_ms{}; // the long stage also reached its unassisted distance
 };
 
 struct LeanOutput {
     bool assert_bit{}; // set bit 1 now
     bool clear_bit{};  // clear bit 1 now: our bit survived a skipped reset (not an F8)
     bool start{};      // a request was taken this update
+    bool extended{};   // the long lean added time to an active grant this update
     bool covered{};    // an update of the grant the game's own bit already covered
+    u64 blade_hit{};   // only on an actually protected update of an earned full lean
     const char* end{}; // the grant ended this update: "done", "dead", "hit", "attack", "no_reset",
                        // "stale"
 };
 
 class LeanGrant {
 public:
-    static constexpr u32 MaxMs = 300;     // per request
+    // Per request: lean_iframes_ms at its most (300) and the long lean's 80 more
+    // (core/vr/lean_dodge.h ExtraMs; 300 until 2026-11-29).
+    static constexpr u32 MaxMs = 380;
     static constexpr u32 MaxUpdates = 64; // per grant, whatever dt says
     static constexpr u32 MaxWaits = 3;    // updates in a row without the reset
 
-    LeanOutput Step(const LeanInput& in) {
+    template <class Claim>
+    LeanOutput Step(const LeanInput& in, Claim claim) {
         LeanOutput o{};
         const float dt = std::isfinite(in.dt) ? std::clamp(in.dt, 0.0f, MaxDt) : GameFrame;
+        const char* why = !in.alive        ? "dead"
+                          : in.interrupted ? "hit"
+                          : in.cut         ? "attack"
+                                           : nullptr;
+        const u64 hit = in.request ? in.blade_hit : pending_ ? pending_hit_ : blade_hit_;
+        if (!why && in.cancel_blade && hit) why = "blade unequipped";
+        if (why != nullptr) {
+            o.clear_bit = ours_prev_ && in.tae && !in.reset_ran;
+            if (active_) o.end = why;
+            if (active_ || pending_) Reset();
+            return o;
+        }
+        if (in.request) waits_ = 0;
         if (ours_prev_ && in.tae && !in.reset_ran) {
             // Our bit outlived its update. A request that came with it starts next update.
             ours_prev_ = false;
             o.clear_bit = true;
-            pending_ = std::max(pending_, in.request);
+            pending_ = in.request;
+            pending_hit_ = in.blade_hit;
+            pending_bonus_ = in.bonus_ms;
+            pending_fallback_ms_ = in.fallback_ms;
+            pending_ordinary_bonus_ = in.ordinary_bonus_ms;
             return o;
         }
         ours_prev_ = false;
-        const u32 request = std::max(in.request, pending_);
+        u32 request = in.request ? in.request : pending_;
+        const u64 hit_request = in.request ? in.blade_hit : pending_hit_;
+        u64 requested_hit = hit_request;
+        const u32 fallback = in.request ? in.fallback_ms : pending_fallback_ms_;
+        const u32 ordinary_bonus = in.request ? in.ordinary_bonus_ms :
+            std::max(in.ordinary_bonus_ms, pending_ordinary_bonus_);
+        u32 bonus = in.request == 0 ? std::max(in.bonus_ms, pending_bonus_) : in.bonus_ms;
+        // A promotion must earn its charge before it replaces the running early lean.
+        if (request && requested_hit) {
+            if (!in.reset_ran && ++waits_ <= MaxWaits) {
+                pending_ = request;
+                pending_hit_ = requested_hit;
+                pending_bonus_ = bonus;
+                pending_fallback_ms_ = fallback;
+                pending_ordinary_bonus_ = ordinary_bonus;
+                return o;
+            }
+            if (!in.reset_ran) {
+                if (active_) o.end = "no_reset";
+                Reset();
+                return o;
+            }
+            if (std::min(request, MaxMs) * 0.001f <= 0.5f * dt || !claim(requested_hit)) {
+                request = std::min(request, fallback);
+                requested_hit = 0;
+                if (!request) bonus = 0;
+                if (!active_ && !request) waits_ = 0;
+            }
+        }
+        if (request || hit_request) {
+            refused_promotion_ = !request;
+            ordinary_fallback_ = request && !requested_hit && hit_request;
+        }
+        if (request) blade_hit_ = requested_hit;
         pending_ = 0;
+        pending_hit_ = 0;
+        pending_bonus_ = 0;
+        pending_fallback_ms_ = 0;
+        pending_ordinary_bonus_ = 0;
         if (request > 0) {
             left_ = static_cast<float>(std::min(request, MaxMs)) * 0.001f;
             updates_ = 0;
@@ -366,13 +430,11 @@ public:
         if (!active_) {
             return o;
         }
-        const char* why = !in.alive        ? "dead"
-                          : in.interrupted ? "hit"
-                          : in.cut         ? "attack"
-                                           : nullptr;
-        if (why == nullptr && !in.reset_ran) {
+        if (!in.reset_ran) {
             // The behaviour is idle (an event, a load): a bit set now would outlive the update.
             if (++waits_ <= MaxWaits) {
+                pending_bonus_ = bonus;
+                pending_ordinary_bonus_ = ordinary_bonus;
                 return o;
             }
             why = "no_reset";
@@ -387,8 +449,16 @@ public:
             return o;
         }
         waits_ = 0;
+        // Validate the original grant first, including expiry, interruption and reset.
+        // A bonus alone never starts a grant or resets its update counter.
+        if (ordinary_fallback_) bonus = ordinary_bonus;
+        if (bonus && !refused_promotion_) {
+            left_ = std::min(left_ + std::min(bonus, MaxMs) * 0.001f, MaxMs * 0.001f);
+            o.extended = true;
+        }
         left_ -= dt;
         ++updates_;
+        o.blade_hit = blade_hit_;
         if (in.tae) {
             o.covered = true;
         } else {
@@ -398,9 +468,17 @@ public:
         return o;
     }
 
+    LeanOutput Step(const LeanInput& in) {
+        return Step(in, [](u64) { return false; });
+    }
+
     void Reset() {
         Stop();
         pending_ = 0;
+        pending_hit_ = 0;
+        pending_bonus_ = 0;
+        pending_fallback_ms_ = 0;
+        pending_ordinary_bonus_ = 0;
         ours_prev_ = false;
     }
     bool Active() const {
@@ -423,10 +501,16 @@ private:
     }
 
     bool active_{false};
+    u64 blade_hit_{};
+    u64 pending_hit_{};
     float left_{0.0f}; // game time still to cover (s)
     u32 updates_{0};
     u32 waits_{0};
     u32 pending_{0}; // a request taken in a stale update
+    u32 pending_bonus_{0};
+    u32 pending_fallback_ms_{};
+    u32 pending_ordinary_bonus_{};
+    bool refused_promotion_{}, ordinary_fallback_{};
     bool ours_prev_{false};
 };
 

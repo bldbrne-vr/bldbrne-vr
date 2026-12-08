@@ -16,9 +16,7 @@
 #include <mutex>
 #include "video_core/renderer_vulkan/vr_dlss_preset.h"
 #include "video_core/renderer_vulkan/vr_dlss_runtime.h"
-#ifdef _WIN32
-#include <windows.h>
-#endif
+#include "video_core/renderer_vulkan/vr_provider_module.h"
 
 namespace Vulkan {
 namespace {
@@ -32,6 +30,10 @@ std::filesystem::path RuntimeDirectory() {
         return {};
     path.resize(n);
     return std::filesystem::path(path).parent_path() / "dlss";
+#elif defined(__linux__)
+    std::error_code ec;
+    const auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+    return ec ? std::filesystem::path{} : exe.parent_path() / "dlss";
 #else
     return {};
 #endif
@@ -110,7 +112,7 @@ VrDlssRuntime& VrDlssRuntime::Get() {
     return *runtime;
 }
 void VrDlssRuntime::PrepareDriverAddressSpace() {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     if (!std::getenv("VR_NATIVE_STEREO") && !DibrUpscale::Requested()) return;
     if (early_attempted || VR::Graphics::Accepted().upscaler != VR::Graphics::Upscaler::Dlss)
         return;
@@ -211,19 +213,17 @@ bool VrDlssRuntime::Load() {
     if (attempted)
         return api != nullptr;
     attempted = true;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     const auto directory = RuntimeDirectory();
     std::error_code error;
     if (directory.empty() ||
-        !std::filesystem::is_regular_file(directory / "nvngx_dlss.dll", error) ||
-        !std::filesystem::is_regular_file(directory / "vr_dlss_stereo.dll", error)) {
+        !std::filesystem::is_regular_file(directory / VR::ProviderFiles::Ngx, error) ||
+        !std::filesystem::is_regular_file(directory / VR::ProviderFiles::Dlss, error)) {
         Fail("stereo bridge/runtime missing (dlss folder or VR_DLSS_DIR)");
         return false;
     }
-    module = LoadLibraryExW((directory / "vr_dlss_stereo.dll").c_str(), nullptr,
-                            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-    const auto get = module ? reinterpret_cast<BbDlssGetApiFn>(GetProcAddress(
-                                  static_cast<HMODULE>(module), "VrDlssGetStereoApi"))
+    module = ProviderModule::Open(directory / VR::ProviderFiles::Dlss);
+    const auto get = module ? reinterpret_cast<BbDlssGetApiFn>(ProviderModule::Symbol(module, "VrDlssGetStereoApi"))
                             : nullptr;
     const auto* candidate = get ? get() : nullptr;
     if (!candidate || candidate->abi != BBPORT_DLSS_BRIDGE_ABI || !candidate->Configure ||
@@ -235,13 +235,12 @@ bool VrDlssRuntime::Load() {
     }
     const auto data = Common::FS::GetUserPath(Common::FS::PathType::CacheDir) / "vr-dlss";
     std::filesystem::create_directories(data, error);
-    if (error || !candidate->Configure(directory.wstring().c_str(), data.wstring().c_str(), Log)) {
+    if (error || !candidate->Configure(ProviderModule::WidePath(directory).c_str(), ProviderModule::WidePath(data).c_str(), Log)) {
         Fail("cannot configure NGX paths/cache");
         return false;
     }
     if (S1Drs::enabled) {
-        S1Drs::dlss_region.store(reinterpret_cast<S1Drs::SetRegion>(GetProcAddress(
-            static_cast<HMODULE>(module), "VrDlssSetInputReductionPercent")), std::memory_order_release);
+        S1Drs::dlss_region.store(reinterpret_cast<S1Drs::SetRegion>(ProviderModule::Symbol(module, "VrDlssSetInputReductionPercent")), std::memory_order_release);
     }
     api = candidate;
     session = std::make_unique<VrDlssSession>(api);
@@ -328,8 +327,7 @@ VrDlssSession* VrDlssRuntime::Activate(const VR::Graphics::Config& accepted,
         return nullptr;
 #ifdef _WIN32
     using SetNeural = int (*)(int, unsigned, unsigned, unsigned, unsigned);
-    const auto neural = reinterpret_cast<SetNeural>(GetProcAddress(
-        static_cast<HMODULE>(module), "VrDlssSetNeuralConfig"));
+    const auto neural = reinterpret_cast<SetNeural>(ProviderModule::Symbol(module, "VrDlssSetNeuralConfig"));
     // DLSS 5 only on an RTX 50 card (the VR page offers it nowhere else; an older vr.ini could).
     if (accepted.dlss5 && VR::Graphics::neural_gpu.load(std::memory_order_relaxed) != 1) {
         Fail("DLSS 5 needs a GeForce RTX 50-series GPU; choose DLSS or FSR");
@@ -338,8 +336,7 @@ VrDlssSession* VrDlssRuntime::Activate(const VR::Graphics::Config& accepted,
     // The player's own NVIDIA file (never shipped): the bridge loads it from where it was found.
     if (accepted.dlss5) {
         using SetRuntime = int (*)(const wchar_t*);
-        const auto set_runtime = reinterpret_cast<SetRuntime>(GetProcAddress(
-            static_cast<HMODULE>(module), "VrDlssSetNeuralRuntime"));
+        const auto set_runtime = reinterpret_cast<SetRuntime>(ProviderModule::Symbol(module, "VrDlssSetNeuralRuntime"));
         const auto file = VerifiedNeuralFile();
         if (file.empty()) {
             Fail("DLSS 5 needs NVIDIA's signed nvngx_dlssnr.dll (add it in the launcher's DLSS 5 tab)");
@@ -357,12 +354,15 @@ VrDlssSession* VrDlssRuntime::Activate(const VR::Graphics::Config& accepted,
         Fail("DLSS5 bridge unavailable or previous eye features have not retired");
         return nullptr;
     }
+#elif defined(__linux__)
+    if (accepted.dlss5) { Fail("Native neural enhancement unavailable"); return nullptr; }
+#endif
+#if defined(_WIN32) || defined(__linux__)
     static_assert(VR::Graphics::DlssModelAuto == VR_DLSS_SR_PRESET_AUTO);
     // FAST bit 52 / vr.ini dlss_model: an optional export, so the bridge keeps ABI 2. It is
     // called with 0 too, which restores a bridge's built-in model after another selection. The
     // features this pair creates next (both eyes, any verification twin) use it.
-    const auto set_preset = reinterpret_cast<VrDlssSetSrPresetFn>(GetProcAddress(
-        static_cast<HMODULE>(module), "VrDlssSetSrPreset"));
+    const auto set_preset = reinterpret_cast<VrDlssSetSrPresetFn>(ProviderModule::Symbol(module, "VrDlssSetSrPreset"));
     DlssPresetNote(sr_preset, set_preset != nullptr, set_preset ? set_preset(sr_preset) : -1);
 #endif
     if (session->Activate(accepted, device, true) != VrDlssSession::Result::Ready) {

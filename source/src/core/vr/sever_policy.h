@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 #pragma once
 #include <algorithm>
 #include <array>
@@ -36,9 +36,9 @@ inline constexpr std::int32_t BurialBladeVariation = 510;
 // The Chikage's quick draw out of its scabbard (core/vr/chikage.h), either form: a kill cuts
 // ChikageDrawChance of the time (2026-11-20: "if it kills an enemy if it has a 50%
 // chance to dismember"; 2026-11-26: "can we up its dismemberment for the sheath attack change to
-// 58%?"). Its other swings never cut.
+// 58%?"; 2026-12-03: "a tiny bit" more, 65%). Its other swings never cut.
 inline constexpr std::int32_t ChikageVariation = 200;
-inline constexpr float ChikageDrawChance = 0.58f;
+inline constexpr float ChikageDrawChance = 0.65f;
 
 // The hit policy: the folded Burial Blade never cuts; the Chikage only with its quick draw.
 constexpr bool CanSever(std::int32_t variation, bool form_b, bool chikage_draw = false) {
@@ -320,13 +320,19 @@ struct Hit {
 // slow wide push is weak). The chance runs from the weakest's to the strongest's, in a line.
 // (Then "make it a little easier": the weakest 25% (15%), the strongest from 10 m/s and 90 deg
 // (12, 110); an ordinary heavy about half (a third).)
-inline constexpr float SeverTipLowMps = 5.0f;
-inline constexpr float SeverTipHighMps = 10.0f;
+// 2026-12-03 (the user: "up a tiny bit the dismemberment chance for burial blade and beast claw
+// (at least for heavies and charged) ... make sure the heavy attack speed/swing threshold makes
+// sense and isn't too punitive"): the weakest 33% (25%), the strongest 99% (98%), and the tip's
+// ramp from 4.4 m/s, the trigger's heavy floor (vr.ini trigger_heavy_speed), to 9 m/s (5 to 10):
+// a swing-made heavy already takes about 8 m/s of hand since 12-01 (windup_weapon.h
+// HeavySpeeds), so its tip is past 9 and the swing's own width decides the rest.
+inline constexpr float SeverTipLowMps = 4.4f;
+inline constexpr float SeverTipHighMps = 9.0f;
 inline constexpr float SeverArcLowDeg = 30.0f;
 inline constexpr float SeverArcHighDeg = 90.0f;
-inline constexpr float SeverChanceMin = 0.25f;
-inline constexpr float SeverChanceMax = 0.98f;
-// The transformed claw's lights cut too (the tester: "in transformed mode, make regular light
+inline constexpr float SeverChanceMin = 0.33f;
+inline constexpr float SeverChanceMax = 0.99f;
+// The transformed claw's lights cut too (the user: "in transformed mode, make regular light
 // attacks also trigger it (with some percentage over how strong the swing is)"), less often: the
 // same strength, from 20% to 80% (the user, later: "up the chances", then "a tiny bit" more;
 // 5% to 50% at first).
@@ -336,9 +342,11 @@ inline constexpr float SeverLightChanceMax = 0.8f;
 // dismembering lots"): the swing decides, as with the claw, and it still cuts a lot. A weak flick
 // to a fast wide swing: lights 20% to 60%, heavies 50% to 98%, charged 75% to 99% (the first
 // odds were 5-15%, 70-98%, 90-99%: a heavy hardly cared how it was swung, a light hardly ever cut).
+// 2026-12-03, "a tiny bit" more for heavies and charged: heavies 58% to 99% (50-98), charged 82%
+// to 99% (75-99); lights as they were.
 inline constexpr float ScytheLightChanceMin = 0.20f, ScytheLightChanceMax = 0.60f;
-inline constexpr float ScytheHeavyChanceMin = 0.50f, ScytheHeavyChanceMax = 0.98f;
-inline constexpr float ScytheChargedChanceMin = 0.75f, ScytheChargedChanceMax = 0.99f;
+inline constexpr float ScytheHeavyChanceMin = 0.58f, ScytheHeavyChanceMax = 0.99f;
+inline constexpr float ScytheChargedChanceMin = 0.82f, ScytheChargedChanceMax = 0.99f;
 
 // 0 (a weak swing, or unknown) .. 1 (fast and wide).
 inline float SwingStrength(float tip_mps, float arc_deg) {

@@ -1,11 +1,11 @@
 #include "video_core/native_stereo/push_state_memo.h"
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #include "video_core/renderer_vulkan/vr_overlay.h"
 
@@ -19,6 +19,8 @@
 #include <openxr/openxr_platform.h>
 
 #include "common/logging/log.h"
+#include "video_core/host_shaders/vr_overlay_batch_frag.h"
+#include "video_core/host_shaders/vr_overlay_batch_vert.h"
 #include "video_core/host_shaders/vr_overlay_frag.h"
 #include "video_core/host_shaders/vr_overlay_vert.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
@@ -147,6 +149,9 @@ bool VrOverlayRenderer::Init(const DeviceContext& device, const SessionContext& 
         ok = UploadMeshes();
     }
     ok = ok && CreatePipelines();
+    if (ok) {
+        CreateBeamBatch(); // (optional: without it the beams are drawn one by one)
+    }
     if (ok && !settings.offscreen) {
         const Common::Log::DeferScope log_defer; // its log lines: once the lock is released
         const LockTrace::Start lock_start;
@@ -810,6 +815,156 @@ bool VrOverlayRenderer::CreatePipelines() {
     return ok;
 }
 
+// The beams' batch: the Additive pass's state with vr_overlay_batch.vert/.frag and a second,
+// per-instance vertex binding (BeamInstance), and one mapped block of instances per slot. Any
+// failure leaves `beam_pipeline` null and the overlay as it was (one draw a beam).
+bool VrOverlayRenderer::CreateBeamBatch() {
+    // TEST (VR_SPARK_BATCH=0): the runs one by one as before (timing runs).
+    if (const char* value = std::getenv("VR_SPARK_BATCH"); value != nullptr && value[0] == '0') {
+        return false;
+    }
+    const bool was_failed = failed;
+    const bool buffer = CreateBuffer(beam_instances,
+                                     slots.size() * MaxBeamInstances * sizeof(BeamInstance),
+                                     vk::BufferUsageFlagBits::eVertexBuffer, true);
+    failed = was_failed; // (optional: never the overlay's failure)
+    if (!buffer) {
+        DestroyBuffer(beam_instances);
+        LOG_WARNING(Render_Vulkan, "VR overlay: no beam batch (drawn one by one)");
+        return false;
+    }
+    const vk::ShaderModule vs =
+        TryCompile(HostShaders::VR_OVERLAY_BATCH_VERT, vk::ShaderStageFlagBits::eVertex, dev.device);
+    const vk::ShaderModule fs =
+        vs ? TryCompile(HostShaders::VR_OVERLAY_BATCH_FRAG, vk::ShaderStageFlagBits::eFragment,
+                        dev.device)
+           : vk::ShaderModule{};
+    const auto done = [&](bool ok) {
+        if (vs) {
+            dev.device.destroyShaderModule(vs);
+        }
+        if (fs) {
+            dev.device.destroyShaderModule(fs);
+        }
+        if (!ok) {
+            DestroyBuffer(beam_instances);
+            LOG_WARNING(Render_Vulkan, "VR overlay: no beam batch (drawn one by one)");
+        }
+        return ok;
+    };
+    if (!vs || !fs) {
+        return done(false);
+    }
+    const std::array stages{
+        vk::PipelineShaderStageCreateInfo{
+            .stage = vk::ShaderStageFlagBits::eVertex, .module = vs, .pName = "main"},
+        vk::PipelineShaderStageCreateInfo{
+            .stage = vk::ShaderStageFlagBits::eFragment, .module = fs, .pName = "main"},
+    };
+    const std::array bindings{
+        vk::VertexInputBindingDescription{.binding = 0,
+                                          .stride = sizeof(O::Vertex),
+                                          .inputRate = vk::VertexInputRate::eVertex},
+        vk::VertexInputBindingDescription{.binding = 1,
+                                          .stride = sizeof(BeamInstance),
+                                          .inputRate = vk::VertexInputRate::eInstance},
+    };
+    const auto f4 = [](u32 location, u32 offset) {
+        return vk::VertexInputAttributeDescription{.location = location,
+                                                   .binding = 1,
+                                                   .format = vk::Format::eR32G32B32A32Sfloat,
+                                                   .offset = offset};
+    };
+    const std::array attributes{
+        vk::VertexInputAttributeDescription{.location = 0,
+                                            .binding = 0,
+                                            .format = vk::Format::eR32G32B32Sfloat,
+                                            .offset = offsetof(O::Vertex, position)},
+        vk::VertexInputAttributeDescription{.location = 1,
+                                            .binding = 0,
+                                            .format = vk::Format::eR32G32B32Sfloat,
+                                            .offset = offsetof(O::Vertex, normal)},
+        vk::VertexInputAttributeDescription{.location = 2,
+                                            .binding = 0,
+                                            .format = vk::Format::eR32G32Sfloat,
+                                            .offset = offsetof(O::Vertex, aux)},
+        f4(3, 0),
+        f4(4, 16),
+        f4(5, 32),
+        f4(6, 48),
+        f4(7, offsetof(BeamInstance, base)),
+        f4(8, offsetof(BeamInstance, emissive)),
+    };
+    const vk::PipelineVertexInputStateCreateInfo vertex_input{
+        .vertexBindingDescriptionCount = static_cast<u32>(bindings.size()),
+        .pVertexBindingDescriptions = bindings.data(),
+        .vertexAttributeDescriptionCount = static_cast<u32>(attributes.size()),
+        .pVertexAttributeDescriptions = attributes.data(),
+    };
+    const vk::PipelineInputAssemblyStateCreateInfo input_assembly{
+        .topology = vk::PrimitiveTopology::eTriangleList,
+    };
+    const vk::PipelineViewportStateCreateInfo viewport_state{.viewportCount = 1, .scissorCount = 1};
+    const vk::PipelineMultisampleStateCreateInfo multisample{.rasterizationSamples = samples};
+    const std::array dynamic_states{vk::DynamicState::eViewport, vk::DynamicState::eScissor};
+    const vk::PipelineDynamicStateCreateInfo dynamic{
+        .dynamicStateCount = static_cast<u32>(dynamic_states.size()),
+        .pDynamicStates = dynamic_states.data(),
+    };
+    const vk::PipelineRenderingCreateInfo rendering{
+        .colorAttachmentCount = 1,
+        .pColorAttachmentFormats = &color_format,
+        .depthAttachmentFormat = depth_format,
+    };
+    // (As Pass::Additive in CreatePipelines: keep the two alike.)
+    const vk::PipelineColorBlendAttachmentState blend{
+        .blendEnable = true,
+        .srcColorBlendFactor = vk::BlendFactor::eOne,
+        .dstColorBlendFactor = vk::BlendFactor::eOne,
+        .colorBlendOp = vk::BlendOp::eAdd,
+        .srcAlphaBlendFactor = xr.additive_alpha ? vk::BlendFactor::eOne : vk::BlendFactor::eZero,
+        .dstAlphaBlendFactor = vk::BlendFactor::eOne,
+        .alphaBlendOp = vk::BlendOp::eAdd,
+        .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+                          vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA,
+    };
+    const vk::PipelineRasterizationStateCreateInfo raster{
+        .polygonMode = vk::PolygonMode::eFill,
+        .cullMode = vk::CullModeFlagBits::eFront,
+        .frontFace = settings.mirror ? vk::FrontFace::eClockwise
+                                     : vk::FrontFace::eCounterClockwise,
+        .lineWidth = 1.0f,
+    };
+    const vk::PipelineDepthStencilStateCreateInfo depth_state{
+        .depthTestEnable = true,
+        .depthWriteEnable = false,
+        .depthCompareOp = vk::CompareOp::eGreaterOrEqual,
+    };
+    const vk::PipelineColorBlendStateCreateInfo color_blend{.attachmentCount = 1,
+                                                            .pAttachments = &blend};
+    const vk::GraphicsPipelineCreateInfo info{
+        .pNext = &rendering,
+        .stageCount = static_cast<u32>(stages.size()),
+        .pStages = stages.data(),
+        .pVertexInputState = &vertex_input,
+        .pInputAssemblyState = &input_assembly,
+        .pViewportState = &viewport_state,
+        .pRasterizationState = &raster,
+        .pMultisampleState = &multisample,
+        .pDepthStencilState = &depth_state,
+        .pColorBlendState = &color_blend,
+        .pDynamicState = &dynamic,
+        .layout = pipeline_layout,
+    };
+    auto [result, pipeline] = dev.device.createGraphicsPipeline({}, info);
+    if (result != vk::Result::eSuccess) {
+        return done(false);
+    }
+    beam_pipeline = pipeline;
+    SetObjectName(dev.device, pipeline, "VR overlay beam batch");
+    return done(true);
+}
+
 // Queue lock held.
 bool VrOverlayRenderer::AcquireImage() {
     const XrSwapchainImageAcquireInfo info{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
@@ -846,6 +1001,11 @@ void VrOverlayRenderer::Shutdown() {
                 dev.device.destroyPipeline(pipelines[p]);
             }
         }
+        if (beam_pipeline) {
+            dev.device.destroyPipeline(beam_pipeline);
+            beam_pipeline = nullptr;
+        }
+        DestroyBuffer(beam_instances);
         if (pipeline_layout) {
             dev.device.destroyPipelineLayout(pipeline_layout);
         }
@@ -1257,6 +1417,57 @@ void VrOverlayRenderer::Record(Slot& slot, u32 index, vk::CommandBuffer external
     cmd.bindVertexBuffers(0, vertices.buffer, vk::DeviceSize{0});
     cmd.bindIndexBuffer(indices.buffer, 0, vk::IndexType::eUint32);
     cmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, pipeline_layout, 0, slot.set, {});
+    // Runs of beams (the sparks: consecutive after the sort, one mesh, one pass, one shade) go
+    // into the slot's instance block once, for both eyes, and are one draw an eye each. Not with
+    // the DIBR near-field shift (it moves each item by its eye: drawn one by one as before).
+    struct BeamRun {
+        u32 first; // in `items`
+        u32 count;
+        u32 instance;
+    };
+    std::array<BeamRun, 4> beam_runs{};
+    u32 beam_run_count = 0;
+    if (beam_pipeline && !knee_active && index < slots.size()) {
+        const auto is_beam = [](const O::DrawItem& item) {
+            return item.mesh == O::MeshId::LaserBeam && item.pass == O::Pass::Additive &&
+                   item.shade == O::Shade::Beam && item.eye_mask == 3;
+        };
+        auto* const block =
+            static_cast<BeamInstance*>(beam_instances.mapped) + index * MaxBeamInstances;
+        u32 used = 0;
+        for (u32 i = 0; i < items.size() && beam_run_count < beam_runs.size() &&
+                        used < MaxBeamInstances;) {
+            if (!is_beam(items[i])) {
+                ++i;
+                continue;
+            }
+            u32 end = i + 1;
+            while (end < items.size() && is_beam(items[end])) {
+                ++end;
+            }
+            const u32 count = std::min(end - i, MaxBeamInstances - used);
+            if (count >= MinBeamRun) {
+                for (u32 k = 0; k < count; ++k) {
+                    const O::DrawItem& item = items[i + k];
+                    BeamInstance& out = block[used + k];
+                    out.model = item.model.m;
+                    out.base = item.material.base;
+                    out.emissive = item.material.emissive;
+                    out.emissive.w = item.material.fade;
+                }
+                beam_runs[beam_run_count++] = {i, count, used};
+                used += count;
+            }
+            i = end; // (what did not fit is drawn one by one)
+        }
+        if (used > 0) {
+            vmaFlushAllocation(dev.allocator, beam_instances.allocation,
+                               index * MaxBeamInstances * sizeof(BeamInstance),
+                               used * sizeof(BeamInstance));
+            cmd.bindVertexBuffers(1, beam_instances.buffer,
+                                  vk::DeviceSize{index * MaxBeamInstances * sizeof(BeamInstance)});
+        }
+    }
     for (u32 eye = 0; eye < 2; ++eye) {
         cmd.setViewport(0, vk::Viewport{
                                .x = static_cast<float>(eye * w),
@@ -1268,7 +1479,28 @@ void VrOverlayRenderer::Record(Slot& slot, u32 index, vk::CommandBuffer external
                            });
         cmd.setScissor(0, vk::Rect2D{.offset = {static_cast<s32>(eye * w), 0}, .extent = {w, h}});
         vk::Pipeline bound{};
-        for (const O::DrawItem& item : items) {
+        u32 next_run = 0;
+        for (u32 item_index = 0; item_index < items.size(); ++item_index) {
+            if (next_run < beam_run_count && item_index == beam_runs[next_run].first) {
+                const BeamRun& run = beam_runs[next_run++];
+                const O::MeshRange& range = ranges[static_cast<u32>(O::MeshId::LaserBeam)];
+                if (range.index_count != 0) {
+                    cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, beam_pipeline);
+                    bound = beam_pipeline;
+                    O::DrawConstants constants{};
+                    constants.extra.x = static_cast<float>(eye);
+                    ScratchPush::Invalidate();
+                    cmd.pushConstants(pipeline_layout,
+                                      vk::ShaderStageFlagBits::eVertex |
+                                          vk::ShaderStageFlagBits::eFragment,
+                                      0, sizeof(constants), &constants);
+                    cmd.drawIndexed(range.index_count, run.count, range.first_index,
+                                    range.vertex_offset, run.instance);
+                }
+                item_index += run.count - 1;
+                continue;
+            }
+            const O::DrawItem& item = items[item_index];
             if ((item.eye_mask & (1u << eye)) == 0) continue;
             const u32 mesh = static_cast<u32>(item.mesh);
             const vk::Pipeline pipeline = pipelines[PipelineIndex(item.pass)];

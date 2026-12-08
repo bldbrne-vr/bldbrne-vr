@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #pragma once
 
@@ -51,6 +51,10 @@ struct GunBody {
     // A kept dodge with vr.ini dodge_attack: left_ik is true before the dodge's attack window; a
     // shot fired now ends the dodge's i-frames (dodge_attack_iframes=0).
     bool dodge_attack{false};
+    // A kept hit reaction with vr.ini hit_shoot, before the stagger's own attack window (left_ik
+    // is true only because of it): a shot fired now is a shot out of a stagger (logged as one).
+    // Unlike dodge_attack, false once the window is open.
+    bool hit_shoot{false};
 };
 
 // The body's pose-copy wrapper, main player only (loop thread), every update, after the held
@@ -78,13 +82,23 @@ void BladeShotTick(u8* chr, const BladeBody& body);
 
 // bow_direct (core/vr/bow.h): the fire hook is ready and arrow rows were not missing.
 [[nodiscard]] bool GunBowDirectOk();
+// The damage hook, any thread: the scale of a hit on `target` by the hunter's Bowblade arrow while
+// an over-drawn arrow flies (each enemy after its first takes less) or its volley falls
+// (core/vr/bow_volley.h). 1 at any other time: two loads.
+[[nodiscard]] float GunBowOverDamage(s32 behavior, bool bullet, bool his, bool other,
+                                     const u8* target);
+[[nodiscard]] bool GunImpaleReady();
+// The Chikage's blood wave for this coat, as its charged stroke's momentum stops. `stroke_v`: the
+// right hand's velocity at the stroke's peak (tracking space; nullptr: the hand's now).
+void FireChikageWave(u8* player, u32 serial, s64 coat, s64 now, const float* stroke_v);
 
 // The projectile launch tail (core/vr/bloodborne_quickitems.cpp, 0x19F7835, same thread as the
 // emitter): VR_GUN_LOG's readback of our ray against the launched velocity, and the child
 // bullets along it.
 void GunLaunchTail(u8* projectile, u8* saved_ymm);
-// Same launch site: xmm0 holds the lifetime the game is about to store for this projectile.
-void PS4_SYSV_ABI BowRangeLaunch(u8* projectile, u8* saved_ymm);
+// Shared by both launch paths: crescent orientation and weapon projectile lifetimes.
+// The launch site is about to store the lifetime from xmm0.
+void PS4_SYSV_ABI WeaponLaunch(u8* projectile, u8* saved_ymm);
 
 // SolveBody (loop thread): the recoil kick on the left arm's target, model space
 // (gun_recoil_visual; none without a recent shot).

@@ -9,9 +9,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vr_dibr_upscale.h"
 #include "video_core/renderer_vulkan/vr_fsr4_runtime.h"
-#ifdef _WIN32
-#include <windows.h>
-#endif
+#include "video_core/renderer_vulkan/vr_provider_module.h"
 namespace Vulkan {
 VrFsr4Runtime::~VrFsr4Runtime() {
     // The recording owner must Shutdown with real GPU completion before destruction.
@@ -19,6 +17,8 @@ VrFsr4Runtime::~VrFsr4Runtime() {
 #ifdef _WIN32
     if (module)
         FreeLibrary(static_cast<HMODULE>(module));
+#elif defined(__linux__)
+    if (module) dlclose(module);
 #endif
 }
 bool VrFsr4Runtime::Load() {
@@ -30,7 +30,7 @@ bool VrFsr4Runtime::Load() {
     if (attempted)
         return api != nullptr;
     attempted = true;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     const bool fsr31_provider = provider == VR::Graphics::Upscaler::Fsr31;
     // FSR 4.1: its bridge and AMD's DLLs in fsr41 (the bridge runs the fsr31 one beside it where
     // AMD offers no 4.1, and needs nothing more from here).
@@ -43,6 +43,12 @@ bool VrFsr4Runtime::Load() {
     if (const char* p = std::getenv(env); p && *p)
         directory = std::filesystem::absolute(p);
     else {
+#ifdef __linux__
+        std::error_code ec;
+        const auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+        if (ec) { problem = "Cannot locate FSR runtime directory"; return false; }
+        directory = exe.parent_path() / folder;
+#else
         std::wstring path(32768, L'\0');
         const DWORD n = GetModuleFileNameW(nullptr, path.data(), DWORD(path.size()));
         if (!n || n >= path.size()) {
@@ -51,14 +57,15 @@ bool VrFsr4Runtime::Load() {
         }
         path.resize(n);
         directory = std::filesystem::path(path).parent_path() / folder;
+#endif
     }
     // Explicit diagnostic override: never packaged or selected by the launcher.
     const char* fsr31 = std::getenv("VR_FSR31_PROBE_DLL");
     const bool probe31 = !fsr31_provider && !fsr41_provider && fsr31 && *fsr31;
     const auto library = probe31          ? std::filesystem::absolute(fsr31)
                          : fsr41_provider ? directory / "vr_fsr41_stereo.dll"
-                         : fsr31_provider ? directory / "vr_fsr31_stereo.dll"
-                                          : directory / "vr_fsr4_stereo.dll";
+                         : fsr31_provider ? directory / VR::ProviderFiles::Fsr31
+                                          : directory / VR::ProviderFiles::Fsr4;
     assets = fsr31_provider || fsr41_provider ? directory : directory / "fsr4_shaders";
     std::error_code error;
     if (!std::filesystem::is_regular_file(library, error) ||
@@ -69,10 +76,8 @@ bool VrFsr4Runtime::Load() {
                                    : "FSR 4 bridge/assets missing (fsr4 folder or VR_FSR4_DIR)";
         return false;
     }
-    module = LoadLibraryExW(library.c_str(), nullptr,
-                            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-    const auto get = module ? reinterpret_cast<VrFsr4GetApiFn>(GetProcAddress(
-                                  static_cast<HMODULE>(module), "VrFsr4GetStereoApi"))
+    module = ProviderModule::Open(library);
+    const auto get = module ? reinterpret_cast<VrFsr4GetApiFn>(ProviderModule::Symbol(module, "VrFsr4GetStereoApi"))
                             : nullptr;
     const auto* candidate = get ? get() : nullptr;
     // ABI 1 bridges (before provider flags) keep working; they never get the optimized post.
@@ -86,10 +91,10 @@ bool VrFsr4Runtime::Load() {
     VrFsr41PrepareViewsFn prepare_views{};
     if (fsr41_provider)
         status = reinterpret_cast<const char* (*)()>(
-            GetProcAddress(static_cast<HMODULE>(module), "VrFsr41GetStatus"));
+            ProviderModule::Symbol(module, "VrFsr41GetStatus"));
     if (fsr41_provider) {
         prepare_views = reinterpret_cast<VrFsr41PrepareViewsFn>(
-            GetProcAddress(static_cast<HMODULE>(module), VR_FSR41_PREPARE_EXPORT));
+            ProviderModule::Symbol(module, VR_FSR41_PREPARE_EXPORT));
         if (!prepare_views || !status) {
             problem = "FSR 4.1 bridge needs updating (stereo preparation/status exports missing)";
             return false;
@@ -99,13 +104,13 @@ bool VrFsr4Runtime::Load() {
     // ABI 2 bridges accept the optimized post; newer ones list further flags in an export.
     uint32_t bridge_flags = api->abi >= 2 ? VR_FSR4_FLAG_OPTIMIZED_POST : 0u;
     if (const auto get_flags = reinterpret_cast<VrFsr4GetFlagsFn>(
-            GetProcAddress(static_cast<HMODULE>(module), "VrFsr4GetStereoFlags"));
+            ProviderModule::Symbol(module, "VrFsr4GetStereoFlags"));
         get_flags && api->abi >= 2)
         bridge_flags |= get_flags();
     // FAST bit 45: the lockstep pair entry is an optional export. A bridge without it (or with
     // another pair ABI) keeps the per-eye Evaluate.
     const auto get_pair = reinterpret_cast<VrFsr4GetPairApiFn>(
-        GetProcAddress(static_cast<HMODULE>(module), VR_FSR4_PAIR_EXPORT));
+        ProviderModule::Symbol(module, VR_FSR4_PAIR_EXPORT));
     const auto* pair = get_pair ? get_pair() : nullptr;
     session = std::make_unique<VrFsr4Session>(
         api, bridge_flags,

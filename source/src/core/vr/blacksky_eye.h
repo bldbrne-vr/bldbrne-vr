@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: 2026 BB-VR contributors
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 #pragma once
 // The Blacksky Eye in the hand (the tester's 2026-11-04 "retextured to be like a real human eye,
 // with its eyeball moving around looking all jittery, then when we fire its pupil should dilate

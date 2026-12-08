@@ -342,31 +342,36 @@ Id EmitVrMoonShadow(EmitContext& ctx, Id ndc, Id uv, Id depth) {
         const Id xi = unit(hash(ctx.OpBitwiseXor(ctx.U32[1], h, u32c(0x632be5abu))));
         const Id next = ctx.OpUMin(ctx.U32[1], ctx.OpIAdd(ctx.U32[1], game_cascade, u32c(1u)),
                                    u32c(3u));
-        const Mat4 sn = cascade_rows(next);
-        std::array<Id, 4> nrows;
-        for (u32 r = 0; r < 4; ++r) {
-            nrows[r] = o.Vec4(sn[r][0], sn[r][1], sn[r][2], sn[r][3]);
-        }
-        const Id inv_wn = o.Div(one, o.Dot(nrows[3], v));
-        // Not a number or out of reach: 0, on a quarter's edge or the near plane, refused below.
-        const Id un = FiniteClamp(ctx, o.Mul(o.Dot(nrows[0], v), inv_wn), -1.0f, 2.0f);
-        const Id vn = FiniteClamp(ctx, o.Mul(o.Dot(nrows[1], v), inv_wn), -1.0f, 2.0f);
-        const Id rn = FiniteClamp(ctx, o.Mul(o.Dot(nrows[2], v), inv_wn), -1.0f, 2.0f);
-        const Id qx = o.Mul(ctx.OpConvertUToF(ctx.F32[1],
-                                              ctx.OpBitwiseAnd(ctx.U32[1], next, u32c(1u))),
-                            o.F(0.5f));
-        const Id qy = o.Mul(ctx.OpConvertUToF(ctx.F32[1],
-                                              ctx.OpShiftRightLogical(ctx.U32[1], next, u32c(1u))),
-                            o.F(0.5f));
-        const Id margin = o.Mul(o.F(Tune::CascadeMarginTexels), texel);
-        const Id holds = o.And(
-            o.And(o.And(o.Gt(un, o.Add(qx, margin)), o.Lt(un, o.Sub(o.Add(qx, o.F(0.5f)), margin))),
-                  o.And(o.Gt(vn, o.Add(qy, margin)), o.Lt(vn, o.Sub(o.Add(qy, o.F(0.5f)), margin)))),
-            o.And(o.Gt(rn, zero), o.Lt(rn, one)));
-        const Id take =
-            o.And(o.And(ctx.OpULessThan(ctx.U1[1], game_cascade, u32c(3u)), band_ok),
-                  o.And(o.Lt(xi, chance), holds));
-        cascade = ctx.OpSelect(ctx.U32[1], take, next, game_cascade);
+        // Only candidate fragments need to project into the adjacent shadow map.
+        const Id candidate = o.And(o.And(ctx.OpULessThan(ctx.U1[1], game_cascade, u32c(3u)), band_ok),
+                                   o.Lt(xi, chance));
+        const Id chosen = MoonPrivate(ctx, ctx.U32[1]);
+        ctx.OpStore(chosen, game_cascade);
+        when(candidate, [&] {
+            const Mat4 sn = cascade_rows(next);
+            std::array<Id, 4> nrows;
+            for (u32 r = 0; r < 4; ++r) {
+                nrows[r] = o.Vec4(sn[r][0], sn[r][1], sn[r][2], sn[r][3]);
+            }
+            const Id inv_wn = o.Div(one, o.Dot(nrows[3], v));
+            // Not a number or out of reach: 0, on a quarter's edge or the near plane, refused below.
+            const Id un = FiniteClamp(ctx, o.Mul(o.Dot(nrows[0], v), inv_wn), -1.0f, 2.0f);
+            const Id vn = FiniteClamp(ctx, o.Mul(o.Dot(nrows[1], v), inv_wn), -1.0f, 2.0f);
+            const Id rn = FiniteClamp(ctx, o.Mul(o.Dot(nrows[2], v), inv_wn), -1.0f, 2.0f);
+            const Id qx = o.Mul(ctx.OpConvertUToF(ctx.F32[1],
+                                                  ctx.OpBitwiseAnd(ctx.U32[1], next, u32c(1u))),
+                                o.F(0.5f));
+            const Id qy = o.Mul(ctx.OpConvertUToF(ctx.F32[1],
+                                                  ctx.OpShiftRightLogical(ctx.U32[1], next, u32c(1u))),
+                                o.F(0.5f));
+            const Id margin = o.Mul(o.F(Tune::CascadeMarginTexels), texel);
+            const Id holds = o.And(
+                o.And(o.And(o.Gt(un, o.Add(qx, margin)), o.Lt(un, o.Sub(o.Add(qx, o.F(0.5f)), margin))),
+                      o.And(o.Gt(vn, o.Add(qy, margin)), o.Lt(vn, o.Sub(o.Add(qy, o.F(0.5f)), margin)))),
+                o.And(o.Gt(rn, zero), o.Lt(rn, one)));
+            ctx.OpStore(chosen, ctx.OpSelect(ctx.U32[1], holds, next, game_cascade));
+        });
+        cascade = ctx.OpLoad(ctx.U32[1], chosen);
     }
     const Mat4 s = cascade_rows(cascade);
     std::array<Id, 4> srows;

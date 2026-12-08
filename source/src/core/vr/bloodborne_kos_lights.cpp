@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 #include "core/vr/bloodborne_kos_lights.h"
 
@@ -10,6 +10,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <cmrc/cmrc.hpp>
 #include <miniz.h>
 
 #include "common/logging/log.h"
@@ -17,19 +18,26 @@
 #include "core/emulator_settings.h"
 #include "core/file_sys/file_override.h"
 #include "core/file_sys/fs.h"
+#include "core/vr/bloodborne_cold_one.h"
 #include "core/vr/bloodborne_held.h"
+#include "core/vr/cold_one.h"
+#include "core/vr/chikage_wave_data.h"
+#include "core/vr/vr_session.h"
 #include "core/vr/kos_lights_data.h"
 #include "core/vr/kos_lights_icon.h"
 #include "core/vr/tonitrus_charge.h"
 #include "core/vr/tpf_patch.h"
 
-// Kos Lights in the game's parameter archive and item texts, before the game opens them (an
-// eboot-loaded hook); in the same archive, the Tonitrus' idle crackle blanked
+// Kos Lights and the Great Cold One (core/vr/cold_one.h, goods 9001: the same kind of row, with
+// the Sedative's bottle for its menu icon) in the game's parameter archive and item texts, before
+// the game opens them (an eboot-loaded hook); in the same archive, the Tonitrus' idle crackle blanked
 // (core/vr/tonitrus_charge.h). A -mods copy of the archive hid the item that
 // scripts/build_cigarette_patch.py installs (2026-11-04: "no goods 9000 in the game"); built here
 // from whichever file the game loads, it never can. Nothing is written to disk. The reads and
 // checks take a few ms at boot; the packing runs on the file override's worker, which an early
 // open waits for.
+CMRC_DECLARE(res);
+
 namespace VR::Bloodborne {
 namespace {
 
@@ -75,36 +83,69 @@ void Serve(const char* path, Bytes original, VR::TpfPatch::Dcx dcx, Bytes data) 
         Tag);
 }
 
-// The goods row, unless the archive has it, into `bnd`. Returns why it was left as it is ("" when
-// added).
-std::string AddKosRow(Bytes& bnd) {
+// Our goods rows (Kos Lights, then the Great Cold One), each unless the archive has it, into
+// `bnd`. Returns for each why it was left as it is ("" when added).
+std::array<std::string, 2> AddGoodsRows(Bytes& bnd) {
+    std::array<std::string, 2> why;
     const auto entry = FindBnd4Named(bnd, u"EquipParamGoods.param");
     if (!entry) {
-        return "no EquipParamGoods.param in it";
-    }
-    const auto param = EntryData(bnd, *entry);
-    std::string why;
-    const auto rows = ParamRows(param, why);
-    if (!rows) {
+        why.fill("no EquipParamGoods.param in it");
         return why;
     }
-    if (HasRow(*rows, Goods)) {
-        return "it has goods 9000 already (the patch is installed, or a mod's own item)";
+    const auto original = EntryData(bnd, *entry);
+    Bytes param(original.begin(), original.end());
+    bool changed = false;
+    // `icon_from`: a goods row whose menu icon it takes (none: -1), else `icon`.
+    const auto add = [&param, &changed](s32 goods, s32 icon_from, s32 icon) -> std::string {
+        std::string w;
+        const auto rows = ParamRows(param, w);
+        if (!rows) {
+            return w;
+        }
+        if (HasRow(*rows, goods)) {
+            return fmt::format("it has goods {} already (the patch is installed, or a mod's own "
+                               "item)",
+                               goods);
+        }
+        if (icon_from >= 0) {
+            icon = IconOfRow(param, *rows, icon_from).value_or(icon);
+        }
+        const auto row = GoodsRow(param, *rows, icon, w);
+        if (!row) {
+            return w;
+        }
+        auto added = AppendRow(param, goods, *row, w);
+        if (!added) {
+            return w;
+        }
+        param = std::move(*added);
+        changed = true;
+        return {};
+    };
+    why[0] = add(Goods, -1, Icon);
+    why[1] = add(VR::ColdOne::Goods, VR::ColdOne::IconFrom, VR::ColdOne::FallbackIcon);
+    // The Great Cold One's eye: its picture is the menu icon of the game's own eyeball.
+    {
+        std::string w;
+        if (const auto rows = ParamRows(param, w)) {
+            if (const auto icon = IconOfRow(param, *rows, VR::ColdOne::EyeIconFrom)) {
+                VR::ColdOne::World().eye_icon = static_cast<s32>(*icon);
+            }
+        }
     }
-    const auto row = KosRow(param, *rows, why);
-    if (!row) {
-        return why;
+    if (changed) {
+        auto rebuilt = ReplaceBnd4(bnd, *entry, param);
+        if (!rebuilt) {
+            for (auto& w : why) {
+                if (w.empty()) {
+                    w = "the archive would pass 4 GB";
+                }
+            }
+            return why;
+        }
+        bnd = std::move(*rebuilt);
     }
-    auto added = AppendRow(param, Goods, *row, why);
-    if (!added) {
-        return why;
-    }
-    auto rebuilt = ReplaceBnd4(bnd, *entry, *added);
-    if (!rebuilt) {
-        return "the archive would pass 4 GB";
-    }
-    bnd = std::move(*rebuilt);
-    return {};
+    return why;
 }
 
 // The Tonitrus' idle crackle (core/vr/tonitrus_charge.h): SpEffectVfxParam row 33's effect
@@ -152,6 +193,7 @@ std::string BlankIdleCrackle(Bytes& bnd) {
 // The game's parameter archive with our edits, served from memory when one applied (both go into
 // the one archive the game opens). Returns what was done, for the log.
 std::string PrepareParams(Core::FileSys::MntPoints& mnt) {
+    VR::Chikage::wave_rows_ready.store(false, std::memory_order_release);
     auto file = mnt.ReadFile(ParamPath);
     if (!file) {
         return "not readable";
@@ -161,14 +203,20 @@ std::string PrepareParams(Core::FileSys::MntPoints& mnt) {
     if (!bnd) {
         return "not a DCX that unpacks";
     }
-    const std::string kos = AddKosRow(*bnd);
+    const auto goods = AddGoodsRows(*bnd);
     const std::string crackle = BlankIdleCrackle(*bnd);
-    if (kos.empty() || crackle.empty()) {
+    const bool wave = VR::IsEnabled() && VR::Chikage::AddWaveRows(*bnd);
+    VR::Chikage::wave_rows_ready.store(wave, std::memory_order_release);
+    if (wave || goods[0].empty() || goods[1].empty() || crackle.empty()) {
         Serve(ParamPath, std::move(*file), dcx, std::move(*bnd));
     }
-    return fmt::format("the goods row {}; the Tonitrus' idle crackle {}",
-                       kos.empty() ? "served" : "left as it is (" + kos + ")",
-                       crackle.empty() ? "hidden" : "left as it is (" + crackle + ")");
+    const auto row = [](const std::string& why) {
+        return why.empty() ? std::string{"served"} : "left as it is (" + why + ")";
+    };
+    return fmt::format("the goods row {}; the Great Cold One's row {}; the Tonitrus' idle crackle {}; Chikage wave rows {}",
+                       row(goods[0]), row(goods[1]),
+                       crackle.empty() ? "hidden" : "left as it is (" + crackle + ")",
+                       wave ? "served" : "skipped");
 }
 
 // The texts, unless they have them (any missing one is added; the rest kept).
@@ -183,9 +231,16 @@ std::string PrepareTexts(Core::FileSys::MntPoints& mnt, const std::string& path)
         return "not a DCX that unpacks";
     }
     Bytes bnd = std::move(*unpacked);
+    namespace Beer = VR::ColdOne;
+    // Each text list with Kos Lights' line and the Great Cold One's.
+    struct List {
+        s32 id;
+        std::u16string_view kos, beer;
+    };
     int added = 0;
-    for (const auto& [id, text] : {std::pair{NamesFmg, Name}, std::pair{InfosFmg, Info},
-                                   std::pair{CaptionsFmg, Caption}}) {
+    for (const List& list : {List{NamesFmg, Name, Beer::Name}, List{InfosFmg, Info, Beer::Info},
+                             List{CaptionsFmg, Caption, Beer::Caption}}) {
+        const s32 id = list.id;
         const auto entry = FindBnd4(bnd, id);
         if (!entry) {
             return "no FMG " + std::to_string(id) + " in it";
@@ -194,10 +249,17 @@ std::string PrepareTexts(Core::FileSys::MntPoints& mnt, const std::string& path)
         if (!texts) {
             return "FMG " + std::to_string(id) + " not understood";
         }
-        if (texts->contains(Goods)) {
+        bool changed = false;
+        for (const auto& [goods, text] :
+             {std::pair{Goods, list.kos}, std::pair{Beer::Goods, list.beer}}) {
+            if (!texts->contains(goods)) {
+                (*texts)[goods] = std::u16string{text};
+                changed = true;
+            }
+        }
+        if (!changed) {
             continue;
         }
-        (*texts)[Goods] = std::u16string{text};
         auto replaced = ReplaceBnd4(bnd, *entry, PackFmg(*texts));
         if (!replaced) {
             return "the archive would pass 4 GB";
@@ -212,12 +274,13 @@ std::string PrepareTexts(Core::FileSys::MntPoints& mnt, const std::string& path)
     return {};
 }
 
-// Our packet art as icon file 9000 for our VR card (only our code reads it: the game's menus show
-// its own icon 343), in the player's own Monocular icon file.
-std::string PrepareCardIcon(Core::FileSys::MntPoints& mnt) {
+// Our own art as icon file `icon` (only our code reads it: the game's menus show the game's
+// icons), in the player's own Monocular icon file: Kos Lights' packet (9000) for its VR card, the
+// Great Cold One's label (9001) for its bottle and its card. `packed`: the art, zlib-packed.
+std::string PrepareCardIcon(Core::FileSys::MntPoints& mnt, s32 icon, std::span<const u8> packed,
+                            std::size_t unpacked) {
     static constexpr const char* Template = "/app0/dvdroot_ps4/menu/menu_knowledge_00012.tpf.dcx";
-    static constexpr const char* Path = "/app0/dvdroot_ps4/menu/menu_knowledge_09000.tpf.dcx";
-    static_assert(VR::Cigarette::CardIcon == 9000);
+    const std::string path = fmt::format("/app0/dvdroot_ps4/menu/menu_knowledge_{:05}.tpf.dcx", icon);
     auto file = mnt.ReadFile(Template);
     if (!file) {
         return "no icon template (menu_knowledge_00012) to build it from";
@@ -227,17 +290,18 @@ std::string PrepareCardIcon(Core::FileSys::MntPoints& mnt) {
     if (!tpf) {
         return "the template is not a DCX that unpacks";
     }
-    Bytes payload(IconUnpacked);
-    mz_ulong length = IconUnpacked;
-    if (mz_uncompress(payload.data(), &length, IconPacked, sizeof(IconPacked)) != MZ_OK ||
-        length != IconUnpacked) {
+    Bytes payload(unpacked);
+    mz_ulong length = static_cast<mz_ulong>(unpacked);
+    if (mz_uncompress(payload.data(), &length, packed.data(), static_cast<mz_ulong>(packed.size())) !=
+            MZ_OK ||
+        length != unpacked) {
         return "our art does not unpack";
     }
     std::string why;
-    if (!FillIcon(*tpf, payload, VR::Cigarette::CardIcon, why)) {
+    if (!FillIcon(*tpf, payload, icon, why)) {
         return why;
     }
-    Serve(Path, std::move(*file), dcx, std::move(*tpf));
+    Serve(path.c_str(), std::move(*file), dcx, std::move(*tpf));
     return {};
 }
 
@@ -284,13 +348,29 @@ void KosLightsEbootLoaded() {
         const std::string why = PrepareTexts(mnt, path);
         texts += (texts.empty() ? "" : "; ") + folder + ": " + (why.empty() ? "served" : why);
     }
-    const std::string card = PrepareCardIcon(mnt);
+    const std::string card =
+        PrepareCardIcon(mnt, VR::Cigarette::CardIcon, IconPacked, IconUnpacked);
+    // The Great Cold One's label: its two halves (the emulator's own resources).
+    std::string label;
+    for (const auto& [icon, file] :
+         {std::pair{VR::ColdOne::LabelLeftIcon, VR::ColdOne::LabelLeftFile},
+          std::pair{VR::ColdOne::LabelRightIcon, VR::ColdOne::LabelRightFile}}) {
+        const auto art = cmrc::res::get_filesystem().open(file);
+        const std::string why =
+            PrepareCardIcon(mnt, icon, {reinterpret_cast<const u8*>(art.begin()), art.size()},
+                            IconPayload);
+        if (!why.empty()) {
+            label += (label.empty() ? "" : "; ") + why;
+        }
+    }
+    ColdOneEbootLoaded(); // where the Great Cold One hides (its urn's place, from the map file)
     if constexpr (Common::Log::Enabled) {
         LOG_INFO(
             Core,
-            "VR Kos Lights: params: {}; texts {}; the card's art {} ({:.1f} ms at "
-            "boot; packing on the file override's worker)",
+            "VR Kos Lights: params: {}; texts {}; the card's art {}; the Great Cold One's label "
+            "{} ({:.1f} ms at boot; packing on the file override's worker)",
             param, texts, card.empty() ? "served" : "not served (" + card + ")",
+            label.empty() ? "served" : "not served (" + label + ")",
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started)
                 .count());
     }

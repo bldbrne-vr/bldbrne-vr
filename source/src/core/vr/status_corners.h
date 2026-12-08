@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: 2026 BB-VR contributors
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 #pragma once
 // Status effects at the corners of the view (the tester's 2026-11-04 "corner renderings for status
 // effect. They should be visible only at the corners (top left, top right, bottom left, bottom

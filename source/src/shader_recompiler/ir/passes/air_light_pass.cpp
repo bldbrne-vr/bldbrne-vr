@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 // The air pass (air_light.h): the shadow mask's blur computes the moonlight in the air's
 // half-size cells (VrAirCompute, a side effect: its value, 0, is added to the blur's own output so

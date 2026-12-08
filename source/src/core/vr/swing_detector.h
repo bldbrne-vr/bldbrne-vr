@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #pragma once
 
@@ -152,6 +152,30 @@ constexpr float StopFrac = 0.95f;
 constexpr float TailRate = 0.4f; // fallback when the deceleration is noisy
 constexpr float TailFrac = 0.85f;
 constexpr float MaxWait = 0.30f;      // decision cap after the commit (< MinInterval)
+// The force a heavy takes for its width (Config::heavy_curve; the user, 2026-12-01: "a heavy needs
+// 150 but at 170 maybe it requires a bit less force, etc. at 140 it requires MAJOR MAJOR force ...
+// (but no less than 140)"): the share of the weapon's own heavy speed (Config::heavy_speed) a
+// whole stroke of blade arc `arc` needs; 0: too narrow for a heavy at any speed. HeavyNarrow
+// under the heavy arc (150: from 140) it is HeavyNarrowShare times that speed, falling to once
+// it at the arc itself; wider, HeavyWidePerRad less for every radian over, never under
+// HeavyWideShare (from 170: "a bit less", no more than that, so the widest swing is still a hard
+// one). A whip's lash is always wide (the user's recorded Cutter sessions: nine wide strokes in
+// ten sweep over 230 degrees), so the whips' forms and the Arm's lash keep their speed at any
+// width (the presenter leaves Config::heavy_curve off for them).
+constexpr float HeavyNarrow = 10.0f * Deg;
+constexpr float HeavyNarrowShare = 1.17f;
+constexpr float HeavyWidePerRad = 0.005f / Deg;
+constexpr float HeavyWideShare = 0.9f;
+constexpr float HeavyForceShare(float arc, float heavy_arc) {
+    if (!(arc >= heavy_arc - HeavyNarrow)) {
+        return 0.0f;
+    }
+    if (arc < heavy_arc) {
+        return 1.0f + (HeavyNarrowShare - 1.0f) * (heavy_arc - arc) / HeavyNarrow;
+    }
+    const float share = 1.0f - HeavyWidePerRad * (arc - heavy_arc);
+    return share > HeavyWideShare ? share : HeavyWideShare;
+}
 constexpr float InactiveHold = 0.15f; // immersion lost this long decides a pending swing
 // Ready click (the weapon is wound up for a heavy).
 constexpr float ClickHandSpeed = 1.5f;
@@ -233,7 +257,17 @@ struct Config {
     float hand_up{-0.05f};             // m relative to eye height (wound-up pose)
     float hand_side{0.40f};            // m to the right (wound-up pose)
     float heavy_travel{0.45f};         // m of head-relative hand travel for a heavy
-    float heavy_speed{2.5f};           // m/s peak hand speed for a heavy
+    // m/s: the hand's peak speed (from the head) for a heavy. This is the least of all (bare
+    // fists, the Kos tendrils); every weapon takes its own, set after Make (core/vr/
+    // windup_weapon.h: a rigid weapon's RigidHeavySpeed, a whip form's HeavySpeedFor): a wide
+    // swing is a light unless it is fast for that weapon.
+    float heavy_speed{2.5f};
+    // The weapon has a heavy speed of its own: a whole stroke's heavy trades width for force
+    // (HeavyForceShare). False: every weapon's 2.5 m/s and the arc alone, as it was. Set after Make.
+    bool heavy_curve{false};
+    // m/s: with heavy_curve, the width's share never takes the speed under this (every weapon's
+    // own 2.5: a small heavy_speed_scale must not make a wide heavy easier than with the rule off).
+    float heavy_floor{0.0f};
     V3 blade_local{0.0f, 0.0f, -1.0f}; // blade axis in grip space
     // No grip clutch (right_grip=transform): every motion of the hand is judged, so a commit
     // also needs the blade turning (TurnArc) or a stab's speed (StabSpeed). Set after Make.
@@ -356,6 +390,7 @@ struct Stats {
     float theta{}, theta_eff{}, H{};
     float peak{}, w{}, decel{}; // rad/s, rad/s^2
     float travel{}, vpeak{};    // m, m/s
+    float heavy_speed{};        // m/s: the hand speed a heavy needed (Config::heavy_speed)
     float planar{};
     float alpha0{}, amin{};
     float ms_commit{}, ms_onset{};
@@ -686,7 +721,8 @@ public:
             ms_commit = pending.wait * 1000.0f;
             const Stroke* s = Find(pending.id);
             decided = s;
-            const float H = cfg.heavy_arc;
+            // (The narrowest stroke that can still be a heavy: HeavyForceShare.)
+            const float H = cfg.heavy_arc - (cfg.heavy_curve ? HeavyNarrow : 0.0f);
             if (s == nullptr) {
                 Set(out, Kind::Light, "lost");
             } else if (in.trigger_heavy_edge) {
@@ -760,6 +796,14 @@ public:
     }
     bool CurrentCocked() const {
         return has_cur && cur.cocked;
+    }
+    // The stroke in progress: its hand's peak speed so far (m/s, from the head; what its heavy's
+    // speed is asked of), and whether the hand's tracking was lost in it (then that is not asked).
+    float CurrentHandPeak() const {
+        return has_cur ? cur.vpeak : 0.0f;
+    }
+    bool CurrentHandLost() const {
+        return has_cur && cur.pos_lost;
     }
     // Physical melee: a blade stroke is in progress, and its peak blade rate (rad/s).
     bool StrokeLive() const {
@@ -1098,10 +1142,22 @@ private:
         return s.pos_lost ? std::max(s.travel, LostTravelPerRad * s.theta) : s.travel;
     }
 
+    // A heavy: wide (the arc, through the front, the hand's travel) and fast enough
+    // (Config::heavy_speed: the weapon's own, core/vr/windup_weapon.h). The whole stroke
+    // (`arc_frac` 1) trades the two with a weapon that has its own speed (Config::heavy_curve,
+    // HeavyForceShare): a little narrower takes more force, wider a little less; the early
+    // verdict (`arc_frac` under 1: the stroke still at its peak, on its way to the arc) is as it
+    // was. A stroke whose hand position was lost keeps the width tests alone, at the arc itself.
     bool HeavyOK(const Stroke& s, float arc_frac, float travel_frac, const Config& cfg) const {
-        return ThetaEff(s) >= arc_frac * cfg.heavy_arc && s.amin <= FrontAngle &&
+        const float arc = ThetaEff(s);
+        const bool wide = arc >= arc_frac * cfg.heavy_arc;
+        const float share = cfg.heavy_curve && arc_frac >= 1.0f && !s.pos_lost
+                                ? HeavyForceShare(arc, cfg.heavy_arc)
+                                : (wide ? 1.0f : 0.0f);
+        return share > 0.0f && s.amin <= FrontAngle &&
                Travel(s) >= travel_frac * cfg.heavy_travel &&
-               (s.pos_lost || s.vpeak >= cfg.heavy_speed) && s.peak >= HeavyRate &&
+               (s.pos_lost || s.vpeak >= std::max(cfg.heavy_speed * share, cfg.heavy_floor)) &&
+               s.peak >= HeavyRate &&
                Length(s.A) >= Planarity * s.theta;
     }
 
@@ -1133,6 +1189,7 @@ private:
     Stats Snapshot(const Stroke* s, const Config& cfg) const {
         Stats st{};
         st.H = cfg.heavy_arc / Deg;
+        st.heavy_speed = cfg.heavy_speed;
         st.w = w;
         st.decel = decel;
         st.hand_peak = det.peak;

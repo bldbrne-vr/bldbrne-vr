@@ -346,6 +346,12 @@ void BufferCache::ProcessFresh() {
         fresh_pending.store(false, std::memory_order_release);
     }
     for (const auto& [addr, size] : ranges) {
+        // A fill note wholly inside: dead GPU data like the rest (one reaching outside stays:
+        // its bytes there are still the fill's).
+        if (fill_notes.Count() != 0) [[unlikely]] {
+            std::unique_lock lk{buffer_ranges_mutex};
+            fill_dropped += fill_notes.DropInside(addr, size);
+        }
         gpu_modified_ranges.Subtract(addr, size);
     }
 }
@@ -1546,6 +1552,225 @@ void BufferCache::ReportRetiles() {
              triggers.empty() ? "" : " by", triggers, retile_late, retile_count);
 }
 
+namespace {
+// VR_FILL_NOTE (BufferCache::DeferFill), read once: on unless '0'.
+bool FillNoteOn() {
+    static const bool on = [] {
+        const char* value = std::getenv("VR_FILL_NOTE");
+        return !(value && value[0] == '0');
+    }();
+    return on;
+}
+// Smaller fills keep their buffer: little to gain, and small buffers are bound again.
+constexpr u64 FillNoteMinBytes = 1_MB;
+} // namespace
+
+bool BufferCache::FillNoteVerify() {
+    static const bool on = [] {
+        const char* value = std::getenv("VR_FILL_NOTE_VERIFY");
+        return value && value[0] == '1';
+    }();
+    return on;
+}
+
+bool BufferCache::DeferFill(VAddr addr, u64 bytes, u32 word) {
+    FastRender::AssertRecordingAccess();
+    // Whole tracker pages only: the upload the note drops is then all the fill's own bytes.
+    if (!FillNoteOn() || bytes < FillNoteMinBytes || bytes > std::numeric_limits<u32>::max() ||
+        addr % TRACKER_BYTES_PER_PAGE != 0 || bytes % TRACKER_BYTES_PER_PAGE != 0 ||
+        EmulatorSettings.GetReadbacksMode() != GpuReadbacksMode::Disabled ||
+        texture_cache.ReadsBackLinearImages() || FastRender::On(FastRender::CopyThreads) ||
+        DmaTable::allocated.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    TakeFresh();
+    if (retile_count != 0) [[unlikely]] {
+        MaterializeRetilesIn(addr, bytes, RetileFill); // (its destination has a buffer: no note)
+    }
+    if (buffer_ranges.Intersects(addr, bytes)) {
+        return false; // a buffer holds some of it: the fill is recorded into it
+    }
+    FillNotes::Added added;
+    {
+        std::unique_lock lk{buffer_ranges_mutex};
+        added = fill_notes.Add(addr, bytes, word);
+    }
+    if (added == FillNotes::Added::Overlap) {
+        // Notes of other ranges overlap this one: their buffers first, then this fill into them.
+        MaterializeFillsIn(addr, bytes, RetileOverlap);
+        return false;
+    }
+    if (added == FillNotes::Added::Full) {
+        return false;
+    }
+    // The range's state as ObtainBuffer(written) leaves it, without the upload of bytes the fill
+    // rewrites: nothing kept aside, no CPU write pending, every page GPU-modified and tracked.
+    memory_tracker->ForgetKept(addr, bytes);
+    memory_tracker->ForEachUploadRange(addr, bytes, true, [](u64, u64) {}, [](bool) {});
+    gpu_modified_ranges.AddIfNew(addr, bytes);
+    NoteGpuWrite(addr, bytes);
+    if (added == FillNotes::Added::Replaced) {
+        ++fill_replaced;
+    } else {
+        ++fill_noted;
+        fill_noted_bytes += bytes;
+    }
+    if (((fill_noted + fill_replaced) % 16) == 1) {
+        ReportFills();
+    }
+    return true;
+}
+
+void BufferCache::MaterializeFillsIn(VAddr addr, u64 size, u32 trigger) {
+    // No note there (every ordinary lookup, while notes are pending for the whole session):
+    // nothing to take, so no lock. Read without it: this thread alone changes the notes (the
+    // lock is for IsRegionRegistered's readers on other threads). Before 2026-12-07 night each
+    // such lookup took the exclusive lock and scanned the list, many times a frame.
+    if (!fill_notes.Intersects(addr, size)) {
+        return;
+    }
+    for (;;) {
+        std::optional<FillNotes::Note> note;
+        {
+            std::unique_lock lk{buffer_ranges_mutex};
+            note = fill_notes.TakeOverlapping(addr, size);
+        }
+        if (!note) {
+            return;
+        }
+        // (Off the list first: the lookup below comes back through hooked entry points.)
+        MaterializeFill(*note, trigger);
+    }
+}
+
+void BufferCache::MaterializeFill(const FillNotes::Note& note, u32 trigger) {
+    FastRender::AssertRecordingAccess();
+    ++fill_materialized;
+    ++fill_triggers[trigger];
+    const u64 bytes = note.hi - note.lo;
+    // No ObtainBuffer: the range's upload and GPU-modified marking were done when the fill was
+    // noted, and CPU writes since then must stay pending to land over these bytes, as they would
+    // have over the recorded fill.
+    Buffer& buffer = slot_buffers[FindBuffer(note.lo, static_cast<u32>(bytes))];
+    const u64 offset = buffer.Offset(note.lo);
+    const vk::Buffer left = buffer.Handle();
+    // The filled range the right eye's own (a sparse view's twin shares the rest); left when
+    // mono. As Rasterizer::IsComputeClearFill's recorded fill.
+    const vk::Buffer right = NativeStereo::RightForWrite(scheduler, left, offset, bytes);
+    const bool paired = right && right != left;
+    scheduler.EndRendering();
+    NativeStereo::Barrier(scheduler);
+    const auto cmdbuf = scheduler.Commands();
+    Common::MemoryWriteTrace::Event("buffer.fill.note.recorded", note.lo, bytes, note.word,
+                                    trigger);
+    cmdbuf.fillBuffer(left, offset, bytes, note.word);
+    if (paired) {
+        cmdbuf.fillBuffer(right, offset, bytes, note.word);
+    }
+    NativeStereo::Barrier(scheduler);
+    buffer.PerfNoteWriteBound();
+    NoteMotionWrite(note.lo, bytes);
+    LOG_INFO(Render_Vulkan,
+             "VR fill note: {} asked for {:#x}+{:#x} (word {:#x}): its buffer made and filled{}",
+             RetileTriggerNames[trigger], note.lo, bytes, note.word,
+             paired ? ", both eyes" : "");
+    ReportFills();
+}
+
+bool BufferCache::IsPendingZeroFill(VAddr addr, u64 size) {
+    if (fill_notes.Count() == 0) [[likely]] {
+        return false;
+    }
+    TakeFresh();
+    const auto word = fill_notes.Covering(addr, size);
+    return word && *word == 0 && IsRangeFullyGpuModified(addr, size) &&
+           !memory_tracker->IsRegionCpuModified(addr, size);
+}
+
+void BufferCache::VerifyZeroFill(VAddr addr, u64 size) {
+    FastRender::AssertRecordingAccess();
+    constexpr u64 Window = 1_MB;
+    if (size < 4) {
+        ++fill_verify_skipped;
+        return;
+    }
+    // Its own readback each time (a load's uploads come in one frame): freed after the compare.
+    const auto back = std::make_shared<Buffer>(instance, scheduler, MemoryUsage::Download, 0,
+                                               vk::BufferUsageFlagBits::eTransferDst, 3 * Window);
+    // The buffer the upload is about to read (this lookup records the note's fill).
+    Buffer& buffer = slot_buffers[FindBuffer(addr, static_cast<u32>(size))];
+    const u64 base = buffer.Offset(addr);
+    const u64 window = std::min<u64>(Window, Common::AlignDown(size, u64{4}));
+    const std::array<vk::BufferCopy, 3> reads{{
+        {base, 0, window},
+        {base + Common::AlignDown((size - window) / 2, u64{4}), Window, window},
+        {base + Common::AlignDown(size - window, u64{4}), 2 * Window, window},
+    }};
+    scheduler.EndRendering();
+    NativeStereo::Barrier(scheduler);
+    const auto cmdbuf = scheduler.Commands();
+    cmdbuf.copyBuffer(buffer.Handle(), back->Handle(), reads);
+    const vk::MemoryBarrier2 after{
+        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+        .srcAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands | vk::PipelineStageFlagBits2::eHost,
+        .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite |
+                         vk::AccessFlagBits2::eHostRead,
+    };
+    cmdbuf.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &after});
+    scheduler.DeferOperation([this, back, addr, size, window,
+                              allocator = instance.GetAllocator()] {
+        if (!back->is_coherent) { // host-cached download memory: see the GPU's writes
+            vmaInvalidateAllocation(allocator, back->buffer.allocation, 0, 3 * Window);
+        }
+        u64 differing = 0;
+        if (back->mapped_data.size() < 3 * Window) {
+            ++fill_verify_skipped;
+        } else {
+            for (u32 w = 0; w < 3; ++w) {
+                const u8* const bytes = back->mapped_data.data() + w * Window;
+                for (u64 i = 0; i < window; ++i) {
+                    differing += bytes[i] != 0 ? 1 : 0;
+                }
+            }
+            ++(differing == 0 ? fill_verify_ok : fill_verify_mismatch);
+        }
+        if (differing != 0) {
+            LOG_ERROR(Render_Vulkan,
+                      "VR fill note verify: MISMATCH: {} of {} checked bytes of {:#x}+{:#x} are "
+                      "not zero in the buffer an image uploads from",
+                      differing, 3 * window, addr, size);
+        } else {
+            LOG_INFO(Render_Vulkan,
+                     "VR fill note verify: {:#x}+{:#x}: the buffer an image uploads from holds "
+                     "zeros ({} bytes checked); ok {} mismatch {} skipped {}",
+                     addr, size, 3 * window, fill_verify_ok, fill_verify_mismatch,
+                     fill_verify_skipped);
+        }
+    });
+}
+
+void BufferCache::ReportFills() {
+    std::string triggers;
+    for (u32 i = 0; i < NumRetileTriggers; ++i) {
+        if (fill_triggers[i] != 0) {
+            triggers += fmt::format(" {} {}", RetileTriggerNames[i], fill_triggers[i]);
+        }
+    }
+    LOG_INFO(Render_Vulkan,
+             "VR fill note: {} noted ({} MiB), {} noted again, {} images cleared in place of an "
+             "upload ({} MiB), {} dropped with their memory, {} made into buffers{}{}; pending {} "
+             "({} MiB){}",
+             fill_noted, fill_noted_bytes >> 20, fill_replaced, fill_cleared,
+             fill_cleared_bytes >> 20, fill_dropped, fill_materialized,
+             triggers.empty() ? "" : " by", triggers, fill_notes.Count(),
+             fill_notes.Bytes() >> 20,
+             FillNoteVerify() ? fmt::format("; verify ok {} mismatch {} skipped {}",
+                                            fill_verify_ok, fill_verify_mismatch,
+                                            fill_verify_skipped)
+                              : std::string{});
+}
+
 std::pair<Buffer*, u32> BufferCache::ObtainBuffer(VAddr device_addr, u32 size, bool is_written,
                                                   bool is_texel_buffer, BufferId buffer_id,
                                                   SmallRead* small_read) {
@@ -1927,7 +2152,8 @@ BufferCache::ImageUploadBuffer BufferCache::ObtainBufferForBytes(const u8* data,
 bool BufferCache::IsRegionRegistered(VAddr addr, size_t size) {
     // Check if we are missing some edge case here
     std::shared_lock lk{buffer_ranges_mutex}; // called from any thread (buffer_cache.h)
-    return buffer_ranges.Intersects(addr, size);
+    // A fill note's range is tracked as its buffer's would be (DeferFill).
+    return buffer_ranges.Intersects(addr, size) || fill_notes.Intersects(addr, size);
 }
 
 bool BufferCache::IsRegionCpuModified(VAddr addr, size_t size) {
@@ -1955,6 +2181,11 @@ bool BufferCache::IsRangeFullyGpuModified(VAddr addr, u64 size) {
 BufferId BufferCache::FindBuffer(VAddr device_addr, u32 size) {
     ScratchProfile::Cpu scratch_find(27,"BufferCache::FindBuffer");
     ASSERT(device_addr != 0);
+    // A fill note of these bytes: its buffer and fill first (every way to a buffer by address
+    // comes through here; MaterializeRetiles' entry points ask before their own lookups).
+    if (fill_notes.Count() != 0) [[unlikely]] {
+        MaterializeFillsIn(device_addr, size, RetileRange);
+    }
     const u64 page = device_addr >> CACHING_PAGEBITS;
     const BufferId buffer_id = page_table[page].buffer_id;
     if (!buffer_id) {
@@ -2779,12 +3010,34 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, VAddr device_addr, 
         .num_copies = static_cast<u32>(buffer_copies.size()),
         .tiled = image.info.props.is_tiled ? 1u : 0u,
     };
+    static const bool native_depth_reuse = [] {
+        const char* value = std::getenv("FAST_DEPTH_RESYNC_REUSE");
+        return !value || value[0] != '0';
+    }();
+    const bool reuse_depth = image.native_stereo && native_depth_reuse &&
+                             FastRender::AbOn(61) && image.info.props.is_tiled &&
+                             image.info.pixel_format == vk::Format::eD32SfloatS8Uint &&
+                             image.info.num_samples == 1 && buffer_copies.size() == 1;
+    const bool resync_reuse = reuse_depth || Vulkan::Perf::ResyncMemo();
+    if (resync_reuse && image.native_stereo) {
+        // An eviction can drop just the right backing. A matching left buffer and write
+        // sequence cannot establish that the replacement still contains this eye's depth.
+        const u64 generation = NativeStereo::BufferGeneration();
+        static thread_local u64 previous_generation = 0;
+        if (generation != previous_generation) {
+            previous_generation = generation;
+            Vulkan::Perf::BumpGlobal();
+        }
+    }
     const PerfLogic::ResyncSeqs seqs_before{
         .image = image.perf_write_seq,
         .buffer = buffer.perf_write_seq,
         .global = Vulkan::Perf::GlobalSeq(),
     };
     const bool can_skip = PerfLogic::CanSkip(image.perf_resync, key, seqs_before);
+    const bool skip_copy = can_skip && resync_reuse &&
+                           (!image.native_stereo || NativeStereo::ExistingRight(buffer.Handle()));
+    const bool reuse_off = can_skip && !resync_reuse;
     auto& count = Vulkan::Perf::Count();
     if (Vulkan::Perf::Probe()) [[unlikely]] {
         const bool img_same = !can_skip && image.perf_resync.valid &&
@@ -2802,8 +3055,8 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, VAddr device_addr, 
              .reader = Vulkan::Perf::Context(),
              .writer = image.perf_write_ctx,
              .draws_ago = Vulkan::Perf::DrawSerial() - image.perf_write_draw},
-            can_skip ? (Vulkan::Perf::ResyncMemo() ? Vulkan::Perf::ResyncOutcome::Skipped
-                                                   : Vulkan::Perf::ResyncOutcome::SkippableOff)
+            skip_copy ? Vulkan::Perf::ResyncOutcome::Skipped
+            : reuse_off ? Vulkan::Perf::ResyncOutcome::SkippableOff
             : img_same ? Vulkan::Perf::ResyncOutcome::ImageSameBufferWritten
                        : Vulkan::Perf::ResyncOutcome::Full);
         static u32 probes = 0;
@@ -2826,20 +3079,24 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, VAddr device_addr, 
                      same_target, image.perf_resync.seqs.image != seqs_before.image,
                      image.perf_resync.seqs.buffer != seqs_before.buffer,
                      image.perf_resync.seqs.global != seqs_before.global,
-                     can_skip ? "skippable" : "full");
+                     skip_copy ? "skipped" : reuse_off ? "reuse off" : "full");
         }
     }
-    if (can_skip) {
-        if (Vulkan::Perf::ResyncMemo()) {
-            count.skipped.fetch_add(1, std::memory_order_relaxed);
-            count.skip_bytes.fetch_add(copy_size, std::memory_order_relaxed);
-            if (Vulkan::Perf::Check()) [[unlikely]] {
-                CheckSkippedResync(image, buffer_copies, buffer, buf_offset, copy_size);
-            }
-            return true;
+    if (skip_copy) {
+        count.skipped.fetch_add(1, std::memory_order_relaxed);
+        count.skip_bytes.fetch_add(copy_size, std::memory_order_relaxed);
+        static const bool verify_native_reuse =
+            Vulkan::Perf::EnvSwitchOn("FAST_DEPTH_RESYNC_VERIFY");
+        static u32 verification_sample = 0;
+        if (Vulkan::Perf::Check() ||
+            (verify_native_reuse && reuse_depth && (++verification_sample % 32) == 0)) [[unlikely]] {
+            CheckSkippedResync(image, buffer_copies, buffer, buf_offset, copy_size);
         }
+        return true;
+    }
+    if (reuse_off) {
         count.skippable_off.fetch_add(1, std::memory_order_relaxed);
-    } else if (image.perf_resync.valid && image.perf_resync.key == key &&
+    } else if (!can_skip && image.perf_resync.valid && image.perf_resync.key == key &&
                image.perf_resync.seqs.image == seqs_before.image &&
                image.perf_resync.seqs.global == seqs_before.global) {
         count.img_same_buf_written.fetch_add(1, std::memory_order_relaxed);
@@ -2872,7 +3129,7 @@ void BufferCache::CheckSkippedResync(Image& image, std::span<vk::BufferImageCopy
     const u64 avail = buffer.SizeBytes() - buf_offset;
     const u64 cmp_size =
         image.info.props.is_tiled ? std::min<u64>(image.info.guest_size, avail) : copy_size;
-    if (cmp_size == 0) {
+    if (cmp_size == 0 || (cmp_size & 3u) != 0) {
         return;
     }
     static std::atomic<bool> in_flight{false};
@@ -2883,6 +3140,11 @@ void BufferCache::CheckSkippedResync(Image& image, std::span<vk::BufferImageCopy
         std::shared_ptr<Buffer> scratch, have, want;
     };
     static CheckBuffers keep{};
+    const vk::Buffer right = image.native_stereo
+                                 ? NativeStereo::ExistingRight(buffer.Handle())
+                                 : vk::Buffer{};
+    const u32 eyes = right ? 2 : 1;
+    const u64 readback_size = cmp_size * eyes;
     const u64 scratch_size = std::max<u64>(image.info.guest_size, cmp_size);
     if (!keep.scratch || keep.scratch->SizeBytes() < scratch_size) {
         keep.scratch = std::make_shared<Buffer>(
@@ -2891,11 +3153,11 @@ void BufferCache::CheckSkippedResync(Image& image, std::span<vk::BufferImageCopy
                 vk::BufferUsageFlagBits::eTransferDst,
             scratch_size);
     }
-    if (!keep.have || keep.have->SizeBytes() < cmp_size) {
+    if (!keep.have || keep.have->SizeBytes() < readback_size) {
         keep.have = std::make_shared<Buffer>(instance, scheduler, MemoryUsage::Download, 0,
-                                             vk::BufferUsageFlagBits::eTransferDst, cmp_size);
+                                             vk::BufferUsageFlagBits::eTransferDst, readback_size);
         keep.want = std::make_shared<Buffer>(instance, scheduler, MemoryUsage::Download, 0,
-                                             vk::BufferUsageFlagBits::eTransferDst, cmp_size);
+                                             vk::BufferUsageFlagBits::eTransferDst, readback_size);
     }
     in_flight.store(true, std::memory_order_release);
     const auto scratch = keep.scratch, have = keep.have, want = keep.want;
@@ -2916,13 +3178,33 @@ void BufferCache::CheckSkippedResync(Image& image, std::span<vk::BufferImageCopy
     // What the skip leaves in the buffer.
     scheduler.Commands().copyBuffer(buffer.Handle(), have->Handle(),
                                          vk::BufferCopy{buf_offset, 0, cmp_size});
-    // What the full resync would write (into the scratch buffer at offset 0).
+    if (right) {
+        scheduler.Commands().copyBuffer(right, have->Handle(),
+                                         vk::BufferCopy{buf_offset, cmp_size, cmp_size});
+    }
+    // Preserve bytes the tiler does not write, such as padding at a depth edge.
+    scheduler.Commands().copyBuffer(buffer.Handle(), scratch->Handle(),
+                                   vk::BufferCopy{buf_offset, 0, cmp_size});
+    if (right) {
+        const vk::Buffer scratch_right =
+            NativeStereo::RightForWrite(scheduler, scratch->Handle(), 0, cmp_size);
+        scheduler.Commands().copyBuffer(right, scratch_right,
+                                       vk::BufferCopy{buf_offset, 0, cmp_size});
+    }
+    barrier();
+    // Apply the full resync to a copy of the live buffer.
     std::vector<vk::BufferImageCopy> copies(buffer_copies.begin(), buffer_copies.end());
     texture_cache.GetTileManager().TileImage(image, copies, scratch->Handle(), 0,
                                              static_cast<u32>(cmp_size));
     barrier();
     scheduler.Commands().copyBuffer(scratch->Handle(), want->Handle(),
                                          vk::BufferCopy{0, 0, cmp_size});
+    if (right) {
+        const vk::Buffer reference_right = NativeStereo::ExistingRight(scratch->Handle());
+        ASSERT_MSG(reference_right, "VR depth resync check did not produce its right eye");
+        scheduler.Commands().copyBuffer(reference_right, want->Handle(),
+                                         vk::BufferCopy{0, cmp_size, cmp_size});
+    }
     const vk::MemoryBarrier2 host{
         .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
         .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
@@ -2936,17 +3218,27 @@ void BufferCache::CheckSkippedResync(Image& image, std::span<vk::BufferImageCopy
     Vulkan::Perf::Count().checks.fetch_add(1, std::memory_order_relaxed);
     const VAddr addr = image.info.guest_address;
     const u32 w = image.info.size.width, h = image.info.size.height;
-    scheduler.DeferOperation([scratch, have, want, cmp_size, addr, w, h]() {
-        if (have->mapped_data.size() >= cmp_size && want->mapped_data.size() >= cmp_size) {
+    scheduler.DeferOperation([scratch, have, want, readback_size, eyes, addr, w, h]() {
+        if (have->mapped_data.size() >= readback_size && want->mapped_data.size() >= readback_size) {
+            vmaInvalidateAllocation(have->buffer.allocator, have->buffer.allocation, 0,
+                                    readback_size);
+            vmaInvalidateAllocation(want->buffer.allocator, want->buffer.allocation, 0,
+                                    readback_size);
             const auto c = PerfLogic::CompareBytes(
-                std::span<const u8>{have->mapped_data.data(), cmp_size},
-                std::span<const u8>{want->mapped_data.data(), cmp_size});
+                std::span<const u8>{have->mapped_data.data(), readback_size},
+                std::span<const u8>{want->mapped_data.data(), readback_size});
             if (c.bytes != 0) {
                 Vulkan::Perf::Count().mismatches.fetch_add(1, std::memory_order_relaxed);
                 const auto details = fmt::format(
-                    "resync of image {:#x} {}x{}: {} of {} bytes differ, first at {}", addr, w, h,
-                    c.bytes, cmp_size, c.first);
+                    "resync of image {:#x} {}x{} ({} eyes): {} of {} bytes differ, first at {}",
+                    addr, w, h, eyes, c.bytes, readback_size, c.first);
                 Vulkan::Perf::ReportMismatch("resync memo", details.c_str());
+            } else {
+                static u32 matches = 0;
+                if (++matches == 1 || matches % 250 == 0) {
+                    LOG_INFO(Render_Vulkan, "VR depth resync check: {} exact comparisons ({} eyes)",
+                             matches, eyes);
+                }
             }
         }
         in_flight.store(false, std::memory_order_release);

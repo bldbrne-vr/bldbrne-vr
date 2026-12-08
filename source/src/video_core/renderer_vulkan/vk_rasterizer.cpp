@@ -1,3 +1,4 @@
+#include "core/vr/bloodborne_visceral_stage.h"
 #include "core/vr/s1_dynamic_resolution.h"
 #include "video_core/native_stereo/draw_registers.h"
 #include "video_core/native_stereo/profile_scopes.h"
@@ -2902,6 +2903,21 @@ void Rasterizer::PrepareConstants(DrawPacket& packet, bool enabled) {
         if (g_ring_dedup_verify)
             slot.shadow.assign(bytes, bytes + c.bytes);
     };
+    // A view into this packet's captured words is immutable throughout PrepareConstants.
+    // The constant ring reserves one page before this loop and retires it after GPU use.
+    struct OwnedCopy {
+        const void* source;
+        u64 size;
+        u64 offset;
+        const DrawPacket::ConstantBinding* camera;
+    };
+    static const bool verify_owned = std::getenv("BBVR_VERIFY_OWNED_COPY") != nullptr;
+    static thread_local u64 verified_hits{}, verified_bytes{};
+    std::array<OwnedCopy, 8> owned_copies{};
+    // A/B bit 63 defaults on. Entries live only for this draw and share its camera record.
+    const bool share_owned =
+        FastRender::AbOn(63) && !g_guard_verify && !g_ring_dedup &&
+        (packet.kind == PacketKind::Draw || packet.kind == PacketKind::DrawIndirect);
     // A/B switch 1 (FAST_CPU_SPARSE_HOLD): one shared hold of the mapping lock for this draw's
     // guest copies (the loop never waits for B nor takes the lock exclusively: the ring space is
     // reserved above).
@@ -2997,19 +3013,49 @@ void Rasterizer::PrepareConstants(DrawPacket& packet, bool enabled) {
                 continue;
             }
         }
-        const auto [target, offset] = constant_ring->Map(c.bytes, alignment);
-        if (scratch) {
-            std::memcpy(target, scratch, c.bytes);
-        } else if (c.flat) {
-            std::memcpy(target, packet.owned[c.input].flat.data(), c.bytes);
-        } else {
-            const auto* source = ScratchDraw::MemorySource(
-                reinterpret_cast<const void*>(c.sharp.base_address), c.bytes);
-            if (source == reinterpret_cast<const void*>(c.sharp.base_address))
-                memory->CopySparseMemory(c.sharp.base_address, target, c.bytes);
-            else std::memcpy(target, source, c.bytes);
+        const void* guest = reinterpret_cast<const void*>(c.sharp.base_address);
+        const void* source =
+            !c.flat && !scratch ? ScratchDraw::MemorySource(guest, c.bytes) : nullptr;
+        // A shadow cascade may be edited in place after binding. Its 336-byte raw copy stays
+        // private.
+        const bool share = share_owned && source && source != guest && !probe && c.bytes != 336;
+        OwnedCopy* entry = nullptr;
+        if (share) {
+            const size_t key = (u64(c.sharp.base_address) >> 8) ^ (u64(c.sharp.base_address) >> 16);
+            entry = &owned_copies[key % owned_copies.size()];
         }
-        constant_ring->Commit();
+        u8* target;
+        u64 offset;
+        const bool hit = entry && entry->source == source && entry->size == c.bytes;
+        if (hit) {
+            offset = entry->offset;
+            target = constant_ring->mapped_data.data() + offset;
+            if (verify_owned) {
+                ASSERT(offset <= constant_ring->mapped_data.size() &&
+                       c.bytes <= constant_ring->mapped_data.size() - offset);
+                ASSERT(std::memcmp(target, source, c.bytes) == 0);
+                verified_bytes += c.bytes;
+                if ((++verified_hits & 65535) == 0) {
+                    LOG_BENCHMARK_INFO(Render_Vulkan, "GCOPY verified hits={} bytes={}",
+                                       verified_hits, verified_bytes);
+                }
+            }
+        } else {
+            std::tie(target, offset) = constant_ring->Map(c.bytes, alignment);
+            if (scratch) {
+                std::memcpy(target, scratch, c.bytes);
+            } else if (c.flat) {
+                std::memcpy(target, packet.owned[c.input].flat.data(), c.bytes);
+            } else if (source == guest) {
+                memory->CopySparseMemory(c.sharp.base_address, target, c.bytes);
+            } else {
+                std::memcpy(target, source, c.bytes);
+            }
+            constant_ring->Commit();
+            if (entry) {
+                *entry = {source, c.bytes, offset, nullptr};
+            }
+        }
         packet.constant_page = constant_ring->Page();
         // The stereo pairs read the bytes from the scratch copy when there is one (cached memory,
         // not the ring's write-combined pages).
@@ -3036,14 +3082,53 @@ void Rasterizer::PrepareConstants(DrawPacket& packet, bool enabled) {
                 std::memcpy(target, held_cascades.data(), 336);
             }
         }
-        if (!c.flat && c.bytes == 864)
-            c.camera = NativeStereo::CameraBuffer(*constant_ring, floats,
-                alignment, packet.camera, c.left, c.right, &c.projected,
-                VrMirrorFlip() ? &c.mirrored : nullptr);
-        else if (!c.flat && (c.bytes == 208 || c.bytes == 272 || c.bytes == 320 ||
-                             c.bytes == 336 || c.bytes == 416))
+        if (!c.flat && c.bytes == 864) {
+            const auto* prior = hit && !VR::Bloodborne::VisceralTraceOn() ? entry->camera : nullptr;
+            if (prior && prior->camera) {
+                c.camera = true;
+                c.left = prior->left;
+                c.right = prior->right;
+                c.mirrored = prior->mirrored;
+                c.projected = prior->projected;
+                if (verify_owned) {
+                    vk::DescriptorBufferInfo reference_left{}, reference_right{};
+                    bool proj{}, mirror{};
+                    const bool valid = NativeStereo::CameraBuffer(
+                        *constant_ring, floats, alignment, packet.camera, reference_left,
+                        reference_right, &proj, VrMirrorFlip() ? &mirror : nullptr);
+                    ASSERT(valid && proj == c.projected && mirror == c.mirrored);
+                    const auto same_eye = [&](const auto& original, const auto& reference) {
+                        return original.buffer == constant_ring->Handle() &&
+                               reference.buffer == original.buffer && original.range == 864 &&
+                               reference.range == original.range &&
+                               original.offset <= constant_ring->mapped_data.size() - 864 &&
+                               reference.offset <= constant_ring->mapped_data.size() - 864 &&
+                               std::memcmp(constant_ring->mapped_data.data() + original.offset,
+                                           constant_ring->mapped_data.data() + reference.offset,
+                                           864) == 0;
+                    };
+                    ASSERT(same_eye(c.left, reference_left) && same_eye(c.right, reference_right));
+                    static thread_local u64 checked{};
+                    if ((++checked % 65536) == 0) {
+                        LOG_BENCHMARK_INFO(Render_Vulkan, "STEREO checked pairs={}", checked);
+                    }
+                }
+                NativeStereo::ClearCameraPairs();
+                NativeStereo::RegisterCameraPair(c.left, c.right);
+            } else {
+                c.camera = NativeStereo::CameraBuffer(*constant_ring, floats, alignment,
+                                                      packet.camera, c.left, c.right, &c.projected,
+                                                      VrMirrorFlip() ? &c.mirrored : nullptr);
+            }
+            if (entry) {
+                entry->camera = &c;
+            }
+        } else if (!c.flat && (c.bytes == 208 || c.bytes == 272 || c.bytes == 320 ||
+                               c.bytes == 336 || c.bytes == 416)) {
             c.lighting = NativeStereo::LightingBuffer(*constant_ring, lighting_floats,
-                static_cast<u32>(c.bytes), alignment, packet.camera, c.left, c.right);
+                                                      static_cast<u32>(c.bytes), alignment,
+                                                      packet.camera, c.left, c.right);
+        }
         if (dedup)
             RememberRingConstant(c, scratch);
     }
@@ -5554,6 +5639,8 @@ void Rasterizer::VrBodyMapsBeforeDraw(const GraphicsPipeline* pipeline) {
         constexpr double widest = 80.0 * pi / 180.0, narrowest = 5.0 * pi / 180.0;
         const bool outside = d > radius;
         double half = narrowest;
+        double widest_bone_cosine = 2.0; // beyond the clamped range until a bone sets the angle
+        double widest_bone_distance = 0.0;
         for (const auto& bone : bones) {
             const double v[3] = {bone.x - c.at[0], bone.y - c.at[1], bone.z - c.at[2]};
             const double len = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
@@ -5562,7 +5649,19 @@ void Rasterizer::VrBodyMapsBeforeDraw(const GraphicsPipeline* pipeline) {
             }
             const double cosine = std::clamp((v[0] * z[0] + v[1] * z[1] + v[2] * z[2]) / len,
                                              -1.0, 1.0);
-            half = std::max(half, std::acos(cosine) + std::atan(0.35 * units / len));
+            // Both terms shrink when a bone is more central and farther from the lamp.
+            if (cosine >= widest_bone_cosine && len >= widest_bone_distance) {
+                continue;
+            }
+            const double angle = std::acos(cosine) + std::atan(0.35 * units / len);
+            if (angle > half) {
+                half = angle;
+                if (half >= widest) {
+                    break;
+                }
+                widest_bone_cosine = cosine;
+                widest_bone_distance = len;
+            }
         }
         half = std::min(half, widest);
         VrBodyMaps::Lamp& lamp = lamps[count++];
@@ -9369,11 +9468,85 @@ void Rasterizer::DispatchDirectRecord(const ComputePipeline* pipeline) {
                              sizeof(eye_push), &eye_push);
         cmdbuf.dispatch(dim_x, dim_y, cs_program.dim_z);
     };
+    // The game's uniform RGBA16F scene clear: the descriptor already names the exact
+    // uploaded bytes the compute shader would read. Clear both layers in one command.
+    const bool native_clear = [&] {
+        if (cs.pgm_hash != 0x9a9cf8a9 || !eyes_overlap) {
+            return false;
+        }
+        static const bool enabled = [] {
+            const char* value = std::getenv("FAST_SCENE_COLOR_CLEAR");
+            return !value || value[0] != '0';
+        }();
+        if (!enabled || !FastRender::AbOn(62) || cs.buffers.size() != 1 ||
+            cs.images.size() != 1 || cs.uses_dma || !cs.images.front().is_written ||
+            cs.buffers.front().is_written || cs_program.dim_z != 1 ||
+            cs_program.num_thread_x.full != 8 || cs_program.num_thread_y.full != 8 ||
+            cs_program.num_thread_z.full != 1 || image_bindings.size() != 1 ||
+            !image_bindings.front().first || image_infos.size() != 1 || buffer_infos.empty()) {
+            return false;
+        }
+        const auto& source_info = cs.buffers.front();
+        const auto source = source_info.GetSharp(cs);
+        const auto& bound_source = buffer_infos.front();
+        const auto& stream = buffer_cache.GetUtilityBuffer(VideoCore::MemoryUsage::Stream);
+        const u64 adjust = push_data.buf_offsets[0];
+        std::span<const u8> bound_bytes;
+        if (!source_info.IsSpecial() && source.GetSize() == 16) {
+            if (constant_ring && bound_source.buffer == constant_ring->Handle()) {
+                bound_bytes = constant_ring->mapped_data;
+            } else if (bound_source.buffer == stream.Handle()) {
+                bound_bytes = stream.mapped_data;
+            }
+        }
+        const u64 offset = bound_source.offset;
+        const bool same_snapshot =
+            adjust <= bound_source.range && bound_source.range - adjust >= 16 &&
+            offset <= bound_bytes.size() && adjust <= bound_bytes.size() - offset &&
+            bound_bytes.size() - offset - adjust >= 16;
+        auto& [image_id, desc] = image_bindings.front();
+        auto& image = texture_cache.GetImage(image_id);
+        const auto& ci = image.backing->image.image_ci;
+        const auto& range = desc.view_info.range;
+        const vk::Buffer left = buffer_infos.front().buffer;
+        const vk::Buffer right = NativeStereo::ExistingRight(left);
+        const vk::ImageView image_left = image_infos.front().imageView;
+        const vk::ImageView image_right = NativeStereo::RightView(image_left);
+        if (!(left && (!right || right == left) && image_left && image_right && image_right != image_left &&
+            same_snapshot && cs.samplers.empty() &&
+            cs_program.start_x == 0 && cs_program.start_y == 0 && cs_program.start_z == 0 &&
+            desc.type == VideoCore::TextureCache::BindingType::Storage &&
+            image.native_stereo && ci.arrayLayers == 2 && ci.mipLevels == 1 &&
+            ci.samples == vk::SampleCountFlagBits::e1 &&
+            ci.format == vk::Format::eR16G16B16A16Sfloat && desc.view_info.format == ci.format &&
+            bool(ci.usage & vk::ImageUsageFlagBits::eTransferDst) &&
+            image.backing->state.layout == vk::ImageLayout::eGeneral &&
+            image.backing->subresource_states.empty() && range.base.level == 0 &&
+            range.base.layer == 0 && range.extent.levels == 1 && range.extent.layers == 1 &&
+            u64(dim_x) * 8 == ci.extent.width && u64(dim_y) * 8 == ci.extent.height &&
+            ci.extent.depth == 1 && ci.extent.width >= 1000 && ci.extent.height >= 1000)) {
+            return false;
+        }
+        vk::ClearColorValue color{};
+        std::memcpy(color.float32.data(), bound_bytes.data() + offset + adjust, 16);
+        if (!std::ranges::all_of(color.float32, [](float value) { return std::isfinite(value); })) {
+            return false;
+        }
+        const auto clear = [&] {
+            cmdbuf.clearColorImage(
+                image.GetImage(), vk::ImageLayout::eGeneral, color,
+                vk::ImageSubresourceRange{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 2});
+        };
+        NativeStereo::Barrier(scheduler);
+        clear();
+        NativeStereo::Barrier(scheduler);
+        return true;
+    }();
     // VR_MERGED_EYES (vr_merged_eyes.h): a taken pair of one group deep, without screen
     // rectangles, in one launch once its variant is built (until then: asked for, two launches).
     vk::Pipeline merged_handle{};
     if (MergedEyes::Variant* const merged = eyes_overlap ? pipeline->Merged() : nullptr;
-        merged && cs_program.dim_z == 1 && vr_rect_groups[0] == 0 && vr_rect_groups[1] == 0 &&
+        !native_clear && merged && cs_program.dim_z == 1 && vr_rect_groups[0] == 0 && vr_rect_groups[1] == 0 &&
         !cs.vr_screen_rect.Valid()) {
         const auto state = merged->state.load(std::memory_order_acquire);
         if (state == MergedEyes::State::Ready) {
@@ -9387,7 +9560,9 @@ void Rasterizer::DispatchDirectRecord(const ComputePipeline* pipeline) {
             MergedEyes::NoteDispatch(bool(merged_handle));
         }
     }
-    if (merged_handle) {
+    if (native_clear) {
+        // The full image is already initialized.
+    } else if (merged_handle) {
         // Its layout is defined like the pipeline's: the descriptors and push constants
         // recorded with pipeline->GetLayout() serve it. The eye is the group's z (vr_hud unread).
         const std::function<void()> record_merged = [&] {
@@ -10285,11 +10460,14 @@ Rasterizer::CopyBuffers Rasterizer::ObtainCopyBuffers(VAddr src_addr, u32 src_si
     if (found && !PerfMemo::CheckMode()) {
         ++copy_counters.hits;
         buffer_cache.MarkUsed(VideoCore::BufferId{found->src_buffer});
-        buffer_cache.MarkUsed(VideoCore::BufferId{found->dst_buffer});
-        // Bound for writing without ObtainBuffer: the motion snapshots there are stale.
+        const auto dst_id = VideoCore::BufferId{found->dst_buffer};
+        buffer_cache.MarkUsed(dst_id);
+        auto& dst = buffer_cache.GetBuffer(dst_id);
+        // Match the write tracking in ObtainBuffer when reusing the cached destination.
+        dst.PerfNoteWriteBound();
         buffer_cache.NoteMotionWrite(dst_addr, dst_size);
         return {&buffer_cache.GetBuffer(VideoCore::BufferId{found->src_buffer}), found->src_offset,
-                &buffer_cache.GetBuffer(VideoCore::BufferId{found->dst_buffer}), found->dst_offset};
+                &dst, found->dst_offset};
     }
 
     // VR_PERF_CHECK=1 with an entry: the full pass must have nothing to do (no CPU-modified page
@@ -10828,7 +11006,7 @@ constexpr std::array<const char*, static_cast<size_t>(FillFallback::Count)> Fill
 
 struct ClearFillStats {
     std::atomic<u64> eligible{}, taken{}, bytes{}, verified{}, mismatches{}, verify_busy{},
-        verify_skipped{};
+        verify_skipped{}, noted{};
     std::array<std::atomic<u64>, static_cast<size_t>(FillFallback::Count)> fallback{};
     std::array<std::atomic<u64>, static_cast<size_t>(ClearRefusal::Count)> image_clear{};
     std::atomic<s64> next_report_ns{};
@@ -10876,11 +11054,11 @@ void ReportClearFill() {
         fallbacks += n(counter);
     }
     LOG_INFO(Render_Vulkan,
-             "FAST compute_clear_fill: cs {:08x} eligible={} taken={} filled_mib={:.2f} "
+             "FAST compute_clear_fill: cs {:08x} eligible={} taken={} noted={} filled_mib={:.2f} "
              "fallback={} (indirect={} shape={} clear_value={} layout={} extent={} value={} "
              "verify={}) image_clear accepted={} refused_by: shape={} buffers={} sizes={} "
              "no_image={} image={} verified={} mismatches={} verify_busy={} verify_skipped={}",
-             ClearShaderHash, n(s.eligible), n(s.taken),
+             ClearShaderHash, n(s.eligible), n(s.taken), n(s.noted),
              static_cast<double>(n(s.bytes)) / (1024.0 * 1024.0), fallbacks,
              fallback(FillFallback::Indirect), fallback(FillFallback::Shape),
              fallback(FillFallback::ClearValue), fallback(FillFallback::Layout),
@@ -11331,6 +11509,17 @@ bool Rasterizer::IsComputeClearFill(const Pipeline* pipeline) {
     // (BindResources, BindBuffers, PairDescriptors): the same buffer, synchronization, write
     // marks, image invalidation and right-eye buffer.
     Perf::NextDraw();
+    // A whole range no buffer holds yet (a new render target's memory at a load): a note in
+    // place of a buffer of its size (BufferCache::DeferFill). The same write marks and image
+    // invalidation; the buffer and the fill follow only if something asks for the bytes.
+    if (!sample && bytes == bound && buffer_cache.DeferFill(address, bytes, *word)) {
+        texture_cache.InvalidateMemoryFromGPU(address, bound);
+        Common::MemoryWriteTrace::Event("compute.buffer.fill.noted", address, bytes, *word,
+                                        info.pgm_hash);
+        stats.taken.fetch_add(1, std::memory_order_relaxed);
+        stats.noted.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
     const auto [dst_buffer, offset] =
         buffer_cache.ObtainBuffer(address, static_cast<u32>(bound), true, true);
     texture_cache.InvalidateMemoryFromGPU(address, bound);
@@ -12798,6 +12987,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
     bool keyed = false;
     u64 key_hash = 0;
     u64 registry_before = 0;
+    u32 binding_epoch = 0;
     const auto& key = resource_bindings ? resource_bindings->key : bind_key;
     if (PerfMemo::g_switches.Get().bind_memo && !stage.images.empty()) {
         if (resource_bindings) {
@@ -12822,7 +13012,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
         }
         if (keyed) {
             registry_before = texture_cache.RegistryEpoch();
-            found = bind_memo.Find(key, key_hash, registry_before, PerfMemo::Epoch());
+            binding_epoch = PerfMemo::TextureBindingEpoch();
+            found = bind_memo.Find(key, key_hash, registry_before, binding_epoch);
             // FAST bit 26: the lean hit path validates while it resolves the images
             // (BindTexturesFromMemoFast); VR_PERF_CHECK=1 still validates here first.
             hit_fast = FastRender::On(BindMemoHit);
@@ -13119,7 +13310,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
             }
             e.num_bindings = image_bindings.size();
             if (fits) {
-                BindMemo::Commit(e, registry_after, PerfMemo::Epoch());
+                BindMemo::Commit(e, registry_after, binding_epoch);
             }
         } else {
             ++bind_uncacheable;

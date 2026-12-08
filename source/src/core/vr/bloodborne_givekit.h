@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #pragma once
 
@@ -35,5 +35,17 @@ namespace VR::Bloodborne {
 
 // The main player's update (site A, core/vr/bloodborne_heal.cpp). `module` = the eboot base.
 void GiveKitSiteA(u8* module, u8* player);
+
+// The Great Cold One (core/vr/cold_one.h) in the inventory: 1 held, 0 not, -1 not known now (no
+// inventory yet, a menu open, the function not matched). The main player's update only.
+int ColdOneOwned(u8* module, u8* player);
+// Into the inventory through the game's own AddItem, and onto the first empty quick slot (the
+// bottle taken by hand: core/vr/bloodborne_cold_one.cpp). nullptr: added; else why not. The main
+// player's update only.
+const char* ColdOneTake(u8* module, u8* player);
+// The bottle was thrown: one out of the inventory, by the game's own item use (its row says
+// "consumed" for that one call). nullptr: it is gone; else why not (yet). The main player's
+// update only.
+const char* ColdOneLose(u8* module, u8* player);
 
 } // namespace VR::Bloodborne

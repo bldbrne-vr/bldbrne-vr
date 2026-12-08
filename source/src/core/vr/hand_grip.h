@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #pragma once
 
@@ -13,6 +13,7 @@
 
 #include "core/vr/arm_ik.h"
 #include "core/vr/c0000_skeleton.h"
+#include "core/vr/cold_one.h"
 #include "core/vr/reviewed_item_grips.h"
 
 // The hunter's left-hand grip on a held item (the vial, a quick item from the arc): the fingers'
@@ -114,6 +115,9 @@ struct Shape {
     std::array<float, 5> spread{};
     // The thumb's base: its turn across the palm (rad, + toward the fingers).
     float thumb_oppose{0.0f};
+    // ... and lifted out from under the palm, to lie flat beside the hand (rad, 0: not; the bare
+    // hand's thumb pressed on something, core/vr/finger_touch.h ThumbLift).
+    float thumb_lift{0.0f};
 };
 
 // The joint's bend and spread axes (its local frame) and the thumb base's opposition axis.
@@ -121,6 +125,12 @@ inline constexpr Vec3 BendAxis{0.0f, -1.0f, 0.0f};
 inline constexpr Vec3 SpreadAxis{0.0f, 0.0f, 1.0f};
 inline constexpr Vec3 ThumbBendAxis{0.0f, -1.0f, 0.0f};
 inline constexpr Vec3 ThumbOpposeAxis{-0.83f, -0.31f, -0.45f};
+// The lift's axis. On the left hand it is the opposition's own, turned the other way. The right
+// hand's bones are the left's mirrored (t: y negated; q: x and z negated), and the opposition axis
+// is applied to both as it is, so on the right hand turning back about it swings the thumb down
+// and out instead (measured on the hunter's rig, 2026-12-01: its tip 3.3 cm lower at 37 degrees,
+// where the left's is 4.7 cm higher): there the lift is about that axis mirrored.
+inline constexpr Vec3 ThumbLiftAxisRight{0.83f, -0.31f, 0.45f};
 
 constexpr float Deg = 3.14159265358979f / 180.0f;
 
@@ -273,7 +283,24 @@ constexpr float Deg = 3.14159265358979f / 180.0f;
 // `bend_sign` / `oppose_sign` flip the axes (+1: as documented above). `sk`: the hunter's skeleton
 // read at runtime (the caller has checked C0000::Active()).
 // Item-specific contact poses preserve the independently reviewed thumb and finger bends.
+// The Great Cold One's bottle (core/vr/cold_one.h; the user, 2026-11-30: "I want the thumb to
+// point upwards so it doesn't hide the label... and to fit a bit better on hand"): Bottle's hold,
+// the thumb flat along the glass and up toward the neck, the four fingers opened for the wider
+// body (61 mm against the 49 mm they were fitted on).
+[[nodiscard]] constexpr Shape ColdOneShape() {
+    Shape s = ShapeOf(Kind::Bottle);
+    for (std::size_t f = 1; f < 5; ++f) {
+        for (float& bend : s.bend[f]) {
+            bend *= 0.82f;
+        }
+    }
+    return s;
+}
+
 [[nodiscard]] constexpr Shape ShapeForGoods(std::int32_t goods, Kind fallback) {
+    if (goods == ColdOne::Goods) {
+        return ColdOneShape();
+    }
     if (const auto* p = ItemGrips::Find(goods); p && p->custom_shape) {
         return {p->bend, p->spread, p->oppose};
     }
@@ -293,6 +320,10 @@ constexpr float Deg = 3.14159265358979f / 180.0f;
     if (f == 0) {
         if (j == 0) {
             q = q * AxisAngle(ThumbOpposeAxis, s.thumb_oppose * oppose_sign);
+            if (s.thumb_lift != 0.0f) {
+                q = q * AxisAngle(side == C0000::Right ? ThumbLiftAxisRight : ThumbOpposeAxis,
+                                  -s.thumb_lift);
+            }
         }
         if (bend != 0.0f) {
             q = q * AxisAngle(ThumbBendAxis, bend);

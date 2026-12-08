@@ -1,6 +1,16 @@
+// SPDX-FileCopyrightText: 2026 BB-VR contributors
+// SPDX-License-Identifier: LicenseRef-GPTL-1.0
+// Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
+// Licensed under the General Purpose Training License 1.0 (GPTL 1.0, https://gptl.ai; its text is
+// LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR, offer your
+// changes under the same licence, and release any model trained on this file as it requires.
 #include "resource.h"
 #include <winver.h>
 
-// Only the icon is a resource. Velopack copies every resource of the launcher into the install
-// root's stub; the images are compiled in instead (embed_assets.cmake).
-IDI_APP_ICON ICON "assets/app-icon.ico"
+// Only the icon and the publisher block are resources, and no pictures are packed into the exe:
+// they are files beside it (asset_files.h). Velopack copies every resource of the launcher into the
+// install folder's starter, a copy of the launcher (install_root.h). The icon's 16 to 64 px frames
+// only: with the 128 and 256 px ones a small starter looked packed to antivirus
+// (assets/app-icon-generation.json). The full icon is a file beside the launcher.
+IDI_APP_ICON ICON "assets/app-icon-small.ico"
+#include "version_info.rc"

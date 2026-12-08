@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 // ASUS GPU Tweak III's OSD is a Vulkan layer every Vulkan program loads (VK_LAYER_ASUS_GTIII_OSD,
 // an implicit layer registered under HKLM\SOFTWARE\Khronos\Vulkan\ImplicitLayers). It hooks the

@@ -23,6 +23,7 @@
 #include "common/unique_function.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/fault_manager.h"
+#include "video_core/buffer_cache/fill_notes.h"
 #include "video_core/buffer_cache/range_set.h"
 #include "video_core/buffer_cache/sparse_pool.h"
 #include "video_core/buffer_cache/upload_staging.h"
@@ -335,6 +336,9 @@ public:
         if (retile_count != 0) [[unlikely]] {
             MaterializeRetilesIn(addr, size, trigger);
         }
+        if (fill_notes.Count() != 0) [[unlikely]] {
+            MaterializeFillsIn(addr, size, trigger);
+        }
         if (copy_sink_hook) [[unlikely]] {
             copy_sink_hook(addr, size);
         }
@@ -347,6 +351,9 @@ public:
     void MaterializeAllRetiles(u32 trigger) {
         if (retile_count != 0) [[unlikely]] {
             MaterializeRetilesIn(0, ~u64{0}, trigger);
+        }
+        if (fill_notes.Count() != 0) [[unlikely]] {
+            MaterializeFillsIn(0, ~u64{0}, trigger);
         }
     }
     /// The source image is going away (TextureCache::UnregisterImage): its pending re-tiles first.
@@ -361,6 +368,33 @@ public:
         RetileMotion, RetileRange, RetileDma, RetileVertex, RetileHleCopy, RetileSourceGone,
         RetileOverlap, RetileForced, NumRetileTriggers
     };
+
+    /// Fill notes (fill_notes.h; VR_FILL_NOTE, on unless '0', read once): the game's one-word
+    /// fill of a whole range that no buffer holds yet (Rasterizer::IsComputeClearFill: a new
+    /// render target's memory at a load) leaves a note here instead of making a buffer as large
+    /// as the target and filling it. The range's state is as if the fill were recorded: its
+    /// pending CPU uploads dropped (the fill rewrites every byte), GPU-modified, CPU writes
+    /// tracked from here. The buffer is made and filled first when anything asks for those bytes
+    /// as a buffer (MaterializeRetiles' entry points and FindBuffer), CPU writes since the note
+    /// then landing over the fill as they would have. An image uploaded from a noted range of
+    /// zeros is cleared instead (TextureCache::RefreshImage, IsPendingZeroFill). A new fill of
+    /// the same range replaces the note; memory the game hands out again drops it. False, with
+    /// nothing changed: the caller records the fill as before. Not with GPU readbacks, copy
+    /// threads or raw-memory (DMA) shaders. Recording thread only.
+    bool DeferFill(VAddr addr, u64 bytes, u32 word);
+    /// A note of zeros holds every byte of [addr, addr + size), none written by the CPU since.
+    [[nodiscard]] bool IsPendingZeroFill(VAddr addr, u64 size);
+    /// An image was cleared in place of its upload from a noted range (the report's count).
+    void NoteFillCleared(u64 bytes) {
+        ++fill_cleared;
+        fill_cleared_bytes += bytes;
+        ReportFills();
+    }
+    /// VR_FILL_NOTE_VERIFY=1 (a test, read once): an image's upload from a noted range of zeros
+    /// is made as before (the buffer made and filled), and the bytes the upload reads are read
+    /// back and compared with zero: three windows of it ('VR fill note verify').
+    [[nodiscard]] static bool FillNoteVerify();
+    void VerifyZeroFill(VAddr addr, u64 size);
 
     /// Return buffer id for the specified region
     BufferId FindBuffer(VAddr device_addr, u32 size);
@@ -648,6 +682,16 @@ private:
     u64 retile_deferred{}, retile_superseded{}, retile_materialized{};
     u64 retile_late{}; // recorded after its source changed: the source's newer bytes
     void MaterializeRetilesIn(VAddr addr, u64 size, u32 trigger);
+    // Fill notes (DeferFill). Changed on the recording thread under buffer_ranges_mutex (held
+    // exclusively), read there without it and from any thread with it (IsRegionRegistered).
+    FillNotes fill_notes;
+    std::array<u64, NumRetileTriggers> fill_triggers{};
+    u64 fill_noted{}, fill_noted_bytes{}, fill_replaced{}, fill_materialized{}, fill_dropped{};
+    u64 fill_cleared{}, fill_cleared_bytes{};
+    u64 fill_verify_ok{}, fill_verify_mismatch{}, fill_verify_skipped{};
+    void MaterializeFillsIn(VAddr addr, u64 size, u32 trigger);
+    void MaterializeFill(const FillNotes::Note& note, u32 trigger);
+    void ReportFills();
     void MaterializeRetile(DeferredRetile& retile, u32 trigger);
     void ReportRetiles();
 };

@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #include <algorithm>
 #include <array>
@@ -21,8 +21,10 @@
 #include "common/thread.h"
 #include "core/vr/bloodborne_iframes.h"
 #include "core/vr/bloodborne_layout.h"
+#include "core/vr/dual_blade_lean.h"
 #include "core/vr/hook_util.h"
 #include "core/vr/iframe_extend.h"
+#include "core/vr/lean_dodge.h"
 #include "core/vr/motion_camera.h"
 #include "core/vr/vr_session.h"
 
@@ -143,7 +145,26 @@ std::atomic<u64> g_cut_clears{0};
 std::atomic<u64> g_cut_pending{0};    // cuts that arrived before their dodge's window opened
 std::atomic<u64> g_cut_pending_hit{0}; // ... whose window then opened cut
 // IframesLeanGrant: the newest request (ms; taken by the next hook call) and its text.
-std::atomic<u32> g_lean_request{0};
+std::atomic<u64> g_lean_request{0};
+// A full grant and its bonus can arrive before the same game update. A subsequent
+// ordinary grant replaces both, so a bonus cannot carry over to that grant.
+// 9 bits for the duration, 7 for the long-lean addition, then the qualifying charge's token.
+constexpr u32 LeanDurationMask = 511;
+constexpr unsigned LeanBonusShift = 9;
+constexpr unsigned LeanHitShift = 16;
+// The charge uses 24 bits. The two flags travel with the request across the XR/game boundary.
+constexpr u64 LeanHitMask = (u64{1} << 24) - 1;
+constexpr u64 LeanOrdinaryFullBit = u64{1} << 40;
+constexpr u64 LeanOrdinaryExtraBit = u64{1} << 41;
+constexpr u64 LeanDuckBit = u64{1} << 42;
+constexpr unsigned LeanGestureShift = 48;
+constexpr u16 LeanGestureMask = 0x7fff;
+constexpr u64 LeanCancelBit = u64{1} << 63;
+static_assert(I::LeanGrant::MaxMs <= LeanDurationMask && VR::Lean::ExtraMs < 128);
+// Last confirmed protection sample, and the first audible update of each gesture.
+std::atomic<u64> g_lean_glow{};
+std::atomic<s64> g_lean_cue_ns{}, g_duck_cue_ns{};
+std::atomic<s64> g_lean_step_ns{};
 std::atomic<const char*> g_lean_what{"lean"};
 std::atomic<u64> g_leans{0};
 std::atomic<u64> g_lean_asserts{0};
@@ -220,6 +241,10 @@ struct Push {
 struct HookState {
     u8* player{};
     I::Extender ext{};
+    u16 lean_gesture{}, last_audible_gesture{};
+    bool duck_gesture{};
+    s64 step_press_ns{};
+    bool lean_step{}, step_cued{};
     bool first_logged{};
     bool af_warned{};
     u8* phys_vtable{};
@@ -416,16 +441,21 @@ void StatsLine(HookState& h, Clock::time_point now) {
 }
 
 void PS4_SYSV_ABI IframesHook(u8* player, u8* /*saved_ymm*/) {
-    if (player == nullptr || player != MainPlayer()) {
+    if (player == nullptr) return;
+    u8* const main = MainPlayer();
+    if (player != main) {
+        if (!main && g_lean_glow.load(std::memory_order_relaxed)) IframesCancelBladeLean();
         return;
     }
     HookState& h = g_hook;
     u8* const bag = Read<u8*>(player + OffsetChrModules);
     if (!Plausible(bag)) {
+        IframesCancelBladeLean();
         return;
     }
     u8* const af = ActionFlags(player, bag);
     if (af == nullptr) {
+        IframesCancelBladeLean();
         if (!h.af_warned) {
             h.af_warned = true;
             u8* const raw = Read<u8*>(bag + OffsetActionFlagModule);
@@ -448,6 +478,8 @@ void PS4_SYSV_ABI IframesHook(u8* player, u8* /*saved_ymm*/) {
         h.ext.SetExtra(extra);
         h.first_logged = logged;
         h.player = player;
+        DualBlades::lean_charge.Clear();
+        IframesResetLeanFeedback();
         h.last_stats = now;
     }
     const float extra = static_cast<float>(Assists::live.DodgeFrames()) * I::GameFrame;
@@ -476,11 +508,27 @@ void PS4_SYSV_ABI IframesHook(u8* player, u8* /*saved_ymm*/) {
     in.alive = s.hp > 0;
     in.interrupted = s.interrupted;
     in.dt = s.dt;
-    in.cut = g_cut_request.exchange(false, std::memory_order_acq_rel);
+    // Only take write ownership of a request's cache line when there is something to consume.
+    // A post after an empty load stays pending for the next player update.
+    in.cut = g_cut_request.load(std::memory_order_relaxed) &&
+             g_cut_request.exchange(false, std::memory_order_acq_rel);
     // Lean i-frames first: our bit from the last update, should it survive a skipped reset, is
     // not this update's F8 for the extender.
     I::LeanInput lean_in{};
-    lean_in.request = g_lean_request.exchange(0, std::memory_order_acq_rel);
+    const u64 lean_request = g_lean_request.load(std::memory_order_relaxed)
+                                 ? g_lean_request.exchange(0, std::memory_order_acq_rel) : 0;
+    lean_in.request = lean_request & LeanDurationMask;
+    lean_in.bonus_ms = (lean_request >> LeanBonusShift) & 127;
+    lean_in.blade_hit = (lean_request >> LeanHitShift) & LeanHitMask;
+    if ((lean_request & LeanOrdinaryFullBit) && lean_in.request > DualBlades::LeanExtraMs) {
+        lean_in.fallback_ms = lean_in.request - DualBlades::LeanExtraMs;
+    }
+    lean_in.ordinary_bonus_ms = (lean_request & LeanOrdinaryExtraBit) ? VR::Lean::ExtraMs : 0;
+    if (lean_in.request) {
+        h.lean_gesture = (lean_request >> LeanGestureShift) & LeanGestureMask;
+        h.duck_gesture = (lean_request & LeanDuckBit) != 0;
+    }
+    lean_in.cancel_blade = (lean_request & LeanCancelBit) != 0;
     lean_in.dt = s.dt;
     lean_in.tae = s.tae;
     lean_in.reset_ran = s.reset_ran;
@@ -488,7 +536,12 @@ void PS4_SYSV_ABI IframesHook(u8* player, u8* /*saved_ymm*/) {
     lean_in.interrupted = s.interrupted;
     // An attack now, or one that already ended this dodge's i-frames (its F8 bit is cleared).
     lean_in.cut = in.cut || h.ext.Cut();
-    const I::LeanOutput lo = h.lean.Step(lean_in);
+    if (!lean_in.alive && DualBlades::lean_charge.Latest()) DualBlades::lean_charge.Clear();
+    const auto now_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+    const I::LeanOutput lo = h.lean.Step(lean_in, [&](u64 stamp) {
+        return !g_dry && DualBlades::lean_charge.Claim(stamp, now_ms);
+    });
     if (lo.clear_bit && !h.ext.Extending()) {
         in.tae = false; // ours alone (an extending Extender finds its own stale bit itself)
     }
@@ -547,6 +600,46 @@ void PS4_SYSV_ABI IframesHook(u8* player, u8* /*saved_ymm*/) {
         h.lean_asserted = 0;
         h.lean_covered = 0;
         h.lean_time = 0.0f;
+    }
+    // The optional lean-to-quickstep mode sends Circle. Only its next dodge animation can
+    // qualify, and only while the game confirms protection on that animation.
+    const s64 now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           now.time_since_epoch()).count();
+    if (dodge_start || h.lean_step) {
+        const s64 press = g_lean_step_ns.load(std::memory_order_relaxed);
+        if (dodge_start) {
+            h.lean_step = press > 0 && press != h.step_press_ns &&
+                          now_ns >= press && now_ns - press < 250'000'000;
+            h.step_press_ns = press;
+            h.step_cued = false;
+        }
+        if (!press || !in.alive || in.interrupted || !in.dodge_clip || in.cut || o.cut_bit) {
+            h.lean_step = false;
+        }
+    }
+    const bool step_protected = h.lean_step && s.reset_ran && s.sp392 && !s.sp393 &&
+                                (in.tae || o.assert_bit);
+    const bool lean_protected = lo.assert_bit || lo.covered;
+    if ((lean_protected || step_protected) && !o.cut_bit && !g_dry && dt > 0.f &&
+        (std::atomic_ref<u8>(af[OffsetFlagBits]).load(std::memory_order_relaxed) & BitIframe)) {
+        // A native dodge has no known remaining duration. Keep its brightness independent of FPS.
+        const float remaining = step_protected ? DualBlades::RimFadeS : h.lean.Left();
+        // An earned full lean's updates say so (the dodge glow shows it stronger).
+        g_lean_glow.store(DualBlades::RimSample(now_ns / 1000, dt, remaining,
+                                                lean_protected && lo.blade_hit != 0),
+                          std::memory_order_relaxed);
+        if (lean_protected && h.last_audible_gesture != h.lean_gesture) {
+            (h.duck_gesture ? g_duck_cue_ns : g_lean_cue_ns).store(now_ns, std::memory_order_relaxed);
+        } else if (step_protected && !h.step_cued) {
+            g_lean_cue_ns.store(now_ns, std::memory_order_relaxed);
+        }
+        if (lean_protected) h.last_audible_gesture = h.lean_gesture;
+        if (step_protected) h.step_cued = true;
+    } else if (g_lean_glow.load(std::memory_order_relaxed)) {
+        g_lean_glow.store(0, std::memory_order_relaxed);
+    }
+    if (lo.extended) {
+        LOG_INFO(Core, "VR lean: I-FRAMES extended by the long lean");
     }
     if (lo.assert_bit) {
         g_lean_asserts.fetch_add(1, std::memory_order_relaxed);
@@ -926,17 +1019,79 @@ void IframesAttackCut(const char* what, u32 serial) {
     g_cut_request.store(true, std::memory_order_release);
 }
 
-bool IframesLeanGrant(u32 ms, const char* what) {
+static bool RequestLeanGrant(u32 ms, const char* what, u64 blade_hit, bool continuation,
+                             bool ordinary_full, bool duck) {
     if (ms == 0 || !g_installed) {
         return false;
     }
     g_lean_what.store(what != nullptr ? what : "lean", std::memory_order_relaxed);
-    g_lean_request.store(std::min(ms, I::LeanGrant::MaxMs), std::memory_order_release);
+    static std::atomic<u32> sequence{};
+    // A promotion keeps its originating gesture and sound, including a duck continued sideways.
+    thread_local u64 gesture = 0;
+    if (!continuation || !gesture) {
+        const u64 id = 1 + sequence.fetch_add(1, std::memory_order_relaxed) % LeanGestureMask;
+        gesture = (id << LeanGestureShift) | (duck ? LeanDuckBit : 0);
+    }
+    g_lean_request.store(gesture |
+                         (ordinary_full ? LeanOrdinaryFullBit : 0) |
+                         ((blade_hit & LeanHitMask) << LeanHitShift) | std::min(ms, I::LeanGrant::MaxMs),
+                         std::memory_order_release);
     return true;
+}
+
+bool IframesLeanGrant(u32 ms, const char* what, u64 blade_hit, bool continuation,
+                      bool ordinary_full) {
+    return RequestLeanGrant(ms, what, blade_hit, continuation, ordinary_full, false);
+}
+
+bool IframesDuckGrant(u32 ms) {
+    return RequestLeanGrant(ms, "duck", 0, false, false, true);
 }
 
 bool IsIframesInstalled() {
     return g_installed;
+}
+
+void IframesExtendActiveLean(u32 ms, bool ordinary_extra) {
+    g_lean_request.fetch_or((static_cast<u64>(std::min(ms, VR::Lean::ExtraMs)) << LeanBonusShift) |
+                            (ordinary_extra ? LeanOrdinaryExtraBit : 0),
+                            std::memory_order_release);
+}
+
+void IframesCancelBladeLean() {
+    g_lean_request.fetch_or(LeanCancelBit, std::memory_order_release);
+    g_lean_glow.store(0, std::memory_order_relaxed);
+}
+
+void IframesLeanStepPressed() {
+    g_lean_step_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             Clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
+}
+
+void IframesResetLeanFeedback() {
+    g_lean_step_ns.store(0, std::memory_order_relaxed);
+    g_lean_glow.store(0, std::memory_order_relaxed);
+    g_lean_cue_ns.store(0, std::memory_order_relaxed);
+    g_duck_cue_ns.store(0, std::memory_order_relaxed);
+}
+
+s64 IframesLeanCueNs() {
+    return g_lean_cue_ns.load(std::memory_order_relaxed);
+}
+
+s64 IframesDuckCueNs() {
+    return g_duck_cue_ns.load(std::memory_order_relaxed);
+}
+
+float IframesLeanGlow(bool* earned) {
+    if (earned) *earned = false;
+    const u64 value = g_lean_glow.load(std::memory_order_relaxed);
+    if (!value) return 0.f;
+    const u64 now_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                           Clock::now().time_since_epoch()).count();
+    const float strength = DualBlades::RimStrength(value, now_us);
+    if (earned) *earned = strength > 0.f && DualBlades::RimEarned(value);
+    return strength;
 }
 
 } // namespace VR::Bloodborne

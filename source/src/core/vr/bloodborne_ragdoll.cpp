@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #include <algorithm>
 #include <array>
@@ -21,6 +21,7 @@
 #include "common/logging/log.h"
 #include "core/vr/amygdalan_hook.h"
 #include "core/vr/bloodborne_corpse.h"
+#include "core/vr/bloodborne_evasion.h"
 #include "core/vr/bloodborne_headshot.h"
 #include "core/vr/bloodborne_melee.h"
 #include "core/vr/bloodborne_ragdoll.h"
@@ -30,6 +31,7 @@
 #include "core/vr/body_channel.h"
 #include "core/vr/combat_channel.h"
 #include "core/vr/hook_util.h"
+#include "core/vr/push_policy.h"
 #include "core/vr/ragdoll_getups.h"
 #include "core/vr/ragdoll_kill.h"
 #include "core/vr/sever_policy.h"
@@ -65,6 +67,14 @@ constexpr std::array<u8, 30> CtrlRagdollSig = {
     0x8B, 0x93, 0x48, 0x01, 0x00, 0x00, // mov edx, [rbx+0x148]
 };
 constexpr size_t CtrlRagdollPatchLen = 16;
+// In TAE event 128, rax is the emitting ChrIns, edx the bank, and [r14+4] the raw ID.
+// The preceding conditional branch already skips this event via the normal handler epilogue.
+constexpr u64 SoundGuardRva = 0x1A25F5A, SoundReturnRva = 0x1A25290;
+constexpr std::array<u8, 20> SoundGuardSig = {
+    0x0F, 0x84, 0x30, 0xF3, 0xFF, 0xFF, 0x48, 0x8B, 0x88, 0xB0,
+    0x03, 0x00, 0x00, 0x48, 0x8B, 0xB1, 0xA0, 0x00, 0x00, 0x00,
+};
+constexpr size_t SoundBranchLen = 6, SoundPatchLen = SoundGuardSig.size() - SoundBranchLen;
 // TAE event 228's handler: the ChrCtrl (`mov rax, [rax+0x58]`) and its full-ragdoll store (blend
 // <= 0, every enemy death: args 0, 0): `mov dword [rax+0x144], 1; vsubss xmm0, xmm0, xmm1;
 // vmovss [rax+0x14C], xmm0` (the weight 1 - blend). Compared only: our writes are the same.
@@ -166,6 +176,7 @@ constexpr u32 MotionLinearVelocity = 0x40;
 // The damage result (the final-damage detour's rcx).
 constexpr u32 ResCategory = 0x13E; // u8 BehaviorParam.category: 1 = the right weapon's attack
 constexpr u32 ResHand = 0x44;
+constexpr u32 ResBehaviorId = 0x38;
 constexpr u32 ResAtkParam = 0x3C;
 constexpr u32 ResBullet = 0x14C;
 constexpr u32 ResHitPosition = 0x180;
@@ -215,6 +226,7 @@ struct Pending {
     bool blade{false};
     R::Vec3 blade_vel{};
     bool stake_blast{false}; // exact retail charged blast, frozen at the killing hit
+    bool spear_shot{false};  // the Rifle Spear's shot into the pinned enemy's wound (a bullet)
     bool charged{false};     // a charged attack's kill (always limp, its own push), frozen there
     R::PushAttack push_attack{R::PushAttack::Normal}; // frozen at the killing hit
     float tip_speed{0.0f};  // the presenter's tip speed for the swing
@@ -271,7 +283,7 @@ RecoveryTest g_recovery{};
 // "when the ragdoll effect ended they attacked immediately").
 enum class ArmPhase { Armed, Held, Coast, Lie, Down, Blend, Verify };
 constexpr s64 LieNs = 1'200'000'000;
-constexpr s64 CoastMaxNs = 3'000'000'000; // flung far: still flying this long at most
+constexpr s64 LostBodyNs = 3'000'000'000; // broken physics ownership: blend out without a get-up
 // The knockdown's clock while it runs on underneath: 0.17 s of it a 60 Hz frame (at 20x the mock's
 // c1000 stopped at 2.00 s, past its get-up's start at 1.83).
 constexpr float GetUpFastRate = 10.f;
@@ -288,7 +300,13 @@ struct ArmHold {
     ArmPhase phase{ArmPhase::Armed};
     ArmHookInput input{};
     ArmHookStatus status{};
-    s64 start{}, changed{}, tick{};
+    bool edge_handoff{}, free_fling{}, hammer{};
+    s32 last_request{-1};
+    Body::Vec3 launch_velocity{};
+    AmygdalanHook::YankBudget budget{};
+    s64 start{}, changed{}, tick{}, still_since{};
+    u32 idle{}; // the player's updates since this enemy's own last one (ArmHookPlayerTick)
+    AmygdalanHook::WedgedFling wedged{};
     s32 body{-1}, pelvis{-1};
     Body::Vec3 offset{};
     float length{};
@@ -302,9 +320,25 @@ struct ArmHold {
 // Shared with the entry stub; zero when there is no living hook. No borrowed
 // pointer is dereferenced on another thread merely because it is in this slot.
 std::atomic<u64> g_arm_target{};
+SeqLock<AmygdalanHook::HaulOwner> g_haul_owner; // writers serialized by g_recovery_mutex
+struct StandingTarget {
+    u64 owner{};
+    const u8* ctrl{};
+    u32 handle{};
+    s64 sample{};
+    float rate{ArmStandingRate}; // its animation rate while held
+    StandingFollow follow{};
+};
+SeqLock<StandingTarget> g_standing;
+std::atomic<u64> g_standing_target{};
+// Nonzero only while this enemy's forced get-up is playing its stagger intro.
+std::atomic<u64> g_getup_sound_owner{};
+bool g_getup_sound_filter{};
 ArmHold g_arm{}; // g_recovery_mutex, shared with the mutually exclusive probe
 
 void ClearArm() {
+    g_haul_owner.Store({});
+    g_getup_sound_owner.store(0, std::memory_order_release);
     g_arm_target.store(0, std::memory_order_release);
     g_watch[HookSlot].store(0, std::memory_order_release);
     g_arm = {};
@@ -380,8 +414,8 @@ bool NewestClip(u8* chr, s32& id, float& time) {
     if (ta == nullptr || write < 0) {
         return false;
     }
-    const u8* const entry =
-        ta + OffsetTimeActRing + ((write + TimeActRingSize - 1) % TimeActRingSize) * TimeActEntrySize;
+    const s32 slot = (write + TimeActRingSize - 1) % TimeActRingSize;
+    const u8* const entry = ta + OffsetTimeActRing + slot * TimeActEntrySize;
     id = Read<s32>(entry);
     time = Read<float>(entry + OffsetTimeActEntryTime);
     return std::isfinite(time);
@@ -389,7 +423,8 @@ bool NewestClip(u8* chr, s32& id, float& time) {
 
 // The game's own ForceAnimationPlayback on `chr` (OffsetEventModule): false when it is not ready
 // for one, as the event's handler leaves it then.
-bool ForceAnimation(u8* chr, s32 clip) {
+bool RequestArmGetUp(u8* chr, s32 clip) {
+    if (!g_getup_sound_filter) return false; // use the ordinary recovery blend
     u8* const events = Module(chr, OffsetEventModule);
     u8* const ready = Module(chr, OffsetAnimReadyModule);
     u8* const sticky = Plausible(chr) ? Read<u8*>(chr + OffsetChrSticky) : nullptr;
@@ -397,6 +432,7 @@ bool ForceAnimation(u8* chr, s32 clip) {
         Read<u8>(ready + OffsetAnimReady) == 0 || !Plausible(sticky)) {
         return false;
     }
+    g_getup_sound_owner.store(reinterpret_cast<u64>(chr), std::memory_order_release);
     std::memcpy(events + OffsetEventAnimRequest, &clip, sizeof(clip));
     std::memcpy(sticky + OffsetStickyAnim, &clip, sizeof(clip));
     return true;
@@ -442,7 +478,8 @@ struct BodyRead {
 };
 
 // The RagdollIns' bodies (ids [[rag+0x38]+0x20], count +0x28) with their motions.
-s32 ReadBodies(u8* rag, u8* world, std::array<BodyRead, R::MaxBodies>& out) {
+template<class Visit>
+s32 VisitBodies(u8* rag, u8* world, Visit visit, s32 selected = -1, s32 pelvis = -1) {
     u8* const system = Read<u8*>(rag + OffsetRagdollSystem);
     if (!Plausible(system)) {
         return 0;
@@ -458,7 +495,7 @@ s32 ReadBodies(u8* rag, u8* world, std::array<BodyRead, R::MaxBodies>& out) {
     s32 n = 0;
     for (s32 i = 0; i < count; ++i) {
         const s32 id = Read<s32>(ids + i * 4);
-        if (id < 0 || id > 0x100000) {
+        if (id < 0 || id > 0x100000 || (selected >= 0 && id != selected && id != pelvis)) {
             continue;
         }
         u8* const body = bodies + static_cast<size_t>(id) * BodyStride;
@@ -467,7 +504,15 @@ s32 ReadBodies(u8* rag, u8* world, std::array<BodyRead, R::MaxBodies>& out) {
             continue;
         }
         u8* const motion = motions + static_cast<size_t>(motion_id) * MotionStride;
-        BodyRead& b = out[n++];
+        visit(n++, id, body, motion);
+    }
+    return n;
+}
+
+s32 ReadBodies(u8* rag, u8* world, std::array<BodyRead, R::MaxBodies>& out,
+               s32 selected = -1, s32 pelvis = -1) {
+    return VisitBodies(rag, world, [&](s32 i, s32 id, u8* body, u8* motion) {
+        BodyRead& b = out[i];
         b.id = id;
         b.rotation = Read<Body::Quat>(motion + 0x10);
         b.body.dynamic = (Read<u32>(body + BodyFlags) & BodyFlagDynamic) != 0;
@@ -480,8 +525,7 @@ s32 ReadBodies(u8* rag, u8* world, std::array<BodyRead, R::MaxBodies>& out) {
         float inv_mass;
         std::memcpy(&inv_mass, &bits, sizeof(inv_mass));
         b.body.mass = inv_mass > 1e-6f && std::isfinite(inv_mass) ? 1.0f / inv_mass : 0.0f;
-    }
-    return n;
+    }, selected, pelvis);
 }
 
 std::string Enemy(const Pending& p) {
@@ -489,6 +533,9 @@ std::string Enemy(const Pending& p) {
 }
 
 std::string Attack(const Pending& p) {
+    if (p.spear_shot) {
+        return fmt::format("the Rifle Spear's shot into the wound (atk {})", p.atk);
+    }
     if (p.swing) {
         return fmt::format("{} #{} (atk {})",
                            p.transform ? std::string{"a flick's transform attack"}
@@ -525,7 +572,7 @@ void Push(Pending& p, u8* rag) {
     in.blade_vel = p.blade_vel;
     in.hit_speed = p.hit_speed;
     in.fallback_speed = p.tip_speed;
-    if (p.stake_blast) {
+    if (p.stake_blast || p.spear_shot) {
         // Explosive force is independent of a slow trigger-release hand movement.
         // Use the existing away-from-player direction and modest upward component.
         in.blade_ok = false;
@@ -649,7 +696,9 @@ bool KillUpdate(u8* ctrl) {
         return false;
     }
     Pending& p = g_pending[i];
-    if (!Plausible(p.target) || Read<u32>(p.target + OffsetHandle) != p.handle ||
+    if (p.armed_ns < VR::LastPlayerArrivalNs() || Read<u8*>(ctrl + OffsetCtrlOwner) != p.target ||
+        !Plausible(p.target) ||
+        Read<u32>(p.target + OffsetHandle) != p.handle ||
         RagdollCtrl(p.target) != ctrl) {
         LOG_INFO(Core, "VR ragdoll: {} killed by {}: kept the death animation: the enemy is gone",
                  Enemy(p), Attack(p));
@@ -688,7 +737,7 @@ bool KillUpdate(u8* ctrl) {
         // it keeps the game's own death instead: nothing written, the death animation plays to its
         // end and the game's own event 228 hands it to the ragdoll there, no push. A charged
         // attack's kill and the stake's blast never roll: they always go limp here.
-        if (!p.stake_blast && !p.charged &&
+        if (!p.stake_blast && !p.spear_shot && !p.charged &&
             R::RollVanilla(p.roll, VR::GetSettings().melee_ragdoll_vanilla_pct, g_dice)) {
             LOG_INFO(Core,
                      "VR ragdoll: {} killed by {} -> kept the death animation: the {}% chance "
@@ -868,11 +917,19 @@ bool ArmHookStep(u8* ctrl) {
         return false;
     }
     // Never restore HP, mask death, or compete with the game's grab/visceral.
-    if (Hp(owner) <= 0 || InThrow(owner)) {
+    const s32 current_hp = Hp(owner);
+    if (current_hp <= 0 || InThrow(owner)) {
+        // A killing hit or a native throw can interrupt a living knockdown.
+        // Release our last forced pose only while this controller still requests it.
+        if (p.hammer && current_hp >= 0 && p.last_request > 0 &&
+            Read<s32>(ctrl + OffsetRagdollRequest) == p.last_request &&
+            Read<u8*>(p.rag + OffsetRagdollSystem) == p.system && PhysWorld() == p.world)
+            g_toggle_ragdoll(ctrl, false);
         ClearArm();
         return false;
     }
-    if (Read<u8*>(p.rag + OffsetRagdollSystem) != p.system || PhysWorld() != p.world) {
+    u8* const world = PhysWorld();
+    if (Read<u8*>(p.rag + OffsetRagdollSystem) != p.system || world != p.world) {
         // A rebuilt physics system invalidates every captured body ID. Restore
         // this still-live owner's animation, but never apply to the recycled IDs.
         g_toggle_ragdoll(ctrl, false);
@@ -882,10 +939,12 @@ bool ArmHookStep(u8* ctrl) {
     const s64 now = NowNs();
     const s32 state = Read<s32>(p.rag + OffsetRagdollState);
     const auto request = [&](s32 value, float weight) {
+        p.last_request = value;
         std::memcpy(ctrl + OffsetRagdollRequest, &value, sizeof(value));
         std::memcpy(ctrl + OffsetRagdollWeight, &weight, sizeof(weight));
     };
     const auto phase = [&](ArmPhase next) {
+        if (next == ArmPhase::Blend) g_haul_owner.Store({});
         p.phase = next;
         p.changed = now;
     };
@@ -893,10 +952,11 @@ bool ArmHookStep(u8* ctrl) {
                          ? std::min(static_cast<float>(now - p.tick) * 1e-9f, .025f)
                          : 0.f;
     p.tick = now;
+    p.idle = 0;
     p.status.ns = now;
     Position(owner, p.status.root);
     if (p.phase == ArmPhase::Armed) {
-        if (!p.input.held || !p.input.clear || now < p.input.ns ||
+        if (!AmygdalanHook::StartMotion(p.input.held, p.input.clear, p.launch_velocity) || now < p.input.ns ||
             now - p.input.ns > AmygdalanHook::MaxAgeNs || state != 0 ||
             Read<s32>(ctrl + OffsetRagdollRequest) != -1) {
             ClearArm(); // did not own it: nothing to restore
@@ -904,11 +964,13 @@ bool ArmHookStep(u8* ctrl) {
         }
         request(1, 1.f);
         phase(ArmPhase::Held);
-        LOG_INFO(Core, "VR Arm hook: caught c{} handle {:#x}", Read<s32>(owner + OffsetChrId),
-                 p.handle);
+        LOG_INFO(Core, "VR: {} c{} handle {:#x}", p.hammer ? "hammer knocked down" :
+                 p.free_fling ? "free strike flung" : "Arm yanked",
+                 Read<s32>(owner + OffsetChrId), p.handle);
         // Reuse the existing hand-grip feedback pattern; this event has no damage,
         // hit-stop or stamina effects. The right hand gets one confirmed-catch tick.
-        Combat::PushMeleeEvent({Combat::MeleeEventKind::Corpse, 1, 1.f, 0.f, now, "Arm hook"});
+        if (!p.free_fling)
+            Combat::PushMeleeEvent({Combat::MeleeEventKind::Corpse, 1, 1.f, 0.f, now, "Arm hook"});
         return true;
     }
     if (p.phase == ArmPhase::Down) {
@@ -920,6 +982,7 @@ bool ArmHookStep(u8* ctrl) {
         const bool there =
             NewestClip(owner, clip, time) && clip % 1000000 == p.getup && time >= p.up_at;
         if (there || now - p.changed > GetUpWaitNs) {
+            g_getup_sound_owner.store(0, std::memory_order_release);
             LOG_INFO(Core, "VR Arm hook: {:#x} {} (clip {} at {:.2f} s)", p.handle,
                      there ? "gets up on its own knockdown" : "never reached its get-up: blended",
                      clip, time);
@@ -954,8 +1017,10 @@ bool ArmHookStep(u8* ctrl) {
     }
     request(1, 1.f);
     std::array<BodyRead, R::MaxBodies> bodies{};
-    u8* const world = PhysWorld();
-    const s32 count = world ? ReadBodies(p.rag, world, bodies) : 0;
+    // Only the initial impulse touches every body. For tether and recovery, resolve
+    // the caught body and pelvis from the live ID list each update.
+    const bool launch = p.phase == ArmPhase::Held && Body::LengthSq(p.launch_velocity) > 0.f;
+    const s32 count = world ? ReadBodies(p.rag, world, bodies, launch ? -1 : p.body, p.pelvis) : 0;
     BodyRead* caught = nullptr;
     BodyRead* pelvis = nullptr;
     for (s32 i = 0; i < count; ++i) {
@@ -976,12 +1041,49 @@ bool ArmHookStep(u8* ctrl) {
     if (p.phase == ArmPhase::Held) {
         const auto& in = p.input;
         const bool fresh = in.ns > 0 && now >= in.ns && now - in.ns <= AmygdalanHook::MaxAgeNs;
-        const bool keep =
-            fresh && in.held && in.clear && in.target == p.handle &&
+        // State 2 is published by the native update after our ragdoll request. A
+        // still-fresh tug must survive this handoff even if it takes a second tick.
+        if (!p.free_fling && !physics && fresh && now - p.changed <= AmygdalanHook::MaxAgeNs &&
+            AmygdalanHook::StartMotion(in.held, in.clear, p.launch_velocity)) return true;
+        const bool valid_tether =
+            fresh && in.clear && in.target == p.handle &&
             now - p.start < 10'000'000'000 && physics &&
             Body::Length(p.status.point - in.grip) <=
-                std::min(p.length + 1.2f, AmygdalanHook::MaxTetherM) * in.scale;
-        if (!keep) {
+                AmygdalanHook::HeldRange(p.length, p.edge_handoff, now - p.changed) * in.scale;
+        // Record payment only after the first nonzero impulse actually reaches Havok.
+        const auto applied = [&] {
+            if (const int cost = p.budget.TakeCost(); cost > 0) {
+                AmygdalanHook::yank_debit.Store({in.player, p.start, cost});
+                AmygdalanHook::yank_debit_ready.store(true, std::memory_order_release);
+            }
+        };
+        // Apply the initiating stroke once on the physics owner, once the bodies exist.
+        // A free strike goes straight into flight. It never publishes a tether or lever.
+        if ((p.free_fling || valid_tether) && physics &&
+            Body::LengthSq(p.launch_velocity) > 0.f) {
+            const auto way = Body::Normalize(p.launch_velocity);
+            const float speed = Body::Length(p.launch_velocity) * in.scale;
+            for (int i = 0; i < count; ++i) {
+                const auto& b = bodies[i];
+                if (!b.body.dynamic || !(b.body.mass > .01f && b.body.mass < 10000.f) ||
+                    !Body::IsFinite(b.body.vel)) continue;
+                // Let the struck part lead a hammer knockdown; the rest of the body follows.
+                const float body_speed = p.hammer && b.id != p.body ? .5f * speed : speed;
+                const float add = std::max(0.f, body_speed - Body::Dot(b.body.vel, way));
+                if (add <= 0.f) continue;
+                const auto impulse = way * (add * b.body.mass);
+                alignas(16) const float j[4]{impulse.x, impulse.y, impulse.z, 0.f};
+                g_apply(world, b.id, j);
+                applied();
+            }
+            if (p.free_fling && !p.hammer) p.status.fling_ns = now;
+            p.launch_velocity = {};
+        }
+        if (p.free_fling) {
+            if (physics || now - p.changed > AmygdalanHook::MaxAgeNs) phase(ArmPhase::Coast);
+            return true;
+        }
+        if (!valid_tether || !in.held) {
             LOG_INFO(Core,
                      "VR Arm hook: letting go {:#x}, fresh={} held={} clear={} physics={} "
                      "velocity ({:.2f},{:.2f},{:.2f}) mass {:.2f}kg",
@@ -992,7 +1094,7 @@ bool ArmHookStep(u8* ctrl) {
             // Let go mid-swing (the trigger, not a broken line): thrown on at the lever tip's
             // speed (AmygdalanHook::Launch), its pelvis and the hooked part (the rest of the body
             // follows them). A slow hand adds nothing: native momentum only.
-            if (fresh && !in.held && physics && p.lever_ns > 0 &&
+            if (valid_tether && !in.held && p.lever_ns > 0 &&
                 now - p.lever_ns <= AmygdalanHook::MaxAgeNs) {
                 for (BodyRead* b : {caught, pelvis}) {
                     if (b == pelvis && pelvis == caught)
@@ -1000,10 +1102,11 @@ bool ArmHookStep(u8* ctrl) {
                     const Body::Vec3 j = AmygdalanHook::Launch(p.lever_v * (1.f / in.scale),
                                                                b->body.vel * (1.f / in.scale),
                                                                b->body.mass) *
-                                         in.scale;
+                                         (in.scale * p.budget.power);
                     if (b->body.dynamic && Body::LengthSq(j) > 0.f) {
                         alignas(16) const float v[4]{j.x, j.y, j.z, 0};
                         g_apply(world, b->id, v);
+                        applied();
                         p.impulse += Body::Length(j);
                     }
                 }
@@ -1031,10 +1134,11 @@ bool ArmHookStep(u8* ctrl) {
                      in.strength, true, lever ? AmygdalanHook::LeverReachM : 1.5f,
                      lever ? AmygdalanHook::LeverForceScale : 1.f,
                      lever ? AmygdalanHook::LeverMaxMps : 7.f}) *
-                in.scale;
+                (in.scale * p.budget.power);
             if (Body::LengthSq(impulse) > 0.f) {
                 alignas(16) const float j[4]{impulse.x, impulse.y, impulse.z, 0};
                 g_apply(world, caught->id, j);
+                applied();
                 ++p.pulls;
                 p.impulse += Body::Length(impulse);
             }
@@ -1052,19 +1156,35 @@ bool ArmHookStep(u8* ctrl) {
                          AmygdalanHook::LeverSlackM, pelvis->body.mass, dt, in.strength, true,
                          AmygdalanHook::LeverReachM, AmygdalanHook::LeverForceScale,
                          AmygdalanHook::LeverMaxMps}) *
-                    in.scale;
+                    (in.scale * p.budget.power);
                 if (Body::LengthSq(drag) > 0.f) {
                     alignas(16) const float j[4]{drag.x, drag.y, drag.z, 0};
                     g_apply(world, pelvis->id, j);
+                    applied();
                     p.impulse += Body::Length(drag);
                 }
             }
         }
     }
-    if (p.phase == ArmPhase::Coast &&
-        (now - p.changed > CoastMaxNs ||
-         (physics && now - p.changed > 300'000'000 && Body::Length(caught->body.vel) < .6f))) {
-        phase(ArmPhase::Lie); // landed: it lies there a moment, stunned
+    if (p.phase == ArmPhase::Coast || p.phase == ArmPhase::Lie) {
+        const bool resting = physics && AmygdalanHook::AtRest(caught->body.vel, pelvis->body.vel, p.input.scale);
+        if (!physics) {
+            p.wedged = {};
+        } else if (p.wedged.Observe(pelvis->body.com, pelvis->body.vel, p.input.scale, now) && !resting) {
+            // Contact jitter prevents a clean get-up. Hand the living enemy back at its
+            // current location using the same blend as a lost physics body.
+            phase(ArmPhase::Blend);
+            return true;
+        }
+        if (!resting) {
+            p.still_since = 0;
+            if (p.phase == ArmPhase::Lie) phase(ArmPhase::Coast); // slid off a stair or ledge
+            if (!physics && now - p.changed > LostBodyNs) phase(ArmPhase::Blend);
+        } else if (p.phase == ArmPhase::Coast) {
+            if (!p.still_since) p.still_since = now;
+            if (now - p.still_since >= 180'000'000 && now - p.changed >= 300'000'000)
+                phase(ArmPhase::Lie);
+        }
     }
     if (p.phase == ArmPhase::Lie && now - p.changed > LieNs) {
         // ChrCtrl's native request == 1 path (0x1514ED5..0x1515016) already follows
@@ -1072,7 +1192,7 @@ bool ArmHookStep(u8* ctrl) {
         // teleport a living enemy or restore its pre-catch location ourselves.
         // Its own knockdown, when it has one (ragdoll_getups.h), gets it up on its legs.
         const R::GetUp* const up = R::FindGetUp(Read<s32>(owner + OffsetChrId));
-        if (up && ForceAnimation(owner, up->clip)) {
+        if (up && RequestArmGetUp(owner, up->clip)) {
             p.getup = up->clip;
             p.up_at = up->up_ms * 1e-3f - GetUpLeadS;
             phase(ArmPhase::Down);
@@ -1100,7 +1220,20 @@ void PS4_SYSV_ABI CtrlRagdollHook(u8* ctrl, u8* saved_ymm) {
     }
 }
 
-void Arm(u8* res, u8* player, u8* target) {
+// A guest allocation can hold a different enemy after a map reload.
+bool GuardOwnsKill(const Pending& p, s64 now) {
+    return p.phase == Phase::After &&
+           R::Guarding(Guard, p.updates - p.switched_at,
+                       static_cast<float>(now - p.pushed_ns) * 1e-9f);
+}
+
+bool SameKill(const Pending& p, const u8* target, u32 handle, const u8* ctrl, s64 now, s64 arrival) {
+    return p.phase != Phase::Free && p.target == target && p.handle == handle &&
+           p.ctrl == ctrl && p.armed_ns >= arrival &&
+           (now - p.armed_ns <= StaleNs || GuardOwnsKill(p, now));
+}
+
+void Arm(u8* res, u8* player, u8* target, bool spear_shot = false) {
     g_kills.fetch_add(1, std::memory_order_relaxed);
     Pending p{};
     p.target = target;
@@ -1112,6 +1245,16 @@ void Arm(u8* res, u8* player, u8* target) {
     p.atk = Read<s32>(res + ResAtkParam);
     MeleeHitInfo info{};
     bool swing = MeleeHitInfoOf(res, info);
+    if (!swing && VR::Push::HammerAttackRow(Read<s32>(res + ResBehaviorId))) {
+        // The hammer's other part (its head: an attack of its own, with another handle than the
+        // swing's): by its row, so its kill is the swing's too (charged, the tip's speed).
+        MeleeHitInfo row{};
+        if (MeleeHitInfoByRowOf(res, row) &&
+            row.weapon_variation == VR::Push::KirkhammerVariation && row.form_b) {
+            info = row;
+            swing = true;
+        }
+    }
     if (!swing) {
         // The right weapon's own left part (the transformed Beast Claw's left claw, a split
         // blade's second blade): its own swing, and no blade pose (that one is the right hand's).
@@ -1141,6 +1284,8 @@ void Arm(u8* res, u8* player, u8* target) {
                                    Read<s32>(res + ResBullet), Read<s32>(res + ResHand),
                                    Read<u8>(res + ResCategory));
     if (p.stake_blast) p.push_attack = R::PushAttack::StakeBlast;
+    p.spear_shot = spear_shot;
+    if (spear_shot) p.push_attack = R::PushAttack::SpearShot;
     p.hit = {Read<float>(res + ResHitPosition), Read<float>(res + ResHitPosition + 4),
              Read<float>(res + ResHitPosition + 8)};
     if (!Position(player, p.hunter_pos)) {
@@ -1169,6 +1314,7 @@ void Arm(u8* res, u8* player, u8* target) {
     p.armed_ns = NowNs();
     p.phase = Phase::Armed;
     std::scoped_lock lock{g_mutex};
+    const s64 arrival = VR::LastPlayerArrivalNs();
     size_t slot = g_pending.size();
     for (size_t i = 0; i < g_pending.size() && slot == g_pending.size(); ++i) {
         if (g_pending[i].phase != Phase::Free && g_pending[i].target == target) {
@@ -1176,8 +1322,10 @@ void Arm(u8* res, u8* player, u8* target) {
         }
     }
     for (size_t i = 0; i < g_pending.size() && slot == g_pending.size(); ++i) {
-        if (g_pending[i].phase == Phase::Free ||
-            p.armed_ns - g_pending[i].armed_ns > StaleNs) {
+        const auto& old = g_pending[i];
+        if (old.phase == Phase::Free || old.armed_ns < arrival ||
+            (p.armed_ns - old.armed_ns > StaleNs &&
+             (!GuardOwnsKill(old, p.armed_ns) || !EnemyControllerMatches(old.handle, old.target, old.ctrl)))) {
             slot = i;
         }
     }
@@ -1186,7 +1334,11 @@ void Arm(u8* res, u8* player, u8* target) {
                  Enemy(p), Attack(p));
         return;
     }
-    if (g_pending[slot].phase != Phase::Free && g_pending[slot].target == target) {
+    if (SameKill(g_pending[slot], target, p.handle, ctrl, p.armed_ns, arrival)) {
+        if (g_pending[slot].phase == Phase::After) return; // the impulse has already been applied
+        if (g_pending[slot].swing && !p.swing) {
+            return; // the swing's blow stays (its charge, its speed): no other hit replaces it
+        }
         p.ring_next = g_pending[slot].ring_next; // keep looking from the first blow
         p.roll = g_pending[slot].roll;           // and never roll the same kill twice
     }
@@ -1254,9 +1406,16 @@ void ArmHookHooksReady() {
                  ready ? "ready" : "unavailable; normal trigger retained");
 }
 
-bool BeginArmHook(u8* target, const ArmHookInput& in, Body::Vec3 contact, float rope) {
-    if (!AmygdalanHook::Active() || !g_installed || !g_toggle_ragdoll ||
-        !IsStaggerSpeedInstalled() || !Plausible(target) || !in.held || !in.clear || !in.player ||
+enum class LivingImpact { Tether, Lash, Hammer };
+
+static bool BeginLivingImpact(u8* target, const ArmHookInput& in, Body::Vec3 contact, float rope,
+                              Body::Vec3 launch_velocity, LivingImpact source,
+                              AmygdalanHook::YankBudget budget = {}) {
+    const bool free_fling = source != LivingImpact::Tether;
+    const bool hammer = source == LivingImpact::Hammer;
+    if (!g_installed || !g_toggle_ragdoll ||
+        !IsStaggerSpeedInstalled() || !Plausible(target) || (!free_fling && !in.held) || !in.clear || !in.player ||
+        !Body::IsFinite(launch_velocity) || (free_fling && Body::LengthSq(launch_velocity) <= 0.f) ||
         !Body::IsFinite(contact) || !Body::IsFinite(in.grip) || !Body::IsFinite(in.velocity) ||
         !std::isfinite(in.scale) || in.scale < .25f || in.scale > 4.f)
         return false;
@@ -1279,22 +1438,30 @@ bool BeginArmHook(u8* target, const ArmHookInput& in, Body::Vec3 contact, float 
     if (g_recovery.ctrl || g_arm.ctrl)
         return false;
     u8* const world = PhysWorld();
-    std::array<BodyRead, R::MaxBodies> bodies{};
-    const s32 count = world ? ReadBodies(rag, world, bodies) : 0;
-    if (count < 2)
-        return false;
-    s32 nearest = -1;
-    float best = .65f * in.scale;
-    for (s32 i = 0; i < count; ++i) {
-        const float distance = Body::Length(bodies[i].body.com - contact);
-        if (Body::IsFinite(bodies[i].rotation) && std::isfinite(distance) && distance < best) {
-            nearest = i;
-            best = distance;
-        }
-    }
-    if (nearest < 0)
-        return false;
+    if (!world) return false;
     ArmHold p{};
+    Body::Vec3 contact_com{};
+    Body::Quat contact_rotation{};
+    // A hammer hit already has a native impact point on this actor. Both it and
+    // the body's centre are in game coordinates, independent of VR world scale.
+    float best = hammer ? .65f : .65f * in.scale;
+    const s32 count = VisitBodies(rag, world, [&](s32 i, s32 id, u8*, u8* motion) {
+        const auto com = Read<Body::Vec3>(motion + MotionCom);
+        if (i == 0) {
+            p.pelvis = id;
+            p.status.pelvis = com;
+        }
+        const float distance = Body::Length(com - contact);
+        if (!(distance < best)) return;
+        const auto rotation = Read<Body::Quat>(motion + 0x10);
+        if (!Body::IsFinite(rotation)) return;
+        best = distance;
+        p.body = id;
+        contact_com = com;
+        contact_rotation = rotation;
+    });
+    if (count < 2 || p.body < 0)
+        return false;
     p.target = target;
     p.ctrl = ctrl;
     p.rag = rag;
@@ -1302,33 +1469,108 @@ bool BeginArmHook(u8* target, const ArmHookInput& in, Body::Vec3 contact, float 
     p.world = world;
     p.handle = in.target;
     p.input = in;
-    p.body = bodies[nearest].id;
-    p.pelvis = bodies[0].id;
-    p.offset = Body::Rotate(Body::Conjugate(Body::Normalize(bodies[nearest].rotation)),
-                            contact - bodies[nearest].body.com);
+    p.free_fling = free_fling;
+    p.hammer = hammer;
+    p.budget = budget;
+    p.launch_velocity = launch_velocity * budget.power;
+    p.offset = Body::Rotate(Body::Conjugate(Body::Normalize(contact_rotation)),
+                            contact - contact_com);
     p.length = rope >= 0.f ? rope : Body::Length(contact - in.grip) / in.scale;
-    if (!std::isfinite(p.length) || p.length < .3f || p.length > AmygdalanHook::MaxRopeM ||
+    if ((!hammer && (!std::isfinite(p.length) || p.length < AmygdalanHook::MinRopeM ||
+                     p.length > AmygdalanHook::MaxRopeM)) ||
         !Position(target, p.status.original_root))
         return false;
     p.start = p.changed = now;
     p.status.ns = now;
     p.status.player = in.player;
+    p.edge_handoff = rope >= 0.f &&
+        AmygdalanHook::EdgeHandoff(rope, Body::Length(contact - in.grip) / in.scale);
+    if (p.edge_handoff && Body::LengthSq(in.lever) > .25f)
+        p.length -= AmygdalanHook::LeverSlackM; // load the spring on the first held frame
     p.status.target = in.target;
     p.status.root = p.status.original_root;
     p.status.point = contact;
-    p.status.pelvis = bodies[0].body.com;
-    p.status.attached = true;
+    p.status.attached = !free_fling;
     g_arm = p;
+    if (!hammer)
+        g_haul_owner.Store({reinterpret_cast<u64>(target), in.player, in.target});
     g_watch[HookSlot].store(reinterpret_cast<u64>(ctrl), std::memory_order_release);
     g_arm_target.store(reinterpret_cast<u64>(target), std::memory_order_release);
     return true;
+}
+
+bool BeginArmHook(u8* target, const ArmHookInput& in, Body::Vec3 contact, float rope,
+                  Body::Vec3 velocity, bool free_fling, AmygdalanHook::YankBudget budget) {
+    return AmygdalanHook::Active() && BeginLivingImpact(target, in, contact, rope, velocity,
+                                free_fling ? LivingImpact::Lash : LivingImpact::Tether, budget);
+}
+
+// A kill ragdoll is armed or at work on `target`: its body is the kill's (KillUpdate).
+bool RagdollKillPending(const u8* target) {
+    std::scoped_lock lock{g_mutex};
+    for (const Pending& p : g_pending) {
+        if (p.phase != Phase::Free && p.target == target &&
+            SameKill(p, target, Read<u32>(target + OffsetHandle),
+                     Read<u8*>(target + OffsetChrCtrl), NowNs(), VR::LastPlayerArrivalNs())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool TryHammerKnockdown(u8* player, u8* target, Body::Vec3 contact, Body::Vec3 drive,
+                        float max_chance, float roll) {
+    if (!g_installed || !g_toggle_ragdoll || !IsStaggerSpeedInstalled() ||
+        !(roll < max_chance) || g_arm_target.load(std::memory_order_acquire) ||
+        !VR::Push::HammerMob(Read<s32>(target + OffsetChrId)) ||
+        !Body::IsFinite(contact) || !Body::IsFinite(drive))
+        return false;
+    // The same swing's other part has killed it (the HP is not taken off yet: this part still
+    // looks survived): no knockdown on a body the kill ragdoll is about to throw.
+    if (RagdollKillPending(target))
+        return false;
+    const s64 now = NowNs();
+    Body::Anchor anchor{};
+    if (!Body::LatestAnchor(anchor) || !anchor.valid || anchor.steady_ns <= 0 ||
+        now < anchor.steady_ns || now - anchor.steady_ns > AmygdalanHook::MaxAgeNs ||
+        !(anchor.world_scale >= .25f && anchor.world_scale <= 4.f))
+        return false;
+    const float scale = anchor.world_scale;
+    const float speed = Body::Length(drive) / scale;
+    Body::Vec3 root{}, hunter{};
+    if (!std::isfinite(speed) || speed < 1.5f || !Position(target, root) || !Position(player, hunter))
+        return false;
+    // The game's collision shapes keep their dimensions when the player changes
+    // VR world scale. Use native dimensions for both the body filter and mass.
+    const float volume = VictimCapsuleVolume(target, root, R::MaxBodies);
+    const float weight = VR::Push::HammerWeightShare(volume * AmygdalanHook::FleshKgPerM3);
+    LOG_INFO(Core, "VR: hammer knockdown of c{}: weight share {:.2f} ({:.0f} kg) -> chance {:.2f}, roll {:.2f}",
+             Read<s32>(target + OffsetChrId), weight, volume * AmygdalanHook::FleshKgPerM3,
+             max_chance * weight, roll);
+    if (!(roll < max_chance * weight))
+        return false;
+    const auto dir = VR::Push::Direction(root.x - hunter.x, root.z - hunter.z, true,
+                                         drive.x, drive.y, drive.z, 75.f);
+    if (!dir.Valid()) return false;
+    const float mobility = std::sqrt(weight);
+    const float pace = std::clamp(speed * .55f, 1.2f, 3.2f) * mobility;
+    const float vertical = std::clamp(drive.y / scale * .18f, -1.f, .65f) * mobility;
+    const Body::Vec3 velocity{dir.x * pace, vertical, dir.z * pace};
+    ArmHookInput in{};
+    in.ns = now;
+    in.player = reinterpret_cast<u64>(player);
+    in.target = Read<u32>(target + OffsetHandle);
+    in.clear = true;
+    in.scale = scale;
+    in.grip = contact;
+    return BeginLivingImpact(target, in, contact, 0.f, velocity, LivingImpact::Hammer);
 }
 
 void UpdateArmHook(const ArmHookInput& in) {
     if (!g_arm_target.load(std::memory_order_acquire))
         return;
     std::scoped_lock lock{g_recovery_mutex};
-    if (!g_arm.ctrl)
+    if (!g_arm.ctrl || g_arm.free_fling)
         return;
     AmygdalanHook::ContinueHold(g_arm.input, in, NowNs());
 }
@@ -1338,6 +1580,23 @@ ArmHookStatus ArmHookNow() {
         return {};
     std::scoped_lock lock{g_recovery_mutex};
     return g_arm.status;
+}
+
+// The hold lives on its enemy's own update (ArmHookStep). When that update stops for good while
+// the handle still resolves (the world reloaded under a held enemy: the hunter died or warped, and
+// the enemy came back under its old handle with another controller), nothing ended the hold, and
+// the one slot stayed taken: no Amygdalan catch and no hammer knockdown until the map unloaded.
+// Counted in the player's updates, not in time: a stall or a pause stops both, and ends nothing.
+void ArmHookPlayerTick() {
+    constexpr u32 IdleUpdates = 240; // 4 s of updates at 60 a second
+    if (!g_arm_target.load(std::memory_order_acquire))
+        return;
+    std::scoped_lock lock{g_recovery_mutex};
+    if (g_arm.target == nullptr || ++g_arm.idle <= IdleUpdates)
+        return;
+    LOG_INFO(Core, "VR Arm hook: {:#x} has not updated for {} of the hunter's updates: forgotten",
+             g_arm.handle, g_arm.idle);
+    ClearArm();
 }
 
 void ForgetArmHook(u32 missing_handle) {
@@ -1350,9 +1609,52 @@ const std::atomic<u64>* ArmHookTargetSlot() {
     return &g_arm_target;
 }
 
+void SetArmStandingTarget(u8* target, const u8* ctrl, u32 handle, s64 sample, float rate,
+                          StandingFollow follow) {
+    const u64 owner = reinterpret_cast<u64>(target);
+    if (!owner && !g_standing_target.load(std::memory_order_relaxed)) return;
+    if (!std::isfinite(follow.x) || !std::isfinite(follow.z) || !std::isfinite(follow.scale) ||
+        !(follow.scale > 0.0f))
+        follow = {};
+    g_standing.Store({owner, ctrl, handle, sample,
+                      std::isfinite(rate) ? std::clamp(rate, 0.05f, 1.0f) : ArmStandingRate,
+                      follow});
+    g_standing_target.store(owner, std::memory_order_release);
+}
+
+bool ArmStandingFollow(const u8* chr, StandingFollow& out) {
+    StandingTarget s{};
+    if (!g_standing.Load(s) || s.owner != reinterpret_cast<u64>(chr) || !s.follow.on) return false;
+    out = s.follow;
+    return true;
+}
+
+const std::atomic<u64>* ArmStandingTargetSlot() { return &g_standing_target; }
+
+bool ArmBlocksIncomingHit(const u8* attacker, const u8* hunter) {
+    if (!attacker || g_arm_target.load(std::memory_order_acquire) != reinterpret_cast<u64>(attacker))
+        return false;
+    AmygdalanHook::HaulOwner owner{};
+    return g_haul_owner.Load(owner) && owner.Protects(reinterpret_cast<u64>(attacker),
+        reinterpret_cast<u64>(hunter), Read<u32>(attacker + OffsetHandle));
+}
+
+bool ArmHoldsStandingMovement(u8* chr, const u8* ctrl) {
+    StandingTarget s{};
+    if (g_standing_target.load(std::memory_order_acquire) != reinterpret_cast<u64>(chr) ||
+        !g_standing.Load(s) || s.owner != reinterpret_cast<u64>(chr) || !s.ctrl ||
+        (ctrl && s.ctrl != ctrl)) return false;
+    const s64 now = NowNs();
+    return now >= s.sample && now - s.sample <= AmygdalanHook::MaxAgeNs &&
+           s.sample >= VR::LastPlayerArrivalNs() && Read<u8*>(chr + OffsetChrCtrl) == s.ctrl &&
+           Read<u32>(chr + OffsetHandle) == s.handle && Hp(chr) > 0 && !InThrow(chr);
+}
+
 float ArmHookAnimationRate(u8* chr) {
-    if (g_arm_target.load(std::memory_order_acquire) != reinterpret_cast<u64>(chr))
-        return 1.f;
+    if (g_arm_target.load(std::memory_order_acquire) != reinterpret_cast<u64>(chr)) {
+        StandingTarget s{};
+        return ArmHoldsStandingMovement(chr) && g_standing.Load(s) ? s.rate : 1.f;
+    }
     std::scoped_lock lock{g_recovery_mutex};
     const auto& p = g_arm;
     if (p.target != chr || Read<u32>(chr + OffsetHandle) != p.handle || Hp(chr) <= 0 ||
@@ -1366,7 +1668,35 @@ float ArmHookAnimationRate(u8* chr) {
                                                                        : 0.f;
 }
 
-float RagdollOnPlayerHit(u8* res, u8* player, float damage) {
+// A killing hammer blow on `target` (core/vr/push_policy.h HammerKillOf): whether it keeps the
+// game's own death. Not in a hammer knockdown: no, thrown as any kill. In one that has not begun
+// (Armed: nothing asked of the game yet, so nothing to restore): the knockdown is dropped, and
+// thrown. Already limp in one: yes (ArmHookStep hands the body back to its death animation).
+static bool HammerKillKeepsOwnDeath(u8* target) {
+    if (g_arm_target.load(std::memory_order_acquire) != reinterpret_cast<u64>(target)) {
+        return false;
+    }
+    std::scoped_lock lock{g_recovery_mutex};
+    const bool ours = g_arm.ctrl != nullptr && g_arm.target == target && g_arm.hammer &&
+                      Read<u32>(target + OffsetHandle) == g_arm.handle;
+    const bool limp = ours && g_arm.phase != ArmPhase::Armed;
+    switch (VR::Push::HammerKillOf(true, ours, limp)) {
+    case VR::Push::HammerKill::OwnDeath:
+        return true;
+    case VR::Push::HammerKill::DropKnockdownThenThrow:
+        LOG_INFO(Core,
+                 "VR: hammer knockdown of c{} handle {:#x} dropped before it began: the same "
+                 "swing killed it (the kill throws the body)",
+                 Read<s32>(target + OffsetChrId), g_arm.handle);
+        ClearArm();
+        return false;
+    case VR::Push::HammerKill::Throw:
+        break;
+    }
+    return false;
+}
+
+float RagdollOnPlayerHit(u8* res, u8* player, float damage, bool spear_shot) {
     if (!g_installed || res == nullptr || player == nullptr || !RagdollWanted()) {
         return damage;
     }
@@ -1392,8 +1722,19 @@ float RagdollOnPlayerHit(u8* res, u8* player, float damage) {
         b.damage = out;
     }
     const R::Blow blow = R::ClassifyBlow(b);
+    // The hammer's kill throws the body like any other weapon's (2026-11-30, the user: "Yes,
+    // restore it"; with the knockdowns, every hammer row had kept the game's own death). Only an
+    // enemy already limp in a hammer knockdown keeps it.
+    if (blow == R::Blow::Kill && VR::Push::HammerAttackRow(Read<s32>(res + ResBehaviorId)) &&
+        HammerKillKeepsOwnDeath(target)) {
+        return out;
+    }
     if (blow == R::Blow::Kill) {
         Arm(res, player, target);
+    } else if (blow == R::Blow::Bullet && spear_shot && b.hp > 0 && R::HitDamage(out) >= b.hp) {
+        // The Rifle Spear's shot into the wound kills (the user, 2026-12-03: "They should ragdoll
+        // in that case and be kicked back"): limp at once, blasted away as by the stake's blast.
+        Arm(res, player, target, true);
     } else if (b.hp > 0 && R::HitDamage(b.damage) >= b.hp) {
         LOG_INFO(Core, "VR ragdoll: c{:04d} (NpcParam {}) killed by {} (atk {}): kept the death "
                        "animation",
@@ -1600,6 +1941,7 @@ void InstallRagdoll(VAddr base, u64 size) {
     }
     u8* const site = module + CtrlRagdollRva;
     void* entry = nullptr;
+    void* sound_entry = nullptr;
     try {
         using namespace Xbyak::util;
         g_code = std::make_unique<Xbyak::CodeGenerator>(1024);
@@ -1614,7 +1956,8 @@ void InstallRagdoll(VAddr base, u64 size) {
         Xbyak::Label hit;
         c.mov(rax, reinterpret_cast<u64>(g_watch.data()));
         const char* probe = std::getenv("VR_AMYGDALA_HOOK_TEST");
-        const size_t watches = AmygdalanHook::Enabled() || (probe && std::strcmp(probe, "1") == 0)
+        const bool living_ragdoll = AmygdalanHook::Enabled() || MeleePhysicalWanted();
+        const size_t watches = living_ragdoll || (probe && std::strcmp(probe, "1") == 0)
                                    ? g_watch.size()
                                    : HookSlot;
         for (size_t i = 0; i < watches; ++i) {
@@ -1630,6 +1973,25 @@ void InstallRagdoll(VAddr base, u64 size) {
         c.dq(reinterpret_cast<u64>(site + CtrlRagdollPatchLen));
         c.L(hit);
         c.jmp(host, Xbyak::CodeGenerator::T_NEAR);
+        if (living_ragdoll && matches(SoundGuardRva, SoundGuardSig)) {
+            c.align(16);
+            sound_entry = const_cast<u8*>(c.getCurr());
+            Xbyak::Label play;
+            c.cmp(dword[r14 + 4], 999999991); // parry cue in all 36 borrowed recovery clips
+            c.jne(play);
+            c.cmp(edx, 1);
+            c.jne(play);
+            c.mov(rcx, reinterpret_cast<u64>(&g_getup_sound_owner)); // overwritten below
+            c.cmp(rax, qword[rcx]);
+            c.jne(play);
+            c.mov(rax, base + SoundReturnRva); // the epilogue reloads rax and flags
+            c.jmp(rax);
+            c.L(play);
+            for (size_t i = SoundBranchLen; i < SoundGuardSig.size(); ++i)
+                c.db(SoundGuardSig[i]);
+            c.jmp(ptr[rip + 0]);
+            c.dq(base + SoundGuardRva + SoundGuardSig.size());
+        }
         c.ready();
     } catch (const Xbyak::Error& error) {
         LOG_ERROR(Core, "VR ragdoll: code emission failed ({}); not installed", error.what());
@@ -1647,6 +2009,15 @@ void InstallRagdoll(VAddr base, u64 size) {
     } else {
         LOG_WARNING(Core, "VR Arm hook: native ragdoll reset signature mismatch; hook unavailable");
     }
+    if (sound_entry) {
+        u8* const sound_site = module + SoundGuardRva + SoundBranchLen;
+        if (Hook::MakeWritable(sound_site, SoundPatchLen)) {
+            Hook::WriteJump(sound_site, SoundPatchLen, sound_entry);
+            g_getup_sound_filter = true;
+        }
+    }
+    if (AmygdalanHook::Enabled() && !g_getup_sound_filter)
+        LOG_WARNING(Core, "VR Arm hook: get-up sound filter unavailable; using recovery blend");
     g_installed = true;
     Hook::WriteJump(site, CtrlRagdollPatchLen, entry);
     LOG_INFO(Core,

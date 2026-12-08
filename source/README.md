@@ -241,8 +241,13 @@ The in-game page also has **Show VR controls** and a read-only headset resolutio
 Night of the Hunt VR is free software, and it stays free.
 
 - **shadPS4**, the emulator this project is built on, is licensed under the GNU General Public License v2.0 or later. Its files keep that licence.
-- **Everything this project added** (the VR renderer, the VR gameplay, the launcher, the tools and the project's own assets) is licensed under the **GNU Affero General Public License v3.0 or later** (AGPL-3.0-or-later), the strictest licence in the GPL family. Every file states its licence in its header.
-- A **compiled build** is licensed under GPL-3.0-or-later, with the AGPL-3.0 terms applying to this project's code. [Notices](NOTICE.md) explains how the licences combine.
+- **Everything this project added** (the VR renderer, the VR gameplay, the launcher, the tools and the project's own assets) is offered under the **General Purpose Training License 1.0** (GPTL 1.0, <https://gptl.ai>): share it and build on it, and if you train a model on it and share or serve that model, release the model's weights, its training recipe and its credits as the licence says.
+  - The **launcher, its scripts and the voice tools** are licensed under GPTL 1.0.
+  - This project's files that are **compiled into the emulator** are licensed, at your option, under their GPL-family licence (GPL-2.0-or-later or AGPL-3.0-or-later, as each file's header says) or under GPTL 1.0. They stay available under the GPL family because the emulator is one program with shadPS4's code.
+  - Files that hold work ported or adapted from other projects (named in [Credits](CREDITS.md)) are not offered under GPTL 1.0; they keep their GPL-family licence.
+  - Every file states its licence in its header.
+- A **compiled build** of the emulator is licensed under GPL-3.0-or-later, with the AGPL-3.0 terms applying to this project's AGPL files. [Notices](NOTICE.md) explains how the licences combine.
+- Downloads up to and including 0.9.82 were published with the GPL and AGPL notices alone, and may be used under those terms. The GPTL offer starts with the source published for 0.9.82; later downloads carry it too.
 
 ### If you share it
 
@@ -251,12 +256,13 @@ You may copy, modify and share this project, in source or compiled form, **only*
 1. **Keep every copyright notice, licence text and credit**, in the source and in everything you distribute: installers, archives, mod packs, download pages.
 2. **Credit Night of the Hunt VR by name and link to this repository** wherever you distribute it.
 3. **Publish your complete corresponding source code** (every change and every file needed to build it) under the same licence, from the same place as your build.
-4. **Mark your changes clearly**, and **do not present your version as this project** or use its name to promote yours.
+4. **If you train a model on this project's own work and share or serve it**, release it as GPTL 1.0 sections 4 to 6 require.
+5. **Mark your changes clearly**, and **do not present your version as this project** or use its name to promote yours.
 
 ### Violations
 
 - Re-uploads without credit, builds without source, repacks with the notices stripped, and closed-source or paid versions of this work **are not forks. They are copyright infringement.**
-- Under section 8 of the GPL-3.0 and AGPL-3.0, **your licence ends automatically the moment you violate it.** From then on, every copy you distribute is unlicensed, compiled or not.
+- Under section 8 of the GPL-3.0 and AGPL-3.0, and section 8 of GPTL 1.0, **your licence ends automatically the moment you violate it.** From then on, every copy you distribute is unlicensed, compiled or not.
 - We look for re-uploads on mod sites, stores, file hosts and video descriptions, and we **file DMCA takedown notices** with the hosts and platforms that carry infringing copies.
 - Unsure whether your use is allowed? Open an issue and ask **before** you publish.
 

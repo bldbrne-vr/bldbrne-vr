@@ -1,7 +1,10 @@
 #pragma once
 
-#include "embedded_image.h"
-#include "resource.h"
+#ifdef _WIN32
+#include "asset_image.h"
+#else
+#include "linux/gl_asset_image.h"
+#endif
 #include <imgui.h>
 #include <imgui_internal.h>
 #include <algorithm>
@@ -107,19 +110,19 @@ inline void Tooltip(float scale, const char* text, const char* title = nullptr,
 }
 
 struct Art {
-    Launcher::EmbeddedImage hero, leather, frame, button, launch, cabinet, hardware, scrollbar;
+    Launcher::AssetImage hero, leather, frame, button, launch, cabinet, hardware, scrollbar;
     bool attempted{};
-    void Load(ID3D11Device* device) {
+    void Load(Launcher::AssetDevice* device) {
         if (attempted) return;
         attempted = true;
-        frame = Launcher::LoadEmbeddedImage(device, IDR_THEME_FRAME);
-        cabinet = Launcher::LoadEmbeddedImage(device, IDR_THEME_CABINET_FRAME);
-        hardware = Launcher::LoadEmbeddedImage(device, IDR_THEME_HARDWARE);
-        button = Launcher::LoadEmbeddedImage(device, IDR_THEME_BUTTON_FRAME);
-        launch = Launcher::LoadEmbeddedImage(device, IDR_THEME_LAUNCH_PLAQUE);
-        hero = Launcher::LoadEmbeddedImage(device, IDR_THEME_YHARNAM);
-        leather = Launcher::LoadEmbeddedImage(device, IDR_THEME_LEATHER);
-        scrollbar = Launcher::LoadEmbeddedImage(device, IDR_THEME_SCROLLBAR);
+        frame = Launcher::LoadAssetImage(device, IDR_THEME_FRAME);
+        cabinet = Launcher::LoadAssetImage(device, IDR_THEME_CABINET_FRAME);
+        hardware = Launcher::LoadAssetImage(device, IDR_THEME_HARDWARE);
+        button = Launcher::LoadAssetImage(device, IDR_THEME_BUTTON_FRAME);
+        launch = Launcher::LoadAssetImage(device, IDR_THEME_LAUNCH_PLAQUE);
+        hero = Launcher::LoadAssetImage(device, IDR_THEME_YHARNAM);
+        leather = Launcher::LoadAssetImage(device, IDR_THEME_LEATHER);
+        scrollbar = Launcher::LoadAssetImage(device, IDR_THEME_SCROLLBAR);
     }
 };
 
@@ -132,7 +135,7 @@ inline void Leather(ImDrawList* d, ImVec2 a, ImVec2 b,
         for (float y = a.y; y < b.y; y += tile)
             for (float x = a.x; x < b.x; x += tile) {
                 ImVec2 end{std::min(x + tile, b.x), std::min(y + tile, b.y)};
-                d->AddImage(reinterpret_cast<ImTextureID>(art.leather.view.Get()), {x,y}, end,
+                d->AddImage(art.leather.Texture(), {x,y}, end,
                             {0,0}, {(end.x-x)/tile,(end.y-y)/tile}, tint);
             }
     }
@@ -200,7 +203,7 @@ inline void WeatheredTitle(const char* title, float width, float scale) {
 }
 
 // Nine-slice keeps the metal rails narrow and the corner fittings undistorted at any DPI.
-inline void MetalFrame(ImDrawList* d, ImVec2 a, ImVec2 b, const Launcher::EmbeddedImage& art,
+inline void MetalFrame(ImDrawList* d, ImVec2 a, ImVec2 b, const Launcher::AssetImage& art,
                        float scale, ImVec2 corners, ImVec2 slice, float top_rail_height = 0.f) {
     if (!art.view) { Frame(d,a,b,scale,true); return; }
     const float cx = std::min(corners.x*scale,(b.x-a.x)*.5f);
@@ -213,7 +216,7 @@ inline void MetalFrame(ImDrawList* d, ImVec2 a, ImVec2 b, const Launcher::Embedd
         const bool crop_top_rail = row==0 && col==1 && top_rail_height>0.f;
         if (crop_top_rail)
             d->PushClipRect({x[col],y[row]},{x[col+1],a.y+top_rail_height},true);
-        d->AddImage(reinterpret_cast<ImTextureID>(art.view.Get()),
+        d->AddImage(art.Texture(),
             {x[col],y[row]},{x[col+1],y[row+1]},
             {u[col],v[row]},{u[col+1],v[row+1]});
         if (crop_top_rail)
@@ -226,7 +229,7 @@ inline void Mullion(ImDrawList* draw, ImVec2 pos, float height, const Art& art, 
     draw->AddRectFilled(left,right,IM_COL32(8,9,10,255));
     if (art.cabinet.view) {
         // Sample a straight section of the outer rail to use the same iron on the join.
-        draw->AddImage(reinterpret_cast<ImTextureID>(art.cabinet.view.Get()),left,right,
+        draw->AddImage(art.cabinet.Texture(),left,right,
                        {.011f,.18f},{.037f,.82f},IM_COL32(205,205,205,255));
     }
 }
@@ -252,7 +255,7 @@ inline void PaintScrollbarThumb(ImDrawList* draw, const ImRect& thumb, ImGuiAxis
     const float uv[]{0.f, .065f, .425f, .565f, .935f, 1.f};
     const auto tint = held ? IM_COL32(206,235,255,255) : hovered ? IM_COL32_WHITE
                                                                  : IM_COL32(222,218,211,255);
-    const auto texture = reinterpret_cast<ImTextureID>(art.scrollbar.view.Get());
+    const auto texture = art.scrollbar.Texture();
     for (int i = 0; i < 5; ++i) {
         if (vertical) {
             draw->AddImage(texture, {thumb.Min.x,pos[i]}, {thumb.Max.x,pos[i+1]},
@@ -311,7 +314,7 @@ inline void PaintScrollbars(const Art& art, float scale) {
 
 inline void HardwarePiece(ImDrawList* draw, const Art& art, ImVec2 a, ImVec2 b,
                           ImVec2 first, ImVec2 last, ImU32 tint = IM_COL32_WHITE) {
-    draw->AddImage(reinterpret_cast<ImTextureID>(art.hardware.view.Get()),a,b,
+    draw->AddImage(art.hardware.Texture(),a,b,
                    {first.x/512.f,first.y/192.f},{last.x/512.f,last.y/192.f},tint);
 }
 
@@ -333,7 +336,7 @@ inline void PlayScrollEdge(ImGuiWindow* window, const Art& art, float scale) {
         const float cap = std::min(30.f*scale, (right-left)*.2f);
         const float x[]{left,left+cap,right-cap,right};
         const float u[]{4.f/512.f,66.f/512.f,446.f/512.f,508.f/512.f};
-        const auto rail = reinterpret_cast<ImTextureID>(art.frame.view.Get());
+        const auto rail = art.frame.Texture();
         for (int i = 0; i < 3; ++i)
             draw->AddImage(rail, {x[i],edge-9.f*scale}, {x[i+1],edge+8.f*scale},
                            {u[i],449.f/512.f}, {u[i+1],507.f/512.f}, IM_COL32(178,182,189,255));
@@ -418,7 +421,7 @@ inline void PlaqueFrame(ImDrawList* d, ImVec2 a, ImVec2 b, const Art& art, float
     const auto tint = ImGui::GetColorU32(ImVec4{1,1,1,1});
     for (int row=0;row<3;++row) for (int col=0;col<3;++col) {
         if (row==1 && col==1) continue;
-        d->AddImage(reinterpret_cast<ImTextureID>(art.button.view.Get()),
+        d->AddImage(art.button.Texture(),
             {x[col],y[row]},{x[col+1],y[row+1]}, {u[col],v[row]},{u[col+1],v[row+1]},tint);
     }
 }
@@ -500,7 +503,7 @@ inline void PaintPlaque(ImDrawList* draw, ImVec2 a, ImVec2 b, const Art& art,
         // Wash the entire face with patina so the texture follows the bevel.
         if (art.leather.view) {
             const int patina_start = draw->VtxBuffer.Size;
-            draw->PushTextureID(reinterpret_cast<ImTextureID>(art.leather.view.Get()));
+            draw->PushTextureID(art.leather.Texture());
             draw->AddConvexPolyFilled(face,IM_ARRAYSIZE(face),ImGui::GetColorU32(ImVec4{1,1,1,.12f}));
             ImGui::ShadeVertsLinearUV(draw,patina_start,draw->VtxBuffer.Size,a,b,
                                       {0,0},{1.f,std::min(1.f,(b.y-a.y)/(96.f*scale))},true);
@@ -513,7 +516,7 @@ inline void PaintPlaque(ImDrawList* draw, ImVec2 a, ImVec2 b, const Art& art,
     draw->AddRectFilledMultiColor({a.x+notch,a.y},{b.x-notch,b.y},sheen,sheen,0,0);
     const ImVec2 inner{a.x+3*scale,a.y+notch}, end{b.x-3*scale,b.y-notch};
     if (art.leather.view && end.x>inner.x && end.y>inner.y) {
-        draw->AddImage(reinterpret_cast<ImTextureID>(art.leather.view.Get()),inner,end,
+        draw->AddImage(art.leather.Texture(),inner,end,
             {0,0},{(end.x-inner.x)/(256*scale),(end.y-inner.y)/(256*scale)},
             ImGui::GetColorU32(ImVec4{1,1,1,.35f}));
     }
@@ -626,7 +629,7 @@ inline bool Button(const char* label, ImVec2 size, const Art& art, float scale,
             const auto tint = ImGui::GetColorU32(ImVec4{brightness,brightness,brightness,1});
             const int first_vertex = draw->VtxBuffer.Size;
             for (int i=0;i<3;++i)
-                draw->AddImage(reinterpret_cast<ImTextureID>(art.launch.view.Get()),
+                draw->AddImage(art.launch.Texture(),
                     {x[i],a.y},{x[i+1],b.y},{u[i],0},{u[i+1],1},tint);
             // Shade the artwork itself so the leather, trim, and transparent edges stay intact.
             if (hovered && !held) {

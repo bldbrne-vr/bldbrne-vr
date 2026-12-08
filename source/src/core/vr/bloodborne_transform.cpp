@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #include <algorithm>
 #include <array>
@@ -1258,6 +1258,16 @@ void WheelBuffSiteA(u8* player) {
 
 } // Anonymous namespace
 
+bool WheelSpinNow(const u8* chr, float& time) {
+    WheelSpinPose spin{};
+    if (chr == nullptr || !g_wheel_pose.Load(spin) || !spin.active || spin.chr != chr ||
+        NowNs() - spin.ns >= VR::Tricks::SawFreshNs) {
+        return false;
+    }
+    time = spin.time;
+    return true;
+}
+
 void InstallTransform(VAddr base, u64 size) {
     if (g_base != nullptr) {
         return;
@@ -1399,7 +1409,16 @@ void InstallTransform(VAddr base, u64 size) {
 
 bool SetSawWeaponPose(u8* chr, float time, bool active) {
     const bool available = g_installed && g_hooked && !g_dry_run;
-    g_saw_pose.Store({chr, NowNs(), time, available && active});
+    // The melee pose tick is the sole writer. Refresh while spinning and clear
+    // once on stop, including a lost player or a disabled hook.
+    static bool published = false;
+    if (available && active) {
+        g_saw_pose.Store({chr, NowNs(), time, true});
+        published = true;
+    } else if (published) {
+        g_saw_pose.Store({});
+        published = false;
+    }
     return available;
 }
 
@@ -1473,7 +1492,8 @@ void TransformPoseTick(u8* chr, const MeleeBody& body) {
     // ... and every hit that lands, again for a moment (chikage.h NoteHit).
     const bool draw_gush =
         body.scabbard_burst_ns > 0 && now >= body.scabbard_burst_ns &&
-        now - body.scabbard_burst_ns < static_cast<s64>(VR::Chikage::BloodBurstS * 1e9f);
+        now - body.scabbard_burst_ns < static_cast<s64>(VR::Chikage::BloodBurstS * 1e9f) &&
+        body.scabbard_burst_ns > VR::Chikage::last_wave_ns.load(std::memory_order_relaxed);
     const s64 hit_ns = VR::Chikage::g_hit_ns.load(std::memory_order_acquire);
     const int hit_level = VR::Chikage::g_hit_level.load(std::memory_order_relaxed);
     const bool hit_gush = hit_ns > 0 && now >= hit_ns &&
@@ -1656,26 +1676,62 @@ void ChikageAuraSiteA(u8* player) {
         const char* const env = std::getenv("VR_CHIKAGE_AURA");
         return env == nullptr || env[0] != '0';
     }();
-    if (!aura) {
-        return;
-    }
-    Combat::ChikageBlood blood{};
-    if (g_add_speffect == nullptr || !Combat::LatestChikageBlood(blood) || blood.until_ns <= 0) {
-        return;
-    }
+    bool pending{};
+    const s64 coat = Combat::ChikageAuraCoat(pending);
+    if (!coat || (!pending && (!aura || !g_add_speffect))) return;
     const s64 now = NowNs();
-    if (now >= blood.until_ns || Hp(player) <= 0 || WeaponStyle(player) != T::StyleFormA ||
-        !VR::Tricks::Scabbard(B::Weapons::FamilyOf(RightWeapon(player))) ||
-        HasEffect(player, VR::Chikage::AuraSpEffect)) {
+    // The presenter's "comes out bloodied" is only the asking: the coat is on once its HP is
+    // taken here. A coat that cannot be put on says why, once (review, 2026-12-02: the log said
+    // bloodied with no coat and no bonus behind it).
+    static s64 told_refused = 0;
+    const auto refused = [&](const char* why) {
+        if (told_refused != coat) {
+            told_refused = coat;
+            LOG_INFO(Core, "VR chikage: the blood coat asked for is NOT on the blade yet: {}", why);
+        }
+    };
+    if (now >= coat) return;
+    if (WeaponStyle(player) != T::StyleFormA ||
+        !VR::Tricks::Scabbard(B::Weapons::FamilyOf(RightWeapon(player)))) {
+        if (pending) refused("the clean blade is not what the right hand holds");
         return;
     }
+    if (pending) {
+        constexpr s64 duration = static_cast<s64>(VR::Chikage::BloodS) * 1'000'000'000;
+        if (coat - duration < VR::LastPlayerArrivalNs()) {
+            refused("it was asked for before this arrival");
+            return;
+        }
+        u8* const modules = Read<u8*>(player + L::OffsetChrModules);
+        u8* const data = Plausible(modules) ? Read<u8*>(modules + L::OffsetDataModule) : nullptr;
+        if (!Plausible(data)) {
+            refused("the hunter's HP cannot be read");
+            return;
+        }
+        const s32 hp = Read<s32>(data + L::OffsetHp);
+        const s32 maximum = Read<s32>(data + L::OffsetHp + sizeof(s32));
+        if (hp <= 0 || maximum < hp || maximum > 100'000) {
+            refused("the hunter's HP reads out of range, or he is dead");
+            return;
+        }
+        if (!Combat::ActivateChikageBlood(coat)) return; // (taken back, or another coat by now)
+        const s32 after = hp - VR::Chikage::CoatingHpCost(hp, maximum);
+        if (after != hp) std::memcpy(data + L::OffsetHp, &after, sizeof(after));
+        LOG_INFO(Core, "VR chikage: the blood coat is on the blade: {} HP taken for it ({} -> {} "
+                       "of {})",
+                 hp - after, hp, after, maximum);
+        if (!aura || !g_add_speffect) return;
+    } else if (Hp(player) <= 0) {
+        return;
+    }
+    if (HasEffect(player, VR::Chikage::AuraSpEffect)) return;
     const bool added = AddPlayerSpEffect(player, VR::Chikage::AuraSpEffect);
     static s64 told_until = 0;
-    if (told_until != blood.until_ns) {
-        told_until = blood.until_ns;
+    if (told_until != coat) {
+        told_until = coat;
         LOG_INFO(Core, "VR chikage: the blood coating (SpEffect {}) {} for {:.1f} s",
                  VR::Chikage::AuraSpEffect, added ? "on" : "NOT added",
-                 static_cast<float>(blood.until_ns - now) * 1e-9f);
+                 static_cast<float>(coat - now) * 1e-9f);
     }
 }
 

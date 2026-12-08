@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #include <atomic>
 #include <cstdint>
@@ -12,6 +12,7 @@
 #include "core/vr/hook_util.h"
 #include "core/vr/hook_wrap.h"
 
+#include "core/vr/linux_game_memory.h"
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -31,6 +32,8 @@ bool IsWritable(const u8* address) {
     constexpr DWORD writable =
         PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
     return (info.Protect & writable) != 0 && (info.Protect & PAGE_GUARD) == 0;
+#elif defined(__linux__)
+    return LinuxGameMemory::Writable(reinterpret_cast<std::uintptr_t>(address), sizeof(u64));
 #else
     (void)address;
     return false;

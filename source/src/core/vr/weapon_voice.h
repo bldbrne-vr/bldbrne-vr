@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 #pragma once
 
 #include <algorithm>
@@ -47,12 +47,13 @@ struct Line {
 // user, 2026-11-23: "weapons that are simple, like the crane whip, beast saw, etc do not need a
 // voice over. Only complicated ones do"): the other hand on the handle to transform, the blades
 // pulled apart, the stab into the chest, the raised mace, the engine, the bow, the spin buffs, the
-// tentacles, the moonlight's sweep, the scabbard. A squeeze or a held grip to transform (Saw
-// Cleaver, Threaded Cane, Beast Claw...), a trigger's shot or charge (Reiterpallasch, Stake Driver)
-// have none; the left hand's (guns, torches, shields) and the fists have none; nor has the Hunter
-// Axe (the tester: "I want no voice for the hunter axe").
+// tentacles, the moonlight's sweep, the scabbard, the Church Pick's anchor and vault (the user,
+// 2026-12-05: "I am wondering if we can add one for the church pick"). A squeeze or a held grip
+// to transform (Saw Cleaver, Threaded Cane, Beast Claw...), a trigger's shot or charge
+// (Reiterpallasch, Stake Driver) have none; the left hand's (guns, torches, shields) and the fists have none; nor has the Hunter
+// Axe (the user: "I want no voice for the hunter axe").
 // (vr.ini keeps heard lines by key, so the order may change.)
-inline constexpr std::array<Line, 16> Lines{{
+inline constexpr std::array<Line, 17> Lines{{
     {"burial_blade", 51},
     {"blade_of_mercy", 40},
     {"rakuyo", 270},
@@ -69,6 +70,7 @@ inline constexpr std::array<Line, 16> Lines{{
     {"kos_parasite", 380},
     {"boom_hammer", 280},
     {"whirligig_saw", 310},
+    {"church_pick", 300},
 }};
 inline constexpr int LineCount = static_cast<int>(Lines.size());
 static_assert(LineCount <= 64, "a heard line is one bit of a 64-bit mask");

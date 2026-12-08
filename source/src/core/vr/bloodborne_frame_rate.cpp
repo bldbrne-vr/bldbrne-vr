@@ -37,6 +37,7 @@
 #include <mutex>
 #include <new>
 #include <xbyak/xbyak.h>
+#include "core/vr/linux_game_memory.h"
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -115,6 +116,8 @@ std::optional<bool> EventFlagAt(u64 image, u32 flag) {
             return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(at),
                                      out, size, &copied) && copied == size;
         });
+#elif defined(__linux__)
+    return CutsceneFrameLimit::ReadFlag(image, flag, &VR::LinuxGameMemory::Copy);
 #else
     return std::nullopt; // no unsafe raw-memory fallback on unsupported hosts
 #endif
@@ -144,7 +147,7 @@ void ApplyRequestedRate() {
     const int rate = g_cutscene_hold.Rate(g_requested_rate.load(std::memory_order_relaxed));
     if (g_rate.exchange(rate, std::memory_order_relaxed) != rate && g_live) {
         g_live->shortest.store(1.0f / static_cast<float>(rate), std::memory_order_relaxed);
-        LOG_INFO(Core, "Frame rate: at most {} fps (live)", rate);
+        LOG_BENCHMARK_INFO(Core, "Frame rate: at most {} fps (live)", rate);
     }
 }
 
@@ -198,7 +201,7 @@ void CutsceneFrameTick() {
 }
 
 void InstallCutsceneFrameLimit() {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     // The layout is validated before we ever traverse it (FlagLayoutMatches).
     if (!FlagLayoutMatches(g_base, g_size)) {
         LOG_WARNING(Core, "Cutscene FPS: event flag signatures differ; fallback not installed");
@@ -720,11 +723,12 @@ void FrameRateEbootLoaded(VAddr base, u64 size) {
         Core,
         "Frame rate: hooks (no frame rate patches): the game steps by each frame's time "
         "(1/{}..1/30 s), at most {} fps; {} of 2 fixed steps, {} of {} per-frame values follow the "
-        "frame's time, the run's wall check {}, cloth stiffness {}",
+        "frame's time, the run's wall check {}, cloth stiffness {} (game_fps={})",
         MaxRate, g_rate.load(), steps, redirected, std::size(Redirects),
         run == 1 ? "by speed" : run == 2 ? "by speed (a Sprint Fix patch did it already)"
                                          : "unchanged (not found)",
-        cloth ? "by the frame's time" : "the game's (VR_CLOTH_FIX=0 or not found)");
+        cloth ? "by the frame's time" : "the game's (VR_CLOTH_FIX=0 or not found)",
+        VR::GetSettings().game_fps);
 }
 
 bool FrameHooksActive() {

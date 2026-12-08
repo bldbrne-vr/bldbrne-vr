@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "core/vr/provider_files.h"
 #include <algorithm>
 #include <codecvt>
 #include <cstdlib>
@@ -16,6 +17,7 @@
 #include <set>
 #include "core/vr/bloodborne_frame_rate.h"
 #include "core/vr/graphics_resolution.h"
+#include "core/vr/graphics_heap_budget.h"
 #include "common/render_diagnostic.h"
 #include "core/vr/near_code.h"
 #include "core/vr/vr_session.h"
@@ -210,7 +212,7 @@ static bool DibrProviderCanStart(const VR::Graphics::Config& config) {
         return true; // unknown: the renderer reports a refusal
     std::error_code error;
     const bool installed = std::filesystem::is_regular_file(
-        dir / (fsr41 ? "vr_fsr41_stereo.dll" : fsr31 ? "vr_fsr31_stereo.dll" : "vr_fsr4_stereo.dll"),
+        dir / (fsr41 ? "vr_fsr41_stereo.dll" : fsr31 ? VR::ProviderFiles::Fsr31 : VR::ProviderFiles::Fsr4),
         error);
     if (!installed)
         LOG_WARNING(Loader, "VR resolution: DIBR keeps its full-size render: {} is not installed",
@@ -263,6 +265,8 @@ static void ApplyHeadsetResolution(pugi::xml_document& doc, std::string_view ver
     const auto target = s1 ? VR::Graphics::WholeFrameResolution(output, config) : output;
     std::vector<std::pair<pugi::xml_node, std::string>> edits;
     std::set<uint32_t> addresses;
+    pugi::xml_attribute heap1, heap2;
+    bool custom_heaps = false;
     bool invalid = false;
     for (auto metadata : doc.child("Patch").children("Metadata")) {
         const std::string_view name = metadata.attribute("Name").value();
@@ -279,6 +283,16 @@ static void ApplyHeadsetResolution(pugi::xml_document& doc, std::string_view ver
                 address.data() + address.size(), offset, 16);
             if (error != std::errc{} || end != address.data() + address.size()) {
                 invalid = true; continue;
+            }
+            if (name.starts_with("Resolution Patch ") &&
+                (offset == 0x04b36dda || offset == 0x04b36de2)) {
+                const bool first = offset == 0x04b36dda;
+                auto& heap = first ? heap1 : heap2;
+                const auto attr = line.attribute("Value");
+                if (heap || std::string_view(line.attribute("Type").value()) != "bytes" ||
+                    std::string_view(attr.value()) != (first ? "00ff" : "0090"))
+                    custom_heaps = true;
+                heap = attr;
             }
             const auto value = VR::Graphics::ResolutionPatchValue(offset,
                 line.attribute("Value").value(), target);
@@ -297,6 +311,13 @@ static void ApplyHeadsetResolution(pugi::xml_document& doc, std::string_view ver
         return;
     }
     for (auto& [line, value] : edits) line.attribute("Value").set_value(value.c_str());
+    if (!fixed && !dibr && heap1 && heap2 && !custom_heaps &&
+        VR::Graphics::SmallGraphicsHeaps(output.width, output.height)) {
+        heap1.set_value("00C0"); // 3072 MiB, little-endian upper half of byte size
+        heap2.set_value("0060"); // 1536 MiB
+        RENDER_DIAGNOSTIC_ONCE("VR graphics heaps: 3072 + 1536 MiB for {}x{} maximum output",
+                               output.width, output.height);
+    }
     VR::Graphics::SetGameExtent(target);
     if (s1) {
         VR::Graphics::SetS1(output, config);

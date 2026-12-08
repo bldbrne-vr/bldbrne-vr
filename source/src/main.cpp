@@ -153,9 +153,12 @@ int main(int argc, char* argv[]) {
     if (!benchmark_headset.empty()) {
         Vulkan::OpenXRPresenter::HeadsetInfo info;
         if (!Vulkan::OpenXRPresenter::ProbeHeadset(info)) return 2;
-        const nlohmann::json report{{"schema", 1}, {"benchmark_telemetry", 1}, {"name", info.name},
+        nlohmann::json report{{"schema", 1}, {"benchmark_telemetry", 1}, {"name", info.name},
             {"width", info.width}, {"height", info.height},
             {"max_width", info.max_width}, {"max_height", info.max_height}, {"refresh_hz",info.refresh_hz}};
+#ifdef __linux__
+        if (!info.gpu_uuid.empty()) report["gpu_uuid"] = info.gpu_uuid;
+#endif
         std::ofstream out(std::filesystem::u8path(benchmark_headset), std::ios::binary);
         out << report.dump(2);
         return out.good() ? 0 : 3;

@@ -1,10 +1,9 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed under the General Purpose Training License 1.0 (GPTL 1.0, https://gptl.ai; its text is
+// LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR, offer your
+// changes under the same licence, and release any model trained on this file as it requires.
 #include "core.h"
 #include "controls_guide.h"
 #include "core/vr/controls_view.h"
@@ -14,6 +13,8 @@
 #include "core/vr/vr_page.h"
 #include "release_version.h"
 #include "sky_upscale.h"
+#include "asset_files.h"
+#include "install_root.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -24,6 +25,8 @@
 #include <pugixml.hpp>
 #include <set>
 #include <shellapi.h>
+#include <shobjidl.h>
+#include <wrl/client.h>
 using namespace Launcher;
 using namespace std::string_literals;
 static int checks = 0;
@@ -94,6 +97,16 @@ int main() {
         }
     }
     try {
+        // The install folder's copy of the launcher passes on exactly what followed its own path.
+        Check(std::wstring_view(ArgumentsAfterProgram(
+                  LR"("C:\Users\a b\Bldbrne-VR.exe" --hello "x y" --z)")) == LR"(--hello "x y" --z)",
+              "starter: arguments after a quoted path, quotes kept");
+        Check(std::wstring_view(ArgumentsAfterProgram(LR"(C:\x\Bldbrne-VR.exe	--a)")) == L"--a",
+              "starter: arguments after an unquoted path and a tab");
+        Check(*ArgumentsAfterProgram(LR"("C:\a b\Bldbrne-VR.exe")") == 0 &&
+                  *ArgumentsAfterProgram(LR"(Bldbrne-VR.exe)") == 0 &&
+                  *ArgumentsAfterProgram(LR"("unterminated)") == 0,
+              "starter: no arguments");
         // Version labels are public; the package values must sort for Velopack, including
         // when upgrading from an old installation that uses its original package number.
         const std::pair<std::string_view, std::string_view> releases[]{
@@ -113,6 +126,50 @@ int main() {
         const auto root = fs::temp_directory_path() /
                           ("bbvr-launcher-test-" + std::to_string(GetCurrentProcessId()));
         fs::create_directories(root);
+        {
+            // The install folder's copy of the launcher hands over to the updater
+            // (install_root.h); the launcher in the current folder and any other copy run as
+            // themselves.
+            const auto install = root / L"install root";
+            fs::create_directories(install / L"current");
+            Write(install / L"Update.exe", "");
+            Write(install / L"current" / L"Bldbrne-VR.exe", "");
+            Write(install / L"Bldbrne-VR.exe", "");
+            const auto updater = L"\"" + (install / L"Update.exe").native() + L"\" start --";
+            Check(InstallRootHandOver(install / L"Bldbrne-VR.exe",
+                                      LR"("C:\x y\Bldbrne-VR.exe" --hello "x y")") ==
+                      updater + LR"( --hello "x y")",
+                  "install root: its copy runs Update.exe start -- with the same arguments");
+            Check(InstallRootHandOver(install / L"Bldbrne-VR.exe", L"Bldbrne-VR.exe") == updater,
+                  "install root: no arguments, none passed on");
+            Check(!InstallRootHandOver(install / L"current" / L"Bldbrne-VR.exe", L"x"),
+                  "install root: the launcher in the current folder runs as itself");
+            Check(!InstallRootHandOver(root / L"Bldbrne-VR.exe", L"x"),
+                  "install root: a copy without Update.exe beside it runs as itself");
+            fs::remove(install / L"current" / L"Bldbrne-VR.exe");
+            Check(!InstallRootHandOver(install / L"Bldbrne-VR.exe", L"x"),
+                  "install root: without the launcher in the current folder it runs as itself");
+        }
+        {
+            // Every picture ships as a file beside the launcher (asset_files.h). The build copies
+            // them beside these tests too: each one is there, and nothing else is.
+            const auto assets = ExecutableDirectory() / L"assets";
+            std::set<int> ids;
+            bool all = true;
+            for (const auto &file : kAssetFiles) {
+                const auto path = AssetFilePath(assets, file.id);
+                std::error_code error;
+                all = all && fs::is_regular_file(path, error) && fs::file_size(path, error) > 0;
+                ids.insert(file.id);
+            }
+            std::error_code error;
+            size_t files = 0;
+            for (const auto &entry : fs::recursive_directory_iterator(assets, error))
+                files += entry.is_regular_file();
+            Check(all && ids.size() == std::size(kAssetFiles) && files == std::size(kAssetFiles),
+                  "pictures: every one is a file beside the launcher, and only those");
+            Check(AssetFilePath(assets, 0).empty(), "pictures: an unknown id has no file");
+        }
         const auto config = root / "vr.ini";
         const std::string original = "# keep\r\nlaser = 0\r\nunknown=custom\nlaser=0\nlast=x";
         Write(config, original);
@@ -276,22 +333,43 @@ int main() {
                   with_dlc["General"]["untouched"] == 42, "DLC root passed without losing settings");
         Throws([&] { LaunchConfig("{bad", save_home); }, "corrupt config rejected");
         Throws([&] { LaunchConfig("{\"GPU\":3}", save_home); }, "invalid section rejected");
-        const std::string user_ini = "# mine\r\nlaser=1\r\nstereo_mode=1\r\nlate_warp=1\r\n";
+        const std::string user_ini = "# mine\r\nlaser=1\r\nstereo_mode=1\r\nlate_warp=1\r\n"
+                                     "refresh_hz=90\r\nframe_cap=60\r\ngame_fps=60\r\n";
         const auto launch_ini = LaunchIni(user_ini);
         Check(VR::Ini::ValueOf(launch_ini, "stereo_mode") == "2" &&
                   VR::Ini::ValueOf(launch_ini, "late_warp") == "0" &&
                   VR::Ini::ValueOf(launch_ini, "refresh_hz") == "90" &&
+                  VR::Ini::ValueOf(launch_ini, "frame_cap") == "auto" &&
                   VR::Ini::ValueOf(launch_ini, "game_fps") == "90" &&
                   VR::Ini::ValueOf(launch_ini, "eye_size") == "auto",
               "renderer keys set for the native preset");
         Check(VR::Ini::ValueOf(launch_ini, "laser") == "1" && launch_ini.starts_with("# mine\r\n"),
               "player keys and comments kept");
         Check(LaunchIni(launch_ini) == launch_ini, "renderer keys are idempotent");
+        {
+            // The streaming mirror (Profile::stream_mirror): on writes every frame + the wide
+            // view; off takes back only those values (a hand-set view stays).
+            const auto on = LaunchIni(user_ini, StereoPreset::Native, 90, false, true);
+            Check(VR::Ini::ValueOf(on, "desktop_mirror") == "1" &&
+                      VR::Ini::ValueOf(on, "desktop_mirror_view") == "wide",
+                  "streaming mirror on: every frame, both eyes wide");
+            const auto off = LaunchIni(on, StereoPreset::Native, 90, false, false);
+            Check(!VR::Ini::ValueOf(off, "desktop_mirror") &&
+                      !VR::Ini::ValueOf(off, "desktop_mirror_view") &&
+                      VR::Ini::ValueOf(off, "laser") == "1",
+                  "streaming mirror off: its lines go, the rest stays");
+            const auto mine =
+                LaunchIni(user_ini + "desktop_mirror_view=left\r\ndesktop_mirror=1\r\n");
+            Check(VR::Ini::ValueOf(mine, "desktop_mirror_view") == "left" &&
+                      VR::Ini::ValueOf(mine, "desktop_mirror") == "1",
+                  "streaming mirror off keeps a hand-set mirror");
+        }
         for (const auto preset : {StereoPreset::Native, StereoPreset::Dibr}) {
             for (const float detected : {72.f, 90.f, 120.f, 0.f}) {
                 const int rate = GameRefreshRate(true, 144, detected);
-                const auto following = LaunchIni(user_ini + "game_fps=0\r\n", preset, rate, true);
+                const auto following = LaunchIni(user_ini + "game_fps=60\r\n", preset, rate, true);
                 Check(VR::Ini::ValueOf(following, "game_fps") == "0" &&
+                          following.find("game_fps=60\r\n") == std::string::npos &&
                           VR::Ini::ValueOf(following, "refresh_hz") == "0" &&
                           Json::parse(LaunchConfig("{}", save_home, rate))["GPU"]["vblank_frequency"] == rate,
                       "follow headset leaves the cap to the game's session refresh (game_fps=0, its "
@@ -722,7 +800,8 @@ int main() {
                      {"visceral", "lantern", "monocular", "unarmed", "two hand", "corpse", "molotov",
                       "music box", "bell", "shoulder", "lever", "throw", "vial", "dual",
                       "amygdalan arm", "boom hammer", "logarius wheel", "doll respec", "ladder",
-                      "wheelchair", "skip cutscene"})
+                      "wheelchair", "skip cutscene", "impale", "vault", "scrape", "blood wave",
+                      "knockdown", "unroll", "whirligig"})
                     Check(count(guide, needle) > 0, (std::string("the guide finds ") + needle).c_str());
                 // Kos Lights is a secret: never in the guide.
                 Check(count(guide, "kos lights") == 0 && count(guide, "cigarette") == 0,
@@ -813,7 +892,7 @@ int main() {
                               help("Spear grip").empty() &&
                               help("Simon's Bowblade").find("half a second") == std::string::npos &&
                               help("Grip guide").find("no right-grip hold") != std::string::npos &&
-                              help("Weapon specials").find("right trigger to spin") != std::string::npos,
+                              help("Whirligig Saw").find("right trigger to spin") != std::string::npos,
                           "optimized guide does not teach inactive grip transforms or left-trigger spin");
                     Check(help("Two-hand a weapon").find("release it to let go") != std::string::npos,
                           "optimized Hold guide explains trigger release");
@@ -828,6 +907,9 @@ int main() {
                         Check(help("Lock on").find("to lock on to an enemy") != std::string::npos &&
                                   help("Two-hand a weapon").find("left trigger") == std::string::npos,
                               "inactive optimized preference does not advertise optimized bindings");
+                        if (std::string_view(key) == "two_hand_optimized_controls")
+                            Check(help("Whirligig Saw").find("left trigger to spin") != std::string::npos,
+                                  "the original saw uses the support-hand trigger to grind");
                         if (std::string_view(key) != "two_hand_optimized_controls")
                             Check(help("Dual blades").find("squeeze the left grip to split") !=
                                       std::string::npos && help("Transform by hand").empty(),
@@ -1019,7 +1101,28 @@ int main() {
                   Read(paths.User() / "patches" / "bbvr_patch.xml") ==
                       PatchForVersion(patch_template, "01.00"),
               "headset patch passed by name from user/patches");
+        Check(std::wstring(argv[2]) == L"--fullscreen" && std::wstring(argv[3]) == L"false",
+              "the light desktop view opens in a window");
         LocalFree(argv);
+        {
+            // Fullscreen goes with the wide mirror alone (no fullscreen box since 2026-11-30): an
+            // old profile's fullscreen choice no longer makes the light view fullscreen.
+            auto fullscreen_of = [&](bool stream_mirror, bool old_fullscreen) {
+                auto p = profile;
+                p.stream_mirror = stream_mirror;
+                p.fullscreen = p.fullscreen_chosen = old_fullscreen;
+                const auto launch = Prepare(p, paths, StereoPreset::Native);
+                int n{};
+                auto args = CommandLineToArgvW(launch.command.c_str(), &n);
+                const std::wstring value = n > 3 ? args[3] : L"";
+                LocalFree(args);
+                return value;
+            };
+            Check(fullscreen_of(true, false) == L"true", "the wide mirror starts fullscreen");
+            Check(fullscreen_of(false, true) == L"false",
+                  "an old fullscreen choice leaves the light view in a window");
+            Prepare(profile, paths, StereoPreset::Native);
+        }
         auto environment = [](const LaunchPlan &p) {
             std::set<std::wstring> out;
             for (const wchar_t *at = p.environment.data(); *at; at += wcslen(at) + 1)
@@ -1027,6 +1130,23 @@ int main() {
             return out;
         };
         auto env = environment(plan);
+        {
+            constexpr auto key = L"VR_MIRROR_STABILIZE=1";
+            SetEnvironmentVariableW(L"VR_MIRROR_STABILIZE", L"1");
+            auto p = profile;
+            p.stream_mirror = true;
+            p.mirror_stabilization = false;
+            Check(!environment(Prepare(p, paths)).contains(key),
+                  "unchecked stabilization strips the inherited override");
+            p.mirror_stabilization = true;
+            Check(environment(Prepare(p, paths)).contains(key),
+                  "wide mirror passes enabled stabilization");
+            p.stream_mirror = false;
+            Check(!environment(Prepare(p, paths)).contains(key),
+                  "the light mirror never enables stabilization");
+            SetEnvironmentVariableW(L"VR_MIRROR_STABILIZE", nullptr);
+            Prepare(profile, paths, StereoPreset::Native);
+        }
         Check(std::none_of(env.begin(), env.end(), [](const auto& entry) {
             return entry.starts_with(L"BBVR_BENCHMARK") || entry.starts_with(L"BBVR_SHADER_CACHE_ROOT=");
         }), "normal launch strips inherited benchmark input lock and cache override");
@@ -1506,7 +1626,8 @@ int main() {
               "controls", "inject", "x_button", "laser", "grip_adjust", "seated", "body_cutaway",
               "body_mode",
               "ipd_mm", "hud_vitals", "vitals_heartbeat", "vitals_edge", "ui_counters",
-              "hit_vignette", "ui_hud_scale_deg", "player_hp_bonus_pct", "empty_vial_refill",
+              "hit_vignette", "dodge_glow", "ui_hud_scale_deg", "player_hp_bonus_pct", "empty_vial_refill",
+              "low_bullet_refill",
               "dodge_iframes_extra", "melee_kill_ragdoll", "melee_ragdoll_impulse", "melee_stamina_pct", "aa_mode", "lod_bias",
               "ui_enemy_hp_bars", "ui_boss_bar", "body_align", "body_posture", "body_lean_side_deg",
               "body_comfort", "body_align_ms", "holster_mode", "holster_haptics",
@@ -1700,7 +1821,8 @@ int main() {
                  {"dodge_iframes_extra", "Off"}, {"first_person", "First person"},
                  {"cinematic", "On"}, {"frame_overlap", "On"}, {"ui_counters", "Look down"},
                  {"ui_hud_scale_deg", "Medium"}, {"hud_vitals", "Wrist gauge"},
-                 {"hit_vignette", "On"}, {"doll_respec", "On"}, {"holster_mode", "Grip + Body"},
+                 {"hit_vignette", "On"}, {"dodge_glow", "On"}, {"doll_respec", "On"},
+                 {"holster_mode", "Grip + Body"},
                  {"lamp_travel", "On"}, {"physical_levers", "On"}, {"physical_summon_bell", "On"},
                  {"holster_haptics", "On"}, {"shoulder_vial", "On"}, {"shoulder_switch", "On"},
                  {"aa_mode", "SMAA"}, {"lod_bias", "Performance"}, {"eye_adaptation", "On"},
@@ -1826,6 +1948,21 @@ int main() {
             }
             Check(vial == hp + 1, "free vials sit right after Extra health");
         }
+        // Free bullets when low (core/vr/vial_refill.h, 2026-11-30): 0..20, the code's 5 shown
+        // when vr.ini has no value; on no tab of the page, so launcher-only. Its 0 (none) is in
+        // its range: a plain 0, never a `zero` text, which would add a second stop under it (the
+        // slider's two stops for 0, and a keyboard step that could not leave them).
+        const auto bullets = row_of("low_bullet_refill");
+        Check(bullets.Number() && !bullets.sign && bullets.min == 0 && bullets.max == 20 &&
+                  bullets.step == 1 && bullets.fallback == 5 && !bullets.zero &&
+                  NumberValue(bullets, 0) == "0" && NumberValue(bullets, 8) == "8" &&
+                  bullets.category == std::string_view("Difficulty") && bullets.group &&
+                  std::string_view(bullets.group) == LauncherOnlyGroup,
+              "free bullets when low is 0..20, 5 by default, in Difficulty");
+        // (No number row whose range starts at 0 or below may have a `zero` text, for that reason.)
+        for (const auto &row : Settings())
+            Check(!(row.Number() && row.zero && row.min <= 0),
+                  "a zero text is only for a 0 below the row's range");
         Check(row_of("ui_enemy_hp_bars").options.size() == 4 &&
                   row_of("ui_enemy_hp_bars").options[3].ini_only,
               "health bars keep the page's file-only Enemies only");
@@ -2037,6 +2174,23 @@ int main() {
                       detailed[3].find("Thread ID: 1234") != std::string::npos &&
                       detailed[6].find("Accessed memory: free") != std::string::npos,
                   "copied report keeps the fault location and all diagnostic continuations");
+            // The game's sure note (crash_record.cpp, 2026-12-06): its own lines, the memory
+            // left among them, stay with it, and "out of memory" there brings the advice.
+            std::ofstream(logs.User() / "log" / "crash.txt", std::ios::binary)
+                << "2026-12-06 12:00:00 [thread 1] older note\n"
+                   "2026-12-06 12:00:01 [thread 4242] exception 0xc0000005 at 0x7ff600001234, "
+                   "writing 0x8\n"
+                   "  memory: the game held 6481 MiB (at most 6490); Windows could give it 0 MiB "
+                   "more (limit 6500 MiB); RAM 9000 MiB free of 32700\n"
+                   "  out of memory: Windows had almost nothing more to give the game\n"
+                   "  in shadps4.exe+0x1234\n"
+                   "  thread name: GAME_MainThread\n";
+            const auto sure = LogProblems(logs);
+            Check(sure.size() == 8 && sure[0].find("ran out of memory") != std::string::npos &&
+                      sure[2].find("exception 0xc0000005") != std::string::npos &&
+                      sure[3].find("the game held 6481 MiB") != std::string::npos &&
+                      sure[5].find("shadps4.exe+0x1234") != std::string::npos,
+                  "the sure note's memory lines stay with it and bring the memory advice");
             {
                 std::ofstream record(logs.User() / "log" / "crash.txt", std::ios::binary);
                 for (int i = 0; i < 100; ++i)
@@ -2307,6 +2461,96 @@ int main() {
             bnd.resize(0x120);
             Check(Sky::ReadBnd4(bnd).empty(), "weapons: a truncated BND4 lists nothing");
             }
+        }
+        {
+            // The desktop shortcut opens the launcher (2026-11-29); an old Play shortcut of this
+            // app's (it started the game with --play) becomes the new one, another copy's stays.
+            // In a test folder, never the real desktop.
+            CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            const auto desk = root / "desktop";
+            fs::create_directories(desk);
+            std::wstring self(32768, L'\0');
+            self.resize(GetModuleFileNameW(nullptr, self.data(), DWORD(self.size())));
+            const auto make = [](const fs::path &file, const std::wstring &target,
+                                 const wchar_t *arguments) {
+                Microsoft::WRL::ComPtr<IShellLinkW> link;
+                Microsoft::WRL::ComPtr<IPersistFile> persist;
+                Check(SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                                 IID_PPV_ARGS(&link))) &&
+                          SUCCEEDED(link->SetPath(target.c_str())) &&
+                          SUCCEEDED(link->SetArguments(arguments)) &&
+                          SUCCEEDED(link.As(&persist)) &&
+                          SUCCEEDED(persist->Save(file.c_str(), TRUE)),
+                      "shortcut: a test shortcut is made");
+            };
+            // Target and arguments, or empty when it cannot be read.
+            const auto read = [](const fs::path &file) {
+                Microsoft::WRL::ComPtr<IShellLinkW> link;
+                Microsoft::WRL::ComPtr<IPersistFile> persist;
+                std::wstring target(32768, L'\0'), arguments(32768, L'\0');
+                if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                            IID_PPV_ARGS(&link))) ||
+                    FAILED(link.As(&persist)) || FAILED(persist->Load(file.c_str(), STGM_READ)) ||
+                    FAILED(link->GetPath(target.data(), int(target.size()), nullptr,
+                                         SLGP_RAWPATH)) ||
+                    FAILED(link->GetArguments(arguments.data(), int(arguments.size()))))
+                    return std::pair<std::wstring, std::wstring>{};
+                target.resize(wcslen(target.c_str()));
+                arguments.resize(wcslen(arguments.c_str()));
+                return std::pair{target, arguments};
+            };
+            const auto opens_launcher = [&](const fs::path &file) {
+                const auto [target, arguments] = read(file);
+                std::error_code error;
+                return !target.empty() && fs::equivalent(target, self, error) && arguments.empty();
+            };
+            const auto made = CreateDesktopShortcut(desk);
+            Check(made == desk / L"Bldbrne-VR.lnk" && opens_launcher(made),
+                  "shortcut: Bldbrne-VR opens this launcher, no --play");
+            {
+                // Its icon: the full app-icon.ico the build copies beside the exe (the exe carries
+                // only the 16 to 64 px frames).
+                const auto full_icon = fs::path(self).parent_path() / L"app-icon.ico";
+                Microsoft::WRL::ComPtr<IShellLinkW> link;
+                Microsoft::WRL::ComPtr<IPersistFile> persist;
+                std::wstring icon(32768, L'\0');
+                int index = -1;
+                Check(fs::is_regular_file(full_icon) &&
+                          SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                                     IID_PPV_ARGS(&link))) &&
+                          SUCCEEDED(link.As(&persist)) &&
+                          SUCCEEDED(persist->Load(made.c_str(), STGM_READ)) &&
+                          SUCCEEDED(link->GetIconLocation(icon.data(), int(icon.size()), &index)) &&
+                          fs::path(icon.c_str()) == full_icon && index == 0,
+                      "shortcut: its icon is the full app-icon.ico beside the launcher");
+            }
+            Check(!RepairDesktopShortcut(desk), "shortcut: this launcher's own is left as it is");
+            fs::remove(made);
+            make(desk / L"Play Bldbrne-VR.lnk", self, L"--play");
+            make(desk / L"Play BB-VR.lnk", self, L"--play");
+            Check(RepairDesktopShortcut(desk) && opens_launcher(desk / L"Bldbrne-VR.lnk") &&
+                      !fs::exists(desk / L"Play Bldbrne-VR.lnk") &&
+                      !fs::exists(desk / L"Play BB-VR.lnk"),
+                  "shortcut: this app's old Play shortcuts become the launcher's");
+            fs::remove(desk / L"Bldbrne-VR.lnk");
+            // Another working copy's (its exe is there, in another folder): left alone.
+            const auto other = root / "other-copy";
+            fs::create_directories(other);
+            Write(other / "Bldbrne-VR.exe", "x");
+            make(desk / L"Play Bldbrne-VR.lnk", (other / "Bldbrne-VR.exe").native(), L"--play");
+            Check(!RepairDesktopShortcut(desk) && fs::exists(desk / L"Play Bldbrne-VR.lnk") &&
+                      !fs::exists(desk / L"Bldbrne-VR.lnk") &&
+                      read(desk / L"Play Bldbrne-VR.lnk").second == L"--play",
+                  "shortcut: another copy's Play shortcut stays");
+            make(desk / L"Bldbrne-VR.lnk", (other / "Bldbrne-VR.exe").native(), L"");
+            Check(!RepairDesktopShortcut(desk) &&
+                      read(desk / L"Bldbrne-VR.lnk").first == (other / "Bldbrne-VR.exe").native(),
+                  "shortcut: another copy's Bldbrne-VR stays");
+            // One whose exe is gone (an older copy here, removed): made again for this one.
+            fs::remove(other / "Bldbrne-VR.exe");
+            Check(RepairDesktopShortcut(desk) && opens_launcher(desk / L"Bldbrne-VR.lnk") &&
+                      !fs::exists(desk / L"Play Bldbrne-VR.lnk"),
+                  "shortcut: one whose exe is gone is made again for this launcher");
         }
         std::cout << checks << " checks passed\n";
         fs::remove_all(root);

@@ -19,6 +19,7 @@
 #include "core/vr/play_style.h"
 #include "core/vr/aa_mode.h"
 #include "core/vr/assist_settings.h"
+#include "core/vr/lean_dodge.h"
 #include "core/vr/cinematic_state.h"
 #include "core/vr/space_shift.h"
 #include "core/vr/vial_refill.h"
@@ -582,6 +583,11 @@ struct Settings {
     // held, a pause) always present as before.
     s32 desktop_mirror{2};
     u8 desktop_mirror_view{2};
+    // desktop_mirror_view=wide: the distance (m) at which the two eyes line up where they join
+    // (VR::DesktopMirror::LeftEyeShift; VR_TUNE mirror.join_m). The eyes see near things from
+    // 6.4 cm apart, so at the join they repeat; 2 m lines up walls and enemies a few metres away
+    // (the sky about 30 px off, blended). 0 = infinity (the sky lines up, as before 2026-11-29).
+    float desktop_mirror_join_m{2.0f};
     // Frame cap: the game's frame time a whole number of headset refreshes, so every game frame
     // stays up equally long (an even cadence). -1 = auto (120 Hz: 60 fps, 40 when 60 cannot be
     // held; 90 Hz: 45; 80 Hz: 40; 72 Hz: no cap), 0 = off (the game's own 60; the default until
@@ -591,14 +597,14 @@ struct Settings {
     // row): the game's frame rate by hooks in its code (bbport's), every frame-tied value
     // following the frame's real time, instead of the community's 60 FPS++ patch (frame_hooks=0).
     // game_fps: the highest frame rate the game then runs at (20 .. 480; 0 = the headset's
-    // refresh), live; the launcher writes it from its game frame-rate cap.
+    // refresh by default), live; the launcher writes it from its game frame-rate cap.
     bool frame_hooks{true};
     bool frame_hooks_seen{false}; // the one-time frame_hooks=1 switch (0.8.2) ran
     // nvidia_max_power (renderer_vulkan/vr_nvidia_profile.h, read at start): the NVIDIA driver
     // profile of the executable prefers maximum performance (GPU clocks held up while the CPU-bound
     // frame leaves it idle); 0 takes back what this set. No menu row.
     bool nvidia_max_power{true};
-    s32 game_fps{60};
+    s32 game_fps{0};
     bool sim_motion{true};           // --vr-sim: animate the synthetic head
     bool gestures{true};             // swing the right controller to attack
     bool controls_classic{false};    // controls=classic: buttons only (no swings)
@@ -636,6 +642,16 @@ struct Settings {
     bool heavy_button{false};        // heavy=button: the right trigger holds R2 directly
     bool heavy_arc{true};            // a big swing from a wound-up start is a heavy attack
     float heavy_arc_deg{150.0f};     // blade sweep for a heavy (seated: x0.85)
+    // A rigid weapon's heavy also takes hand speed, each weapon its own (core/vr/windup_weapon.h
+    // HeavySpeeds; the user, 2026-12-01): this times the table (1 = as it is, 0 = off: every
+    // weapon's 2.5 m/s).
+    float heavy_speed_scale{1.0f};
+    // The trigger's heavy still takes a real swing: m/s of hand (its peak, from the head) a swing
+    // armed by the trigger as a heavy needs, slower it is a light (the user, 2026-12-01: "it needs
+    // to be at least 4.6m/s otherwise it's a light", then "Maybe 4.4m/s floor for trigger heavy";
+    // core/vr/windup_weapon.h TriggerHeavySpeed). 0 = off: any swing, as it was. The charged
+    // attack is not asked.
+    float trigger_heavy_speed{4.4f};
     float heavy_windup_deg{130.0f};  // blade angle from forward that counts as wound up (110 until 2026-11-01)
     bool seated{false};              // seated play: smaller heavy arc and wind-up
     bool heavy_ready_tick{true};     // soft click when the weapon is wound up
@@ -748,6 +764,11 @@ struct Settings {
     // attack takes HP (in over 60 ms, out over hit_vignette_fade_ms; 70% .. 100% of the strength by the HP lost,
     // full from a quarter of max HP). Never for HP lost without a hit (poison, toxic, ...).
     bool hit_vignette{true};
+    // Dodge glow (VR overlay, core/vr/dodge_glow.h): while a quick lean or duck protects the
+    // hunter, a soft blue glow at the edge of the view on the side the head went (right, left, the
+    // bottom for a duck or a lean back), whatever he holds. 0: only the Blade of Mercy
+    // and Rakuyo split in two show theirs. The breath of air with it always plays.
+    bool dodge_glow{true};
     float hit_vignette_strength{0.3f}; // opacity at the edge of the view, 0 .. 1
     std::array<float, 3> hit_vignette_color{0.8f, 0.05f, 0.04f}; // display colour (sRGB) 0 .. 1
     float hit_vignette_fade_ms{500.0f}; // how long it takes to fade out after the flash
@@ -1059,8 +1080,9 @@ struct Settings {
     // The lock-on marker (the glow on the locked-on target; ui_layer=1): drawn this much smaller
     // about its own centre (so it stays on the target) and this much fainter (its alpha and glow),
     // on the UI layer only (the desktop mirror keeps the game's). 1 / 1 = as the game draws it.
-    // Nothing else of the UI changes (VR::Ui::LockMarker, vr_ui_resolve.comp).
-    float ui_lock_marker_scale{0.88f};
+    // Nothing else of the UI changes (VR::Ui::LockMarker, vr_ui_resolve.comp). 0.6 (the user,
+    // 2026-11-28: "made the little icon it has smaller"; 0.88 before).
+    float ui_lock_marker_scale{0.6f};
     float ui_lock_marker_alpha{0.82f};
     // The bars over the enemies you hit or lock on to, with their damage numbers (the HUD movie's
     // 8 EnemyTag clips, core/vr/bloodborne_enemy_bars.h); 0 = hidden, live (the VR page's Graphics >
@@ -1175,11 +1197,13 @@ struct Settings {
     // above, as orbit_pitch_deg), so a tall enemy does not lift the camera high. 90 = no cap.
     float lockon_pitch_max_deg{90.0f};
     // Lock-on follow (core/vr/lock_follow.h), first person: 0 off, 1 snap, 2 smooth, 3 centred
-    // (always centred; the game's camera faces the target in every mode but off). Locked on,
-    // the view turns (yaw only) when the target moves lockon_follow_zone_deg from where it
-    // belongs; your head more than lockon_cancel_deg from it for lockon_cancel_s releases the lock
-    // (0 s = never); smooth turns at most lockon_follow_deg_per_s.
-    int lockon_follow{0};
+    // (always centred; the game's camera faces the target in every mode but off). The VR page:
+    // Off / Snap (1) / Smooth (3); 2 is vr.ini only. Locked on, the view turns (yaw only) when the
+    // target moves lockon_follow_zone_deg from where it belongs; your head more than
+    // lockon_cancel_deg from it for lockon_cancel_s releases the lock (0 s = never); smooth turns
+    // at most lockon_follow_deg_per_s. Centred by default (the user, 2026-11-28: "let's turn on
+    // the new logic ... 2 modes. One for snap and one for smooth"; Off until then).
+    int lockon_follow{3};
     float lockon_follow_zone_deg{30.0f};
     float lockon_cancel_deg{40.0f};
     float lockon_cancel_s{0.25f};
@@ -1191,6 +1215,9 @@ struct Settings {
     // Up close (metres from the hunter to the lock point, along the ground: under a big boss, or
     // one lunging through you) the view holds still; it follows again 0.4 m further out. 0 = never.
     float lockon_follow_near_m{0.8f};
+    // Only while the game shows a boss bar (the user, 2026-11-28: "made this new lock on only for
+    // bosses"); there the turn stick lets go and turns. 0 = every enemy you lock on to.
+    bool lockon_follow_bosses_only{true};
     // Lock-on follow: a direction held on the left stick keeps going the same way in the world
     // through the view's follow turns, easing back to the view over this long (seconds; letting
     // go or pushing a new way ends it at once). 0 = the stick always follows the view.
@@ -1205,10 +1232,19 @@ struct Settings {
     bool follow_rigid_seen{false}; // the one-time follow_smoothing_ms 25 -> 0 migration ran
     // The hands' tremor damped while they are nearly still (core/vr/hand_tremor_filter.h).
     bool hand_tremor_filter{true};
-    // In unarmed mode (the shoulder's empty slot) a hand's fingers follow its controller: the thumb
-    // closes on a touched button, the index points off the trigger and closes with it, the other
-    // three close with the grip (core/vr/hand_rig.h, the tester 2026-11-02). 0: the game's own.
+    // In unarmed mode (bare fists: the shoulder's hold or the game's own empty slot) a hand's
+    // fingers follow its controller: the thumb closes on a touched button, the index points off
+    // the trigger and closes with it, the other three close with the grip (core/vr/hand_rig.h,
+    // the user 2026-11-02). 0: the game's own.
     bool hand_rig{true};
+    // ... and each finger meets what the hand touches on its own: folded at a wall, resting on a
+    // surface or over the weapon in the other hand, which the palm stops at (core/vr/finger_touch.h,
+    // the user 2026-11-29; needs hand_rig and weapon_wall). No sparks, no strike. 0: fingers pass
+    // through everything and the bare hand through the other weapon, as before.
+    bool hand_touch{true};
+    // The game's loading pages show a VR tip now and then, worded for your controls
+    // (core/vr/loading_tips.h). 0: the game's own pages only. Acts at the next loading page.
+    bool loading_tips{true};
     // In unarmed mode the bare hands push corpses (the game's own ragdolls) around, and a squeeze
     // while touching one holds it: dragged, lifted, thrown, within a hand's strength, the rest of
     // it heavier than the game's gravity (core/vr/corpse_hands.h, the tester 2026-11-02). 0: hands
@@ -1246,7 +1282,7 @@ struct Settings {
     bool lean_dodge{false};
     // m/s head speed (1.3 until 2026-10-27, 1.18 until 2026-11-01, 1.12 until 2026-11-08, 1.08
     // and then 1.07 until 2026-11-10, 1.04 until 2026-11-17, 1.00 until 2026-11-20)
-    float lean_dodge_speed{0.96f};
+    float lean_dodge_speed{Lean::DefaultSpeed};
     float lean_dodge_dist_m{0.11f}; // head travel within 250 ms (0.15, then 0.12 until 2026-11-08)
     float lean_dodge_cooldown_ms{600.0f}; // between two lean dodges
     // Physical evasion (core/vr/bloodborne_evasion.h): your real lean, step and duck move the
@@ -1269,6 +1305,9 @@ struct Settings {
     // Blood Vials the game's own refill (a death, a lamp) adds when it leaves none carried and
     // none stored, 1..8 (core/vr/vial_refill.h; offline only).
     s32 empty_vial_refill{Lamps::DefaultVialsWhenOut};
+    // Quicksilver Bullets a refill (a death, a lamp) tops the carried ones up to when it leaves
+    // fewer carried and none stored, 0..20, 0 = none (core/vr/vial_refill.h; offline only).
+    s32 low_bullet_refill{Lamps::DefaultBulletsWhenLow};
     // Weapon voice lines (core/vr/weapon_voice.h): a weapon's line the first time it comes to hand
     // (with the default motion controls, first person); its volume in % (0..200); the lines heard
     // (vr.ini weapon_voice_heard: their keys; remove it to hear them all again).
@@ -1311,6 +1350,7 @@ struct Settings {
     bool lean_100_seen{false}; // the one-time lean_dodge_speed 1.04 -> 1.00 migration ran
     // the one-time lean_dodge_speed 1.00 -> 0.96 and lean_iframes_ms 270 -> 280 migration ran
     bool lean_096_seen{false};
+    bool lean_0925_seen{false}; // migrated the previous 0.96 m/s default once
     // the one-time lean_iframes_cooldown_ms 480 -> 470 migration ran
     bool lean_cd_470_seen{false};
     bool heavy_130_seen{false}; // the one-time heavy_windup_deg 110 -> 130 migration ran
@@ -1333,6 +1373,15 @@ struct Settings {
     // stays (pure fun).
     bool dodge_attack{true};
     bool dodge_attack_iframes{false};
+    // A gun shot through a hit reaction (core/vr/anim_classes.h GateOut::hit_shoot; the user,
+    // 2026-11-30): staggered by an enemy's hit, in a combo even, a gun that fires at the pull
+    // (gun_fire=direct: pistols, the Repeating Pistol, the Blunderbuss, the rifles) still fires
+    // (it needs a bullet and stamina above zero, as every pull; its parry is the game's). The
+    // weapons the game's own L2 fires (cannons, the Gatling Gun, the sprays) wait as before, and
+    // so do swings, dodges, items and the transform. Only on your feet: not knocked down,
+    // launched, grabbed or dead. 0 = the pull waits for the stagger's own window, as the game.
+    // Needs arm_keep_on_hit=1 (a stagger that takes the arms takes the shot too).
+    bool hit_shoot{true};
     // Cinematic flat mode: scripted full-body animations on the virtual screen.
     bool cinematic{true};
     bool cinematic_visceral{true};          // your viscerals, ripostes, backstabs
@@ -1419,6 +1468,9 @@ struct Settings {
     // ground where the area has it (Mist::AreaShare: the Forbidden Woods). It takes the moonlight's
     // colour, so it shows with moon_shafts on. Acts at once.
     bool ground_mist{true};
+    // Its rolling form (the Forbidden Woods, the Hunter's Dream) and Hemwick's low ribbons, since
+    // 2026-11-29. 0: the still mist from before. Read at start (core/vr/rolling_mist.h).
+    bool rolling_mist{true};
     // Their quality, points per ray (MoonShafts::QualitySteps): 0 low, 1 medium, 2 high. Read at
     // start; VR_MOON_SHAFTS_QUALITY overrides it.
     int moon_shafts_quality{1};
@@ -1533,7 +1585,8 @@ struct Settings {
     // ladder skip ON for vr by default"). Off: the flat climb as before. Live.
     bool cinematic_ladder_skip{true};
     bool ladder_skip_on_seen{false}; // the one-time cinematic_ladder_skip 0 -> 1 switch ran
-    float cinematic_ladder_skip_speed{6.0f}; // 3 -> 6 (2026-11-06: "even faster")
+    bool lockon_smooth_seen{false};  // the one-time lockon_follow 0 -> 3 switch ran
+    float cinematic_ladder_skip_speed{6.0f}; // 3 -> 6 (the user, 2026-11-06: "even faster")
     bool cinematic_ladder_combat_exit{true};       // attack / damage / blocked returns to VR
     float cinematic_ladder_damage_pct{3.0f};       // smallest damage, % of max HP (0 = any drop)
 };
@@ -1542,6 +1595,7 @@ Settings& GetSettings();
 // Live requests used by the refill hook and the renderer. The Settings fields hold the
 // startup and default values used by the ini parser and the settings page.
 [[nodiscard]] int EmptyVialRefillCount();
+[[nodiscard]] int LowBulletRefillCount();
 struct LampShadowRequest {
     bool enabled{false};
     u8 tier{1};
@@ -1694,6 +1748,7 @@ void PublishLampBoxHidden(bool hidden);
 // main player's update (bloodborne_heal.cpp OnMainPlayerUpdate). The text effects the game queues
 // as it arrives are no banners either.
 void NotePlayerArrival();
+[[nodiscard]] s64 LastPlayerArrivalNs();
 // A new main player less than `seconds` ago.
 [[nodiscard]] bool PlayerArrivedWithin(float seconds);
 void PublishItemPickup(bool shown);
@@ -1757,6 +1812,10 @@ void SetSimulatedHead(bool enabled);
 // ---- OpenXR thread ---------------------------------------------------------------
 void PublishHead(const HeadState& state);
 [[nodiscard]] HeadState GetHead();
+// The head as last tracked: GetHead while it is valid, else the last valid sample (its `valid`
+// false before the first one). For what only needs the headset's eyes (their angles and places),
+// which do not go away with the tracking. Any thread.
+[[nodiscard]] HeadState GetLastTrackedHead();
 // Input frame -> camera and overlay. A stale sample or a recenter cannot keep the lens active.
 void PublishMonocularEye(s32 eye, u32 space_serial, s64 steady_ns, float zoom = 1.0f,
                          float strength = 0.0f);
@@ -1826,6 +1885,7 @@ void ResetFreeCamera(); // game-camera thread, on inactive/cinematic camera
 // ---- Guest camera hook (game thread) ---------------------------------------------
 struct CameraOverride {
     bool active{false};
+    float hand_carry_turn{}; // signed artificial turn applied on this camera update
     float pitch{};      // orbit pitch, game convention: radians, + = down
     float yaw{};        // orbit yaw, game convention: radians, + = turned right
     // The view's pitch (game convention, + = down): your head's (decoupled from the orbit). What
@@ -2146,6 +2206,9 @@ void NoteLockTarget(bool locked, bool have_yaw, float target_yaw, float distance
 // Presenter, its input pass: the view's follow turns since the last call (radians, + = right),
 // for lockon_move_commit_s (LockFollow::MoveCommit).
 [[nodiscard]] float TakeLockFollowTurn();
+// Presenter: the follow has a target with one boss bar up, so the turn stick lets go of the lock
+// and turns (LockFollow::StickLetGo) instead of switching targets.
+[[nodiscard]] bool LockStickLetsGo();
 // Lock-on follow: the game's camera faces the target (the stick's reference): its yaw (game
 // convention). False: the view's own yaw is the game's.
 [[nodiscard]] bool LockAimYaw(float& yaw);

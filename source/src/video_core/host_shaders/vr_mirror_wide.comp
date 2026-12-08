@@ -1,0 +1,63 @@
+// SPDX-FileCopyrightText: 2026 BB-VR contributors
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
+
+// The desktop window's wide view (vr.ini desktop_mirror_view=wide, the launcher's streaming
+// mirror; core/vr/desktop_mirror.h Wide, Presenter::RecordMirrorEye): one flat picture of the
+// window's shape, centred on straight ahead, from both finished eyes. Per window pixel its point
+// on the picture plane (tangents), the left eye left of the join band, the right eye right of it,
+// mixed across it (the 2026-11-28 headset run's "sharp vertical line" was a hard join). One
+// hardware bilinear fetch per pixel (two in the band). DIBR's eyes are read as their stored bytes
+// (the headset's sRGB-encoded bytes, mixed as they are); native stereo's through views of their
+// own sRGB format (pc.size.w): decoded by the sampler, mixed in linear light and encoded again.
+// Written as bytes for a raw copy into the window (pc.size.z: swap R and B for its byte order).
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D eye_l;
+layout(binding = 1) uniform sampler2D eye_r;
+layout(binding = 2, rgba8) uniform writeonly image2D dst_img;
+
+layout(push_constant) uniform WidePush {
+    vec4 l_tan; // the left eye's FOV tangents: left, right, up, down
+    vec4 r_tan; // the right eye's
+    vec4 view;  // the picture's half width and half height, the band's left and right (tangents)
+    ivec4 size; // the window: width, height, swap R and B (1), eyes read decoded (1)
+} pc;
+
+// Linear light to the sRGB curve (the window shows sRGB-encoded bytes).
+vec3 Encode(vec3 l) {
+    l = clamp(l, 0.0, 1.0);
+    return mix(l * 12.92, 1.055 * pow(l, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), l));
+}
+
+vec2 Uv(vec4 t, vec2 p) {
+    return vec2((p.x - t.x) / (t.y - t.x), (t.z - p.y) / (t.z - t.w));
+}
+
+void main() {
+    const ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+    if (o.x >= pc.size.x || o.y >= pc.size.y) {
+        return;
+    }
+    const vec2 f = (vec2(o) + 0.5) / vec2(pc.size.xy);
+    const vec2 p = vec2((f.x * 2.0 - 1.0) * pc.view.x, (1.0 - f.y * 2.0) * pc.view.y);
+    // The right eye's share: 0 left of the band, 1 right of it (no band: the right eye alone).
+    const float w = pc.view.w > pc.view.z ? smoothstep(pc.view.z, pc.view.w, p.x) : 1.0;
+    vec4 c;
+    if (w >= 1.0) {
+        c = textureLod(eye_r, Uv(pc.r_tan, p), 0.0);
+    } else if (w <= 0.0) {
+        c = textureLod(eye_l, Uv(pc.l_tan, p), 0.0);
+    } else {
+        c = mix(textureLod(eye_l, Uv(pc.l_tan, p), 0.0), textureLod(eye_r, Uv(pc.r_tan, p), 0.0),
+                w);
+    }
+    if (pc.size.w != 0) {
+        c.rgb = Encode(c.rgb);
+    }
+    if (pc.size.z != 0) {
+        c = c.bgra;
+    }
+    imageStore(dst_img, o, vec4(c.rgb, 1.0));
+}

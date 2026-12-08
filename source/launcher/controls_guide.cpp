@@ -1,10 +1,11 @@
 #include "controls_guide.h"
-#include "core.h"
+#include "launch_settings.h"
 
 #include <algorithm>
 #include <cctype>
 #include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <format>
 
 #include "core/vr/controls_view.h"
@@ -158,6 +159,10 @@ Config ConfigFrom(const Lookup &value, bool menu_runtime) {
     c.lean_dodge = Flag(value, "lean_dodge", false) && !c.physical_evasion;
     c.grip_adjust = Flag(value, "body", true) && Flag(value, "grip_adjust", true);
     c.snap_turn_deg = Number(value, "snap_turn_deg", 30.0f);
+    // What a gamepad play style sets plays whatever the file holds (third person: a smooth turn).
+    if (const auto style = VR::PlayStyle::Parse(value("play_style").value_or("motion")))
+        if (const auto forced = VR::PlayStyle::ForcedValue(*style, "snap_turn_deg"))
+            c.snap_turn_deg = std::strtof(std::string(*forced).c_str(), nullptr);
     c.seated = Flag(value, "seated", false);
     return c;
 }
@@ -286,9 +291,14 @@ std::vector<Section> Interactions(Platform platform, const Lookup &value, std::s
          "heavy attack. A dull buzz means you're swinging faster than the weapon can keep up.",
          "attack swing light heavy melee hit combo slash windup");
     line("Charged attack",
-         "With most melee weapons, hold the right trigger until a tick makes your next swing "
-         "heavy. Keep holding until the triple buzz for a fully charged attack, then swing. Some "
-         "transformed weapons use the trigger for a special instead.",
+         c.layout.classic ? "Press the right grip for a heavy attack. Hold it to charge." :
+         c.right_grip_draw ? "Hold the right grip to draw the weapon, then use the right trigger "
+                             "to prepare a heavy swing." :
+         !c.swings || !c.melee_physical ? "Tap the right trigger for a heavy attack. Hold it to charge." :
+         "For most weapons, hold the right trigger until the tick (0.22 s), then swing "
+         "briskly for a heavy. A slow stroke can still land light. For a fully charged "
+         "attack, wait for the triple buzz before swinging (1.46 s by default). "
+         "Swinging restarts the charge. Some transformed weapons use the trigger for a special.",
          "charge charged heavy right trigger r2 power");
     line("Weapon weight",
          "Your weapons have weight. Heavy ones take more effort to get moving and keep going "
@@ -306,11 +316,13 @@ std::vector<Section> Interactions(Platform platform, const Lookup &value, std::s
          "transform trick weapon form right grip flick whip cane cutter");
     if (motion_grip && !optimized) {
         line("Transform by hand",
-             "Hunter Axe, Kirkhammer, Ludwig's Holy Blade, Burial Blade, Chikage and Rifle Spear: "
+             "Hunter Axe, Kirkhammer, Ludwig's Holy Blade, Holy Moonlight Sword, Burial Blade, "
+             "Chikage and Rifle Spear: "
              "squeeze the right grip, then grab the handle with your left hand. The weapon stays in "
              "its two-handed form while both hands hold it. Let go with your left hand to change "
              "back.",
-             "transform two handed axe kirkhammer ludwig burial blade chikage rifle spear handle");
+             "transform two handed axe kirkhammer ludwig moonlight burial blade chikage rifle spear "
+             "handle");
         line("Other transforms",
              "Bloodletter: hold the right grip and stab it into your chest. Tonitrus: hold the right "
              "grip and raise it over your head to charge it. Beast Claw: hold the right grip for "
@@ -327,21 +339,59 @@ std::vector<Section> Interactions(Platform platform, const Lookup &value, std::s
                "damaging hit. With Original motion controls and the right grip set to Transform, "
                "you can also pump the right grip and strike the head to light it.",
          "boom hammer furnace fire ignite starter rev pump strike");
-    line("Weapon specials",
-         std::string("Reiterpallasch, transformed: pull the right trigger to shoot from the tip. Rifle Spear, "
-         "transformed: hold the right trigger until the triple buzz, then let go for the blast. "
-         "Stake Driver, transformed: hold the right trigger for a second, then let go. A charged "
-         "blast that hits returns it to its compact form. Holy Moonlight Sword, transformed: "
-         "after a full charge, the wave flies the moment your blade sweeps across where you're "
-         "facing, and hits the enemy in front of you. If a swing never crosses in front of you, "
-         "let go of the trigger mid-swing to send it along the blade (an enemy in front of you "
-         "still takes it). ") +
-         (optimized ? "Whirligig Saw in both hands: hold the right trigger to spin it. "
-                      "Bloodletter, and the Kos Parasite with the Milkweed rune, in two-handed "
-                      "form: the right trigger uses their special attack."
-                    : "Whirligig Saw in both hands: hold a trigger to spin it."),
-         "reiterpallasch rifle spear stake driver moonlight sword wave whirligig saw spin shoot "
-         "blast special");
+    line("Reiterpallasch", "Transform the blade and pull the right trigger to fire from its tip.",
+         "reiterpallasch shoot gun blade special");
+    line("Stake Driver",
+         "Transform the driver, hold the right trigger until the triple buzz, then release to "
+         "blast from the tip. It closes again even if the blast misses.",
+         "stake driver charge blast shoot special");
+    line("Holy Moonlight Sword",
+         "Grab the hilt with both hands to light the blade. "
+         "Fully charge the lit blade and sweep it across your view to send out a wave. "
+         "If you swing beside you, release the trigger mid-swing to send the wave along the blade. "
+         "The wave can aim at an enemy in front of you. It needs one bullet and has a 64% "
+         "chance to spend it. Blood Bullets are used first.",
+         "holy moonlight sword wave charge special");
+    line("Whirligig Saw",
+         optimized ? "With both hands on the saw, hold the right trigger to spin it. Press the "
+                     "spinning teeth into an enemy to grind it." :
+         "With both hands on the saw, hold the left trigger to spin it. Press the spinning "
+         "teeth into an enemy to grind it. The right trigger charges a swing.",
+         "whirligig saw spin grind teeth special");
+    line("Rifle Spear",
+         "With the spear transformed, hold the right trigger until the triple buzz and release "
+         "to fire. To impale, hold the left trigger and thrust the point straight into an enemy "
+         "(not a boss). Once it catches, you can release the left trigger. A pinned enemy moves "
+         "very slowly. Charge the right trigger before or during the pin and release it to fire "
+         "the charged shot. Pull straight back about 30 cm to rip the spear out. A big sideways "
+         "sweep or turn also frees it.",
+         "rifle spear pin impale thrust skewer shoot blast charge");
+    line("Church Pick",
+         "Hold the transformed pick in both hands and keep the left trigger squeezed. Plant it "
+         "on a surface or strike an enemy to anchor. Pull your hands back to slide forward, or "
+         "push them forward to slide back. To vault, move forward and drive the pick down into "
+         "the ground. A running plant is easier and carries you farther.",
+         "church pick hook anchor paddle slide pull push vault jump pole");
+    line("Kirkhammer",
+         "In hammer form, a fast, wide swing can knock lighter enemies off their feet. Charge "
+         "the stroke for the best chance. Heavier enemies are harder to topple.",
+         "kirkhammer hammer knockdown shove stagger weight charged");
+    line("Ludwig's Holy Blade",
+         "With Solid weapons set to On, drag the sword along a wall or floor until you feel a "
+         "knock. Lift it and swing within 0.4 s for a heavy hit that counts as one attack in "
+         "your combo. "
+         "Use the sword in one hand or the greatsword in both. It recovers in seven seconds.",
+         "ludwig holy blade greatsword wall floor scrape drag heavy combo");
+    line("Chikage",
+         "In sword form, draw the blade from its scabbard to coat it in blood for 12 seconds. "
+         "The draw costs a little health and leaves at least 1 HP. The first hit deals bonus "
+         "damage. Make a separate charged swing while the blade is still bloody to spend the "
+         "coat on a short blood wave as the stroke slows.",
+         "chikage scabbard draw sheath blood wave charged coat health");
+    line("Beast Cutter",
+         "In whip form, swing briskly to start unrolling the chain. Once it extends, a slower "
+         "follow-through keeps it out. A small wrist movement can leave the chain folded.",
+         "beast cutter whip chain unroll extend folded");
     if (!c.layout.classic) {
         line("Bloodletter",
              std::string("With physical combat, transform it into the flail. Tap the ") +
@@ -357,10 +407,11 @@ std::vector<Section> Interactions(Platform platform, const Lookup &value, std::s
          "ground in front of you.",
          "amygdalan arm whip tentacle lash jab crack slam chop trigger");
     line("Amygdalan Arm hook",
-         "Hold the right trigger during a lash or jab to catch an enemy. After the initial "
-         "swing, pull back, step back, or swing away to topple an enemy light enough to move. "
-         "Swing it around, then release the trigger to throw it. The tentacle can latch onto "
-         "heavy enemies and bosses, but it cannot pull them.",
+         "Press the right trigger to cast and keep it held through contact. Aim the very tip "
+         "for a reliable catch. A graze can slip. When you feel it bite, let the swing settle, "
+         "then yank to lift a foe you can move. Release the trigger mid-swing to throw. Stronger "
+         "yanks cost more stamina. A hooked enemy moves at about half speed. Bosses resist the "
+         "pull. After two quick catches, give the Arm a moment to recover.",
          "amygdalan arm hook tentacle catch yank throw drag ragdoll trigger");
     line("Kos Parasite",
          std::string("With physical combat and the Milkweed rune, swing to lash the parasite's "
@@ -382,6 +433,12 @@ std::vector<Section> Interactions(Platform platform, const Lookup &value, std::s
                      : motion_grip ? "Squeeze the right grip to close the bow."
                                    : "Squeeze the left grip to close the bow."),
          "bow arrow bowblade simon draw nock shoot quiver archery");
+    line("Bowblade over-draw and volley",
+         "At full draw, stretch your hands about 10 cm further and hold for 2 seconds. The arrow "
+         "is now over-drawn: it goes through enemies. Shoot it steeply up under open sky and 12 "
+         "arrows rain down in three bursts in front of you, the way your body faces. The volley "
+         "costs 3 bullets.",
+         "bow bowblade simon overdraw over-draw pierce through volley rain sky arrows burst");
     line("Grip adjust",
          "Stand still and hold {A}+{B} for about a second: the weapon freezes in place. Hold the "
          "controller the way you like and let go to keep it. Pull the right trigger while it's "
@@ -400,7 +457,8 @@ std::vector<Section> Interactions(Platform platform, const Lookup &value, std::s
     line("Shoot and parry",
          "Point the gun in your left hand and pull the left trigger. It fires where the barrel "
          "points, not where you look. Headshots do extra damage. Shoot an enemy just as it "
-         "attacks to parry it.",
+         "attacks to parry it. With the default settings, a pistol can still fire while a hit "
+         "staggers you on your feet if you have ammo and stamina.",
          "gun pistol blunderbuss shoot fire aim parry headshot");
     line("Aiming line",
          "Turn on Gun laser in VR settings for a thin line from the barrel while you aim.",
@@ -418,10 +476,10 @@ std::vector<Section> Interactions(Platform platform, const Lookup &value, std::s
          "and throw the enemy back.",
          "visceral riposte critical backstab parry stab thrust rip heartbeat", "riposte_style");
     line("Deflect bullets",
-         "Hold your blade in a bullet's path to block it; it costs a little stamina. Swing at it "
-         "on purpose to try to knock it back at the shooter. The better your aim, the better the "
-         "chance.",
-         "deflect bullet block reflect gunshot swat");
+         "Hold your blade in a bullet's path and it glances off to the side for a little "
+         "stamina. A fast, full swing swats it away. Aim the swing at the shooter and it can fly "
+         "back at him. A thrown Molotov can only be swatted with a swing, not blocked.",
+         "deflect bullet block reflect gunshot swat glance molotov bottle");
     line("Plunge attack",
          "Swing as you drop off a ledge, or hold your blade point down while you fall, to hit "
          "whatever you land on. A bigger drop hits harder.",
@@ -429,7 +487,8 @@ std::vector<Section> Interactions(Platform platform, const Lookup &value, std::s
     line("Dodge with your body",
          "Let the blade pass you by. Lean left, right or back, step aside, or bend your knees "
          "to duck under a swing. In standing Motion controls, a quick lean or duck just "
-         "before impact can make you briefly invulnerable. No button press needed. "
+         "before impact can make you briefly invulnerable. Listen for a soft whoosh. With "
+         "Dodge glow on, a blue rim shows which way you dodged while you are protected. "
          "You can still press {A} for a regular dodge.",
          "lean left right backward duck dodge evade sidestep crouch body invulnerable");
     line("Ragdoll kills",
@@ -490,16 +549,19 @@ std::vector<Section> Interactions(Platform platform, const Lookup &value, std::s
                             "the blades side by side and squeeze the left grip, or squeeze the "
                             "right grip.") +
              " Split, rub the blades together four times quickly to hone them: a ding, and each "
-             "blade's next hit lands harder.",
-         "dual wield blades mercy rakuyo split two weapons offhand hone sharpen rub");
+             "blade's next hit lands harder. Land a hit while split, then lean or duck within "
+             "0.9 s for an easier dodge with longer protection. Its blue rim glows more strongly.",
+         "dual wield blades mercy rakuyo split two weapons offhand hone sharpen rub dodge lean duck");
     line("Left-hand attacks",
          "Swing your left hand to attack with what it holds: a second blade, the Beast Claw, a "
          "torch or your fist. Left-hand swings are light attacks. With a pistol in your left hand, "
          "a punch is a fist attack. With a torch or bare fist, pull the left trigger once first.",
          "left hand attack dual wield offhand torch fist punch claw");
     line("Shields",
-         "Hold a Wooden Shield or Loch Shield up in front of you to block.",
-         "shield block wooden loch guard");
+         "Hold a Wooden Shield or Loch Shield up in front of you to block. Punch with the "
+         "raised shield to shove an enemy back. Tap your weapon on the shield three times to "
+         "charge the next bash: it hits harder and staggers.",
+         "shield block wooden loch guard bash shove punch charge");
     line("Torch",
          "Raise the torch to your shoulder or above your head for a bigger flame and more light.",
          "torch fire light flame raise bright dark");
@@ -507,8 +569,10 @@ std::vector<Section> Interactions(Platform platform, const Lookup &value, std::s
     section("Bare hands");
     line("Your fingers",
          "Go unarmed and your fingers follow yours: the thumb on the buttons, the index finger on "
-         "the trigger, the rest with the grip. Squeeze the grip to make a fist.",
-         "bare hands fingers unarmed hand pose point fist");
+         "the trigger, the rest with the grip. Squeeze the grip to make a fist. With hand contact "
+         "and solid weapons enabled, rest a palm against a wall or curl your fingers around the "
+         "weapon in your other hand. Each finger settles as it touches.",
+         "bare hands fingers unarmed hand pose point fist palm touch collision");
     line("Push corpses",
          "Touch a dead enemy with a bare hand to push it around. Walking into a body pushes it "
          "too.",
@@ -561,9 +625,9 @@ std::vector<Section> Interactions(Platform platform, const Lookup &value, std::s
                          "right shoulder and squeeze") +
                  (x_fan ? "" : ", or press {X}") +
                  ". Then stab it into your wrist, arm, chest, belly or thigh to heal. You feel a "
-                 "thump when it works, and a double tick when it can't (full health or no vials "
-                 "left). Let go to put it back. It works mid-fight too: a quick fist at the pouch "
-                 "grabs a vial without firing your gun.",
+                 "thump when it works, and a double tick when it can't (full health or out of "
+                 "vials). Let go to put it back. It works mid-fight too. A quick fist at the "
+                 "pouch grabs a vial without firing your gun.",
              "blood vial heal health potion inject stab wrist pouch belt shoulder", "inject");
     } else {
         line("Blood Vial", "Press {X} to drink a Blood Vial, as in the original game.",
@@ -584,8 +648,8 @@ std::vector<Section> Interactions(Platform platform, const Lookup &value, std::s
          "shake it to switch the light. Put it back and it hangs at your hip.",
          "lantern light lamp dark carry hip");
     line("Tiny Music Box",
-         "Take it from the fan; your right hand is free while you hold it. Grab its little crank "
-         "with your right grip and turn it a full turn to play the tune; keep turning to play it "
+         "Take it from the fan. Your right hand is free while you hold it. Grab its little crank "
+         "with your right grip and turn it a full turn to play the tune. Keep turning to play it "
          "again. Let go of the left grip to put it away and your weapon comes back.",
          "music box tiny crank tune gascoigne play song");
     line("Bells",
@@ -647,9 +711,9 @@ std::vector<Section> Interactions(Platform platform, const Lookup &value, std::s
                               "can't be turned.",
          "shaman bone blade ally stab slash contact charm"},
         {"Choir Bell", "Heals you and your allies. Shake it to ring.", "choir bell heal shake"},
-        {"Augur of Ebrietas", "Point it and hold the trigger for half a second to crush it: it bursts, "
-                              "then the tentacles shoot from your hand where it points. Let go early to "
-                              "cancel. Or eat it at your mouth: they burst out of you, where you look.",
+        {"Augur of Ebrietas", "Point it and hold the trigger for half a second to crush it. It bursts, "
+                              "and the tentacles shoot from your hand where it points. Let go early to "
+                              "cancel. Or eat it at your mouth, and they burst out of you where you look.",
          "augur ebrietas tentacles hunter tool"},
         {"Beast Roar", "Knocks enemies back. Hold the trigger: the claw clenches into a fist, then "
                        "bursts open and roars. Let go early to cancel.",
@@ -692,8 +756,9 @@ std::vector<Section> Interactions(Platform platform, const Lookup &value, std::s
          "pick up pickup loot item collect search");
     line("Doors, chests and lamps",
          "In first person with Immersive VR interactions, press {B} to open doors, gates, chests "
-         "and coffins, light a lamp or knock on a resident's door without stopping. Flat plays "
-         "the hunter's usual animations. Changes to lamps and knocking apply on the next launch.",
+         "and coffins. You can also light a lamp or knock on a resident's door without stopping. "
+         "With it off, the hunter's usual animations play. Changes to lamps and knocking apply on "
+         "the next launch.",
          "door gate chest coffin lamp light open knock resident interaction", "vr_interactions");
     line("Ladder climbs",
          "Start a climb normally. With Scenes on a screen and Skip ladder climbs on, long "
@@ -736,7 +801,8 @@ std::vector<Section> Interactions(Platform platform, const Lookup &value, std::s
     section("Moving");
     line("Move and turn",
          "The {move} moves you and the {turn} turns you. Hold the {turn} down to turn around. "
-         "Snap or smooth turning is in VR settings.",
+         "Snap or smooth turning is in VR settings. In third person with a gamepad, turning is "
+         "always smooth; you still pick the speed.",
          "move walk turn snap smooth stick 180 around", "turning");
     line("Sprint and leap",
          "Click the {move} to sprint; you keep sprinting until you let go of the stick. Click it "
@@ -754,6 +820,10 @@ std::vector<Section> Interactions(Platform platform, const Lookup &value, std::s
          "next item switch quick item cycle");
 
     section("The VR menu");
+    line("Loading tips",
+         "On game version 1.09, the first three loading pages after boot show VR tips by default. "
+         "Each later load has a one-in-three chance to show a tip in place of item lore.",
+         "loading screen tips hints controls lore");
     line("Health and stamina",
          "Look at your left wrist to see your health, stamina and bullets. Look down at your feet "
          "for Blood Echoes and Insight.",

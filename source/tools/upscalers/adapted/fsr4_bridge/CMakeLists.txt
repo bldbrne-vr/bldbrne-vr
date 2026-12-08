@@ -10,7 +10,12 @@ add_library(vr_fsr4_stereo SHARED vr_fsr4_bridge.cpp
     "${provider}/src/ffx_vk_fsr4_v07_schedule.c" "${provider}/src/ffx_vk_fsr4_v07_assets.c")
 target_include_directories(vr_fsr4_stereo PRIVATE "${provider}/include" "${VULKAN_SDK_ROOT}/Include")
 target_compile_definitions(vr_fsr4_stereo PRIVATE _CRT_SECURE_NO_WARNINGS)
-target_link_libraries(vr_fsr4_stereo PRIVATE "${VULKAN_SDK_ROOT}/Lib/vulkan-1.lib")
+if(WIN32)
+    target_link_libraries(vr_fsr4_stereo PRIVATE "${VULKAN_SDK_ROOT}/Lib/vulkan-1.lib")
+else()
+    find_package(Vulkan REQUIRED)
+    target_link_libraries(vr_fsr4_stereo PRIVATE Vulkan::Vulkan)
+endif()
 # FAST bit 45 (EvaluatePair): every command the backend records goes through the bridge's
 # vrFsr4TapeCmd* functions, which forward to Vulkan unless the command buffer is a bridge tape.
 # The pinned source stays byte-identical (IMPORT_FSR.json); only this file's definitions rename

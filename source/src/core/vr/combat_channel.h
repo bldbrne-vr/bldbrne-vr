@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #pragma once
 
@@ -31,9 +31,22 @@ struct SawRequest {
     std::int64_t ns{0};
     float rev{0.0f};
     bool held{false};
+    bool bite_feedback{false};
 };
 void PublishSawRequest(const SawRequest& request);
 bool LatestSawRequest(SawRequest& out);
+// The grinding saw's own attacks (bloodborne_melee.cpp SawAttackTick): their serials have this
+// bit, no window's or other attack's does (the Wheel's grind: 0x40000000).
+inline constexpr std::uint32_t SawSerialBit = 0x80000000u;
+
+// Depth of confirmed saw contact, refreshed at up to 30 Hz while touching. A negative depth
+// clears it once on separation or stop. Only scalar feedback crosses to the presenter.
+struct SawContact {
+    std::int64_t ns{0};
+    float depth{-1.0f};
+};
+void PublishSawContact(const SawContact& contact);
+bool LatestSawContact(SawContact& out);
 
 // Logarius' Wheel's spin (core/vr/wheel_rev.h): a step the left trigger started, played on the
 // weapon only by the game's update (core/vr/bloodborne_transform.cpp). Seqlock (the serial tells
@@ -126,14 +139,22 @@ struct MeleeWindow {
     bool aborted{false};          // closed without committing
     bool verdict_known{false};    // the classifier's light / heavy for a heavy window
     std::uint8_t verdict{0};      // ... (MoveKind)
-    float tip_speed{0.0f};        // m/s, the blade's far end now
+    float tip_speed{0.0f};        // recent tip speed for melee damage (m/s)
+    float current_tip_speed{};    // latest head-relative tip speed for projectile contact
     float tip_peak{0.0f};         // ... the window's peak so far
     float hand_peak{0.0f};        // m/s, the weapon hand's peak (head-relative): the bonus's arm
+    float heavy_speed{0.0f};      // m/s, the hand speed its weapon's heavy takes (0: no rule;
+                                  // core/vr/melee_window.h HitIsLight)
+    float force_peak{0.0f};       // m/s, the hand's peak in its stroke so far (what that asks)
+    bool armed{false};            // the right trigger chose its kind (its early hits: not asked)
+    bool stroke_interrupted{false}; // interrupted or joined a transform, even after commit
     float arc_peak{0.0f};         // rad, the widest its stroke swept (a Beast Claw cut's "wide")
     float since_counted_s{10.0f}; // from the last window that counted to this one's opening
+    std::uint32_t prev_completed{}; // immediately preceding normally completed, paid stroke, else 0
     std::int64_t open_ns{0};      // steady clock
     std::int64_t close_ns{0};     // 0 while open
     std::int64_t ns{0};           // this publication
+    std::int64_t tip_sample_ns{}; // time of the motion sample, including on a window republish
     // The window before it (the game may never see that one closed when both fall into one game
     // frame): its serial and whether it was aborted.
     std::uint32_t prev_serial{0};
@@ -163,6 +184,7 @@ struct MeleeWindow {
     float damage_scale{1.0f};
     std::int32_t chikage_draw_weapon{-1}; // exact equipped right weapon at the draw
     bool blood_blast{false}; // the Bloodletter's blast without its animation (core/vr/blood_blast.h)
+    bool ludwig_scrape{false}; // the heavy bought by scraping Ludwig's sword (either form)
     std::int64_t chikage_coat{}; // expiry identifying the clean blade coat this window may spend
 };
 
@@ -216,7 +238,8 @@ enum class MeleeEventKind : std::uint8_t {
     // hit something on the way down or as it landed.
     Plunge,
     // A right-hand shot's fate (BladeShot): a = its VR::Tricks::Shot, b = 1 fired, 0 no bullets
-    // (the click), -1 refused (why).
+    // (the click), -1 refused (why). The bow's over-drawn arrow shot at the sky (bow_volley): b = 2
+    // as its volley starts to fall, 3 when none comes.
     Shot,
     // A left swing's attack hit an enemy (melee_left; serial: its left window): a = damage.
     LeftHit,
@@ -251,6 +274,12 @@ enum class MeleeEventKind : std::uint8_t {
     // right), b = the right attack's shared-grip flag. Feedback only, never an enemy hit.
     ObjectBreak,
     BloodBlast, // Bloodletter: the game created the physical slam's attack and started its blood FX.
+    ArmLatch,   // The Amygdalan Arm caught a living enemy. One tug on the right hand.
+    ArmRefusal,
+    ArmEscapeWarning, // Standing target is about to break the hook.
+    SpearImpale,
+    SpearSlipping, // The pinned enemy is about to work free (RifleSpear::WarnNs before).
+    GrindHit, // A native saw or Wheel pulse: impact feedback outside ordinary swing windows.
 };
 
 // A shot refused for want of stamina (Shot's why): no arrow, and no game shot in its place.
@@ -266,6 +295,9 @@ struct MeleeEvent {
     // Hit / LeftHit: the damage scale its attack took when it started (MeleeWindow::damage_scale:
     // the split blades', a honed one's), so a hone is spent only by a hit that carried it.
     float scale{1.0f};
+    // Hit: it was paid as a heavy's or a charged attack's (not a light's: melee_window.h
+    // HitIsLight), so the window's budget ends as the hit was paid.
+    bool heavy{false};
 };
 
 // The telegraph (presenter -> game; core/vr/melee_window.h TelegraphTracker): a swing the enemies
@@ -310,12 +342,14 @@ struct BladeShot {
     std::uint32_t serial{0};  // +1 per shot
     std::uint8_t shot{0};     // VR::Tricks::Shot
     bool charged{false};      // the charged row (the big wave)
+    bool over{false};         // Bow only: the over-drawn arrow (core/vr/bow_volley.h)
     std::int64_t press_ns{0}; // steady clock
     // The flight (LOCAL, unit; the wave, the punch), else along the weapon's own line.
     bool dir_valid{false};
     Body::Vec3 dir{};
     std::uint32_t space_serial{0}; // the tracking space `dir` is in (recenters)
     std::uint32_t window{0};       // the swing it belongs to (0: the trigger's)
+    std::int64_t impale_charge{}; // Rifle Spear only: the exact pin this shot spends
     Body::Vec3 slash{}; // MoonWave only: blade travel at peak speed, in dir's tracking space
 };
 
@@ -402,8 +436,15 @@ struct ChikageBlood {
     std::int64_t until_ns{0};
 };
 void PublishChikageBlood(const ChikageBlood& blood);
+std::int64_t ChikageAuraCoat(bool& pending);
+bool ActivateChikageBlood(std::int64_t coat);
+bool ReserveChikageWave(std::int64_t coat, std::int64_t now);
+void FinishChikageWave(std::int64_t coat, bool fired);
 bool LatestChikageBlood(ChikageBlood& out);
-bool SpendChikageBlood(std::int64_t coat, std::int64_t now, float damage);
+// A damaging hit with this coat while it is on the blade (live, not reserved for a wave), from the
+// first swing that lands one after the draw (serial: the swing): the bonus, once per coat (that
+// swing's every hit). The coat stays on either way: only a charged swing's wave spends it.
+bool ChikageBloodBonus(std::int64_t coat, std::int64_t now, float damage, std::uint32_t serial);
 
 // The pose-copy wrapper (one writer).
 void PublishTransformStatus(const TransformStatus& status);

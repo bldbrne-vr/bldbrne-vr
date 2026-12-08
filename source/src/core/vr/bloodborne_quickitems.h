@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #pragma once
 
@@ -58,6 +58,13 @@ void QuickItemsRenderTick(u64 record_id, const float* rows, const float* positio
                                      std::array<float, 3>& position);
 // The held item `goods`'s drawn centre (its model's bounds), the same way: the Blacksky Eye held
 // to your eye is measured from it (core/vr/quick_items.h ToolGesture::Eye).
+// The Great Cold One found, as the frame drew it where its urn stood: its foot and its top
+// (tracking space); false: not drawn within the last 120 ms.
+[[nodiscard]] bool ColdOneFound(u32 space_serial, s64 now_ns, std::array<float, 3>& foot,
+                                std::array<float, 3>& top);
+// The Great Cold One as the hand's frame drew it: its own mouth (tracking space) and the up part
+// of its neck's direction (1 standing, 0 lying flat); false: not drawn within the last 120 ms.
+[[nodiscard]] bool ColdOneDrawn(u32 space_serial, s64 now_ns, std::array<float, 3>& mouth, float& tip);
 [[nodiscard]] bool HeldItemPoint(u32 space_serial, s64 now_ns, s32 goods,
                                  std::array<float, 3>& position);
 // Raw protector ID in the player's arm slot, or -1 when unavailable.
@@ -76,6 +83,15 @@ void QueueQuickUseSound(s32 goods, s32 use_anim);
 // core/vr/bloodborne_gun.cpp, the first bullet of a shot). The next render tick bursts a Molotov
 // of his in flight within molotov_burst_deg of that ray.
 void QuickItemsGunShot(const float* start, const float* ray);
+
+// A whip's lash at an enemy's Molotov (core/vr/bloodborne_whip.cpp; core/vr/bullet_deflect.h
+// LashReaches): the next render tick bursts every enemy bottle in flight the chain reaches, as a
+// gun shot does (it is the hunter's from then on). QuickItemsLashWanted: an enemy's bottle is in
+// flight and molotov_burst is on (one atomic load otherwise); only then the whip hands its
+// chain's `n` points (world, from the hand out) over.
+inline constexpr int LashMaxPoints = 40; // the most points a chain has (whip_chain.h MaxPoints)
+[[nodiscard]] bool QuickItemsLashWanted();
+void QuickItemsLash(const std::array<float, 3>* points, int n);
 
 // The Hand Lantern in the hunter's hand carries a light (core/vr/hand_lantern.h Carry; the hip's
 // lantern is out meanwhile): core/vr/bloodborne_held.cpp lights the palm. Site A's view.

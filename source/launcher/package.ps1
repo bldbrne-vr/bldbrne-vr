@@ -1,10 +1,9 @@
 # SPDX-FileCopyrightText: 2026 BB-VR contributors
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: LicenseRef-GPTL-1.0
 # Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-# Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-# You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-# keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-# licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+# Licensed under the General Purpose Training License 1.0 (GPTL 1.0, https://gptl.ai; its text is
+# LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR, offer your
+# changes under the same licence, and release any model trained on this file as it requires.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$LauncherExe,
@@ -25,6 +24,10 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $launcher = (Resolve-Path -LiteralPath $LauncherExe).Path
+. (Join-Path $PSScriptRoot 'starter_package.ps1')
+# The launcher is also the install folder's starter (launcher/install_root.h): only its program
+# inside, no pictures, extra resources or runtime DLLs to find (starter_package.ps1).
+Assert-ProgramOnly ([IO.File]::ReadAllBytes($launcher)) 'The launcher'
 $runtime = (Resolve-Path -LiteralPath $RuntimeDirectory).Path
 $redist = (Resolve-Path -LiteralPath $RedistDirectory).Path
 if (!(Test-Path -LiteralPath (Join-Path $runtime 'shadps4.exe') -PathType Leaf)) {
@@ -50,6 +53,24 @@ if ($releaseVersion.version -cne $Version -or
 }
 New-Item -ItemType Directory -Path (Join-Path $payload 'runtime') -Force | Out-Null
 Copy-Item -LiteralPath $launcher -Destination (Join-Path $payload 'Bldbrne-VR.exe')
+# The full icon beside the launcher (the desktop shortcut's); the exes carry only its 16 to 64 px
+# frames (launcher.rc). The launcher build puts it there.
+$fullIcon = Join-Path (Split-Path -Parent $launcher) 'app-icon.ico'
+if (!(Test-Path -LiteralPath $fullIcon -PathType Leaf)) { throw "No app-icon.ico beside the launcher ($fullIcon): rebuild the launcher." }
+Copy-Item -LiteralPath $fullIcon -Destination (Join-Path $payload 'app-icon.ico')
+# The launcher's pictures, files in assets/ beside it (launcher/asset_files.h lists them; the build
+# copies them there). Exactly those files ship.
+$assetList = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'asset_files.h'))
+$assetFiles = @([regex]::Matches($assetList, '\{IDR_\w+, L"([^"]+)"\}') | ForEach-Object { $_.Groups[1].Value })
+if ($assetFiles.Count -lt 16) { throw "launcher/asset_files.h lists $($assetFiles.Count) pictures; expected at least 16." }
+$builtAssets = Join-Path (Split-Path -Parent $launcher) 'assets'
+foreach ($file in $assetFiles) {
+    $source = Join-Path $builtAssets $file
+    if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "No $file in the assets folder beside the launcher ($builtAssets): rebuild the launcher." }
+    $target = Join-Path (Join-Path $payload 'assets') $file
+    New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
+    Copy-Item -LiteralPath $source -Destination $target
+}
 Copy-Item -LiteralPath (Join-Path $runtime 'shadps4.exe') -Destination (Join-Path $payload 'runtime/shadps4.exe')
 Get-ChildItem -LiteralPath $runtime -Filter '*.dll' -File | Copy-Item -Destination (Join-Path $payload 'runtime')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'bbvr_patch.xml') -Destination (Join-Path $payload 'runtime/bbvr_patch.xml')
@@ -243,6 +264,7 @@ if (!(Test-Path -LiteralPath $vpk)) {
     dotnet tool install vpk --tool-path $toolsDir --version 1.2.161
     if ($LASTEXITCODE) { throw 'Could not install the pinned packaging tool.' }
 }
+$vpk = Use-OwnStarter $vpk $launcher $work
 $arguments = @('pack','--packId',$PackId,'--packVersion',$releaseVersion.package_version,'--packTitle',$PackTitle,
     '--packDir',$payload,'--mainExe','Bldbrne-VR.exe','--channel',$Channel,'--runtime','win-x64',
     '--delta','None','--shortcuts','StartMenuRoot','--outputDir',$output,
@@ -254,6 +276,7 @@ if ($LASTEXITCODE) { throw "Packaging failed with exit code $LASTEXITCODE" }
 $fullPackage = @(Get-ChildItem -LiteralPath $output -File -Filter '*-full.nupkg')
 if ($fullPackage.Count -ne 1) { throw 'Expected one full package to verify the weapon recordings.' }
 Assert-PackagedWeaponVoices $fullPackage[0].FullName $voiceRecordings
+Assert-PackagedStarter $fullPackage[0].FullName $launcher
 Remove-Item -LiteralPath $work -Recurse -Force # the staging copy (it used to stay behind)
 Get-ChildItem -LiteralPath $output -File | Select-Object Name,Length
 

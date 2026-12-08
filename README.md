@@ -235,7 +235,7 @@ Bloodborne and PlayStation are trademarks of Sony Interactive Entertainment. Rig
 
 No game files are included. You must provide your own lawfully obtained copy of Bloodborne. Please do not request or share game files here.
 
-For software licences, third-party notices and attribution, see [Notices](source/NOTICE.md), [Licence](source/LICENSE) and [Credits](source/CREDITS.md).
+shadPS4's code is licensed under the GPL (v2.0 or later). This project's own work is offered under the [General Purpose Training License 1.0](source/LICENSES/LicenseRef-GPTL-1.0.txt) (GPTL 1.0, <https://gptl.ai>): the launcher and its tools under GPTL 1.0, and this project's files inside the emulator under their GPL-family licence or GPTL 1.0, at your option (files that hold work adapted from other projects keep their GPL-family licence alone). For the details, third-party notices and attribution, see [Notices](source/NOTICE.md), [Licence](source/LICENSE) and [Credits](source/CREDITS.md).
 
 ## Thanks
 
@@ -244,6 +244,17 @@ Thanks to **Dirol** (dishisolo), **BlizzardNight** and **Chip** for awesome feed
 Thanks to **[ID-Gamer](https://github.com/ID-Gamer)** for the third-person gamepad camera work behind the new Gamepad play styles.
 
 ## Changelog
+
+### 0.9.82
+
+[Release notes and downloads](https://github.com/bldbrne-vr/bldbrne-vr/releases/tag/v0.9.82)
+
+- **Simon's Bowblade: over-draw and volley**: stretch past full draw and hold for an arrow that goes through enemies; shoot it at the sky and arrows rain down in front of you.
+- **Block bullets, or swat them** with your blade, and Rifle Spear impales hold their enemy in place.
+- **Uses less memory**: about 1 GB less at high resolutions.
+- **Crashes leave a trace**: the game writes a crash note almost every time.
+- **Better gamepad play**, no soft saves in boss fights, steadier weapon switching, and fixes.
+- **New licence for this project's own work**: GPTL 1.0 (<https://gptl.ai>), starting with the source published for this version.
 
 ### 0.9.79
 

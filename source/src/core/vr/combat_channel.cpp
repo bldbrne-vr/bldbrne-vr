@@ -1,15 +1,16 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #include <array>
 #include <cmath>
 #include <atomic>
 #include <mutex>
+#include <limits>
 
 #include "core/vr/combat_channel.h"
 #include "core/vr/gun_aim.h"
@@ -20,6 +21,7 @@ namespace VR::Combat {
 namespace {
 
 SeqLock<SawRequest> g_saw_request;
+SeqLock<SawContact> g_saw_contact;
 SeqLock<WheelSpin> g_wheel_spin;
 SeqLock<GunPull> g_pull;
 SeqLock<GunStatus> g_status;
@@ -30,7 +32,15 @@ SeqLock<MeleeStatus> g_melee_status;
 SeqLock<MeleeTelegraph> g_melee_telegraph;
 SeqLock<TransformPull> g_transform_pull;
 SeqLock<FurnaceQuench> g_furnace_quench;
+// Positive = paid coat. Negative even = awaiting HP charge, negative odd = wave in flight.
+// Both transient states carry the same generation as the paid coat.
+constexpr auto MaxCoat = std::numeric_limits<std::int64_t>::max() / 2;
+constexpr bool ValidCoat(std::int64_t coat) { return coat > 0 && coat <= MaxCoat; }
 std::atomic<std::int64_t> g_chikage_blood{};
+// The coat whose first-hit bonus a swing took, and that swing (its every hit has it).
+std::mutex g_chikage_first_mutex;
+std::int64_t g_chikage_first_coat{};
+std::uint32_t g_chikage_first_serial{};
 SeqLock<TransformStatus> g_transform_status;
 SeqLock<BladeShot> g_blade_shot;
 
@@ -90,6 +100,14 @@ void PublishSawRequest(const SawRequest& request) {
 
 bool LatestSawRequest(SawRequest& out) {
     return g_saw_request.Load(out);
+}
+
+void PublishSawContact(const SawContact& contact) {
+    g_saw_contact.Store(contact);
+}
+
+bool LatestSawContact(SawContact& out) {
+    return g_saw_contact.Load(out);
 }
 
 void PublishWheelSpin(const WheelSpin& spin) {
@@ -203,18 +221,50 @@ bool LatestFurnaceQuench(FurnaceQuench& out) {
 }
 
 void PublishChikageBlood(const ChikageBlood& blood) {
-    g_chikage_blood.store(blood.until_ns, std::memory_order_relaxed);
+    const auto coat = blood.until_ns;
+    g_chikage_blood.store(ValidCoat(coat) ? -2 * coat : 0, std::memory_order_relaxed);
+}
+
+std::int64_t ChikageAuraCoat(bool& pending) {
+    const auto state = g_chikage_blood.load(std::memory_order_relaxed);
+    pending = state < 0 && (state & 1) == 0;
+    return pending ? -(state / 2) : std::max<std::int64_t>(0, state);
+}
+
+bool ActivateChikageBlood(std::int64_t coat) {
+    if (!ValidCoat(coat)) return false;
+    auto pending = -2 * coat;
+    return g_chikage_blood.compare_exchange_strong(pending, coat, std::memory_order_relaxed);
 }
 
 bool LatestChikageBlood(ChikageBlood& out) {
     out.until_ns = g_chikage_blood.load(std::memory_order_relaxed);
-    return out.until_ns != 0;
+    return out.until_ns > 0;
 }
 
-bool SpendChikageBlood(std::int64_t coat, std::int64_t now, float damage) {
-    // An old swing cannot spend a newer coat. Exactly one damaging contact wins.
-    return damage > 0 && std::isfinite(damage) && coat > now &&
-           g_chikage_blood.compare_exchange_strong(coat, 0, std::memory_order_relaxed);
+bool ReserveChikageWave(std::int64_t coat, std::int64_t now) {
+    if (!ValidCoat(coat) || coat <= now) return false;
+    const auto reserved = -2 * coat - 1;
+    return g_chikage_blood.compare_exchange_strong(coat, reserved, std::memory_order_relaxed);
+}
+
+void FinishChikageWave(std::int64_t coat, bool fired) {
+    if (!ValidCoat(coat)) return;
+    auto reserved = -2 * coat - 1;
+    g_chikage_blood.compare_exchange_strong(reserved, fired ? 0 : coat, std::memory_order_relaxed);
+}
+
+bool ChikageBloodBonus(std::int64_t coat, std::int64_t now, float damage, std::uint32_t serial) {
+    if (!(damage > 0 && std::isfinite(damage) && ValidCoat(coat) && coat > now &&
+          g_chikage_blood.load(std::memory_order_relaxed) == coat))
+        return false;
+    std::scoped_lock lock{g_chikage_first_mutex};
+    if (g_chikage_first_coat != coat) {
+        g_chikage_first_coat = coat;
+        g_chikage_first_serial = serial;
+        return true;
+    }
+    return g_chikage_first_serial == serial;
 }
 
 void PublishTransformStatus(const TransformStatus& status) {

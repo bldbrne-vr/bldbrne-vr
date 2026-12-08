@@ -1,11 +1,12 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
+#include "core/vr/provider_files.h"
 #include "core/vr/summon_bell.h"
 #include "core/vr/lever_settings.h"
 #include "core/vr/lamp_channel.h"
@@ -68,12 +69,12 @@ bool ProviderInstalled(const char* env, const char* folder, const char* file);
 
 // The accepted upscaler's files are installed (Off: true). Checked once each.
 bool UpscalerFilesPresent(const Graphics::Config& c) {
-    static const bool dlss = ProviderInstalled("VR_DLSS_DIR", "dlss", "vr_dlss_stereo.dll") &&
-                             ProviderInstalled("VR_DLSS_DIR", "dlss", "nvngx_dlss.dll");
+    static const bool dlss = ProviderInstalled("VR_DLSS_DIR", "dlss", VR::ProviderFiles::Dlss) &&
+                             ProviderInstalled("VR_DLSS_DIR", "dlss", VR::ProviderFiles::Ngx);
     // DLSS 5: the bridge's forwarder ships; the player's NVIDIA file is checked at start (not -> 0).
     static const bool neural = ProviderInstalled("VR_DLSS_DIR", "dlss", "nvngx.dll_dlssnr.dll");
-    static const bool fsr4 = ProviderInstalled("VR_FSR4_DIR", "fsr4", "vr_fsr4_stereo.dll");
-    static const bool fsr31 = ProviderInstalled("VR_FSR31_DIR", "fsr31", "vr_fsr31_stereo.dll");
+    static const bool fsr4 = ProviderInstalled("VR_FSR4_DIR", "fsr4", VR::ProviderFiles::Fsr4);
+    static const bool fsr31 = ProviderInstalled("VR_FSR31_DIR", "fsr31", VR::ProviderFiles::Fsr31);
     static const bool fsr41 = ProviderInstalled("VR_FSR41_DIR", "fsr41", "vr_fsr41_stereo.dll");
     switch (c.upscaler) {
     case Graphics::Upscaler::Dlss:
@@ -236,6 +237,8 @@ std::string ValueIn(const Settings &s, const Body::BodySettings &b, const Quick:
         return s.ui_counters == 1 ? "always" : s.ui_counters == 2 ? "hidden" : "look_down";
     } else if (key == "hit_vignette") {
         return Bool(s.hit_vignette);
+    } else if (key == "dodge_glow") {
+        return Bool(s.dodge_glow);
     } else if (key == "ui_hud_scale_deg") {
         return FormatIni(s.ui_hud_scale_deg);
     } else if (key == "outgoing_damage_pct") {
@@ -244,6 +247,8 @@ std::string ValueIn(const Settings &s, const Body::BodySettings &b, const Quick:
         return std::to_string(s.player_hp_bonus_pct);
     } else if (key == "empty_vial_refill") {
         return std::to_string(s.empty_vial_refill);
+    } else if (key == "low_bullet_refill") {
+        return std::to_string(s.low_bullet_refill);
     } else if (key == "dodge_iframes_extra") {
         return std::to_string(s.dodge_iframes_extra);
     } else if (key == "melee_kill_ragdoll") {
@@ -266,10 +271,10 @@ std::string ValueIn(const Settings &s, const Body::BodySettings &b, const Quick:
     } else if (key == "lod_bias_live") {
         return MemoryPatcher::LodLiveAvailable() ? "1" : "0";
     } else if (key == "graphics_fsr4_available") {
-        static const bool installed = ProviderInstalled("VR_FSR4_DIR", "fsr4", "vr_fsr4_stereo.dll");
+        static const bool installed = ProviderInstalled("VR_FSR4_DIR", "fsr4", VR::ProviderFiles::Fsr4);
         return installed ? "1" : "0";
     } else if (key == "graphics_fsr31_available") {
-        static const bool installed = ProviderInstalled("VR_FSR31_DIR", "fsr31", "vr_fsr31_stereo.dll");
+        static const bool installed = ProviderInstalled("VR_FSR31_DIR", "fsr31", VR::ProviderFiles::Fsr31);
         return installed ? "1" : "0";
     } else if (key == "graphics_fsr41_available") {
         // AMD cards only (VR_FSR41_ANY_GPU=1: tests on others, through AMD's FSR 3.1.6).
@@ -391,6 +396,8 @@ public:
             return Bool(Lever::Enabled());
         if (key == "empty_vial_refill")
             return std::to_string(EmptyVialRefillCount());
+        if (key == "low_bullet_refill")
+            return std::to_string(LowBulletRefillCount());
         if (key == "light_shadows")
             return Bool(GetLampShadowRequest().enabled);
         if (key == "light_shadow_detail")

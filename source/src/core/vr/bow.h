@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #pragma once
 
@@ -53,6 +53,31 @@ struct Settings {
     float assist_deg{10.0f};
     float damage_pct{108.0f};
     bool damage_108_seen{false};
+    // bow_overdraw (the user, 2026-12-07: "pulling back the bow all the way (like really
+    // stretching), and holding it there for a bit, should do a charged arrow that can pierce
+    // through enemies"): the string hand over_m past the full draw's hands' distance, held there
+    // over_s (2.1 s and 10 cm, the user's, 2026-12-08 after the headset: "make it 2.2s to charge and
+    // 70cm down from 75", then "let's make it be 2.1s"; "at 2.5s of holding back the bow" and 15 cm before; first 1.3; the charge
+    // comes meanwhile): the over-drawn arrow (bow_volley.h). bow_direct only: the game's own shot
+    // clips fire it as the charged shot.
+    bool over{true};
+    float over_m{0.10f};
+    float over_s{2.1f};
+    // bow_volley ("firing that arrow up in the sky should result with a volley of arrows falling
+    // down around the hunter"): an over-drawn arrow shot at least volley_pitch_deg up that flies
+    // clear brings volley_arrows down around him for volley_bullets Quicksilver Bullets, each
+    // dealing volley_damage_pct of a quick arrow's damage (45: the user's, 2026-12-08; first 60).
+    // They start to fall volley_delay_s after that arrow was seen clear (the user's, 2026-12-08:
+    // "arrows should fall 0.8s later").
+    bool volley{true};
+    float volley_pitch_deg{60.0f};
+    int volley_arrows{12};
+    int volley_bullets{3};
+    float volley_damage_pct{45.0f};
+    float volley_delay_s{0.7f}; // (0.8 until the lane volley was seen: "start falling 100ms sooner")
+    // ... over volley_spread_s, each at its own uneven moment (bow_volley.h VolleyTime; the user's
+    // "not a huge timing gap between them, but not at the same exact beat either").
+    float volley_spread_s{0.25f};
 };
 
 inline Settings& GetBowSettings() {
@@ -89,6 +114,26 @@ inline bool ParseBowSetting(const std::string& key, const std::string& value) {
         s.damage_pct = std::clamp(std::stof(value), 50.0f, 200.0f);
     } else if (key == "bow_damage_108_seen") {
         s.damage_108_seen = on();
+    } else if (key == "bow_overdraw") {
+        s.over = on();
+    } else if (key == "bow_over_cm") {
+        s.over_m = std::clamp(std::stof(value), 3.0f, 40.0f) * 0.01f;
+    } else if (key == "bow_over_ms") {
+        s.over_s = std::clamp(std::stof(value), 0.0f, 3000.0f) * 0.001f;
+    } else if (key == "bow_volley") {
+        s.volley = on();
+    } else if (key == "bow_volley_pitch_deg") {
+        s.volley_pitch_deg = std::clamp(std::stof(value), 45.0f, 85.0f);
+    } else if (key == "bow_volley_arrows") {
+        s.volley_arrows = std::clamp(std::stoi(value), 1, 24);
+    } else if (key == "bow_volley_bullets") {
+        s.volley_bullets = std::clamp(std::stoi(value), 0, 10);
+    } else if (key == "bow_volley_spread_ms") {
+        s.volley_spread_s = std::clamp(std::stof(value), 0.0f, 2000.0f) * 0.001f;
+    } else if (key == "bow_volley_delay_ms") {
+        s.volley_delay_s = std::clamp(std::stof(value), 0.0f, 3000.0f) * 0.001f;
+    } else if (key == "bow_volley_damage_pct") {
+        s.volley_damage_pct = std::clamp(std::stof(value), 10.0f, 200.0f);
     } else if (key == "bow_twang") {
         // Retired: the release sound was learned from the sounds round a launch and could keep an
         // enemy's groan. The bow now plays its shot clips' own (bloodborne_gun.cpp BowRelease).
@@ -131,7 +176,26 @@ inline void WriteBowDefaults(std::ostream& out) {
            "degrees of\n# your aim, so the turn makes it hit (0: never)\n"
         << "bow_assist_deg=" << d.assist_deg << "\n"
         << "# the bow's arrows deal this much (%) of their damage\n"
-        << "bow_damage_pct=" << d.damage_pct << "\nbow_damage_108_seen=1\n";
+        << "bow_damage_pct=" << d.damage_pct << "\nbow_damage_108_seen=1\n"
+        << "# 1 = the over-drawn arrow: pull the string hand this far (cm) past the full draw and "
+           "hold it there\n# that long (ms): a ring and a creak in both hands, and the arrow goes "
+           "through enemies (each one\n# after the first takes less)\n"
+        << "bow_overdraw=" << (d.over ? 1 : 0) << "\n"
+        << "bow_over_cm=" << d.over_m * 100.0f << "\n"
+        << "bow_over_ms=" << d.over_s * 1000.0f << "\n"
+        << "# 1 = an over-drawn arrow shot this steeply (deg) up into open sky brings that many "
+           "arrows down\n# around you, for that many Quicksilver Bullets, each at that much (%) of "
+           "a quick arrow's damage\n"
+        << "bow_volley=" << (d.volley ? 1 : 0) << "\n"
+        << "bow_volley_pitch_deg=" << d.volley_pitch_deg << "\n"
+        << "bow_volley_arrows=" << d.volley_arrows << "\n"
+        << "bow_volley_bullets=" << d.volley_bullets << "\n"
+        << "bow_volley_damage_pct=" << d.volley_damage_pct << "\n"
+        << "# the volley starts to fall this long (ms) after its arrow was seen flying clear\n"
+        << "bow_volley_delay_ms=" << d.volley_delay_s * 1000.0f << "\n"
+        << "# the volley's arrows leave over about this long (ms), close together but never on a "
+           "beat\n"
+        << "bow_volley_spread_ms=" << d.volley_spread_s * 1000.0f << "\n";
 }
 
 // The quiver (bow_quiver): the string hand over a shoulder, from just behind the ears (head-
@@ -232,6 +296,8 @@ enum class Event : std::uint8_t {
     Quick,   // released: the quick shot (R1)
     Charged, // trigger released after the full draw was held: the charged shot
     PutBack, // released without enough draw: no shot
+    Over,    // the charged draw stretched past full and held: the over-drawn arrow is ready
+    Pierce,  // ... released: the over-drawn arrow (bow_volley.h)
 };
 
 inline const char* EventName(Event e) {
@@ -252,6 +318,10 @@ inline const char* EventName(Event e) {
         return "charged shot";
     case Event::PutBack:
         return "put back";
+    case Event::Over:
+        return "over-drawn";
+    case Event::Pierce:
+        return "over-drawn shot";
     }
     return "?";
 }
@@ -261,6 +331,8 @@ struct Output {
     Event event{Event::None};
     float draw{0.0f};      // 0 .. 1
     bool charged{false};   // local charge only; never a held game attack
+    bool over{false};      // ... over-drawn too (Event::Over came)
+    float over_k{0.0f};    // 0 .. 1: the stretch's hold so far (1 once over-drawn)
     bool detent{false};    // the draw passed a new third this frame
     bool wall{false};      // ... reached full draw this frame (the string can go no further)
     V3 aim{0.0f, 0.0f, -1.0f}; // a shot's line (string -> bow, unit), before the release
@@ -296,6 +368,8 @@ public:
         phase = Phase::Idle;
         nock_rest = 0.0f;
         charged = false;
+        over = false;
+        over_s = 0.0f;
         last_draw = 0.0f;
         full_s = 0.0f;
         third = 0;
@@ -309,6 +383,8 @@ public:
             out.phase = phase;
             out.draw = last_draw;
             out.charged = charged;
+            out.over = over;
+            out.over_k = over ? 1.0f : 0.0f;
             return out;
         }
         // How long the trigger has been squeezed (none: let go, or held from before Arm).
@@ -353,7 +429,8 @@ public:
                 const Sample shot = Newest();
                 out.aim = shot.dir;
                 out.aim_draw = shot.draw;
-                out.event = charged                       ? Event::Charged
+                out.event = over                          ? Event::Pierce
+                            : charged                 ? Event::Charged
                             : shot.draw >= s.min_draw ? Event::Quick
                                                       : Event::PutBack;
                 Reset();
@@ -361,6 +438,8 @@ public:
             } else {
                 out.draw = last_draw;
                 out.charged = charged;
+                out.over = over;
+                out.over_k = over ? 1.0f : 0.0f;
             }
             out.phase = phase;
             return out;
@@ -388,12 +467,15 @@ public:
         // Charge is ours even when the fire hook is unavailable. The fallback
         // presses its attack only after release, never at full draw.
         const bool was_charged = charged;
+        const bool was_over = over;
         if (in.pinch && draw < s.min_draw) {
             // Discard older high-energy samples when deliberately letting down.
             count = 0;
             head = 0;
             charged = false;
             full_s = 0.0f;
+            over = false;
+            over_s = 0.0f;
         }
         if (in.pinch && !charged) {
             const float threshold = s.full_draw - (full_s > 0.0f ? 0.04f : 0.0f);
@@ -403,7 +485,23 @@ public:
                 out.event = Event::Full;
             }
         }
+        // The stretch (bow_overdraw): the hands over_m further apart than the full draw (the
+        // controller goes on, the string cannot: NockPoint), held there over_s, the charge's hold
+        // counted with it (the stretch is a full draw too); 3 cm of give once it counts. It stays
+        // until the shot or a let-down, as the charge.
+        // (was_charged: never in the frame the charge itself comes, whose buzz is its own.)
+        if (s.over && in.pinch && !over) {
+            const float need = s.draw_m + s.over_m - (over_s > 0.0f ? 0.03f : 0.0f);
+            over_s = len >= need ? over_s + in.dt : 0.0f;
+            if (was_charged && charged && over_s >= s.over_s && len >= need) {
+                over = true;
+                out.event = Event::Over;
+            }
+        }
         out.charged = charged;
+        out.over = over;
+        out.over_k = over ? 1.0f
+                     : s.over_s > 0.0f ? std::clamp(over_s / s.over_s, 0.0f, 1.0f) : 0.0f;
         if (!in.pinch) {
             // The release: the line and the draw a few frames back (the release's flinch moves
             // the string hand; at 90 Hz the oldest of four is 44 ms before this frame).
@@ -412,8 +510,11 @@ public:
             out.aim = shot.dir;
             out.aim_draw = shot.draw;
             out.event = out.aim_draw < s.min_draw ? Event::PutBack
+                        : was_over    ? Event::Pierce
                         : was_charged ? Event::Charged : Event::Quick;
             out.charged = false;
+            out.over = false;
+            out.over_k = 0.0f;
             Reset();
             KeepPutBack(out, s);
         }
@@ -442,6 +543,8 @@ private:
     bool prev_pinch{false};
     float squeeze_s{NoSqueezeS};
     bool charged{false};
+    bool over{false};
+    float over_s{0.0f}; // the stretch held so far (s)
     float full_s{0.0f};
     float last_draw{0.0f};
     float nock_rest{0.0f}; // the hands' distance at the nock (m)

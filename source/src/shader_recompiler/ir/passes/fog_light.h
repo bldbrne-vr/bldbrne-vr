@@ -524,7 +524,10 @@ inline bool MuzzleFromLists() {
 // "give the flash 20ms more on".)
 // (70 ms since 2026-11-23, the user: "up a bit the duration of the molotov explosion and gun muzzle
 // flash by 10ms".)
-inline constexpr float MuzzleHoldS = 0.07f;
+// (130 ms on 2026-11-30, the user: "make it last 40ms more", then "actually 60ms more"; then,
+// having seen it, "Let's do full brightness for 110ms (down from 130)": 110 ms. The fade after it
+// is the same, so the light's last moment moves with it: MuzzleLifeS 0.34, was 0.3 at 70 ms.)
+inline constexpr float MuzzleHoldS = 0.11f;
 // (2026-11-11, the user: "increase the range ... so when we fire our surroundings light up for a
 // bit": twice the light, a softer core (1 / (d^2 + MuzzleSoftM2), was 0.09: the hand and barrel
 // no brighter than before), a 20 m reach, a longer fade; it lit some 4 m before.)
@@ -548,11 +551,20 @@ inline constexpr float MuzzleHoldS = 0.07f;
 // reasons)": 52 with a 52/6 m^2 core (were 48 and 8): as bright at the gun (6 over the core), the
 // same light 0.23 m further where it was at 6 m, 0.30 m at 8 m, 0.36 m at 10 m. MuzzleRadiusM,
 // how far the composite works it out, stays: no more pixels, no more work.)
+// (Then, 2026-11-30, the user: "increase the reach of the gun muzzle light by 1.5m and up its
+// intensity a little bit": 64 with a 64/6.6 m^2 core and a 33.5 m reach (were 52, 52/6 and 32):
+// 10% more light at the gun, 22% more at 8 m; the same light 0.9 m further where it was at 8 m,
+// 1.1 m at 10 m, 1.5 m at 16 m, and its last light 1.5 m further out. 64 is all the composite
+// takes: it clamps the slot's colour at 64 a channel (emit_spirv_light_shadow.cpp), and the
+// flash's red is 1. A full 1.5 m at 8 m needs 74 and so a new clamp: a change to the fragment
+// programs, every player's shader cache stale once (video_core/pipeline_cache_policy.h). Not for
+// a tune. The march runs on every pixel while a flash shines, whatever its reach: no more work on
+// the surfaces; the mist's grid bins the flash by its reach, 1.5 m more of it.)
 inline constexpr float MuzzleFadeS = 0.05f;
-inline constexpr float MuzzleLifeS = 0.3f;
-inline constexpr float MuzzleRadiusM = 32.0f;
-inline constexpr float MuzzleIntensity = 52.0f;
-inline constexpr float MuzzleSoftM2 = 52.0f / 6.0f;
+inline constexpr float MuzzleLifeS = 0.34f;
+inline constexpr float MuzzleRadiusM = 33.5f;
+inline constexpr float MuzzleIntensity = 64.0f;
+inline constexpr float MuzzleSoftM2 = 64.0f / 6.6f;
 // The torch held up (core/vr/torch_glow.h; the muzzle flash's slot when no flash shines): a
 // share of the game's own torch light (the listed light nearest its flame, within TorchMatchM)
 // at its colour, reaching TorchRange x as far: raised (level 1) and held high (2). The core

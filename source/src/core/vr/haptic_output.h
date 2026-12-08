@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #pragma once
 
@@ -30,9 +30,8 @@
 //
 // The frequency (2026-11-03: PS VR2 felt flat): each call carries the frequency of what
 // plays, crisp ticks high and deep thumps low, and a change of it is a call of its own. The
-// presenter sends it to the PS VR2 Sense controllers only (PSVR2 Toolkit draws its waveform at
-// it); every other controller gets none (all frequencies 0 in the Input), as always, its driver
-// choosing (a resonant motor goes weak away from its sweet spot). 0 = unspecified.
+// presenter uses the range reported for each hand, or the known Sense profile when no range is
+// available. Other drivers choose the frequency themselves. 0 = unspecified.
 namespace VR::Haptics {
 
 // A pattern step that names no frequency (DefaultHz): a short one is a crisp tick, a strong long
@@ -52,12 +51,29 @@ inline float DefaultHz(float peak, float seconds) {
     return peak >= ThumpPeak ? ThumpHz : BodyHz;
 }
 
+struct FrequencyRange {
+    float low{}, high{};
+
+    static FrequencyRange ForController(float low, float high, bool sense, bool queried = false) {
+        // A successful parametric query may leave the hardware limits unknown. We can still
+        // request a frequency within OpenXR's legal limits and let the runtime clamp it.
+        if (low >= 1.f && high >= low && high <= 1000.f) return {low, high};
+        return sense || (queried && low == 0.f && high == 0.f) ? FrequencyRange{1.f, 1000.f}
+                                                               : FrequencyRange{};
+    }
+
+    float Select(float hz) const {
+        return high > 0.f && std::isfinite(hz) && hz > 0.f ? std::clamp(hz, low, high) : 0.f;
+    }
+};
+
 struct Config {
     float gain{1.0f};                       // haptic_gain (0 = off)
     float floor{0.3f};                      // haptic_floor: the weakest tick
     std::int64_t min_on_ns{25'000'000};     // haptic_min_ms: the shortest tick
     std::int64_t period_ns{8'333'333};      // the display period (frames come this often)
     std::int64_t keepalive_ns{100'000'000}; // a call with no steady end in sight lasts this long
+    FrequencyRange frequencies{1.f, 1000.f};
 };
 
 // One frame of one hand, before the gain.
@@ -129,7 +145,7 @@ struct Output {
             const float want_hz = tick_level >= hum_level ? in.tick_hz
                                   : d.hum >= d.rumble    ? in.hum_hz
                                                          : in.rumble_hz;
-            const float hz = std::isfinite(want_hz) && want_hz > 0.0f ? want_hz : 0.0f;
+            const float hz = c.frequencies.Select(want_hz);
             const bool retuned = (hz > 0.0f) != (applied_hz > 0.0f) ||
                                  std::abs(hz - applied_hz) > 0.1f * std::max(hz, applied_hz);
             const bool changed = !vibrating || new_tick || retuned ||
@@ -304,6 +320,15 @@ constexpr float ImpactCrunchWeight = 0.5f;
 // have ... a tiny bit stronger vibration?"). Its full part is already the motor's most (1.0), so
 // the energy is the time and the fade: the full part x1.2 and every later level x1.2 (to 1.0).
 constexpr float ImpactBoost = 1.2f;
+// A hit landed while the right trigger's charge buzzes in the same hand (the user, 2026-12-03:
+// "when I hit an enemy while it's doing that, can we do the vibration from the hit be a little
+// stronger?"): the impact's gain this much more (its full part longer, its fade stronger; the
+// full part itself is the motor's most already).
+constexpr float ImpactOverChargeBoost = 1.2f;
+// The charge set back by a swing (melee_window.h: a swing with the trigger held builds it again
+// from nothing; the user: "after we do that and it resets the charge it needs to weaken the
+// vibration as it resets the charge"): its buzz stops this long, then builds from its faint start.
+constexpr float ChargeResetQuietS = 0.25f;
 
 // The impact (x `gain`, haptic_melee_hit), with `hold_ms` (haptic_melee_hit_ms, 65):
 // full (1.0) for (hold_ms + 15 ms x weight) x ImpactBoost (78 .. 96 ms: a Quest Touch motor needs

@@ -1,6 +1,6 @@
 <!--
 SPDX-FileCopyrightText: 2026 BB-VR contributors
-SPDX-License-Identifier: AGPL-3.0-or-later
+SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 -->
 
 # Credits
@@ -111,6 +111,19 @@ independently in this project. No code has been taken from them.
 - **Pillow**: the VR tile icon is composited with Pillow's resampling rule (bicubic up, Lanczos
   down, `precompute_coeffs`), reimplemented in `src/core/vr/tile_icon_compose.h`. Pillow's BC1 and
   BC7 decoders are the reference in the unit tests.
+
+## Dodge recordings
+
+Standing leans use two recordings by Sadiquecat, an overhead air sweep (“Open-air slip”) and a long bamboo pass (“Long air wash”). The duck layers cloth recorded by brandondelehoy with Sadiquecat’s air swishes. The edits use a stairwell impulse response recorded by LewisEmmott5. The recordings were trimmed, filtered, mixed and resampled. [Overhead sweep](https://freesound.org/people/Sadiquecat/sounds/802467/) · [Bamboo](https://freesound.org/people/Sadiquecat/sounds/855713/) · [Cloth](https://freesound.org/people/brandondelehoy/sounds/494793/) · [Air](https://freesound.org/people/Sadiquecat/sounds/802470/) · [Stairwell](https://freesound.org/people/LewisEmmott5/sounds/732025/) · [CC0](https://creativecommons.org/publicdomain/zero/1.0/)
+
+## Wooden Shield recordings
+
+- “Split grain” layers an axe hitting a log with a timber thud. Both recordings were trimmed, mixed and resampled. [Group39](https://freesound.org/people/Group39/sounds/708494/) · [craigsmith](https://freesound.org/people/craigsmith/sounds/487078/) · [CC0](https://creativecommons.org/publicdomain/zero/1.0/)
+- “Shield crush” uses the impact from “Shield Bash Impact” by Hybrid_V, trimmed, level-adjusted and resampled. [Original recording](https://freesound.org/people/Hybrid_V/sounds/319590/) · [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)
+
+## Glass recording
+
+A glass break uses the “Clean crack” edit of IENBA’s glass recording, trimmed and resampled to 24 kHz. [Original recording](https://freesound.org/people/IENBA/sounds/607910/) · [CC0](https://creativecommons.org/publicdomain/zero/1.0/)
 
 ## Libraries
 

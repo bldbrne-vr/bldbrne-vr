@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #pragma once
 
@@ -21,7 +21,8 @@
 
 // Blade sounds (vr.ini blade_sounds; the tester's 2026-10-13 "when we clang our weapons together ...
 // a sword sharpening sound"): your two weapons against each other ring like steel on steel: the
-// blade and the gun, or the two blades of the Blade of Mercy / Rakuyo. The weapons need not be
+// blade and the gun, or the two blades of the Blade of Mercy / Rakuyo. Torches use the tap only.
+// The Wooden Shield has recorded impacts. A bare hand is silent. The weapons need not be
 // solid (weapon_wall): with it off they pass through each other and the body's pose copy still
 // hears them meet (bloodborne_body.cpp BladeSounds). How a meeting sounds:
 //  - a touch that comes in (into the other blade, no slide): a tap (a clink of steel);
@@ -213,10 +214,31 @@ inline void WriteBladeSoundDefaults(std::ostream& out) {
         << "blade_grind_volume=" << d.grind_volume << "\n";
 }
 
-enum class Kind : std::uint8_t { None, Tap, Scrape };
+enum class Kind : std::uint8_t { None, Tap, Scrape, ShieldSplit, ShieldCrush };
+enum class Surface : std::uint8_t { Steel, Torch, WoodenShield };
+
+// Use only the family of the item actually touching the other weapon.
+constexpr Surface ImpactSurface(int family) {
+    if (family == 190) {
+        return Surface::WoodenShield;
+    }
+    if (family == 200 || family == 201) {
+        return Surface::Torch;
+    }
+    return Surface::Steel; // includes the Loch Shield, family 191
+}
+constexpr float ShieldStrikeSpeed = 1.2f; // m/s into the shield
+constexpr float ShieldCrushSpeed = 3.0f;
+constexpr float ShieldRepeatS = 0.25f;
 
 constexpr const char* KindName(Kind k) {
-    return k == Kind::Tap ? "tap" : k == Kind::Scrape ? "scrape" : "none";
+    switch (k) {
+    case Kind::Tap: return "tap";
+    case Kind::Scrape: return "scrape";
+    case Kind::ShieldSplit: return "split grain";
+    case Kind::ShieldCrush: return "shield crush";
+    default: return "none";
+    }
 }
 
 // One update of the two weapons: whether they touch (or passed through each other since the last
@@ -227,6 +249,7 @@ struct Sample {
     bool contact{false};
     Vec3 normal{};
     Vec3 v{};
+    Surface surface{Surface::Steel};
 };
 
 struct Out {
@@ -240,7 +263,7 @@ struct Out {
 class Picker {
 public:
     std::int32_t Pick(const Pool& p, Kind k) {
-        if (p.n <= 0) {
+        if (p.n <= 0 || (k != Kind::Tap && k != Kind::Scrape)) {
             return -1;
         }
         const size_t slot = static_cast<size_t>(k);
@@ -278,6 +301,9 @@ private:
         Out out{};
         since_sound += s.dt;
         since_stroke += s.dt;
+        if (s.surface != Surface::Steel) {
+            grind = 0.0f;
+        }
         if (!s.contact || !(Body::Length(s.v) <= GlitchSpeed)) {
             gap += s.dt;
             if (gap > GapS) {
@@ -291,6 +317,26 @@ private:
         const bool fresh = !touching;
         touching = true;
         const float into = -Body::Dot(s.v, s.normal);
+        if (s.surface != Surface::Steel) {
+            EndStroke();
+            const float previous = prev_into;
+            prev_into = into;
+            if (!fresh && previous >= RestrikeFromSpeed) {
+                return out;
+            }
+            if (s.surface == Surface::WoodenShield) {
+                if (into >= ShieldStrikeSpeed && since_sound >= ShieldRepeatS) {
+                    since_sound = 0.0f;
+                    out.kind = into >= ShieldCrushSpeed ? Kind::ShieldCrush : Kind::ShieldSplit;
+                    out.speed = into;
+                }
+                return out;
+            }
+            if (into >= TapSpeed && into >= TapIntoPerAlong * Body::Length(s.v + s.normal * into)) {
+                return Play(Kind::Tap, set.tap, into, false);
+            }
+            return out;
+        }
         const Vec3 slide = s.v + s.normal * into;
         const float along = Body::Length(slide);
         const Vec3 dir = along > 1e-6f ? slide * (1.0f / along) : Vec3{};

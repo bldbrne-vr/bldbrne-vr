@@ -1645,7 +1645,8 @@ FoveationMap* FindFoveationMap(FoveationCache& cache, u32 width, u32 height, boo
     for (auto& m : cache.maps) {
         if (m.width == width && m.height == height && m.mono == mono &&
             m.zones.inner == zones.inner && m.zones.outer == zones.outer &&
-            m.zones.ring == zones.ring && m.drop == drop) {
+            m.zones.ring == zones.ring && m.zones.horizontal_detail == zones.horizontal_detail &&
+            m.drop == drop) {
             return &m;
         }
     }
@@ -2001,6 +2002,11 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
         const bool fixed = instance.IsFoveationFixed();
         const int mode = fixed ? VR::Graphics::FfrOverride : FoveationModeNow();
         auto zones = fixed ? instance.GetFoveationSettings() : Foveation::Choose(nullptr, mode);
+        // Full-size stereo colour and geometry passes can repeat coarse rows successively.
+        // Keep the half-size shadow/depth inputs and explicit VR_FOVEATED overrides as configured.
+        zones.horizontal_detail = !fixed && zones.on && stereo_pass &&
+                                  render_state.width == foveation_eye.width &&
+                                  render_state.height == foveation_eye.height;
         if (zones.on && !foveation_cache)
             foveation_cache = std::make_unique<FoveationCache>();
         // (The pass about to begin asked for a wider full-rate zone: the lamp shadows' mask,

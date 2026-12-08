@@ -9,6 +9,7 @@
 #include "core/vr/vitals_channel.h"
 #include "core/vr/ui_conditions.h"
 #include "core/vr/ui_layout.h"
+#include "core/vr/desktop_mirror.h"
 #include "core/vr/vr_session.h"
 
 #include <condition_variable>
@@ -72,6 +73,8 @@ struct Frame {
     // run, `image` holds nothing (eGeneral).
     bool vr_desktop_eye{false};
     u8 vr_desktop_eye_index{1};
+    // desktop_mirror_view=wide: both eyes are there for the wide view (RecordMirrorEye decides).
+    bool vr_desktop_wide{false};
     // The eyes were copied into the headset swapchains in the draw stream (RecordStereoCopy); the
     // present thread leaves the headset alone for this frame.
     bool vr_published{false};
@@ -178,8 +181,14 @@ private:
     // vr.ini desktop_mirror_view right / left (Present): that eye of the frame, centre-cropped to the
     // window's shape, into the swapchain image (left in eTransferDstOptimal; black when it
     // cannot be shown). core/vr/desktop_mirror.h.
-    void RecordMirrorEye(vk::CommandBuffer cmdbuf, const Frame& frame, vk::Image target,
+    void RecordMirrorEye(vk::CommandBuffer cmdbuf, Frame& frame, vk::Image target,
                          vk::Extent2D extent);
+    // ... desktop_mirror_view=wide: both eyes blended into the window by vr_mirror_wide.comp
+    // (made at the first use): DIBR's eyes, or native stereo's own (a view of each is made
+    // once, Frame::native_eye_views). False: not possible here (the caller blits instead).
+    bool RecordMirrorWide(vk::CommandBuffer cmdbuf, Frame& frame, vk::Image target,
+                          vk::Extent2D extent, const VR::DesktopMirror::WideLayout& wide,
+                          bool window_bgra);
 
 private:
     float expected_ratio{1920.0 / 1080.0f};
@@ -285,6 +294,20 @@ private:
     s64 mirror_last_shown_ns{0}; // DesktopMirror::PresentsAt: the last frame the window showed
     u64 mirror_skipped{0};
     u64 mirror_eye_shown{0};
+    // desktop_mirror_view=wide: what the window last showed (-1 nothing yet, 0 the right eye
+    // alone, 1 the wide view) and its half width, to log a change once.
+    s8 mirror_wide_state{-1};
+    float mirror_wide_half_x{0.0f};
+    std::unique_ptr<VR::DesktopMirror::Stabilizer> mirror_stabilizer; // opt-in, desktop thread
+    // ... its blend pass (RecordMirrorWide) and output image (the window's size, RGBA8 storage).
+    vk::UniqueSampler mirror_wide_sampler;
+    vk::UniqueDescriptorSetLayout mirror_wide_set_layout;
+    vk::UniquePipelineLayout mirror_wide_layout;
+    vk::UniquePipeline mirror_wide_pipeline;
+    bool mirror_wide_failed{false};
+    VideoCore::UniqueImage mirror_wide_image;
+    vk::UniqueImageView mirror_wide_view;
+    vk::Extent2D mirror_wide_extent{};
     VideoCore::UniqueImage mirror_image;
     vk::Extent2D mirror_extent{};
     vk::Format mirror_format{vk::Format::eUndefined};

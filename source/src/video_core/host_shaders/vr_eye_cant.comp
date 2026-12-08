@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 // VR canted eyes (renderer_vulkan/vr_eye_cant.cpp; core/vr/eye_cant.h): a canted display's eye
 // (Pimax) is turned outward from the head, but the game renders parallel eyes, each covering the

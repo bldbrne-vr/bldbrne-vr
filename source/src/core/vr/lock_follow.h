@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 #pragma once
 
@@ -38,6 +38,9 @@
 //    view holds still and looking away releases nothing (your head turning onto it still re-homes
 //    it); past near_m + NearLeaveM the rules above bring it back (a big drift, one snap). A lock
 //    that starts up close is put where you look once there is room.
+//  - Bosses only (the user, 2026-11-28: "made this new lock on only for bosses"): the session
+//    follows only while the game shows a boss bar (lockon_follow_bosses_only); there the turn
+//    stick lets go and turns (StickLetGo, below).
 // Pure: one Step per game camera update. Angles in radians, game yaw convention (+ = right).
 namespace VR::LockFollow {
 
@@ -355,6 +358,85 @@ public:
 private:
     float offset_{0.0f}; // taken off the stick's direction (radians)
     float ref_{0.0f};    // the stick's direction at the last turn
+};
+
+// The turn stick on a lone boss (the user, 2026-11-28: "pressing right on the stick to make it
+// just turn and break the lock (since bosses are usually just a single enemy)"). While the follow
+// has a target with one boss bar up, the turn stick never reaches the game (no switch to a
+// straggler as the lock goes), and a push left or right lets go of the lock (one lock-on tap) and
+// turns that way once the game has let go: one snap turn (the smooth turn: while it is held).
+// With no boss bar, or two or more (the Shadows of Yharnam), it switches targets as the game
+// does. The game still locked on LetGoWaitS after the tap: given up, no turn.
+constexpr float LetGoWaitS = 0.5f;
+
+class StickLetGo {
+public:
+    struct Output {
+        bool to_game{false};    // the stick goes to the game (it switches targets)
+        bool tap{false};        // send one lock-on tap now
+        int turn{0};            // the game let go after a push: turn this way now (-1 / +1)
+        bool keep_armed{false}; // ... and the stick's turn stays armed
+        bool gave_up{false};    // the game kept the lock
+    };
+
+    // One step per input frame: `game_camera` the game owns the camera (locked on), `lone_boss`
+    // the follow has a target with one boss bar up, `locked` the game is locked on, `push` the
+    // stick pushed left or right past its turn threshold while armed, `x` its direction (+ right).
+    Output Step(bool game_camera, bool lone_boss, bool locked, bool push, float x, float dt) {
+        Output out{};
+        if (!game_camera) {
+            if (waiting_ && dir_ != 0) {
+                out.turn = dir_;
+                out.keep_armed = true;
+            }
+            Reset();
+            return out;
+        }
+        if (waiting_) {
+            wait_s_ += dt;
+            if (wait_s_ > LetGoWaitS) {
+                Reset();
+                out.gave_up = true;
+            }
+            return out;
+        }
+        if (!lone_boss) {
+            out.to_game = true;
+            return out;
+        }
+        if (push && locked) {
+            out.tap = true;
+            Wait(x > 0.0f ? 1 : -1);
+        }
+        return out;
+    }
+
+    // The lock-on tap went out another way (looking away): wait for the game to let go, no turn,
+    // no second tap meanwhile.
+    void Tapped() {
+        Wait(0);
+    }
+
+    void Reset() {
+        waiting_ = false;
+        dir_ = 0;
+        wait_s_ = 0.0f;
+    }
+
+    [[nodiscard]] bool Waiting() const {
+        return waiting_;
+    }
+
+private:
+    void Wait(int dir) {
+        waiting_ = true;
+        dir_ = dir;
+        wait_s_ = 0.0f;
+    }
+
+    bool waiting_{false}; // a tap sent, the game not yet let go
+    int dir_{0};          // the push's direction (0: the tap was not the stick's)
+    float wait_s_{0.0f};
 };
 
 // Turns the stick's direction by -offset (x right, y forward; angles + = right): a view turned

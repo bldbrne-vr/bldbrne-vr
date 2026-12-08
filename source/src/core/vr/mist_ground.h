@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 #pragma once
 
@@ -63,7 +63,9 @@ inline int Wrap(int v) {
 struct Lattice {
     std::array<float, Cells * Cells> y{};
     std::array<int, Cells * Cells> cx{}, cz{};
-    std::array<bool, Cells * Cells> known{};
+    enum class Sample : u8 { Unknown, Estimated, Hit };
+    std::array<Sample, Cells * Cells> samples{};
+    unsigned retry_cursor{};
     float off_level_s{};
 
     static int Slot(int x, int z) {
@@ -71,20 +73,21 @@ struct Lattice {
     }
     bool Known(int x, int z) const {
         const int s = Slot(x, z);
-        return known[s] && cx[s] == x && cz[s] == z;
+        return samples[s] != Sample::Unknown && cx[s] == x && cz[s] == z;
     }
     float At(int x, int z) const {
         return y[Slot(x, z)];
     }
-    void Set(int x, int z, float ground) {
+    void Set(int x, int z, float ground, bool hit = true) {
         const int s = Slot(x, z);
         y[s] = ground;
         cx[s] = x;
         cz[s] = z;
-        known[s] = true;
+        samples[s] = hit ? Sample::Hit : Sample::Estimated;
     }
     void Forget() {
-        known.fill(false);
+        samples.fill(Sample::Unknown);
+        retry_cursor = 0;
         off_level_s = 0.0f;
     }
     // The ground at a place: between the four cells round it that are known (false: none is).
@@ -128,7 +131,8 @@ inline const std::array<std::array<s8, 2>, Cells * Cells>& NearestFirst() {
 // floor, not on a ladder or in the air). `cast(x, y_from, y_to, z, hit_y)`: the map's ground on
 // the way straight down from y_from to y_to at (x, z). Returns whether a cell changed.
 template <typename CastFn>
-bool Grow(Lattice& l, float hx, float hy, float hz, bool on_floor, float dt, CastFn&& cast) {
+bool Grow(Lattice& l, float hx, float hy, float hz, bool on_floor, float dt, CastFn&& cast,
+          bool retry_estimates = false, u32 casts = 0) {
     const int mx = CellOf(hx), mz = CellOf(hz);
     const auto inside = [&](int x, int z) {
         return x >= mx - Cells / 2 && x < mx + Cells / 2 && z >= mz - Cells / 2 && z < mz + Cells / 2;
@@ -144,18 +148,59 @@ bool Grow(Lattice& l, float hx, float hy, float hz, bool on_floor, float dt, Cas
     } else {
         l.off_level_s = 0.0f;
     }
-    u32 casts = 0;
+    if (casts >= CastsATick) {
+        return changed;
+    }
     const auto centre = [](int c) { return (static_cast<float>(c) + 0.5f) * CellM; };
+    const auto survey = [&](int x, int z, float from, float& hit) {
+        ++casts;
+        Cast c = cast(centre(x), from + UpM, from - DownM, centre(z), hit);
+        if (c == Cast::Inside) {
+            if (casts >= CastsATick) {
+                return Cast::Unavailable; // defer the cell rather than exceed the tick budget
+            }
+            ++casts;
+            c = cast(centre(x), from + UpM + StepUpM, from + UpM, centre(z), hit);
+        }
+        return c;
+    };
     // His own cell, from his feet.
-    if (!l.Known(mx, mz)) {
+    const bool seed_centre = !l.Known(mx, mz);
+    if (seed_centre) {
         float hit = hy;
         const Cast c = cast(centre(mx), hy + UpM, hy - DownM, centre(mz), hit);
         if (c == Cast::Unavailable) {
             return changed;
         }
         ++casts;
-        l.Set(mx, mz, c == Cast::Hit ? hit : hy);
+        l.Set(mx, mz, c == Cast::Hit ? hit : hy, c == Cast::Hit);
         changed = true;
+    }
+    // Hemwick publishes only confirmed heights. Revisit at most one estimated cell per tick.
+    // Rotate through the current window so a permanent void cannot starve the other misses.
+    if (retry_estimates && casts + 2 <= CastsATick) {
+        const auto& order = NearestFirst();
+        for (int i = 0; i < 16; ++i) {
+            const auto& o = order[l.retry_cursor];
+            l.retry_cursor = (l.retry_cursor + 1) % order.size();
+            const int x = mx + o[0], z = mz + o[1];
+            const int s = Lattice::Slot(x, z);
+            if (l.samples[s] != Lattice::Sample::Estimated || l.cx[s] != x || l.cz[s] != z ||
+                (seed_centre && x == mx && z == mz)) {
+                continue;
+            }
+            const float from = (x == mx && z == mz) ? hy : l.y[s];
+            float hit = from;
+            const Cast c = survey(x, z, from, hit);
+            if (c == Cast::Unavailable) {
+                return changed;
+            }
+            if (c == Cast::Hit) {
+                l.Set(x, z, hit);
+                changed = true;
+            }
+            break;
+        }
     }
     // Outward: each unknown cell next to a known one, the nearest to him first.
     for (const auto& o : NearestFirst()) {
@@ -182,16 +227,11 @@ bool Grow(Lattice& l, float hx, float hy, float hz, bool on_floor, float dt, Cas
         }
         const float from = l.At(x + Next[best][0], z + Next[best][1]);
         float hit = from;
-        Cast c = cast(centre(x), from + UpM, from - DownM, centre(z), hit);
-        ++casts;
-        if (c == Cast::Inside) {
-            c = cast(centre(x), from + UpM + StepUpM, from + UpM, centre(z), hit);
-            ++casts;
-        }
+        const Cast c = survey(x, z, from, hit);
         if (c == Cast::Unavailable) {
             return changed;
         }
-        l.Set(x, z, c == Cast::Hit ? hit : from);
+        l.Set(x, z, c == Cast::Hit ? hit : from, c == Cast::Hit);
         changed = true;
     }
     return changed;
@@ -200,6 +240,7 @@ bool Grow(Lattice& l, float hx, float hy, float hz, bool on_floor, float dt, Cas
 // What the renderer reads: the window round the hunter (its low cell, row by row), a cell not
 // known yet NaN.
 struct Published {
+    bool confirmed_only{};
     int x0{}, z0{};
     std::array<float, Cells * Cells> y{};
     u32 serial{}; // (0: nothing yet)
@@ -212,15 +253,18 @@ inline Published& Shared() {
     static Published p;
     return p;
 }
-inline void Publish(const Lattice& l, float hx, float hz) {
+inline void Publish(const Lattice& l, float hx, float hz, bool confirmed_only = false) {
     const int x0 = CellOf(hx) - Cells / 2, z0 = CellOf(hz) - Cells / 2;
     std::scoped_lock lock{Mutex()};
     Published& p = Shared();
+    p.confirmed_only = confirmed_only;
     p.x0 = x0;
     p.z0 = z0;
     for (int z = 0; z < Cells; ++z) {
         for (int x = 0; x < Cells; ++x) {
-            p.y[z * Cells + x] = l.Known(x0 + x, z0 + z) ? l.At(x0 + x, z0 + z) : std::nanf("");
+            const int wx = x0 + x, wz = z0 + z;
+            const bool usable = l.Known(wx, wz) && (!confirmed_only || l.samples[Lattice::Slot(wx, wz)] == Lattice::Sample::Hit);
+            p.y[z * Cells + x] = usable ? l.At(wx, wz) : std::nanf("");
         }
     }
     ++p.serial;
@@ -240,14 +284,23 @@ struct Shown {
     bool any{};
 };
 inline bool Show(Shown& s, float fallback, float dt, std::array<float, Cells * Cells>& out, float& corner_x,
-                 float& corner_z) {
+                 float& corner_z, bool confirmed_only = false) {
     Published p;
     {
         std::scoped_lock lock{Mutex()};
         p = Shared();
     }
-    if (p.serial == 0) {
+    if (p.serial == 0 || p.confirmed_only != confirmed_only) {
         return false;
+    }
+    if (confirmed_only) {
+        // Real collision heights are already world-fixed. Preserve missing hits as NaN so
+        // the ribbon can fade at the edge of surveyed ground without following the hunter.
+        out = p.y;
+        corner_x = static_cast<float>(p.x0) * CellM;
+        corner_z = static_cast<float>(p.z0) * CellM;
+        s.any = false;
+        return true;
     }
     const float step = EaseMPerS * std::clamp(dt, 0.0f, 0.25f);
     for (int z = 0; z < Cells; ++z) {

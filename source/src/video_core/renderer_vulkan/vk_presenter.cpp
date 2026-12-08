@@ -22,6 +22,8 @@
 #include "core/vr/graphics_settings.h"
 #include "core/vr/graphics_status.h"
 #include "core/vr/live_tune.h"
+#include "core/vr/rifle_spear.h"
+#include "core/vr/vitals.h"
 #include "core/vr/riposte_style.h"
 #include "core/vr/trick_weapons.h"
 #include "core/vr/body_channel.h"
@@ -43,9 +45,11 @@
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #include "video_core/renderer_vulkan/vk_gpu_crash.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
+#include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/renderer_vulkan/vk_submit_lock_trace.h"
 #include "video_core/renderer_vulkan/vr_inframe.h"
 #include "video_core/renderer_vulkan/vr_xr_size.h"
+#include "video_core/host_shaders/vr_mirror_wide_comp.h"
 #include "video_core/texture_cache/image.h"
 #include "video_core/vma_fallback.h"
 
@@ -502,6 +506,11 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
       swapchain{instance, window},
       rasterizer{std::make_unique<Rasterizer>(instance, draw_scheduler, liverpool)},
       texture_cache{rasterizer->GetTextureCache()} {
+    if (const char* mirror = std::getenv("VR_MIRROR_STABILIZE");
+        OpenXRPresenter::IsRequested() && mirror && std::string_view{mirror} == "1") {
+        mirror_stabilizer = std::make_unique<VR::DesktopMirror::Stabilizer>();
+        LOG_INFO(Render_Vulkan, "Head stabilization enabled for the wide desktop mirror");
+    }
     // VR_OUTPUT_FRAME_EXTRA=1..2 (tests only, VR): output frames beyond the desktop swapchain's
     // images. Stage A needs a free output frame before it prepares (and publishes) a frame, and the
     // present thread frees one per vblank, so a fast stage A waits up to a vblank (2026-11-05 frame
@@ -773,6 +782,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     frame->vr_ui = {};
     frame->vr_scene_image = vk::Image{};
     frame->vr_desktop_eye = false;
+    frame->vr_desktop_wide = false;
 
     const auto frame_subresources = vk::ImageSubresourceRange{
         .aspectMask = vk::ImageAspectFlagBits::eColor,
@@ -940,6 +950,11 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
                 // the one Present takes it in (its contents undefined; Present shows the eye).
                 frame->vr_desktop_eye = true;
                 frame->vr_desktop_eye_index = static_cast<u8>(mirror_index);
+                // desktop_mirror_view=wide: the left eye's outer strip too (RecordMirrorEye).
+                frame->vr_desktop_wide = mirror_view == VR::DesktopMirror::View::Wide &&
+                                         frame->vr_eye_image[0] &&
+                                         frame->vr_eye_extent[0].width != 0 &&
+                                         frame->vr_eye_extent[0].height != 0;
                 const vk::ImageMemoryBarrier2 to_general{
                     .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
                     .srcAccessMask = vk::AccessFlagBits2::eNone,
@@ -1078,6 +1093,7 @@ Frame* Presenter::PrepareBlankFrame(bool present_thread) {
     frame->vr_ui = {};
     frame->vr_scene_image = vk::Image{};
     frame->vr_desktop_eye = false;
+    frame->vr_desktop_wide = false;
     if (vr_warp && !present_thread) {
         // A blank flip ends the frame being drawn too (GPU thread).
         vr_warp->BeginFrame(0);
@@ -1551,7 +1567,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
     }
 }
 
-void Presenter::RecordMirrorEye(vk::CommandBuffer cmdbuf, const Frame& frame, vk::Image target,
+void Presenter::RecordMirrorEye(vk::CommandBuffer cmdbuf, Frame& frame, vk::Image target,
                                 vk::Extent2D extent) {
     using S = vk::PipelineStageFlagBits;
     using A = vk::AccessFlagBits;
@@ -1589,11 +1605,13 @@ void Presenter::RecordMirrorEye(vk::CommandBuffer cmdbuf, const Frame& frame, vk
     const bool window_bgra = format == vk::Format::eB8G8R8A8Unorm;
     const bool window_rgba = format == vk::Format::eR8G8B8A8Unorm;
     const u32 e = std::min<u32>(frame.vr_desktop_eye_index, 1u);
-    const bool typed_srgb = (frame.native_eyes[e] &&
-                             frame.vr_eye_image[e] == frame.native_eyes[e]->image) ||
-                            (frame.native_fit_eyes[e] &&
-                             frame.vr_eye_image[e] == frame.native_fit_eyes[e]->image) ||
-                            frame.vr_eye_typed; // DIBR's in left-handed play
+    const auto typed_of = [&](u32 i) {
+        return (frame.native_eyes[i] && frame.vr_eye_image[i] == frame.native_eyes[i]->image) ||
+               (frame.native_fit_eyes[i] &&
+                frame.vr_eye_image[i] == frame.native_fit_eyes[i]->image) ||
+               frame.vr_eye_typed; // DIBR's in left-handed play
+    };
+    const bool typed_srgb = typed_of(e);
     // Native eyes are typed sRGB images, unlike DIBR's RGBA_UNORM byte containers.
     // Blitting them decodes sRGB and already understands their channel order. Use an
     // sRGB intermediate in the window's order to encode again before the raw copy.
@@ -1608,6 +1626,61 @@ void Presenter::RecordMirrorEye(vk::CommandBuffer cmdbuf, const Frame& frame, vk
         // Not an 8-bit window (never in VR): black.
         cmdbuf.clearColorImage(target, L::eTransferDstOptimal,
                                vk::ClearColorValue{std::array{0.0f, 0.0f, 0.0f, 1.0f}}, color);
+        return;
+    }
+    // desktop_mirror_view=wide (core/vr/desktop_mirror.h Wide): the right eye and the left eye's
+    // outer strip, when the eyes are the same kind of image and look the same way (within about
+    // half a degree; canted screens, left-handed play's mirrored eyes: the right eye alone).
+    VR::DesktopMirror::WideLayout wide{};
+    if (frame.vr_desktop_wide && e == 1 && frame.vr_eye_image[0] && typed_of(0) == typed_srgb &&
+        !VR::MirrorWorld()) {
+        const auto head = VR::GetHead();
+        const auto& q0 = head.eye_pose[0].orientation;
+        const auto& q1 = head.eye_pose[1].orientation;
+        const float dot = q0.x * q1.x + q0.y * q1.y + q0.z * q1.z + q0.w * q1.w;
+        if (head.valid && std::abs(dot) > 0.99999f) {
+            const auto& f0 = frame.vr_eye_fov[0];
+            const auto& f1 = frame.vr_eye_fov[1];
+            const vk::Extent2D eye0 = frame.vr_eye_extent[0];
+            // The left eye turned to line up with the right one at desktop_mirror_join_m.
+            const float join_m = VR::Tune::Get("mirror.join_m",
+                                               VR::GetSettings().desktop_mirror_join_m);
+            const float shift =
+                VR::DesktopMirror::LeftEyeShift(2.0f * frame.vr_eye_offset_m, join_m);
+            wide = VR::DesktopMirror::Wide(
+                VR::DesktopMirror::AlignLeftEye(
+                    VR::DesktopMirror::TanOf(f0.angle_left, f0.angle_right, f0.angle_up,
+                                             f0.angle_down),
+                    shift),
+                eye0.width, eye0.height,
+                VR::DesktopMirror::TanOf(f1.angle_left, f1.angle_right, f1.angle_up,
+                                         f1.angle_down),
+                eye.width, eye.height, extent.width, extent.height);
+            wide.l_shift = shift;
+        }
+    }
+    if (frame.vr_desktop_wide) {
+        const s8 state = wide.ok ? 1 : 0;
+        if (state != mirror_wide_state ||
+            (wide.ok && std::abs(wide.half_x - mirror_wide_half_x) > 1e-3f)) {
+            if (wide.ok) {
+                LOG_INFO(Render_Vulkan,
+                         "VR desktop mirror: wide view {:.1f} x {:.1f} degrees, centred; the right "
+                         "eye into window x {}..{}, the left eye's strip into x 0..{}",
+                         2.0 * std::atan(wide.half_x) * 57.29578,
+                         2.0 * std::atan(wide.half_y) * 57.29578, wide.main.dst.x, extent.width,
+                         wide.strip ? wide.side.dst.width : 0u);
+            } else {
+                LOG_INFO(Render_Vulkan, "VR desktop mirror: the wide view cannot be made for "
+                                        "these eyes; the right eye alone");
+            }
+            mirror_wide_state = state;
+            mirror_wide_half_x = wide.half_x;
+        }
+    }
+    // The blend pass (one compute dispatch into the window's picture); the blits below join
+    // hard where it cannot run.
+    if (wide.ok && RecordMirrorWide(cmdbuf, frame, target, extent, wide, window_bgra)) {
         return;
     }
     if (!mirror_image || mirror_extent != extent || mirror_format != mid_format) {
@@ -1641,24 +1714,41 @@ void Presenter::RecordMirrorEye(vk::CommandBuffer cmdbuf, const Frame& frame, vk
     }
     // The eye: written by the warp and left in eTransferSrcOptimal for the headset copy in the
     // same queue's earlier submission (whose barrier covers this read too).
-    const auto crop = VR::DesktopMirror::CentreCrop(eye.width, eye.height, extent.width,
-                                                    extent.height);
     cmdbuf.pipelineBarrier(S::eTransfer, S::eTransfer, {}, {}, {},
                            barrier(mirror_image, L::eUndefined, L::eTransferDstOptimal, A::eNone,
                                    A::eTransferWrite));
-    const vk::ImageBlit blit{
-        .srcSubresource = color_layers,
-        .srcOffsets = std::array{
-            vk::Offset3D{crop.x, crop.y, 0},
-            vk::Offset3D{crop.x + static_cast<s32>(crop.width),
-                         crop.y + static_cast<s32>(crop.height), 1}},
-        .dstSubresource = color_layers,
-        .dstOffsets = std::array{
-            vk::Offset3D{0, 0, 0},
-            vk::Offset3D{static_cast<s32>(extent.width), static_cast<s32>(extent.height), 1}},
+    const auto blit_of = [&](const VR::DesktopMirror::Rect& src,
+                             const VR::DesktopMirror::Rect& dst) {
+        return vk::ImageBlit{
+            .srcSubresource = color_layers,
+            .srcOffsets = std::array{
+                vk::Offset3D{src.x, src.y, 0},
+                vk::Offset3D{src.x + static_cast<s32>(src.width),
+                             src.y + static_cast<s32>(src.height), 1}},
+            .dstSubresource = color_layers,
+            .dstOffsets = std::array{
+                vk::Offset3D{dst.x, dst.y, 0},
+                vk::Offset3D{dst.x + static_cast<s32>(dst.width),
+                             dst.y + static_cast<s32>(dst.height), 1}},
+        };
     };
-    cmdbuf.blitImage(frame.vr_eye_image[e], L::eTransferSrcOptimal, mirror_image,
-                     L::eTransferDstOptimal, blit, vk::Filter::eLinear);
+    if (wide.ok) {
+        cmdbuf.blitImage(frame.vr_eye_image[1], L::eTransferSrcOptimal, mirror_image,
+                         L::eTransferDstOptimal, blit_of(wide.main.src, wide.main.dst),
+                         vk::Filter::eLinear);
+        if (wide.strip) {
+            cmdbuf.blitImage(frame.vr_eye_image[0], L::eTransferSrcOptimal, mirror_image,
+                             L::eTransferDstOptimal, blit_of(wide.side.src, wide.side.dst),
+                             vk::Filter::eLinear);
+        }
+    } else {
+        const auto crop = VR::DesktopMirror::CentreCrop(eye.width, eye.height, extent.width,
+                                                        extent.height);
+        cmdbuf.blitImage(frame.vr_eye_image[e], L::eTransferSrcOptimal, mirror_image,
+                         L::eTransferDstOptimal,
+                         blit_of(crop, {0, 0, extent.width, extent.height}),
+                         vk::Filter::eLinear);
+    }
     cmdbuf.pipelineBarrier(S::eTransfer, S::eTransfer, {}, {}, {},
                            barrier(mirror_image, L::eTransferDstOptimal, L::eTransferSrcOptimal,
                                    A::eTransferWrite, A::eTransferRead));
@@ -1669,6 +1759,313 @@ void Presenter::RecordMirrorEye(vk::CommandBuffer cmdbuf, const Frame& frame, vk
         .extent{.width = extent.width, .height = extent.height, .depth = 1},
     };
     cmdbuf.copyImage(mirror_image, L::eTransferSrcOptimal, target, L::eTransferDstOptimal, copy);
+}
+
+bool Presenter::RecordMirrorWide(vk::CommandBuffer cmdbuf, Frame& frame, vk::Image target,
+                                 vk::Extent2D extent, const VR::DesktopMirror::WideLayout& wide,
+                                 bool window_bgra) {
+    using L = vk::ImageLayout;
+    using S = vk::PipelineStageFlagBits2;
+    using A = vk::AccessFlagBits2;
+    if (mirror_wide_failed) {
+        return false;
+    }
+    const vk::Device device = instance.GetDevice();
+    // The frame's own eye images, read in place: DIBR's through their RGBA8 views (their bytes:
+    // the headset's, BGRA when frame.vr_eye_bgra), or native stereo's own eyes (2026-11-29: the
+    // headset's wide view still joined hard, as every native frame took the blits) through views
+    // of their own sRGB format, decoded by the sampler and encoded again in the shader. The rest
+    // (left-handed play's typed eyes, native eyes scaled to fit the headset): the blits.
+    std::array<vk::ImageView, 2> views{};
+    bool typed = false;
+    const auto dibr = [&] {
+        if (frame.id >= vr_eye_images.size()) {
+            return false;
+        }
+        const auto& eyes = vr_eye_images[frame.id];
+        for (u32 i = 0; i < 2; ++i) {
+            if (!eyes.view[i] || static_cast<vk::Image>(eyes.image[i]) != frame.vr_eye_image[i] ||
+                eyes.format[i] != vk::Format::eR8G8B8A8Unorm) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (dibr()) {
+        const auto& eyes = vr_eye_images[frame.id];
+        views = {*eyes.view[0], *eyes.view[1]};
+    } else {
+        for (u32 i = 0; i < 2; ++i) {
+            const auto& eye = frame.native_eyes[i];
+            if (!eye || frame.vr_eye_image[i] != eye->image) {
+                return false;
+            }
+        }
+        for (u32 i = 0; i < 2; ++i) {
+            auto& view = frame.native_eye_views[i]; // reset whenever its eye image is remade
+            if (!view) {
+                auto made = device.createImageViewUnique({
+                    .image = frame.native_eyes[i]->image,
+                    .viewType = vk::ImageViewType::e2D,
+                    .format = frame.native_eyes[i]->image_ci.format,
+                    .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+                });
+                if (made.result != vk::Result::eSuccess) {
+                    return false;
+                }
+                view = std::move(made.value);
+            }
+            views[i] = *view;
+        }
+        typed = true;
+    }
+    if (!mirror_wide_pipeline) {
+        const auto fail = [&](std::string_view what) {
+            LOG_ERROR(Render_Vulkan,
+                      "VR desktop mirror: the wide view's blend ({}) failed; it joins without "
+                      "blending",
+                      what);
+            mirror_wide_failed = true;
+            return false;
+        };
+        auto sampler = device.createSamplerUnique({
+            .magFilter = vk::Filter::eLinear,
+            .minFilter = vk::Filter::eLinear,
+            .mipmapMode = vk::SamplerMipmapMode::eNearest,
+            .addressModeU = vk::SamplerAddressMode::eClampToEdge,
+            .addressModeV = vk::SamplerAddressMode::eClampToEdge,
+            .addressModeW = vk::SamplerAddressMode::eClampToEdge,
+            .maxLod = 0.0f,
+        });
+        if (sampler.result != vk::Result::eSuccess) {
+            return fail("sampler");
+        }
+        const std::array<vk::DescriptorSetLayoutBinding, 3> bindings{{
+            {.binding = 0,
+             .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+             .descriptorCount = 1,
+             .stageFlags = vk::ShaderStageFlagBits::eCompute},
+            {.binding = 1,
+             .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+             .descriptorCount = 1,
+             .stageFlags = vk::ShaderStageFlagBits::eCompute},
+            {.binding = 2,
+             .descriptorType = vk::DescriptorType::eStorageImage,
+             .descriptorCount = 1,
+             .stageFlags = vk::ShaderStageFlagBits::eCompute},
+        }};
+        auto set_layout = device.createDescriptorSetLayoutUnique({
+            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+            .bindingCount = static_cast<u32>(bindings.size()),
+            .pBindings = bindings.data(),
+        });
+        if (set_layout.result != vk::Result::eSuccess) {
+            return fail("descriptor set layout");
+        }
+        const vk::PushConstantRange push_range{
+            .stageFlags = vk::ShaderStageFlagBits::eCompute,
+            .offset = 0,
+            .size = 64,
+        };
+        const vk::DescriptorSetLayout set = *set_layout.value;
+        auto layout = device.createPipelineLayoutUnique({
+            .setLayoutCount = 1,
+            .pSetLayouts = &set,
+            .pushConstantRangeCount = 1,
+            .pPushConstantRanges = &push_range,
+        });
+        if (layout.result != vk::Result::eSuccess) {
+            return fail("pipeline layout");
+        }
+        const vk::ShaderModule module =
+            Compile(HostShaders::VR_MIRROR_WIDE_COMP, vk::ShaderStageFlagBits::eCompute, device);
+        if (!module) {
+            return fail("shader");
+        }
+        auto pipeline = device.createComputePipelineUnique(
+            {}, vk::ComputePipelineCreateInfo{
+                    .stage{
+                        .stage = vk::ShaderStageFlagBits::eCompute,
+                        .module = module,
+                        .pName = "main",
+                    },
+                    .layout = *layout.value,
+                });
+        device.destroyShaderModule(module);
+        if (pipeline.result != vk::Result::eSuccess) {
+            return fail("pipeline");
+        }
+        mirror_wide_sampler = std::move(sampler.value);
+        mirror_wide_set_layout = std::move(set_layout.value);
+        mirror_wide_layout = std::move(layout.value);
+        mirror_wide_pipeline = std::move(pipeline.value);
+    }
+    constexpr vk::ImageSubresourceRange color{
+        .aspectMask = vk::ImageAspectFlagBits::eColor,
+        .baseMipLevel = 0,
+        .levelCount = 1,
+        .baseArrayLayer = 0,
+        .layerCount = 1,
+    };
+    if (!mirror_wide_image || mirror_wide_extent != extent) {
+        if (mirror_wide_image) {
+            // In use by the window's last presents: freed once they are done.
+            present_scheduler.DeferOperation(
+                [old = std::move(mirror_wide_image), view = std::move(mirror_wide_view)]() mutable {
+                    view.reset();
+                    old.Destroy();
+                });
+        }
+        mirror_wide_image = VideoCore::UniqueImage(device, instance.GetAllocator());
+        mirror_wide_image.Create(vk::ImageCreateInfo{
+            .imageType = vk::ImageType::e2D,
+            .format = vk::Format::eR8G8B8A8Unorm,
+            .extent{.width = extent.width, .height = extent.height, .depth = 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = vk::SampleCountFlagBits::e1,
+            .tiling = vk::ImageTiling::eOptimal,
+            .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferSrc,
+            .sharingMode = vk::SharingMode::eExclusive,
+            .initialLayout = vk::ImageLayout::eUndefined,
+        });
+        auto view = device.createImageViewUnique({
+            .image = static_cast<vk::Image>(mirror_wide_image),
+            .viewType = vk::ImageViewType::e2D,
+            .format = vk::Format::eR8G8B8A8Unorm,
+            .subresourceRange = color,
+        });
+        if (view.result != vk::Result::eSuccess) {
+            mirror_wide_image.Destroy();
+            mirror_wide_failed = true;
+            return false;
+        }
+        mirror_wide_view = std::move(view.value);
+        mirror_wide_extent = extent;
+        SetObjectName(device, static_cast<vk::Image>(mirror_wide_image),
+                      "VR desktop mirror wide {}x{}", extent.width, extent.height);
+    }
+    const auto barrier = [&](vk::Image image, L from, L to, vk::PipelineStageFlags2 src_stage,
+                             vk::AccessFlags2 src_access, vk::PipelineStageFlags2 dst_stage,
+                             vk::AccessFlags2 dst_access) {
+        return vk::ImageMemoryBarrier2{
+            .srcStageMask = src_stage,
+            .srcAccessMask = src_access,
+            .dstStageMask = dst_stage,
+            .dstAccessMask = dst_access,
+            .oldLayout = from,
+            .newLayout = to,
+            .image = image,
+            .subresourceRange = color,
+        };
+    };
+    // The eyes: from the headset copy's transfer reads to sampling, and back after (as the
+    // canted-eye pass reads them in place); the output written whole.
+    const std::array<vk::ImageMemoryBarrier2, 3> to_blend{
+        barrier(frame.vr_eye_image[0], L::eTransferSrcOptimal, L::eGeneral, S::eAllCommands,
+                A::eMemoryWrite, S::eComputeShader, A::eShaderSampledRead),
+        barrier(frame.vr_eye_image[1], L::eTransferSrcOptimal, L::eGeneral, S::eAllCommands,
+                A::eMemoryWrite, S::eComputeShader, A::eShaderSampledRead),
+        barrier(static_cast<vk::Image>(mirror_wide_image), L::eUndefined, L::eGeneral,
+                S::eAllCommands, A::eMemoryRead | A::eMemoryWrite, S::eComputeShader,
+                A::eShaderStorageWrite),
+    };
+    cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = static_cast<u32>(to_blend.size()),
+                             .pImageMemoryBarriers = to_blend.data()});
+    cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *mirror_wide_pipeline);
+    const std::array<vk::DescriptorImageInfo, 3> images{{
+        {.sampler = *mirror_wide_sampler, .imageView = views[0], .imageLayout = L::eGeneral},
+        {.sampler = *mirror_wide_sampler, .imageView = views[1], .imageLayout = L::eGeneral},
+        {.imageView = *mirror_wide_view, .imageLayout = L::eGeneral},
+    }};
+    std::array<vk::WriteDescriptorSet, 3> writes{};
+    for (u32 i = 0; i < 3; ++i) {
+        writes[i] = {
+            .dstBinding = i,
+            .descriptorCount = 1,
+            .descriptorType = i < 2 ? vk::DescriptorType::eCombinedImageSampler
+                                    : vk::DescriptorType::eStorageImage,
+            .pImageInfo = &images[i],
+        };
+    }
+    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *mirror_wide_layout, 0, writes);
+    // Mirrors WidePush in vr_mirror_wide.comp.
+    struct WidePush {
+        float l_tan[4];
+        float r_tan[4];
+        float view[4];
+        s32 size[4];
+    } push{};
+    static_assert(sizeof(WidePush) == 64);
+    const auto tangents = [](const VR::Fov& f, float (&t)[4]) {
+        t[0] = std::tan(f.angle_left);
+        t[1] = std::tan(f.angle_right);
+        t[2] = std::tan(f.angle_up);
+        t[3] = std::tan(f.angle_down);
+    };
+    tangents(frame.vr_eye_fov[0], push.l_tan);
+    tangents(frame.vr_eye_fov[1], push.r_tan);
+    push.l_tan[0] -= wide.l_shift; // AlignLeftEye, as the layout was made with
+    push.l_tan[1] -= wide.l_shift;
+    push.view[0] = wide.half_x;
+    push.view[1] = wide.half_y;
+    push.view[2] = wide.band_lo;
+    push.view[3] = wide.band_hi;
+    push.size[0] = static_cast<s32>(extent.width);
+    push.size[1] = static_cast<s32>(extent.height);
+    push.size[2] = VR::DesktopMirror::WideSwapsRB(typed, frame.vr_eye_bgra, window_bgra) ? 1 : 0;
+    push.size[3] = typed ? 1 : 0; // the eyes read decoded: mixed in linear light, encoded again
+    if (mirror_stabilizer) {
+        const auto& camera = frame.vr_tag.record;
+        if (frame.vr_tag.immersive && !frame.vr_tag.menu && camera.driven) {
+            const auto [x, y] = mirror_stabilizer->Shift(
+                {camera.tick_ns, camera.turn_serial, camera.space_serial, camera.head_yaw,
+                 camera.head_pitch},
+                wide.half_x, wide.half_y);
+            // A shift of the sampling point is equivalent to an opposite shift of the
+            // bounds and blend band. Keep the wide mirror shader and its GPU work as-is.
+            for (auto* fov : {&push.l_tan, &push.r_tan}) {
+                (*fov)[0] -= x;
+                (*fov)[1] -= x;
+                (*fov)[2] -= y;
+                (*fov)[3] -= y;
+            }
+            push.view[0] *= VR::DesktopMirror::Stabilizer::Crop;
+            push.view[1] *= VR::DesktopMirror::Stabilizer::Crop;
+            push.view[2] -= x;
+            push.view[3] -= x;
+        } else {
+            mirror_stabilizer->Reset();
+        }
+    }
+    cmdbuf.pushConstants(*mirror_wide_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push),
+                         &push);
+    cmdbuf.dispatch((extent.width + 7) / 8, (extent.height + 7) / 8, 1);
+    const std::array<vk::ImageMemoryBarrier2, 3> after{
+        barrier(frame.vr_eye_image[0], L::eGeneral, L::eTransferSrcOptimal, S::eComputeShader,
+                A::eShaderSampledRead, S::eAllCommands, A::eMemoryRead),
+        barrier(frame.vr_eye_image[1], L::eGeneral, L::eTransferSrcOptimal, S::eComputeShader,
+                A::eShaderSampledRead, S::eAllCommands, A::eMemoryRead),
+        barrier(static_cast<vk::Image>(mirror_wide_image), L::eGeneral, L::eTransferSrcOptimal,
+                S::eComputeShader, A::eShaderStorageWrite, S::eCopy, A::eTransferRead),
+    };
+    cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = static_cast<u32>(after.size()),
+                             .pImageMemoryBarriers = after.data()});
+    // The bytes as they are, into the window (in eTransferDstOptimal: RecordMirrorEye).
+    constexpr vk::ImageSubresourceLayers color_layers{
+        .aspectMask = vk::ImageAspectFlagBits::eColor,
+        .mipLevel = 0,
+        .baseArrayLayer = 0,
+        .layerCount = 1,
+    };
+    cmdbuf.copyImage(static_cast<vk::Image>(mirror_wide_image), L::eTransferSrcOptimal, target,
+                     L::eTransferDstOptimal,
+                     vk::ImageCopy{
+                         .srcSubresource = color_layers,
+                         .dstSubresource = color_layers,
+                         .extent{.width = extent.width, .height = extent.height, .depth = 1},
+                     });
+    return true;
 }
 
 Frame* Presenter::GetRenderFrame() {

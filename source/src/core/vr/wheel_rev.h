@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 #pragma once
 
@@ -116,6 +116,51 @@ private:
     bool waiting_{false};
     int step_{0};
     float since_{0.0f};
+};
+
+// The spinning wheel grinds (the user, 2026-11-29: "making the logarius wheel also be able to do
+// damage (or push enemies back) if we hit an enemy with it while it is revving... think of it like
+// a saw when it is revving that does a bit of weak damage - but the rev still also buffs it as it
+// does now"; "I do not want to stagger just to push them back a bit"). The spin steps have no hit
+// of their own in the game (a110_046000..046400 carry no attack event), but the wheel's own
+// two-handed attacks grind: a big hit, then small ones 0.1 s apart (e.g. R1 420 -> 421 -> 422).
+// While a step's clip runs, the wheel held on an enemy lands that small hit (row 421: motion value
+// 15 against the light swing's 102, no stamina: the rev pays in HP) every GrindEveryS from
+// GrindFromS into the step (the wheel up to speed: its sounds at 0.37 s, its sparks at 0.43), so
+// about three a spin, and each hit drives the enemy GrindPushM back over GrindPushS with no hit
+// reaction (core/vr/bloodborne_push.h). The game side: core/vr/bloodborne_melee.cpp
+// WheelGrindTick. Pure: tests/test_wheel_rev.cpp.
+constexpr std::int32_t GrindJudge = 421;
+// The row's own hit reaction (AtkParam 1200421: dmgLevel 8, the smallest flinch, and knockbackDist
+// 0.2 m): taken off the hit (MeleeDamage), so the enemy's own clip carries on while it is pushed.
+constexpr std::int32_t GrindRowLevel = 8;
+constexpr float GrindRowKnockbackM = 0.2f;
+constexpr float GrindFromS = 0.35f;
+constexpr float GrindEveryS = 0.40f;
+constexpr float GrindPushM = 0.25f;
+constexpr float GrindPushS = 0.20f;
+
+class Grind {
+public:
+    // `spinning`: a step's clip runs (the wheel in both hands, no swing of its own under way);
+    // `t`: the step's time (s); `dt`: the time since the last call (s). True: a hit starts now.
+    bool Step(bool spinning, float t, float dt) {
+        if (!spinning) {
+            // (The time still counts: after a pause the next hit comes as soon as the wheel is up
+            // to speed, but a one-frame break never brings two hits closer than GrindEveryS.)
+            since_ = std::min(since_ + std::max(dt, 0.0f), GrindEveryS);
+            return false;
+        }
+        since_ += std::max(dt, 0.0f);
+        if (t < GrindFromS || since_ < GrindEveryS) {
+            return false;
+        }
+        since_ = 0.0f;
+        return true;
+    }
+
+private:
+    float since_{GrindEveryS};
 };
 
 } // namespace VR::WheelRev

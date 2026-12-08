@@ -1,18 +1,21 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+
+#include "core/vr/seqlock.h"
 
 // Immersive vitals (vr.ini hud_vitals): the hunter's HP, stamina and bullets as a brass-and-glass
 // Blood Gauge strapped to his left wrist (drawn into the game's frame, core/vr/
@@ -372,6 +375,37 @@ inline Edge EdgeOf(float hp, float pulse, float regain, float regain_peak, float
     if (regain > 0.0f && regain_peak > 0.0f) {
         e.rim = RallyRimAlpha * std::clamp(regain / regain_peak, 0.0f, 1.0f);
     }
+    return e;
+}
+
+// The edges as the frame thread would draw them this XR frame (the fitted dark's opacity and its
+// clear / full radii as fractions of the displayed field, the rally rim's opacity, the ring's
+// distance), for the native eyes' own pass (post_process.frag, native stereo): drawn there they
+// are in the eye images themselves, so the desktop window shows them too (the user, 2026-12-03:
+// "I want low health warning to also show"). The pair then says its eyes hold them
+// (OpenXRPresenter::StereoEyes::edges_baked) and the frame thread drops its own for that pair.
+struct EdgeDraw {
+    float alpha{};
+    float fit_inner{};
+    float fit_full{};
+    float rim{};
+    float depth_m{2.0f};
+    std::int64_t ns{0}; // steady clock: when it was worked out
+};
+inline SeqLock<EdgeDraw> edge_draw{};
+constexpr std::int64_t EdgeFreshNs = 100'000'000;
+// The frame's edges for the native pass at `now_ns`: none when stale (a menu, a stopped frame
+// thread) or unreadable.
+inline EdgeDraw EdgeDrawNow(std::int64_t now_ns) {
+    EdgeDraw e{};
+    // (Values worked out a moment after `now_ns` was taken, on the other thread, count.)
+    if (!edge_draw.Load(e) || e.ns == 0 || now_ns - e.ns > EdgeFreshNs ||
+        !std::isfinite(e.alpha) || !std::isfinite(e.rim) || !(e.fit_full > e.fit_inner) ||
+        !(e.fit_inner > 0.0f) || !(e.depth_m > 0.1f)) {
+        return {};
+    }
+    e.alpha = std::clamp(e.alpha, 0.0f, 0.9f);
+    e.rim = std::clamp(e.rim, 0.0f, 0.5f);
     return e;
 }
 

@@ -1,11 +1,19 @@
 cmake_minimum_required(VERSION 3.24)
 project(BloodborneVRLauncher VERSION 0.2.0 LANGUAGES C CXX)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_subdirectory(linux)
+    return()
+endif()
 if(NOT WIN32)
     message(FATAL_ERROR "The launcher currently targets Windows.")
 endif()
 enable_language(RC)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+# The C++ runtime is linked in: a copy of the launcher is the install folder's starter
+# (install_root.h), alone in the install root where no runtime DLLs are. Velopack's library is
+# built the same way (it asks for libcmt).
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 set(BBVR_VERSION "${PROJECT_VERSION}" CACHE STRING "Launcher release version")
 # The one-time bridge release under the old installer id (main.cpp BBVR_BRIDGE).
 option(BBVR_BRIDGE "Build the bridge launcher for the old installer" OFF)
@@ -28,7 +36,7 @@ add_library(launcher_ui STATIC
     ${IMGUI}/backends/imgui_impl_win32.cpp ${IMGUI}/backends/imgui_impl_dx11.cpp)
 target_include_directories(launcher_ui PUBLIC ${IMGUI} ${IMGUI}/backends ${IMGUI}/misc/cpp)
 target_compile_definitions(launcher_ui PRIVATE IMGUI_DISABLE_DEMO_WINDOWS)
-add_library(launcher_core STATIC core.cpp benchmark.cpp benchmark_runner.cpp sky_upscale.cpp controls_guide.cpp "${REPO}/src/core/vr/dlss5_file.cpp" "${REPO}/src/core/vr/sky_textures.cpp" "${REPO}/externals/pugixml/src/pugixml.cpp")
+add_library(launcher_core STATIC core.cpp settings.cpp launch_settings.cpp benchmark.cpp benchmark_apply.cpp benchmark_runner.cpp sky_upscale.cpp controls_guide.cpp "${REPO}/src/core/vr/dlss5_file.cpp" "${REPO}/src/core/vr/sky_textures.cpp" "${REPO}/externals/pugixml/src/pugixml.cpp")
 target_sources(launcher_core PRIVATE mods.cpp)
 target_link_libraries(launcher_core PRIVATE miniz)
 target_include_directories(launcher_core PUBLIC ${REPO}/src ${REPO}/externals/json/include ${REPO}/externals/pugixml/src ${REPO}/externals/vulkan-headers/include)
@@ -36,32 +44,27 @@ target_sources(launcher_core PRIVATE "${REPO}/src/core/vr/card_memory.cpp")
 target_include_directories(launcher_core PRIVATE ${REPO}/externals/stb ${REPO}/externals/xxhash)
 target_compile_definitions(launcher_core PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_link_libraries(launcher_core PUBLIC shell32 ole32 dxgi bcrypt user32 advapi32 wintrust crypt32 version)
-# The images are compiled in, not resources (embed_assets.cmake says why); ids from resource.h.
-set(BBVR_EMBEDDED_ASSETS
-    201=assets/controllers/quest-left.png 202=assets/controllers/quest-right.png
-    203=assets/controllers/psvr2-left.png 204=assets/controllers/psvr2-right.png
-    205=assets/controllers/frame-left.png 206=assets/controllers/frame-right.png
-    207=assets/controllers/index-left.png 208=assets/controllers/index-right.png
-    220=assets/theme/yharnam.jpg 221=assets/theme/leather.png 222=assets/theme/frame.png
-    223=assets/theme/button-frame.png 224=assets/theme/launch-plaque.png
-    225=assets/theme/cabinet-frame.png 226=assets/theme/hardware.png
-    227=assets/theme/scrollbar-eye.png)
-set(embedded_asset_files "")
-foreach(entry IN LISTS BBVR_EMBEDDED_ASSETS)
-    string(REGEX REPLACE "^[0-9]+=" "" path "${entry}")
-    list(APPEND embedded_asset_files "${CMAKE_CURRENT_SOURCE_DIR}/${path}")
-endforeach()
-string(REPLACE ";" "," embedded_assets_arg "${BBVR_EMBEDDED_ASSETS}")
-add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/embedded_assets.cpp"
-    COMMAND ${CMAKE_COMMAND} "-DOUT=${CMAKE_CURRENT_BINARY_DIR}/embedded_assets.cpp"
-        "-DROOT=${CMAKE_CURRENT_SOURCE_DIR}" "-DASSETS=${embedded_assets_arg}"
-        -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_assets.cmake"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/embed_assets.cmake" ${embedded_asset_files}
-    COMMENT "Embedding the launcher's images" VERBATIM)
-add_executable(BloodborneVR WIN32 main.cpp launcher.rc "${CMAKE_CURRENT_BINARY_DIR}/embedded_assets.cpp")
-target_include_directories(BloodborneVR PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+# The launcher's pictures (asset_files.h lists them by id): files in assets/ beside the launcher
+# and its tests, never compiled in or added as resources (asset_files.h says why).
+set(BBVR_LAUNCHER_ASSETS
+    controllers/quest-left.png controllers/quest-right.png
+    controllers/psvr2-left.png controllers/psvr2-right.png
+    controllers/frame-left.png controllers/frame-right.png
+    controllers/index-left.png controllers/index-right.png
+    theme/yharnam.jpg theme/leather.png theme/frame.png theme/button-frame.png
+    theme/launch-plaque.png theme/cabinet-frame.png theme/hardware.png theme/scrollbar-eye.png)
+# The publisher block's numbers (version_info.rc), from BBVR_VERSION ("0.9.79" or "0.9.79-beta1").
+if(NOT BBVR_VERSION MATCHES "^([0-9]+)\\.([0-9]+)\\.([0-9]+)")
+    message(FATAL_ERROR "BBVR_VERSION must start with three numbers: ${BBVR_VERSION}")
+endif()
+set(BBVR_VERSION_MAJOR ${CMAKE_MATCH_1})
+set(BBVR_VERSION_MINOR ${CMAKE_MATCH_2})
+set(BBVR_VERSION_PATCH ${CMAKE_MATCH_3})
+configure_file(launcher_version.h.in "${CMAKE_CURRENT_BINARY_DIR}/launcher_version.h" @ONLY)
+add_executable(BloodborneVR WIN32 main.cpp launcher.rc)
+target_include_directories(BloodborneVR PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}")
 set_source_files_properties(launcher.rc PROPERTIES
-    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/app-icon.ico")
+    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/app-icon-small.ico;${CMAKE_CURRENT_SOURCE_DIR}/version_info.rc")
 # The launcher ships as Bldbrne-VR.exe (2026-10-17: no game name in the product's own files).
 set_target_properties(BloodborneVR PROPERTIES OUTPUT_NAME "Bldbrne-VR")
 target_include_directories(BloodborneVR PRIVATE "${VELOPACK_SDK}/include")
@@ -85,6 +88,9 @@ if(MSVC)
         target_compile_options(${target} PRIVATE /utf-8 /EHsc)
     endforeach()
     target_link_options(BloodborneVR PRIVATE /OPT:REF /OPT:ICF)
+    # No /RELEASE: the launcher is also the install folder's starter, and vpk keeps that file's PE
+    # checksum while it swaps its resources, so it must stay 0 (unset), as in Velopack's own stub; a
+    # stale non-zero one would mark the file as tampered.
 endif()
 enable_testing()
 add_executable(mod_tests mod_tests.cpp)
@@ -95,6 +101,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests.cpp")
     target_link_libraries(launcher_tests PRIVATE launcher_core)
     if(MSVC)
         target_compile_options(launcher_tests PRIVATE /utf-8 /EHsc)
+    endif()
+    add_test(NAME launcher_core COMMAND launcher_tests)
 endif()
 # The headset preset's game patch sits next to the launcher in development builds; packages
 # place it next to the bundled runtime.
@@ -115,6 +123,19 @@ foreach(file realesrgan-ncnn-vulkan.exe vcomp140.dll
         models/realesrgan-x4plus.param models/realesrgan-x4plus.bin)
     add_custom_command(TARGET BloodborneVR POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${realesrgan_SOURCE_DIR}/${file}" "$<TARGET_FILE_DIR:BloodborneVR>/realesrgan/${file}")
+endforeach()
+# The full icon (all sizes) beside the launcher, for the desktop shortcut (CreateDesktopShortcut);
+# the exes carry only its 16 to 64 px frames (launcher.rc). package.ps1 ships this copy.
+add_custom_command(TARGET BloodborneVR POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/app-icon.ico" "$<TARGET_FILE_DIR:BloodborneVR>/app-icon.ico")
+add_custom_command(TARGET launcher_tests POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/app-icon.ico" "$<TARGET_FILE_DIR:launcher_tests>/app-icon.ico")
+# The pictures beside the launcher (it reads them there) and its tests (which check every one).
+foreach(target BloodborneVR launcher_tests)
+    foreach(file IN LISTS BBVR_LAUNCHER_ASSETS)
+        add_custom_command(TARGET ${target} POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/${file}" "$<TARGET_FILE_DIR:${target}>/assets/${file}")
+    endforeach()
 endforeach()
 
 

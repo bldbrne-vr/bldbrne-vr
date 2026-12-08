@@ -207,4 +207,9 @@ int32_t Release(void *p) {
 const char *Problem(void *p) { return static_cast<Context *>(p)->problem; }
 const VrFsr4Api api{VR_FSR4_ABI_V1, Create, Evaluate, Completed, Release, Problem};
 } // namespace
-extern "C" __declspec(dllexport) const VrFsr4Api *VrFsr4GetStereoApi() { return &api; }
+#ifdef _WIN32
+#define FSR31_EXPORT __declspec(dllexport)
+#else
+#define FSR31_EXPORT __attribute__((visibility("default")))
+#endif
+extern "C" FSR31_EXPORT const VrFsr4Api *VrFsr4GetStereoApi() { return &api; }

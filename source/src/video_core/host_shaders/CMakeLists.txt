@@ -38,9 +38,12 @@ set(SHADER_FILES
     vr_inframe.vert
     vr_late_classify.comp
     vr_eye_cant.comp
+    vr_mirror_wide.comp
     vr_late_reproject.comp
     vr_overlay.frag
     vr_overlay.vert
+    vr_overlay_batch.frag
+    vr_overlay_batch.vert
     vr_smaa.comp
     vr_temporal_motion.comp
     vr_temporal_merge.comp

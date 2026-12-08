@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 #pragma once
 
@@ -11,7 +11,7 @@
 #include "core/vr/arm_ik.h"
 
 // Bullet deflection (vr.ini melee_deflect, core/vr/bloodborne_deflect.cpp): an enemy's bullet that
-// meets the right weapon bounces off it and the swing adds its own direction. Only a swing sends it
+// meets the right weapon can be blocked. A swing redirects it and can send it
 // back at the shooter: by a chance, the likelier the closer its bounce heads at him (ReturnChance,
 // within melee_deflect_return_deg). Any other bounce is drawn a little back toward the line it came
 // in on (TowardBack) and kept clear of him (AwayFrom). A bullet sent back is steered at the shooter
@@ -21,19 +21,131 @@ namespace VR::Deflect {
 
 using Body::Vec3;
 
+// The tip speed, at the moment of contact, from which a committed swing swats (a bullet or a
+// thrown bottle); slower, the blade only blocks. 3.0 until 2026-12-07 (the user: "can we up the
+// speed to be 3.7m/s").
+constexpr float SwatTipSpeed = 3.7f;
+
+// A held blade's block: where the shot goes, glanced across its own line `dir` (unit) at the
+// angle `turn` (0 .. 1: once round its line; 0 and 0.5 level to either side, 0.25 up, 0.75
+// down), leaning BlockLean off the blade's face `normal` (out of the blade, against the shot).
+// Always 60 degrees or more off both its old line and the way back.
+constexpr float BlockLean = 0.3f;
+inline Vec3 BlockGlance(Vec3 dir, Vec3 normal, float turn) {
+    const Vec3 up{0.0f, 1.0f, 0.0f};
+    Vec3 side = Body::Cross(dir, up);
+    if (Body::LengthSq(side) < 1e-6f) {
+        side = Body::Cross(dir, Vec3{1.0f, 0.0f, 0.0f}); // (a shot straight up or down)
+    }
+    side = Body::Normalize(side, Vec3{1.0f, 0.0f, 0.0f});
+    const Vec3 rise = Body::Normalize(Body::Cross(side, dir), up);
+    const float angle = 6.2831853f * (std::isfinite(turn) ? turn : 0.0f);
+    const Vec3 across = side * std::cos(angle) + rise * std::sin(angle);
+    // (The face's lean, without its part along the shot's line: the glance stays across it.)
+    const Vec3 lean = normal - dir * Body::Dot(normal, dir);
+    return Body::Normalize(across + lean * BlockLean, across);
+}
+
 // A committed stroke already passed the head-relative swing classifier. World-space blade
 // speed alone would make walking, a turn or a tracking correction a free swat.
 template <class Window>
 bool Swatting(const Window& w, std::int64_t now) {
     return w.serial != 0 && w.open && w.committed && !w.aborted && !w.unpaid && !w.powered &&
-           now >= w.ns && now - w.ns < 100'000'000 && std::isfinite(w.tip_speed) &&
-           w.tip_speed >= 3.0f;
+           w.tip_sample_ns > 0 && w.tip_sample_ns <= w.ns && now >= w.ns &&
+           now - w.tip_sample_ns < 100'000'000 && std::isfinite(w.current_tip_speed) &&
+           w.current_tip_speed >= SwatTipSpeed;
 }
 
 constexpr std::int64_t GuardRegenNs = 350'000'000;
-// Extra physical reach only for a validated hand-driven swat, never a passive guard (2.5 cm until
-// 2026-11-04: the user found swatting "too risky to try"; now 9 cm of reach in all in a swing).
-constexpr float SwingAssistM = .04f;
+// Active swings get tracking assistance across their sweep. For a guard, the shot's
+// centre must cross the current weapon outline, allowing its core and a small tracking margin.
+constexpr float SwingAssistM = .045f;
+// (The radius 3.8 cm since 2026-12-07, the user: "make the bullet/projectile block a tiny tiny
+// bit (tiny) harder to trigger", then "use 3.8 and 1.0": 4 cm before, the tolerance as it was.)
+constexpr float GuardCoreRadiusM = .038f;
+constexpr float GuardMarginM = .01f;
+
+// A thrown bottle (the user, 2026-11-30: "make the collision check for molotovs bigger, so they
+// are easier to swat/shoot"): told by the effect it flies as (BulletParam sfxId_Bullet: the
+// Molotov's bottle 20100 / 20101, the Rope Molotov's 20120), whoever threw it. One is followed
+// whatever its own hit size up to BottleMaxRadius (the Hemwick women's and the huntsmen's is
+// 0.35, over melee_deflect_max_radius_m: before this they could not be swatted at all), and a
+// swing catches it as a ball of BottleSwatM at least: a slow bottle is met in time more than in
+// place (at 13 m/s half a metre is 40 ms of the swing). Only a swing stops one (Stops; the user,
+// 2026-12-01: "Swings only"): a weapon just held in its way is no shield against a fire bomb
+// (with the bottle's own size it was one 42 cm wide for 15 stamina), and the bottle stays
+// followed for a swing that comes later.
+// A ball caught that wide has no true point of contact (its mirror bounce off the nearest point
+// of the blade pointed anywhere: the Woods run, 2026-12-01), so a swing hits it square
+// (SwatFace) and does not turn it (SwatTurn: a level slash at 3 m/s turns a bullet's bounce 45
+// degrees, and a Molotov is swatted with a slash): straight back the way it came, which is at
+// its thrower, by the swing's best odds (ReturnChance), when the swing moved his way (AimsBack).
+constexpr float BottleMaxRadius = 0.6f; // game units, as the row's
+constexpr float BottleSwatM = 0.5f;
+constexpr bool IsBottle(std::int32_t flying_effect) {
+    return flying_effect == 20100 || flying_effect == 20101 || flying_effect == 20120;
+}
+// Whether the blade stops it at all: a bullet always (a still blade's block, a swing's swat),
+// a bottle in a swing only.
+constexpr bool Stops(bool bottle, bool swat) {
+    return swat || !bottle;
+}
+// Whether a projectile of this hit size is followed at all (`max_radius`: the setting).
+constexpr bool Followed(float radius, bool bottle, float max_radius) {
+    return radius >= 0.0f && radius <= (bottle ? std::max(max_radius, BottleMaxRadius) : max_radius);
+}
+// The face a projectile flying `dir` (unit) bounces off: the blade's where it touched (`normal`),
+// a swatted bottle's square to its own line.
+constexpr Vec3 SwatFace(Vec3 dir, Vec3 normal, bool bottle, bool swat) {
+    return bottle && swat ? Vec3{-dir.x, -dir.y, -dir.z} : normal;
+}
+// The blade's own velocity that turns the bounce: none for a swatted bottle.
+constexpr Vec3 SwatTurn(Vec3 blade_v, bool bottle, bool swat) {
+    return bottle && swat ? Vec3{} : blade_v;
+}
+// The swat's aim (the user, 2026-12-01: "This needs to have some angle check. It can be generous
+// but if the angle sucks it should not fly back to the thrower."): a swatted bottle goes back only
+// when the blade at the hit moved (`swing_v`: the hunter's own steps taken out, so backing away
+// from a forward slash does not spoil it, nor does running at him make a slash across into one at
+// him) within BottleAimDeg of the way at its thrower (`at_him`, unit).
+// Generous: a level slash that meets the ball early in its arc (about 65 degrees, the ball being
+// half a metre wide) or a chop forward and down passes; a swing across the bottle's line at its
+// middle, a chop straight down, or one moving away from him or along with the bottle does not,
+// and the bottle goes the way the blade went (as the bounce of any swat not sent back: drawn a
+// little back toward its line, BackPull, and kept clear of him, AwayFrom).
+constexpr float BottleAimDeg = 76.0f; // (the user: "Make it 76 deg")
+inline bool AimsBack(Vec3 swing_v, Vec3 at_him, float max_deg = BottleAimDeg) {
+    const float speed = Body::Length(swing_v);
+    return speed > 1e-3f && // (false for a swing that is not finite)
+           Body::Dot(swing_v, at_him) >= speed * std::cos(max_deg * 0.0174532925f);
+}
+// A whip's lash at a bottle (the user, 2026-12-01: a whip's chain is no blade for the swat, the
+// body gives a whip a plain stick's line, so "a whip lash should make it blow up instead"): the
+// chain's points `chain` (`n` of them, in order from the hand) come within `reach` of the
+// bottle's centre `at`. The reach is the swat's own ball (BottleSwatM): a chain link moves at
+// most as far in a frame, so nothing slips through between two frames.
+inline bool LashReaches(const Vec3* chain, int n, Vec3 at, float reach) {
+    if (chain == nullptr || n < 1 || !(reach > 0.0f)) {
+        return false;
+    }
+    const float reach2 = reach * reach;
+    for (int i = 0; i < n; ++i) {
+        const Vec3 a = chain[i];
+        const Vec3 d = (i + 1 < n ? chain[i + 1] : a) - a;
+        const float len2 = Body::Dot(d, d);
+        const float t = len2 > 1e-12f ? std::clamp(Body::Dot(at - a, d) / len2, 0.0f, 1.0f) : 0.0f;
+        const Vec3 gap = at - (a + d * t);
+        if (Body::Dot(gap, gap) <= reach2) { // (false for a point that is not finite)
+            return true;
+        }
+    }
+    return false;
+}
+// The size it is caught with (game units; `scale` game units per metre).
+constexpr float CatchRadius(float radius, bool bottle, bool swat, float scale) {
+    const float own = std::max(radius, 0.0f);
+    return bottle && swat ? std::max(own, BottleSwatM * scale) : own;
+}
 
 // Only paid impacts grant credit to nearby pellets. The launch and hit windows are anchored,
 // never extended by another pellet; separate shooters/types never share a charge. Bounded like
@@ -88,7 +200,7 @@ struct Capsule {
     float r{0.0f};
 };
 
-// The right weapon's capsules (the hand's sphere first), all in the same order every update.
+// The right weapon's line and fitted capsules, in the same order every update.
 struct Blade {
     std::array<Capsule, MaxCapsules> caps{};
     int n{0};
@@ -100,119 +212,79 @@ struct Contact {
     Vec3 point{};     // the bullet's centre there
     Vec3 normal{};    // out of the blade toward the bullet (unit)
     Vec3 blade_v{};   // the blade's own velocity there (units / s)
+    float gap{0.0f};  // the centre's distance from the blade's surface there (units)
 };
 
-// The parameters of the closest points of segments a0-a1 and b0-b1 (0 .. 1 each).
-inline void Closest(Vec3 a0, Vec3 a1, Vec3 b0, Vec3 b1, float& s, float& t) {
-    const Vec3 d1 = a1 - a0;
-    const Vec3 d2 = b1 - b0;
-    const Vec3 r = a0 - b0;
-    const float a = Body::Dot(d1, d1);
-    const float e = Body::Dot(d2, d2);
-    const float f = Body::Dot(d2, r);
-    s = 0.0f;
-    t = 0.0f;
-    if (a <= 1e-12f && e <= 1e-12f) {
-        return;
-    }
-    if (a <= 1e-12f) {
-        t = std::clamp(f / e, 0.0f, 1.0f);
-        return;
-    }
-    const float c = Body::Dot(d1, r);
-    if (e <= 1e-12f) {
-        s = std::clamp(-c / a, 0.0f, 1.0f);
-        return;
-    }
-    const float b = Body::Dot(d1, d2);
-    const float denom = a * e - b * b;
-    s = denom > 1e-12f ? std::clamp((b * f - c * e) / denom, 0.0f, 1.0f) : 0.0f;
-    t = (b * s + f) / e;
-    if (t < 0.0f) {
-        t = 0.0f;
-        s = std::clamp(-c / a, 0.0f, 1.0f);
-    } else if (t > 1.0f) {
-        t = 1.0f;
-        s = std::clamp((b - c) / a, 0.0f, 1.0f);
-    }
-}
-
-// The bullet (radius `rb`, `margin` more to catch it) stepping p0 -> p1 against the blade as it
-// swept from `was` to `now` over `blade_dt` seconds (Samples poses along that sweep: a fast swing
-// through the bullet's path catches it). The earliest touch along the step.
-inline Contact Touch(Vec3 p0, Vec3 p1, float rb, float margin, const Blade& was, const Blade& now,
-                     float blade_dt) {
-    constexpr int Samples = 4;
+// The shot and both capsule endpoints move linearly over the SAME time interval.
+// Work relative to the shot. The plane through the nearest capsule surface separates
+// it from the shot until at least one endpoint has closed the gap to that plane.
+inline Contact Touch(Vec3 p0, Vec3 p1, float rb, float margin, const Blade& start,
+                     const Blade& end, float seconds, float earliest = 0.0f) {
     Contact best{};
-    best.s = 2.0f;
     const Vec3 step = p1 - p0;
-    const float len = Body::Length(step);
-    const int n = std::min(was.n, now.n);
-    for (int k = 0; k < n; ++k) {
-        const Capsule& c0 = was.caps[static_cast<std::size_t>(k)];
-        const Capsule& c1 = now.caps[static_cast<std::size_t>(k)];
-        const float reach = std::max(c1.r, 0.0f) + rb + margin;
-        const float reach2 = reach * reach;
-        for (int j = 0; j <= Samples; ++j) {
-            const float f = static_cast<float>(j) / static_cast<float>(Samples);
-            const Vec3 a = Body::Lerp(c0.a, c1.a, f);
-            const Vec3 b = Body::Lerp(c0.b, c1.b, f);
-            float s = 0.0f;
-            float t = 0.0f;
-            Closest(p0, p1, a, b, s, t);
-            const Vec3 gap = p0 + step * s - Body::Lerp(a, b, t);
-            const float d2 = Body::Dot(gap, gap);
-            if (!(d2 < reach2)) {
-                continue;
+    for (int k = 0; k < std::min(start.n, end.n); ++k) {
+        const Capsule& first = start.caps[k];
+        const Capsule& last = end.caps[k];
+        const Vec3 da = last.a - first.a;
+        const Vec3 db = last.b - first.b;
+        const Vec3 relative_a = da - step;
+        const Vec3 relative_b = db - step;
+        const float radius = std::max(last.r, 0.0f);
+        const float reach = radius + rb + margin;
+        float t = earliest;
+        const float limit = best.hit ? best.s : 1.0f;
+        // Most contacts take a few advances; a grazing, rotating tip can converge slowly.
+        constexpr int MaxAdvances = 48;
+        for (int i = 0; i < MaxAdvances && t <= limit; ++i) {
+            const Vec3 a = (first.a - p0) + relative_a * t;
+            const Vec3 b = (first.b - p0) + relative_b * t;
+            const Vec3 axis = b - a;
+            const float len2 = Body::Dot(axis, axis);
+            const float u = len2 > 1e-12f ? std::clamp(-Body::Dot(a, axis) / len2, 0.0f, 1.0f)
+                                          : 0.0f;
+            const Vec3 away = -(a + axis * u);
+            const float distance = Body::Length(away);
+            if (distance <= reach + 1e-4f) {
+                best.hit = true;
+                best.s = t;
+                best.point = p0 + step * t;
+                best.normal = distance > 1e-6f ? away * (1.0f / distance)
+                                               : Body::Normalize(-step, {0.0f, 1.0f, 0.0f});
+                best.gap = std::max(distance - radius, 0.0f);
+                best.blade_v = seconds > 1e-6f ? Body::Lerp(da, db, u) * (1.0f / seconds)
+                                               : Vec3{};
+                break;
             }
-            // Back from the closest point to where the sphere first reaches the capsule.
-            const float back = len > 1e-6f ? std::sqrt(reach2 - d2) / len : 0.0f;
-            const float enter = std::max(s - back, 0.0f);
-            if (enter >= best.s) {
-                continue;
-            }
-            const Vec3 point = p0 + step * enter;
-            float u = 0.0f;
-            float v = 0.0f;
-            Closest(point, point, a, b, u, v);
-            const Vec3 axis = Body::Lerp(a, b, v);
-            const Vec3 away = point - axis;
-            const Vec3 back_dir = len > 1e-6f ? step * (-1.0f / len) : Vec3{0.0f, 1.0f, 0.0f};
-            best.hit = true;
-            best.s = enter;
-            best.point = point;
-            best.normal = Body::Normalize(away, back_dir);
-            const Vec3 at0 = Body::Lerp(c0.a, c0.b, v);
-            const Vec3 at1 = Body::Lerp(c1.a, c1.b, v);
-            best.blade_v = blade_dt > 1e-4f ? (at1 - at0) * (1.0f / blade_dt) : Vec3{};
+            const auto planeStep = [&](Vec3 endpoint, Vec3 motion) {
+                const float closing = Body::Dot(away, motion);
+                return closing > 0.0f ? (-Body::Dot(away, endpoint) - reach * distance) / closing
+                                      : 2.0f;
+            };
+            t += std::min(planeStep(a, relative_a), planeStep(b, relative_b));
         }
-    }
-    if (!best.hit) {
-        best.s = 0.0f;
     }
     return best;
 }
 
-// Where the blade will be after `ahead` more seconds if it keeps the motion it had from `was` to
-// `now` (over `blade_dt` seconds): a swing still on its way into the bullet's line meets it on
-// the bullet's next step. At most twice the last update's motion.
-inline Blade Ahead(const Blade& was, const Blade& now, float blade_dt, float ahead) {
+// Pose at a signed time relative to the newest blade update. The caller clips the
+// interval to one recorded step behind and at most two steps of extrapolation ahead.
+inline Blade PoseAt(const Blade& was, const Blade& now, float blade_dt, float offset) {
     Blade out = now;
     if (!(blade_dt > 1e-4f) || was.n != now.n) {
         return out;
     }
-    const float k = std::clamp(ahead / blade_dt, 0.0f, 2.0f);
+    const float k = std::clamp(offset / blade_dt, -1.0f, 2.0f);
     for (int i = 0; i < now.n; ++i) {
-        const Capsule& c0 = was.caps[static_cast<std::size_t>(i)];
-        Capsule& c = out.caps[static_cast<std::size_t>(i)];
-        c.a = c.a + (c.a - c0.a) * k;
-        c.b = c.b + (c.b - c0.b) * k;
+        const Capsule& previous = was.caps[i];
+        Capsule& c = out.caps[i];
+        c.a = c.a + (c.a - previous.a) * k;
+        c.b = c.b + (c.b - previous.b) * k;
     }
     return out;
 }
 
 // A sphere around every capsule of three blade poses (the sweep behind and the one ahead): Touch
-// only samples poses between theirs, so a bullet's step farther than its reach from the sphere
+// interpolates between poses, so a bullet's step farther than its reach from the sphere
 // touches none of them. Built once per update, it turns away every bullet not at the blade.
 struct Bound {
     Vec3 c{};
@@ -258,14 +330,6 @@ inline bool Near(const Bound& bound, Vec3 p0, Vec3 p1, float reach) {
     const Vec3 gap = p0 + step * t - bound.c;
     const float r = bound.r + reach;
     return Body::Dot(gap, gap) < r * r;
-}
-
-// The earlier of two contacts (either may be none).
-inline Contact Earlier(const Contact& a, const Contact& b) {
-    if (!a.hit) {
-        return b;
-    }
-    return b.hit && b.s < a.s ? b : a;
 }
 
 struct BounceConfig {
@@ -318,8 +382,7 @@ inline Vec3 Soften(Vec3 out, Vec3 dir, Vec3 n) {
     return Body::Dot(dir, n) < 0.0f ? TowardBack(out, dir * -1.0f, BackPull) : out;
 }
 
-// A bounce not sent back (a still blade's, or a swing's that missed its chance) stays clear of the
-// shooter (2026-11-02: a still blade must not send it back): one heading within `min_deg`
+// A swing that missed its return chance sends the projectile clear of the shooter. A bounce within `min_deg`
 // of `at_him` (unit) is turned away to `min_deg` in the plane of the two (within 5 degrees of
 // straight at him: to the side, across the world's up), still leaving the blade's face `n` as
 // Bounce's does.

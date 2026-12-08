@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 // VrLightVisibility (ir/passes/light_shadow.h, LightShadowPass): light k's visibility from this
 // pixel. Once per shader, in the entry block: the pixel's view position P from the matrix rows
@@ -4086,96 +4086,86 @@ Id SideMask(EmitContext& ctx, Id here, Id dir_uv, Id pixels, Id radius, Id v, fl
     const auto add = [&](Id a, Id b) { return ctx.OpFAdd(ctx.F32[1], a, b); };
     const auto sub = [&](Id a, Id b) { return ctx.OpFSub(ctx.F32[1], a, b); };
     constexpr float Pi = 3.14159265f;
-    ctx.OpStore(s.mask, ctx.u32_zero_value);
-    ctx.OpStore(s.step, ctx.u32_zero_value);
-    const Id header = ctx.OpLabel(), body = ctx.OpLabel(), cont = ctx.OpLabel(),
-             merge = ctx.OpLabel();
-    ctx.OpBranch(header);
-    ctx.AddLabel(header);
-    const Id j = ctx.OpLoad(ctx.U32[1], s.step);
-    const Id bits = ctx.OpLoad(ctx.U32[1], s.mask);
-    // The condition before the merge: OpLoopMerge must be just before the block's branch.
-    const Id go = ctx.OpULessThan(ctx.U1[1], j, ctx.ConstU32(AoTune::Steps));
-    ctx.OpLoopMerge(merge, cont, spv::LoopControlMask::MaskNone);
-    ctx.OpBranchConditional(go, body, merge);
-    ctx.AddLabel(body);
-    // t = pixels ((j + jitter) / Steps)^2, at least a pixel and a half.
-    const Id u = mul(add(ctx.OpConvertUToF(ctx.F32[1], j), s.seed),
-                     ctx.ConstF32(1.0f / float(AoTune::Steps)));
-    const Id t = ctx.OpFMax(ctx.F32[1], mul(pixels, mul(u, u)), ctx.ConstF32(1.5f));
-    const Id uv = ctx.OpFAdd(ctx.F32[2], here, ctx.OpVectorTimesScalar(ctx.F32[2], dir_uv, t));
-    const Id zero2 = ctx.ConstF32(0.0f, 0.0f), one2 = ctx.ConstF32(1.0f, 1.0f);
-    const Id inside = ctx.OpLogicalAnd(
-        ctx.U1[1], ctx.OpAll(ctx.U1[1], ctx.OpFOrdGreaterThanEqual(ctx.U1[2], uv, zero2)),
-        ctx.OpAll(ctx.U1[1], ctx.OpFOrdLessThanEqual(ctx.U1[2], uv, one2)));
-    const Id uvc = ctx.OpFClamp(ctx.F32[2], uv, zero2, one2);
-    const Id sample = EmitImageSampleExplicitLod(ctx, nullptr, info.depth_image, uvc,
-                                                 ctx.ConstF32(0.0f), IR::Value{});
-    const Id ds = ctx.OpCompositeExtract(ctx.F32[1], sample, 0u);
-    const Id n = ctx.OpFDiv(ctx.F32[2], ctx.OpFSub(ctx.F32[2], uvc, s.b), s.a);
-    const auto p4 = Transform(ctx, s.rows, ctx.OpCompositeExtract(ctx.F32[1], n, 0u),
-                              ctx.OpCompositeExtract(ctx.F32[1], n, 1u), ds);
-    const Id inv_w = ctx.OpFDiv(ctx.F32[1], ctx.ConstF32(1.0f), p4[3]);
-    const Id pj = ctx.OpCompositeConstruct(
-        ctx.F32[3], std::array{mul(p4[0], inv_w), mul(p4[1], inv_w), mul(p4[2], inv_w)});
-    const Id d = ctx.OpFSub(ctx.F32[3], pj, s.p);
-    const Id l = ctx.OpSqrt(ctx.F32[1],
-                            ctx.OpFMax(ctx.F32[1], ctx.OpDot(ctx.F32[1], d, d), ctx.ConstF32(1e-8f)));
-    const Id near_edge = ctx.OpFOrdLessThanEqual(ctx.U1[1], l, radius);
-    const Id beyond_bias =
-        ctx.OpFOrdGreaterThanEqual(ctx.U1[1], l, mul(radius, ctx.ConstF32(AoTune::BiasShare)));
-    // Thinner towards the radius' edge: smoothstep(0.3, 1, l / radius) of it gone.
-    const Id x = ctx.OpFClamp(ctx.F32[1],
-                              mul(sub(ctx.OpFDiv(ctx.F32[1], l, radius), ctx.ConstF32(0.3f)),
-                                  ctx.ConstF32(1.0f / 0.7f)),
-                              ctx.ConstF32(0.0f), ctx.ConstF32(1.0f));
-    const Id smooth = mul(mul(x, x), sub(ctx.ConstF32(3.0f), mul(ctx.ConstF32(2.0f), x)));
-    const Id depth_m = mul(thick, sub(ctx.ConstF32(1.0f), smooth));
-    const Id back = ctx.OpFSub(ctx.F32[3], d, ctx.OpVectorTimesScalar(ctx.F32[3], v, depth_m));
-    const auto angle = [&](Id w, Id length) {
-        const Id c = ctx.OpFClamp(
-            ctx.F32[1],
-            ctx.OpFDiv(ctx.F32[1], ctx.OpDot(ctx.F32[1], w, v),
-                       ctx.OpFMax(ctx.F32[1], length, ctx.ConstF32(1e-4f))),
-            ctx.ConstF32(-1.0f), ctx.ConstF32(1.0f));
-        return mul(ctx.ConstF32(side), ctx.OpAcos(ctx.F32[1], c));
+    // The tap count is fixed. Emit the independent depth samples directly so the driver
+    // can schedule their reads together. Each tap contributes sectors to the same union.
+    const auto sample_sectors = [&](u32 step) {
+        const Id j = ctx.ConstU32(step);
+        // t = pixels ((j + jitter) / Steps)^2, at least a pixel and a half.
+        const Id u = mul(add(ctx.OpConvertUToF(ctx.F32[1], j), s.seed),
+                         ctx.ConstF32(1.0f / float(AoTune::Steps)));
+        const Id t = ctx.OpFMax(ctx.F32[1], mul(pixels, mul(u, u)), ctx.ConstF32(1.5f));
+        const Id uv = ctx.OpFAdd(ctx.F32[2], here, ctx.OpVectorTimesScalar(ctx.F32[2], dir_uv, t));
+        const Id zero2 = ctx.ConstF32(0.0f, 0.0f), one2 = ctx.ConstF32(1.0f, 1.0f);
+        const Id inside = ctx.OpLogicalAnd(
+            ctx.U1[1], ctx.OpAll(ctx.U1[1], ctx.OpFOrdGreaterThanEqual(ctx.U1[2], uv, zero2)),
+            ctx.OpAll(ctx.U1[1], ctx.OpFOrdLessThanEqual(ctx.U1[2], uv, one2)));
+        const Id uvc = ctx.OpFClamp(ctx.F32[2], uv, zero2, one2);
+        const Id sample = EmitImageSampleExplicitLod(ctx, nullptr, info.depth_image, uvc,
+                                                     ctx.ConstF32(0.0f), IR::Value{});
+        const Id ds = ctx.OpCompositeExtract(ctx.F32[1], sample, 0u);
+        const Id n = ctx.OpFDiv(ctx.F32[2], ctx.OpFSub(ctx.F32[2], uvc, s.b), s.a);
+        const auto p4 = Transform(ctx, s.rows, ctx.OpCompositeExtract(ctx.F32[1], n, 0u),
+                                  ctx.OpCompositeExtract(ctx.F32[1], n, 1u), ds);
+        const Id inv_w = ctx.OpFDiv(ctx.F32[1], ctx.ConstF32(1.0f), p4[3]);
+        const Id pj = ctx.OpCompositeConstruct(
+            ctx.F32[3], std::array{mul(p4[0], inv_w), mul(p4[1], inv_w), mul(p4[2], inv_w)});
+        const Id d = ctx.OpFSub(ctx.F32[3], pj, s.p);
+        const Id l = ctx.OpSqrt(ctx.F32[1],
+                                ctx.OpFMax(ctx.F32[1], ctx.OpDot(ctx.F32[1], d, d), ctx.ConstF32(1e-8f)));
+        const Id near_edge = ctx.OpFOrdLessThanEqual(ctx.U1[1], l, radius);
+        const Id beyond_bias =
+            ctx.OpFOrdGreaterThanEqual(ctx.U1[1], l, mul(radius, ctx.ConstF32(AoTune::BiasShare)));
+        // Thinner towards the radius' edge: smoothstep(0.3, 1, l / radius) of it gone.
+        const Id x = ctx.OpFClamp(ctx.F32[1],
+                                  mul(sub(ctx.OpFDiv(ctx.F32[1], l, radius), ctx.ConstF32(0.3f)),
+                                      ctx.ConstF32(1.0f / 0.7f)),
+                                  ctx.ConstF32(0.0f), ctx.ConstF32(1.0f));
+        const Id smooth = mul(mul(x, x), sub(ctx.ConstF32(3.0f), mul(ctx.ConstF32(2.0f), x)));
+        const Id depth_m = mul(thick, sub(ctx.ConstF32(1.0f), smooth));
+        const Id back = ctx.OpFSub(ctx.F32[3], d, ctx.OpVectorTimesScalar(ctx.F32[3], v, depth_m));
+        const auto angle = [&](Id w, Id length) {
+            const Id c = ctx.OpFClamp(
+                ctx.F32[1],
+                ctx.OpFDiv(ctx.F32[1], ctx.OpDot(ctx.F32[1], w, v),
+                           ctx.OpFMax(ctx.F32[1], length, ctx.ConstF32(1e-4f))),
+                ctx.ConstF32(-1.0f), ctx.ConstF32(1.0f));
+            return mul(ctx.ConstF32(side), ctx.OpAcos(ctx.F32[1], c));
+        };
+        const Id front_a = angle(d, l);
+        const Id back_a = angle(back, ctx.OpLength(ctx.F32[1], back));
+        const auto sector = [&](Id a) {
+            return mul(ctx.OpFClamp(ctx.F32[1], mul(sub(a, lo), ctx.ConstF32(1.0f / Pi)),
+                                    ctx.ConstF32(0.0f), ctx.ConstF32(1.0f)),
+                       ctx.ConstF32(float(AoTune::Sectors)));
+        };
+        const Id s0 = sector(ctx.OpFMin(ctx.F32[1], front_a, back_a));
+        const Id s1 = sector(ctx.OpFMax(ctx.F32[1], front_a, back_a));
+        const Id first = ctx.OpConvertFToU(ctx.U32[1], add(s0, ctx.ConstF32(0.5f)));
+        const Id last = ctx.OpConvertFToU(ctx.U32[1], add(s1, ctx.ConstF32(0.5f)));
+        const Id count = ctx.OpISub(ctx.U32[1], last, first);
+        // count bits from `first` (all 32 when count is 32; shifts kept under 32).
+        const Id ones = ctx.OpSelect(
+            ctx.U32[1], ctx.OpUGreaterThanEqual(ctx.U1[1], count, ctx.ConstU32(32u)),
+            ctx.ConstU32(0xFFFFFFFFu),
+            ctx.OpISub(ctx.U32[1],
+                       ctx.OpShiftLeftLogical(ctx.U32[1], ctx.ConstU32(1u),
+                                              ctx.OpUMin(ctx.U32[1], count, ctx.ConstU32(31u))),
+                       ctx.ConstU32(1u)));
+        const Id hidden = ctx.OpShiftLeftLogical(ctx.U32[1], ones,
+                                                 ctx.OpUMin(ctx.U32[1], first, ctx.ConstU32(31u)));
+        const Id counts = ctx.OpLogicalAnd(
+            ctx.U1[1], ctx.OpLogicalAnd(ctx.U1[1], inside, ctx.OpLogicalAnd(ctx.U1[1], near_edge,
+                                                                            beyond_bias)),
+            ctx.OpLogicalAnd(ctx.U1[1], ctx.OpUGreaterThan(ctx.U1[1], count, ctx.u32_zero_value),
+                             ctx.OpULessThan(ctx.U1[1], first, ctx.ConstU32(32u))));
+        return ctx.OpSelect(ctx.U32[1], counts, hidden, ctx.u32_zero_value);
     };
-    const Id front_a = angle(d, l);
-    const Id back_a = angle(back, ctx.OpLength(ctx.F32[1], back));
-    const auto sector = [&](Id a) {
-        return mul(ctx.OpFClamp(ctx.F32[1], mul(sub(a, lo), ctx.ConstF32(1.0f / Pi)),
-                                ctx.ConstF32(0.0f), ctx.ConstF32(1.0f)),
-                   ctx.ConstF32(float(AoTune::Sectors)));
-    };
-    const Id s0 = sector(ctx.OpFMin(ctx.F32[1], front_a, back_a));
-    const Id s1 = sector(ctx.OpFMax(ctx.F32[1], front_a, back_a));
-    const Id first = ctx.OpConvertFToU(ctx.U32[1], add(s0, ctx.ConstF32(0.5f)));
-    const Id last = ctx.OpConvertFToU(ctx.U32[1], add(s1, ctx.ConstF32(0.5f)));
-    const Id count = ctx.OpISub(ctx.U32[1], last, first);
-    // count bits from `first` (all 32 when count is 32; shifts kept under 32).
-    const Id ones = ctx.OpSelect(
-        ctx.U32[1], ctx.OpUGreaterThanEqual(ctx.U1[1], count, ctx.ConstU32(32u)),
-        ctx.ConstU32(0xFFFFFFFFu),
-        ctx.OpISub(ctx.U32[1],
-                   ctx.OpShiftLeftLogical(ctx.U32[1], ctx.ConstU32(1u),
-                                          ctx.OpUMin(ctx.U32[1], count, ctx.ConstU32(31u))),
-                   ctx.ConstU32(1u)));
-    const Id hidden = ctx.OpShiftLeftLogical(ctx.U32[1], ones,
-                                             ctx.OpUMin(ctx.U32[1], first, ctx.ConstU32(31u)));
-    const Id counts = ctx.OpLogicalAnd(
-        ctx.U1[1], ctx.OpLogicalAnd(ctx.U1[1], inside, ctx.OpLogicalAnd(ctx.U1[1], near_edge,
-                                                                        beyond_bias)),
-        ctx.OpLogicalAnd(ctx.U1[1], ctx.OpUGreaterThan(ctx.U1[1], count, ctx.u32_zero_value),
-                         ctx.OpULessThan(ctx.U1[1], first, ctx.ConstU32(32u))));
-    ctx.OpStore(s.mask, ctx.OpBitwiseOr(ctx.U32[1], bits,
-                                        ctx.OpSelect(ctx.U32[1], counts, hidden,
-                                                     ctx.u32_zero_value)));
-    ctx.OpStore(s.step, ctx.OpIAdd(ctx.U32[1], j, ctx.ConstU32(1u)));
-    ctx.OpBranch(cont);
-    ctx.AddLabel(cont);
-    ctx.OpBranch(header);
-    ctx.AddLabel(merge);
-    return ctx.OpLoad(ctx.U32[1], s.mask);
+    Id result = ctx.u32_zero_value;
+    for (u32 step = 0; step < AoTune::Steps; ++step) {
+        const Id value = sample_sectors(step);
+        result = ctx.OpBitwiseOr(ctx.U32[1], result, value);
+    }
+    return result;
 }
 
 } // namespace
@@ -4366,13 +4356,10 @@ Id SampleRgb(EmitContext& ctx, u32 image, Id uv) {
 }
 
 // (Below, with the light in the air: the surface's normal on this pixel's side of an edge.)
-Id SurfaceNormal(EmitContext& ctx, Id ndc, Id dir);
+Id SurfaceNormal(EmitContext& ctx, Id ndc, Id dir, Id pixel = {}, Id* footprint = nullptr);
 
 } // namespace
 
-// One bounce: Samples points on a spiral round the pixel, each one's lit diffuse light (it leaves
-// that surface) weighted by the cosine to this pixel's normal and fading with distance, times
-// this pixel's surface colour.
 Id EmitVrBounceLight(EmitContext& ctx, Id ndc, Id uv, Id depth) {
     if (!ctx.info.vr_light_shadow.on) {
         return ctx.ConstF32(0.0f, 0.0f, 0.0f, 0.0f);
@@ -4383,26 +4370,15 @@ Id EmitVrBounceLight(EmitContext& ctx, Id ndc, Id uv, Id depth) {
     }
     const auto& info = ctx.info.vr_light_shadow;
     const auto mul = [&](Id a, Id b) { return ctx.OpFMul(ctx.F32[1], a, b); };
-    const auto add = [&](Id a, Id b) { return ctx.OpFAdd(ctx.F32[1], a, b); };
-    const Id v = ctx.OpNormalize(ctx.F32[3], ctx.OpFNegate(ctx.F32[3], s.p));
-    Id normal = ctx.OpNormalize(ctx.F32[3], ctx.OpCross(ctx.F32[3], ctx.OpDPdy(ctx.F32[3], s.p),
-                                                         ctx.OpDPdx(ctx.F32[3], s.p)));
-    normal = ctx.OpSelect(ctx.F32[3],
-                          ctx.OpFOrdLessThan(ctx.U1[1], ctx.OpDot(ctx.F32[1], normal, v),
-                                             ctx.ConstF32(0.0f)),
-                          ctx.OpFNegate(ctx.F32[3], normal), normal);
+    // Normalize UV derivatives to one framebuffer pixel on each axis, including 2x1 rates.
+    const auto window = [&](u32 axis) {
+        return ctx.OpLoad(ctx.F32[1], ctx.OpAccessChain(ctx.input_f32, ctx.frag_coord, ctx.ConstU32(axis)));
+    };
+    const Id span = ctx.OpFMax(ctx.F32[2], ctx.ConstF32(1.0f, 1.0f),
+        ctx.OpFAbs(ctx.F32[2], ctx.OpCompositeConstruct(ctx.F32[2], std::array{
+            ctx.OpDPdx(ctx.F32[1], window(0)), ctx.OpDPdy(ctx.F32[1], window(1))})));
+    const Id pixel = ctx.OpFDiv(ctx.F32[2], s.pixel, span);
     const Id here = ctx.OpFAdd(ctx.F32[2], ctx.OpFMul(ctx.F32[2], s.a, ndc), s.b);
-    const Id footprint = ctx.OpFMax(
-        ctx.F32[1],
-        ctx.OpFMax(ctx.F32[1], ctx.OpLength(ctx.F32[1], ctx.OpDPdx(ctx.F32[3], s.p)),
-                   ctx.OpLength(ctx.F32[1], ctx.OpDPdy(ctx.F32[3], s.p))),
-        ctx.ConstF32(1e-5f));
-    const Id raw_px = ctx.OpFDiv(ctx.F32[1], ctx.ConstF32(BounceTune::RadiusM), footprint);
-    const Id pixels = ctx.OpFClamp(ctx.F32[1], raw_px, ctx.ConstF32(BounceTune::MinPixels),
-                                   ctx.ConstF32(BounceTune::MaxPixels));
-    const Id radius = mul(ctx.ConstF32(BounceTune::RadiusM),
-                          ctx.OpFDiv(ctx.F32[1], pixels,
-                                     ctx.OpFMax(ctx.F32[1], raw_px, ctx.ConstF32(1e-3f))));
     // if (cond) { body }: the condition comes before the merge (Sirit emits in call order).
     const auto when = [&](Id cond, auto&& body) {
         const Id then_label = ctx.OpLabel(), endif = ctx.OpLabel();
@@ -4423,21 +4399,23 @@ Id EmitVrBounceLight(EmitContext& ctx, Id ndc, Id uv, Id depth) {
                               ctx.OpCompositeExtract(ctx.F32[1], albedo, 2u))),
         ctx.ConstF32(1.0f / 1024.0f));
     ctx.OpStore(s.gi, ctx.ConstF32(0.0f, 0.0f, 0.0f));
-    // The weights' sum: how much of the view round the pixel is surface (the further bounces).
-    const Id cover_var = Private(ctx, ctx.F32[1]);
-    ctx.OpStore(cover_var, ctx.ConstF32(0.0f));
-    // The spiral's rotation by the jitter, once: point k is the golden angle k on from it.
-    const Id spin = mul(s.seed, ctx.ConstF32(2.3999632f));
-    const Id cos_s = ctx.OpCos(ctx.F32[1], spin), sin_s = ctx.OpSin(ctx.F32[1], spin);
-    static const bool horizon_gather = [] {
+    static const bool local_gather = [] {
         const char* const env = std::getenv("VR_BOUNCE_HORIZON");
         return env == nullptr || env[0] != '0';
     }();
-    // One sample at screen offset `offset_px` (pixels, a 2-vector): its view position, its
-    // elevation over this pixel's surface (cosine to the normal) and its falloff; `weight_of`
-    // turns (elevation, falloff) into its weight; its light is gathered with that weight.
-    const auto sample_at = [&](Id offset_px, auto&& weight_of) {
-        const Id offset = ctx.OpFMul(ctx.F32[2], offset_px, s.pixel);
+    static const float multi = [] {
+        const char* const env = std::getenv("VR_BOUNCE_MULTI");
+        return env != nullptr ? std::clamp(static_cast<float>(std::atof(env)), 0.0f, 8.0f)
+                              : (local_gather ? 0.0f : BounceTune::SpiralMulti);
+    }();
+    Id cover_var{};
+    if (multi > 0.0f) {
+        cover_var = Private(ctx, ctx.F32[1]);
+        ctx.OpStore(cover_var, ctx.ConstF32(0.0f));
+    }
+    Id normal{}, pixels{}, inv_radius_sq{};
+    const auto gather = [&](Id offset_px) {
+        const Id offset = ctx.OpFMul(ctx.F32[2], offset_px, pixel);
         const Id uvj = ctx.OpFAdd(ctx.F32[2], here, offset);
         const Id zero2 = ctx.ConstF32(0.0f, 0.0f), one2 = ctx.ConstF32(1.0f, 1.0f);
         const Id inside = ctx.OpLogicalAnd(
@@ -4457,18 +4435,20 @@ Id EmitVrBounceLight(EmitContext& ctx, Id ndc, Id uv, Id depth) {
             ctx.F32[3], std::array{mul(p4[0], inv_w), mul(p4[1], inv_w), mul(p4[2], inv_w)});
         const Id w = ctx.OpFSub(ctx.F32[3], pj, s.p);
         const Id d2 = ctx.OpFMax(ctx.F32[1], ctx.OpDot(ctx.F32[1], w, w), ctx.ConstF32(1e-6f));
-        // (A number within -1..1: a sample that is not one counts as below every horizon.)
+        // Keep malformed depth samples from contributing light.
         const Id elevation = FiniteClamp(
             ctx, mul(ctx.OpDot(ctx.F32[1], normal, w), ctx.OpInverseSqrt(ctx.F32[1], d2)), -1.0f,
             1.0f);
         const Id fall = ctx.OpFClamp(
             ctx.F32[1],
             ctx.OpFSub(ctx.F32[1], ctx.ConstF32(1.0f),
-                       ctx.OpFDiv(ctx.F32[1], d2, mul(radius, radius))),
+                       mul(d2, inv_radius_sq)),
             ctx.ConstF32(0.0f), ctx.ConstF32(1.0f));
-        const Id weight = ctx.OpSelect(ctx.F32[1], inside, weight_of(elevation, fall),
-                                       ctx.ConstF32(0.0f));
-        ctx.OpStore(cover_var, ctx.OpFAdd(ctx.F32[1], ctx.OpLoad(ctx.F32[1], cover_var), weight));
+        const Id weight = ctx.OpSelect(ctx.F32[1], inside,
+            mul(ctx.OpFMax(ctx.F32[1], elevation, ctx.ConstF32(0.0f)), fall), ctx.ConstF32(0.0f));
+        if (multi > 0.0f) {
+            ctx.OpStore(cover_var, ctx.OpFAdd(ctx.F32[1], ctx.OpLoad(ctx.F32[1], cover_var), weight));
+        }
         // Its light only when it counts (in front of the surface, within the radius).
         when(ctx.OpFOrdGreaterThan(ctx.U1[1], weight, ctx.ConstF32(0.0f)), [&] {
             // (A texel that is not a number, or negative, would spread over every pixel that
@@ -4493,171 +4473,44 @@ Id EmitVrBounceLight(EmitContext& ctx, Id ndc, Id uv, Id depth) {
             ctx.OpStore(s.gi, ctx.OpFAdd(ctx.F32[3], ctx.OpLoad(ctx.F32[3], s.gi),
                                          ctx.OpVectorTimesScalar(ctx.F32[3], light, weight)));
         });
-        return elevation;
     };
-    // The 2x2 split (bounce_light.h QuadGather): each pixel of a 2x2 block walks one of the four
-    // rays (Directions 2 x 2 sides; its place in the block picks which), so the block makes the
-    // samples one pixel made alone, and the four rays' light is shared across the block: a fine
-    // derivative carries a value to the horizontal, the vertical and (twice) the diagonal
-    // neighbour. A neighbour's rays count by how surely it lies on this surface (soft weights,
-    // QuadPlaneShare and QuadNormalPower); the rays left out are made up by the ones counted. A
-    // quarter of the fetches, nothing stored, no frame history. Every pixel walks its ray, whatever
-    // its own colour: its neighbours need it.
-    const bool quad_mode = horizon_gather && BounceTune::QuadGather();
-    if (quad_mode) {
-        ctx.AddCapability(spv::Capability::DerivativeControl);
-        const Id f1 = ctx.F32[1], f3 = ctx.F32[3];
-        // The pixel's own normal (four depth reads round it): the derivative one above is the
-        // block's, made across an edge at the block's pixels on both sides of it, so neither the
-        // rays' elevations (sample_at reads `normal`) nor the same-surface weights could tell a
-        // crate's corner or a railing's edge from a flat wall.
-        const Id dir = ctx.OpVectorTimesScalar(
-            f3, s.p,
-            ctx.OpFDiv(f1, ctx.ConstF32(1.0f), ctx.OpFMax(f1, ctx.OpLength(f1, s.p), ctx.ConstF32(1e-4f))));
-        normal = SurfaceNormal(ctx, ndc, dir);
-        // The pixel's own window coordinate, not the game's (EmitGetAttribute scales FragCoord by
-        // the native-stereo size ratio: in that product and its finite difference the rounding grew
-        // with the column, and on some eye widths whole columns of blocks took their parity
-        // swapped, each pixel then mixing its own values in for its neighbour's: thin streaks).
-        // Unscaled it holds x + 0.5 (a coarse fragment's centre), exact, and its fine difference
-        // is exactly the fragment's size.
-        const auto window = [&](u32 comp) {
-            return ctx.OpLoad(f1, ctx.OpAccessChain(ctx.input_f32, ctx.frag_coord, ctx.ConstU32(comp)));
-        };
-        const Id fx = window(0);
-        const Id fy = window(1);
-        // Even (0) or odd (1) along an axis in the fragments' own size (a foveated fragment
-        // covers several pixels; its coordinate is its centre).
-        const auto parity = [&](Id f, Id df) {
-            const Id size = ctx.OpFMax(f1, ctx.OpFAbs(f1, df), ctx.ConstF32(1.0f));
-            const Id col = ctx.OpFloor(f1, ctx.OpFDiv(f1, f, size));
-            return ctx.OpFSub(f1, col, mul(ctx.OpFloor(f1, mul(col, ctx.ConstF32(0.5f))), ctx.ConstF32(2.0f)));
-        };
-        const Id px = parity(fx, ctx.OpDPdxFine(f1, fx));
-        const Id py = parity(fy, ctx.OpDPdyFine(f1, fy));
-        // This pixel's ray: direction py, side +1 (px 0) or -1 (px 1). And the sign that carries a
-        // value from the neighbour across x (y): its fine difference is (right - left), so the
-        // left pixel adds it and the right one takes it away.
-        const Id sx = ctx.OpFSub(f1, ctx.ConstF32(1.0f), mul(px, ctx.ConstF32(2.0f)));
-        const Id sy = ctx.OpFSub(f1, ctx.ConstF32(1.0f), mul(py, ctx.ConstF32(2.0f)));
-        const Id angle = add(mul(s.seed, ctx.ConstF32(3.14159265f)),
-                             mul(py, ctx.ConstF32(3.14159265f / float(BounceTune::Directions))));
-        const Id line = ctx.OpCompositeConstruct(
-            ctx.F32[2], std::array{ctx.OpCos(f1, angle), ctx.OpSin(f1, angle)});
-        Id horizon = ctx.ConstF32(0.0f); // the surface's own plane
-        for (u32 k = 0; k < BounceTune::StepsPerSide; ++k) {
-            const Id share = mul(mul(add(ctx.ConstF32(float(k)), s.seed), sx),
-                                 ctx.ConstF32(1.0f / float(BounceTune::StepsPerSide)));
-            const Id offset_px = ctx.OpVectorTimesScalar(ctx.F32[2], line, mul(share, pixels));
-            const Id seen = horizon;
-            const Id e = sample_at(offset_px, [&](Id elevation, Id fall) {
-                return mul(ctx.OpFMax(f1, ctx.OpFSub(f1, elevation, seen), ctx.ConstF32(0.0f)), fall);
-            });
-            horizon = ctx.OpFMax(f1, horizon, e);
-        }
-        // The neighbours' values (outside every branch: derivatives need the whole block).
-        const auto across1 = [&](Id v, bool vertical) { // a scalar
-            const Id d = vertical ? ctx.OpDPdyFine(f1, v) : ctx.OpDPdxFine(f1, v);
-            return ctx.OpFAdd(f1, v, mul(d, vertical ? sy : sx));
-        };
-        const auto across3 = [&](Id v, bool vertical) { // a 3-vector
-            const Id d = vertical ? ctx.OpDPdyFine(f3, v) : ctx.OpDPdxFine(f3, v);
-            return ctx.OpFAdd(f3, v, ctx.OpVectorTimesScalar(f3, d, vertical ? sy : sx));
-        };
-        const Id gi = ctx.OpLoad(f3, s.gi);
-        const Id cover = ctx.OpLoad(f1, cover_var);
-        // 1 / (QuadPlaneShare of the view depth): a neighbour that far off the plane counts 1/e.
-        const Id per_gap = ctx.OpFDiv(
-            f1, ctx.ConstF32(1.0f),
-            mul(ctx.OpFMax(f1, ctx.OpFAbs(f1, ctx.OpCompositeExtract(f1, s.p, 2u)), ctx.ConstF32(0.05f)),
-                ctx.ConstF32(BounceTune::QuadPlaneShare)));
-        Id gi_sum = gi, cover_sum = cover, counted = ctx.ConstF32(1.0f);
-        const auto count = [&](Id n_gi, Id n_cover, Id n_p, Id n_normal) {
-            const Id step = ctx.OpFSub(f3, n_p, s.p);
-            // Its distance from this pixel's plane or this pixel's from its (the larger: the two
-            // weigh each other the same).
-            const Id gap = ctx.OpFMax(f1, ctx.OpFAbs(f1, ctx.OpDot(f1, normal, step)),
-                                      ctx.OpFAbs(f1, ctx.OpDot(f1, n_normal, step)));
-            Id facing = ctx.OpFClamp(f1, ctx.OpDot(f1, normal, n_normal), ctx.ConstF32(0.0f),
-                                     ctx.ConstF32(1.0f));
-            for (u32 k = 1; k < BounceTune::QuadNormalPower; k *= 2) {
-                facing = mul(facing, facing);
-            }
-            // (Not a number, as beside a pixel with no surface: no weight; and its values are left
-            // out by a select, since 0 times a value that is not a number is not 0.)
-            const Id w = FiniteClamp(
-                ctx, mul(ctx.OpExp(f1, ctx.OpFNegate(f1, mul(gap, per_gap))), facing), 0.0f, 1.0f);
-            const Id some = ctx.OpFOrdGreaterThan(ctx.U1[1], w, ctx.ConstF32(0.0f));
-            gi_sum = ctx.OpSelect(f3, some, ctx.OpFAdd(f3, gi_sum, ctx.OpVectorTimesScalar(f3, n_gi, w)),
-                                  gi_sum);
-            cover_sum = ctx.OpSelect(f1, some, add(cover_sum, mul(n_cover, w)), cover_sum);
-            counted = add(counted, w);
-        };
-        const Id h_gi = across3(gi, false), h_cover = across1(cover, false);
-        const Id h_p = across3(s.p, false), h_normal = across3(normal, false);
-        count(h_gi, h_cover, h_p, h_normal);
-        count(across3(gi, true), across1(cover, true), across3(s.p, true), across3(normal, true));
-        count(across3(h_gi, true), across1(h_cover, true), across3(h_p, true), across3(h_normal, true));
-        const Id scale = ctx.OpFDiv(f1, ctx.ConstF32(float(2 * BounceTune::Directions)), counted);
-        ctx.OpStore(s.gi, FiniteClamp(ctx, ctx.OpVectorTimesScalar(f3, gi_sum, scale), 0.0f,
-                                      BounceTune::MaxLight * float(2 * BounceTune::Directions), 3));
-        ctx.OpStore(cover_var, FiniteClamp(ctx, mul(cover_sum, scale), 0.0f,
-                                           float(2 * BounceTune::Directions * BounceTune::StepsPerSide), 1));
-    }
-    if (!quad_mode) when(coloured, [&] {
-        if (horizon_gather) {
-            // Directions lines through the pixel, turned by the jitter; on each side the samples
-            // out to the radius (spaced (step + seed) / StepsPerSide), each counting only the
-            // elevation it adds over the side's horizon so far.
+    when(coloured, [&] {
+        const Id dir = SafeNormalize(ctx, s.p, ctx.ConstF32(0.0f, 0.0f, 1.0f));
+        Id footprint{};
+        normal = SurfaceNormal(ctx, ndc, dir, pixel, &footprint);
+        const Id raw_px = ctx.OpFDiv(ctx.F32[1], ctx.ConstF32(BounceTune::RadiusM), footprint);
+        pixels = ctx.OpFClamp(ctx.F32[1], raw_px, ctx.ConstF32(BounceTune::MinPixels),
+                                       ctx.ConstF32(BounceTune::MaxPixels));
+        const Id radius = mul(ctx.ConstF32(BounceTune::RadiusM),
+                              ctx.OpFDiv(ctx.F32[1], pixels,
+                                         ctx.OpFMax(ctx.F32[1], raw_px, ctx.ConstF32(1e-3f))));
+        inv_radius_sq = ctx.OpFDiv(ctx.F32[1], ctx.ConstF32(1.0f), mul(radius, radius));
+        if (local_gather) {
+            // A symmetric stencil shared by all pixels avoids screen-space stippling.
             for (u32 d = 0; d < BounceTune::Directions; ++d) {
-                const float base = 3.14159265f * float(d) / float(BounceTune::Directions);
-                const Id angle = add(mul(s.seed, ctx.ConstF32(3.14159265f)), ctx.ConstF32(base));
-                const Id line = ctx.OpCompositeConstruct(
-                    ctx.F32[2], std::array{ctx.OpCos(ctx.F32[1], angle), ctx.OpSin(ctx.F32[1], angle)});
+                const float angle = (float(d) + 0.25f) * 3.14159265f / float(BounceTune::Directions);
+                const Id line = ctx.ConstF32(std::cos(angle), std::sin(angle));
                 for (const float side : {1.0f, -1.0f}) {
-                    Id horizon = ctx.ConstF32(0.0f); // the surface's own plane
-                    for (u32 k = 0; k < BounceTune::StepsPerSide; ++k) {
-                        const Id share = mul(add(ctx.ConstF32(float(k)), s.seed),
-                                             ctx.ConstF32(side / float(BounceTune::StepsPerSide)));
-                        const Id offset_px =
-                            ctx.OpVectorTimesScalar(ctx.F32[2], line, mul(share, pixels));
-                        const Id seen = horizon;
-                        const Id e = sample_at(offset_px, [&](Id elevation, Id fall) {
-                            return mul(ctx.OpFMax(ctx.F32[1], ctx.OpFSub(ctx.F32[1], elevation, seen),
-                                                  ctx.ConstF32(0.0f)),
-                                       fall);
-                        });
-                        horizon = ctx.OpFMax(ctx.F32[1], horizon, e);
-                    }
+                    gather(ctx.OpVectorTimesScalar(ctx.F32[2], line,
+                        mul(ctx.ConstF32(side * BounceTune::LocalRadiusFraction), pixels)));
                 }
             }
             return;
         }
         for (u32 k = 0; k < BounceTune::Samples; ++k) {
-            // A spiral: the golden angle per point, rotated by the jitter; radius by its share.
+            // A spiral: the golden angle per point, radius by its share.
             const float a = 2.3999632f * float(k);
             const float share = std::sqrt((float(k) + 0.5f) / float(BounceTune::Samples));
-            const Id cx = ctx.ConstF32(share * std::cos(a)), cy = ctx.ConstF32(share * std::sin(a));
-            const Id dir = ctx.OpCompositeConstruct(
-                ctx.F32[2], std::array{ctx.OpFSub(ctx.F32[1], mul(cos_s, cx), mul(sin_s, cy)),
-                                       ctx.OpFAdd(ctx.F32[1], mul(sin_s, cx), mul(cos_s, cy))});
-            sample_at(ctx.OpVectorTimesScalar(ctx.F32[2], dir, pixels), [&](Id elevation, Id fall) {
-                return mul(ctx.OpFMax(ctx.F32[1], elevation, ctx.ConstF32(0.0f)), fall);
-            });
+            const Id dir = ctx.ConstF32(share * std::cos(a), share * std::sin(a));
+            gather(ctx.OpVectorTimesScalar(ctx.F32[2], dir, pixels));
         }
     });
-    const float norm = horizon_gather
+    const float norm = local_gather
                            ? 2.0f * BounceTune::Strength / float(2 * BounceTune::Directions)
                            : 2.0f * BounceTune::Strength / float(BounceTune::Samples);
     const Id irradiance = ctx.OpVectorTimesScalar(ctx.F32[3], ctx.OpLoad(ctx.F32[3], s.gi),
                                                   ctx.ConstF32(norm));
     Id first = ctx.OpFMul(ctx.F32[3], irradiance, albedo);
-    // The further bounces (bounce_light.h Multi): the first over (1 - gain) per colour.
-    static const float multi = [] {
-        const char* const env = std::getenv("VR_BOUNCE_MULTI");
-        return env != nullptr ? std::clamp(static_cast<float>(std::atof(env)), 0.0f, 8.0f)
-                              : BounceTune::Multi;
-    }();
     if (multi > 0.0f) {
         const Id cover = mul(ctx.OpLoad(ctx.F32[1], cover_var), ctx.ConstF32(multi * norm));
         const Id gain = FiniteClamp(ctx, ctx.OpVectorTimesScalar(ctx.F32[3], albedo, cover), 0.0f,
@@ -4670,7 +4523,8 @@ Id EmitVrBounceLight(EmitContext& ctx, Id ndc, Id uv, Id depth) {
     // diffuse light, its colour kept.
     static const float guard = [] {
         const char* const env = std::getenv("VR_BOUNCE_GUARD");
-        return env != nullptr ? std::clamp(static_cast<float>(std::atof(env)), 0.0f, 64.0f) : BounceTune::GuardTimes;
+        return env != nullptr ? std::clamp(static_cast<float>(std::atof(env)), 0.0f, 64.0f)
+                              : (local_gather ? BounceTune::GuardTimes : BounceTune::SpiralGuardTimes);
     }();
     if (guard > 0.0f) {
         const Id own = FiniteClamp(ctx,
@@ -4757,7 +4611,7 @@ Id PositionAt(EmitContext& ctx, Id uv) {
 // The surface's normal towards the eye: per screen axis the step to the neighbour nearer in
 // distance (the one on this pixel's side of an edge), not the quad's derivative (which spans an
 // edge on half the edge pixels).
-Id SurfaceNormal(EmitContext& ctx, Id ndc, Id dir) {
+Id SurfaceNormal(EmitContext& ctx, Id ndc, Id dir, Id pixel, Id* footprint) {
     const auto& s = ctx.vr_light_shadow;
     const Id here = ctx.OpFAdd(ctx.F32[2], ctx.OpFMul(ctx.F32[2], s.a, ndc), s.b);
     const Id far_p = ctx.OpLength(ctx.F32[1], s.p);
@@ -4769,10 +4623,17 @@ Id SurfaceNormal(EmitContext& ctx, Id ndc, Id dir) {
         return ctx.OpSelect(ctx.F32[3], ctx.OpFOrdLessThan(ctx.U1[1], gap_ahead, gap_behind),
                             ctx.OpFSub(ctx.F32[3], ahead, s.p), ctx.OpFSub(ctx.F32[3], s.p, behind));
     };
-    const Id px = ctx.OpCompositeExtract(ctx.F32[1], s.pixel, 0u);
-    const Id py = ctx.OpCompositeExtract(ctx.F32[1], s.pixel, 1u);
+    if (!Sirit::ValidId(pixel)) {
+        pixel = s.pixel;
+    }
+    const Id px = ctx.OpCompositeExtract(ctx.F32[1], pixel, 0u);
+    const Id py = ctx.OpCompositeExtract(ctx.F32[1], pixel, 1u);
     const Id ex = step(ctx.OpCompositeConstruct(ctx.F32[2], std::array{px, ctx.ConstF32(0.0f)}));
     const Id ey = step(ctx.OpCompositeConstruct(ctx.F32[2], std::array{ctx.ConstF32(0.0f), py}));
+    if (footprint) {
+        *footprint = ctx.OpFMax(ctx.F32[1], ctx.ConstF32(1e-5f),
+            ctx.OpFMax(ctx.F32[1], ctx.OpLength(ctx.F32[1], ex), ctx.OpLength(ctx.F32[1], ey)));
+    }
     // (Neighbours on one line, or not numbers: facing the eye.)
     const Id normal = SafeNormalize(ctx, ctx.OpCross(ctx.F32[3], ey, ex),
                                     ctx.OpFNegate(ctx.F32[3], dir));

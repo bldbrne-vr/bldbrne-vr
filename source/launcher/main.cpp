@@ -1,16 +1,16 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed under the General Purpose Training License 1.0 (GPTL 1.0, https://gptl.ai; its text is
+// LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR, offer your
+// changes under the same licence, and release any model trained on this file as it requires.
 #include "core.h"
 #include "mods.h"
 #include "benchmark.h"
 #include "controls_guide.h"
 #include "controller_diagram.h"
 #include "hunter_theme.h"
+#include "install_root.h"
 #include "release_version.h"
 #include "sky_upscale.h"
 #include "core/vr/card_memory.h"
@@ -274,58 +274,7 @@ static LRESULT WINAPI WindowProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     }
     return DefWindowProcW(window, msg, wp, lp);
 }
-static void Theme() {
-    ImGui::StyleColorsDark();
-    auto &s = ImGui::GetStyle();
-    s.WindowPadding = {0, 0};
-    s.FramePadding = {12, 9};
-    s.ButtonTextAlign = {0.5f, 0.5f};
-    s.SelectableTextAlign = {0.0f, 0.5f};
-    s.ItemSpacing = {10, 12};
-    s.FrameRounding = s.ChildRounding = s.PopupRounding = 3;
-    s.ScrollbarSize = 16.f + HunterTheme::ScrollbarGutter;
-    // The launcher paints these after the native scrollbar has handled input.
-    s.Colors[ImGuiCol_ScrollbarBg] = s.Colors[ImGuiCol_ScrollbarGrab] =
-        s.Colors[ImGuiCol_ScrollbarGrabHovered] = s.Colors[ImGuiCol_ScrollbarGrabActive] =
-        {0, 0, 0, 0};
-    s.FrameBorderSize = 1;
-    s.Colors[ImGuiCol_WindowBg] = s.Colors[ImGuiCol_ChildBg] = {0.033f, 0.040f, 0.046f, 1};
-    s.Colors[ImGuiCol_Text] = {0.88f, 0.84f, 0.77f, 1};
-    s.Colors[ImGuiCol_TextDisabled] = muted;
-    s.Colors[ImGuiCol_Border] = s.Colors[ImGuiCol_Separator] = {0.26f, 0.26f, 0.24f, 1};
-    s.Colors[ImGuiCol_FrameBg] = {0.09f, 0.09f, 0.09f, 1};
-    s.Colors[ImGuiCol_FrameBgHovered] = {0.18f, 0.21f, 0.23f, 1};
-    s.Colors[ImGuiCol_FrameBgActive] = {0.12f, 0.15f, 0.17f, 1};
-    s.Colors[ImGuiCol_Button] = {0.075f, 0.085f, 0.095f, 1};
-    s.Colors[ImGuiCol_ButtonHovered] = {0.18f, 0.20f, 0.21f, 1};
-    s.Colors[ImGuiCol_ButtonActive] = {0.09f, 0.11f, 0.12f, 1};
-    s.Colors[ImGuiCol_Header] = {0.09f, 0.105f, 0.115f, 1};
-    s.Colors[ImGuiCol_HeaderHovered] = {0.18f, 0.20f, 0.21f, 1};
-    s.Colors[ImGuiCol_HeaderActive] = {0.25f, 0.09f, 0.09f, 1};
-    // The Controls page's controller tabs as the settings' tab buttons (not ImGui's blue).
-    s.Colors[ImGuiCol_Tab] = s.Colors[ImGuiCol_TabDimmed] = s.Colors[ImGuiCol_Button];
-    s.Colors[ImGuiCol_TabHovered] = s.Colors[ImGuiCol_ButtonHovered];
-    s.Colors[ImGuiCol_TabSelected] = s.Colors[ImGuiCol_TabDimmedSelected] = HunterTheme::Crimson;
-    s.Colors[ImGuiCol_TabSelectedOverline] = s.Colors[ImGuiCol_TabDimmedSelectedOverline] = gold;
-    s.Colors[ImGuiCol_CheckMark] = s.Colors[ImGuiCol_SliderGrab] = gold;
-    s.Colors[ImGuiCol_TitleBg] = s.Colors[ImGuiCol_TitleBgActive] = {0.20f, 0.065f, 0.065f, 1};
-    s.Colors[ImGuiCol_PopupBg] = {0.07f, 0.072f, 0.075f, 1};
-    s.Colors[ImGuiCol_ModalWindowDimBg] = {0, 0, 0, 0.55f};
-    s.Colors[ImGuiCol_NavCursor] = {0.85f, 0.78f, 0.61f, 1};
-    s.Colors[ImGuiCol_SliderGrabActive] = {.86f,.79f,.64f,1};
-    s.Colors[ImGuiCol_TextSelectedBg] = {.40f,.34f,.25f,.65f};
-    s.Colors[ImGuiCol_TableHeaderBg] = {.11f,.12f,.13f,1};
-    s.Colors[ImGuiCol_TableBorderStrong] = {.28f,.28f,.26f,1};
-    s.Colors[ImGuiCol_TableBorderLight] = {.17f,.18f,.18f,1};
-    s.Colors[ImGuiCol_TableRowBgAlt] = {.55f,.58f,.60f,.045f};
-    s.Colors[ImGuiCol_PlotHistogram] = {.44f,.19f,.17f,1};
-    s.ScaleAllSizes(scale);
-}
-static void Hint(const char *text) {
-    ImGui::PushStyleColor(ImGuiCol_Text, muted);
-    ImGui::TextWrapped("%s", text);
-    ImGui::PopStyleColor();
-}
+#include "ui_style.inl"
 // The main window has no padding; dialogs and their lists need some.
 static bool ThemedModal(const char *name, bool *open, ImGuiWindowFlags flags,
                         const HunterTheme::Art& art) {
@@ -349,39 +298,7 @@ static bool ThemedModal(const char *name, bool *open, ImGuiWindowFlags flags,
     ImGui::PopStyleVar();
     return shown;
 }
-static void Title(const char *eyebrow, const char *title) {
-    if (eyebrow) {
-        ImGui::TextColored(gold, "%s", eyebrow);
-        ImGui::Dummy({0, S(3)});
-    }
-    ImGui::PushFont(heading_font);
-    const auto pos = ImGui::GetCursorScreenPos();
-    ImGui::GetWindowDrawList()->AddText({pos.x+S(1),pos.y+S(2)},IM_COL32(0,0,0,220),title);
-    ImGui::TextUnformatted(title);
-    ImGui::PopFont();
-}
-
-static void InsetList(const char* id, float height, const HunterTheme::Art& art,
-                      ImGuiWindowFlags flags = 0) {
-    const auto pos = ImGui::GetCursorScreenPos();
-    const auto available = ImGui::GetContentRegionAvail();
-    height = height < 0 ? std::max(S(18),available.y+height) : height;
-    HunterTheme::InsetPanel(ImGui::GetWindowDrawList(),pos,
-                           {pos.x+available.x,pos.y+height},art,S(1));
-    // Keep the scrolling viewport and scrollbar inside the metal rim.
-    const float rim = S(5);
-    ImGui::SetCursorScreenPos({pos.x+rim,pos.y+rim});
-    ImGui::PushStyleColor(ImGuiCol_ChildBg,{0,0,0,0});
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,{S(9),S(4)});
-    ImGui::BeginChild(id,{available.x-2*rim,height-2*rim},ImGuiChildFlags_AlwaysUseWindowPadding,flags);
-    ImGui::PopStyleVar();
-    ImGui::PopStyleColor();
-}
-
-static void EndInsetList() {
-    ImGui::EndChild();
-    ImGui::SetCursorPosY(ImGui::GetCursorPosY()+S(5));
-}
+#include "ui_framed_list.inl"
 struct UpdateResult {
     std::optional<Velopack::UpdateInfo> release;
     std::string message, error;
@@ -389,61 +306,8 @@ struct UpdateResult {
 };
 struct App {
     HunterTheme::Art theme_art;
-    bool Button(const char* label, ImVec2 size = {},
-                HunterTheme::ButtonFace face = HunterTheme::ButtonFace::Standard,
-                bool selected = false) {
-        return HunterTheme::Button(label,size,theme_art,S(1),face,selected);
-    }
-    bool SmallButton(const char* label) {
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
-                            {std::max(ImGui::GetStyle().FramePadding.x,S(10)),S(3)});
-        const bool clicked = Button(label,{},HunterTheme::ButtonFace::Utility);
-        ImGui::PopStyleVar();
-        return clicked;
-    }
-    bool UpdateButton(const char* label, ImVec2 size = {}) {
-        HunterTheme::PushUpdateAccent();
-        const bool clicked = Button(label, size, HunterTheme::ButtonFace::Gilt);
-        ImGui::PopStyleColor(4);
-        return clicked;
-    }
-    bool Header(const char* label) {
-        return HunterTheme::Header(label,theme_art,S(1));
-    }
-    bool Checkbox(const char* label, bool* checked) {
-        return HunterTheme::Checkbox(label,checked,theme_art,S(1));
-    }
-    static bool TextField(const char* id, std::string& value, const char* hint = nullptr) {
-        ImGui::PushStyleColor(ImGuiCol_FrameBg, {.055f,.054f,.052f,1.f});
-        ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(0, 0, 0, 0));
-        const bool changed = ImGui::InputTextWithHint(id, hint, &value);
-        ImGui::PopStyleColor(2);
-
-        // Draw the border after InputText has resolved hover and editing focus.
-        const auto& style = ImGui::GetStyle();
-        if (ImGui::IsItemVisible() && style.FrameBorderSize > 0.f) {
-            auto* draw = ImGui::GetWindowDrawList();
-            const auto min = ImGui::GetItemRectMin();
-            const auto max = ImGui::GetItemRectMax();
-            ImVec4 border{.34f, .31f, .26f, 1.f};
-            if (ImGui::IsItemActive()) {
-                border = {.72f, .62f, .46f, 1.f};
-            } else if (ImGui::IsItemHovered()) {
-                border = {.66f, .55f, .40f, 1.f};
-                const float spread = S(1.5f);
-                for (int ring = 2; ring >= 1; --ring) {
-                    const float outset = ring * spread;
-                    const auto shadow = ImGui::GetColorU32(ImVec4{.46f, .30f, .17f, .30f / ring});
-                    draw->AddRect({min.x - outset, min.y - outset},
-                                  {max.x + outset, max.y + outset}, shadow,
-                                  style.FrameRounding + outset, 0, spread);
-                }
-            }
-            draw->AddRect(min, max, ImGui::GetColorU32(border), style.FrameRounding,
-                          0, style.FrameBorderSize);
-        }
-        return changed;
-    }
+#include "ui_sidebar.inl"
+#include "ui_controls.inl"
     bool Modal(const char *name, bool *open, ImGuiWindowFlags flags) {
         return ThemedModal(name,open,flags,theme_art);
     }
@@ -456,7 +320,14 @@ struct App {
     std::optional<HeadsetRequest> headset_request;
     double headset_request_read{-1};
     std::string search, error;
-    std::string status = "Ready when you are.";
+    // The bottom line's words while nothing waits to be saved, and while something does (the
+    // user, 2026-12-08: "the launcher has some confusing messages at the bottom eg settings not
+    // saved": "Unsaved settings. Save or launch to apply." read as a warning, and "Settings match
+    // the saved file." told a player nothing).
+    static constexpr const char *ReadyStatus = "Ready when you are.";
+    static constexpr const char *PendingStatus =
+        "Changes will be saved when you press Save or Launch.";
+    std::string status = ReadyStatus;
     bool running{}, quit{}, preview{};
     HANDLE game_process{};
     std::unique_ptr<Velopack::UpdateManager> updater;
@@ -1046,167 +917,12 @@ struct App {
     }
     // Match the effective setting in the Graphics tab. If Auto would pick Simplified Rendering,
     // clearing the checkbox explicitly selects native stereo.
-    void SimplifiedRenderingOption() {
-        constexpr const char* help =
-            "Renders the scene once and uses depth to reconstruct the other eye. "
-            "This reduces GPU load and can help if native stereo stutters or crashes. "
-            "Small artifacts can appear near object edges. Applies on the next launch.";
-        const bool auto_dibr = StartupStereo(system) == StereoPreset::Dibr;
-        bool dibr = profile.SelectedStereo(system) == StereoPreset::Dibr;
-        if (Checkbox(StereoLabel(StereoPreset::Dibr), &dibr))
-            Try([&] {
-                RequireStopped();
-                auto updated = profile;
-                updated.stereo = dibr        ? StereoChoice::Dibr
-                                 : auto_dibr ? StereoChoice::Native
-                                             : StereoChoice::Auto;
-                updated.Save(paths);
-                profile.stereo = updated.stereo;
-                status = std::string(StereoLabel(profile.SelectedStereo(system))) +
-                         " applies on the next launch.";
-            });
-        Details(help);
-        HelpMarker(help);
-        ImGui::SameLine();
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(gold, "8 GB card or very poor performance? Try it.");
-        Hint(system.multiview_limited && profile.stereo == StereoChoice::Auto
-                 ? "Auto uses Simplified Rendering because this driver lacks multiview."
-             : auto_dibr && profile.stereo == StereoChoice::Auto
-                 ? "Simplified Rendering is the default on this AMD card. Untick it for native stereo."
-                 : "Renders one view for both eyes to reduce GPU load. Small edge artifacts are possible.");
-    }
-    // Play style (core/vr/play_style.h, vr.ini play_style): motion controls, or a gamepad in
-    // first or third person. A gamepad style sets the motion settings it cannot use while it
-    // plays (their rows show locked) and never writes them: back on Motion they are yours again.
-    void PlayStyleOption() {
-        using VR::PlayStyle::Style;
-        // Short names in the box; the line under it says what the chosen one is.
-        static constexpr std::array<std::pair<const char *, Style>, 3> styles{{
-            {"First Person / Motion", Style::Motion},
-            {"Gamepad", Style::PadFirst},
-            {"Third Person / Gamepad", Style::PadThird},
-        }};
-        const Style current = PlayStyleNow();
-        std::vector<Pick> picks;
-        for (const auto &[label, style] : styles)
-            picks.push_back({label, style == current, true, ""});
-        // A little room above and below sets the row apart from its neighbours.
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + S(4));
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {S(12), S(7)});
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextColored({.91f, .82f, .67f, 1.f}, "Play style");
-        constexpr const char *help =
-            "First Person / Motion: swing, shoot and heal with the VR controllers. Gamepad: play "
-            "in first person with the game's own buttons on a controller, no motion controls. "
-            "Third Person / Gamepad: the same, with the hunter in view. The motion settings a "
-            "gamepad can't use are set for it and locked; yours come back when you switch to "
-            "First Person / Motion. Applies on the next launch.";
-        HelpMarker(help);
-        ImGui::SameLine(0.f, S(12));
-        ImGui::SetNextItemWidth(S(ValueWidth + 40));
-        ImGui::PushID("play_style");
-        const int pick = Combo(styles[size_t(current)].first, picks);
-        ImGui::PopID();
-        const float row_height = ImGui::GetFrameHeight(); // the box's, with its padding
-        ImGui::PopStyleVar();
-        // Left-handed right beside it (2026-11-25), centred on the box's height.
-        ImGui::SameLine(0.f, S(18));
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (row_height - ImGui::GetFrameHeight()) * .5f);
-        LeftHandedOption(current);
-        if (pick >= 0 && styles[size_t(pick)].second != current)
-            Try([&] {
-                RequireStopped();
-                SetPlayStyle(styles[size_t(pick)].second);
-            });
-        // (Third person as the game reads first_person: VR::Mirror::ThirdPersonWord, "0" or "0.0".)
-        const auto first_person = Value("first_person");
-        Hint(current == Style::Motion && LeftHandedTicked() && first_person &&
-                     VR::Mirror::ThirdPersonWord(*first_person)
-                 ? "Left-handed needs the first-person camera (VR settings > Extras > Camera). "
-                   "In third person you play right-handed."
-             : current == Style::Motion && LeftHandedTicked()
-                 ? "Swing, shoot and heal with the VR controllers. Left-handed: the weapon in "
-                   "your left hand, the gun in your right."
-             : current == Style::Motion
-                 ? "Swing, shoot and heal with the VR controllers."
-             : current == Style::PadFirst
-                 ? "First person with a gamepad and the game's own buttons. Motion-only settings "
-                   "are locked."
-                 : "Third person with a gamepad: the hunter in view, the game's own buttons. "
-                   "Motion-only settings are locked.");
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + S(4));
-    }
-    void SetPlayStyle(VR::PlayStyle::Style chosen) {
-        const auto saved = VR::Ini::ValueOf(ini, "play_style");
-        // Returning to the saved style also restores its spelling (or absent default).
-        if (VR::PlayStyle::Parse(saved.value_or("motion")) == chosen)
-            Edit("play_style", saved);
-        else
-            Edit("play_style", VR::PlayStyle::Name(chosen));
-    }
-    // The play style the next launch uses (pending edits included).
-    VR::PlayStyle::Style PlayStyleNow() {
-        return VR::PlayStyle::Parse(Value("play_style").value_or("motion"))
-            .value_or(VR::PlayStyle::Style::Motion);
-    }
-    // The play style sets one of the row's keys: the row is locked (core/vr/play_style.h).
-    bool LockedByPlayStyle(const Setting &row) {
-        const auto style = PlayStyleNow();
-        for (const auto &key : row.keys)
-            if (VR::PlayStyle::IsForced(style, key))
-                return true;
-        return false;
-    }
-    static constexpr const char *PlayStyleLockedText = "Set by Play style";
-    // Left-handed is ticked for the next launch (pending edits included); only First Person /
-    // Motion plays it (a gamepad style sets it off: core/vr/play_style.h).
-    bool LeftHandedTicked() {
-        const auto value = Value("left_handed");
-        return PlayStyleNow() == VR::PlayStyle::Style::Motion && value && VR::Mirror::OnWord(*value);
-    }
-    // Left-handed beside Play style (2026-11-25: "right next to the Play style
-    // selection"): the Controls tab's launcher-only row (vr.ini left_handed), same switch.
-    // Unticked is the game's default (Off): the key leaves vr.ini, unless the file already holds an
-    // off value (the Controls tab's Off writes "0"), which is kept; ticked keeps the file's own on
-    // word ("true") the same way: no edit for the same thing (VR::Mirror::OnWord, as the game reads).
-    void LeftHandedOption(VR::PlayStyle::Style style) {
-        static const Setting *row = [] {
-            for (const auto &s : Settings())
-                if (s.keys.front() == "left_handed")
-                    return &s;
-            return static_cast<const Setting *>(nullptr);
-        }();
-        const bool motion = style == VR::PlayStyle::Style::Motion;
-        bool on = LeftHandedTicked();
-        ImGui::BeginDisabled(!motion);
-        if (Checkbox("Left-handed", &on))
-            Try([&] {
-                RequireStopped();
-                const auto file = VR::Ini::ValueOf(ini, "left_handed");
-                const bool file_on = file && VR::Mirror::OnWord(*file);
-                Edit("left_handed", on        ? (file_on ? file : std::optional<std::string>("1"))
-                                    : file && !file_on ? file
-                                                       : std::nullopt);
-            });
-        ImGui::EndDisabled();
-        Details(!motion ? "Gamepad play styles are right-handed. Pick First Person / Motion to "
-                          "play left-handed."
-                : row   ? row->details
-                        : nullptr);
-    }
+#include "ui_play_options.inl"
     void LaunchOptions() {
-        if (Checkbox("Fullscreen desktop mirror", &profile.fullscreen)) {
-            profile.fullscreen_chosen = true; // the player's own choice from now on
+        bool changed = WideMirrorOption(profile.stream_mirror);
+        changed |= MirrorStabilizationOption(profile.mirror_stabilization, profile.stream_mirror);
+        if (changed)
             SaveChange();
-        }
-        // The desktop window is a light 30 fps view of one eye (vr.ini desktop_mirror), there to
-        // show the game is running: recordings come from the runtime's own mirror. Small and
-        // muted, under the row, so it does not move the layout around it.
-        ImGui::PushFont(sidebar_tag_font);
-        ImGui::TextDisabled("To record or stream, use the SteamVR or Oculus mirror. "
-                            "This window is a light 30 fps view of one eye.");
-        ImGui::PopFont();
     }
 #if BBVR_BRIDGE
     // Updates continue under the new installer: one button installs it (settings and saves come
@@ -1309,30 +1025,9 @@ struct App {
             return;
         }
 
-        const auto p = ImGui::GetCursorScreenPos();
-        const float width = ImGui::GetContentRegionAvail().x;
-        auto* d = ImGui::GetWindowDrawList();
-        ImGui::PushFont(brand_font);
-        const float version_width = ImGui::CalcTextSize(BBVR_VERSION).x;
-        const float text_width = std::max(S(1), width-version_width-S(78));
-        const float height = std::max(S(30),
-            ImGui::CalcTextSize(message,nullptr,false,text_width).y + S(10));
-        const ImVec2 bottom{p.x+width,p.y+height};
-        d->AddRectFilled({p.x+S(4),p.y}, {bottom.x-S(4),bottom.y}, IM_COL32(12,15,16,255),S(4));
-        HunterTheme::PlaqueFrame(d,p,bottom,theme_art,S(1));
-        const auto color = ready ? IM_COL32(141,160,114,255) : IM_COL32(179,147,91,255);
-        d->AddCircleFilled({p.x+S(22),p.y+S(15)}, S(4), color, 12);
-        d->AddCircle({p.x+S(22),p.y+S(15)}, S(6), IM_COL32(95,91,77,255), 12);
-        d->AddCircleFilled({p.x+S(21),p.y+S(14)}, S(1.5f), IM_COL32(225,222,189,190), 8);
-        ImGui::SetCursorScreenPos({p.x+S(39),p.y+S(5)});
-        ImGui::PushTextWrapPos(ImGui::GetCursorPosX()+text_width);
-        ImGui::TextUnformatted(message);
-        ImGui::PopTextWrapPos();
-        d->AddText({p.x+width-version_width-S(23),p.y+S(5)}, ImGui::GetColorU32(ImGuiCol_Text), BBVR_VERSION);
-        ImGui::PopFont();
-        ImGui::SetCursorScreenPos(p);
-        ImGui::Dummy({width,height});
+        DrawHuntStatus(ready, message, BBVR_VERSION);
     }
+#include "ui_hunt_status.inl"
     void ChooseGameFolder() {
         Try([&] {
             if (const auto folder = PickPath(window_handle, true, L"Game folder", L"*.*")) {
@@ -1344,140 +1039,8 @@ struct App {
             }
         });
     }
-    void GameFolderPanel() {
-        const auto top = ImGui::GetCursorScreenPos();
-        const float width = ImGui::GetContentRegionAvail().x;
-        const float inset = S(20);
-        const float field_width = width - 2.f*inset;
-        auto* draw = ImGui::GetWindowDrawList();
-        ImDrawListSplitter layers;
-        layers.Split(draw, 2);
-        layers.SetCurrentChannel(draw, 1);
-        ImGui::Indent(inset);
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + S(13));
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {S(10), S(6)});
-        ImGui::PushFont(brand_font);
-        ImGui::TextColored({.91f,.82f,.67f,1.f}, "Game folder");
-        if (!game_folder_needed) {
-            constexpr const char* verified = "Bloodborne 1.09 verified";
-            const float right = ImGui::GetCursorPosX() + field_width;
-            ImGui::SameLine(right - ImGui::CalcTextSize(verified).x);
-            ImGui::TextColored({.70f,.77f,.58f,1.f}, "%s", verified);
-        }
-        ImGui::BeginDisabled(running || Busy());
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{S(12),S(7)});
-        ImGui::SetNextItemWidth(field_width-S(98));
-        const bool game_typed =
-            TextField("##game-folder", profile.game, "Path to your Bloodborne folder");
-        const bool game_done = ImGui::IsItemDeactivatedAfterEdit(); // typed, then left
-        if (game_typed)
-            ValidatePlaySetup();
-        if (game_done)
-            SaveChange();
-        else if (game_typed)
-            profile_pending = true;
-        ImGui::SameLine();
-        if (Button("Browse",{S(88),0}))
-            ChooseGameFolder();
-        ImGui::PopStyleVar();
-        ImGui::EndDisabled();
-        ImGui::PopFont();
-        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + field_width);
-        if (game_folder_needed && !profile.game.empty())
-            ImGui::TextColored(gold, "%s", setup_issue.c_str());
-        else
-            Hint(profile.game.empty()
-                ? "Choose the extracted Bloodborne 1.09 folder containing eboot.bin."
-                : "Saves and DLC can be changed under Optional setup.");
-        ImGui::PopTextWrapPos();
-        ImGui::PopStyleVar();
-        const float bottom = ImGui::GetItemRectMax().y + S(14);
-        ImGui::Unindent(inset);
-        layers.SetCurrentChannel(draw, 0);
-        HunterTheme::InsetPanel(draw, top, {top.x+width, bottom}, theme_art, S(1));
-        if (theme_art.hardware.view) {
-            const float center = top.x + width*.5f;
-            HunterTheme::HardwarePiece(draw, theme_art, {center-S(32),top.y-S(6)},
-                {center+S(32),top.y+S(12)}, {20,100}, {212,154}, IM_COL32(207,188,163,255));
-        }
-        layers.Merge(draw);
-        ImGui::SetCursorScreenPos(top);
-        ImGui::Dummy({width, bottom-top.y});
-    }
-    void PlayPage(float side_inset) {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {S(10),S(8)});
-        const auto content_start = ImGui::GetCursorScreenPos();
-        const auto viewport = ImGui::GetWindowPos(), viewport_size = ImGui::GetWindowSize();
-        const ImVec2 hero_pos{viewport.x-side_inset,content_start.y-S(24)};
-        const float hero_width = viewport_size.x+2*side_inset;
-        const float window_height = ImGui::GetIO().DisplaySize.y/S(1);
-        const float section_gap = S(7.f + std::clamp((window_height-650.f)*.08f,0.f,10.f));
-        const float extra_height = std::clamp((window_height-675.f)*.20f,0.f,64.f);
-        const float hero_height = S(145 + extra_height);
-        auto* draw = ImGui::GetWindowDrawList();
-        const ImVec2 hero_end{hero_pos.x + hero_width, hero_pos.y + hero_height};
-        const float fade_height = hero_height*.30f;
-        const float fade_top = hero_end.y-fade_height;
-        const ImVec2 fade_end{hero_end.x,fade_top};
-        draw->PushClipRect({hero_pos.x,viewport.y-S(20)},
-                          {hero_end.x-S(12),viewport.y+viewport_size.y},false);
-        if (theme_art.hero.view) {
-            // Crop to cover the banner without stretching its architecture. Keep the sky visible.
-            const float source_aspect = float(theme_art.hero.width) / theme_art.hero.height;
-            const float target_aspect = hero_width / hero_height;
-            ImVec2 uv0{0,0}, uv1{1,1};
-            if (target_aspect > source_aspect) uv1.y = source_aspect / target_aspect;
-            else {
-                const float span = target_aspect / source_aspect;
-                uv0.x = (1-span)*.5f;
-                uv1.x = 1-uv0.x;
-            }
-            const float fade_v = uv1.y*(fade_top-hero_pos.y)/hero_height;
-            const auto texture = reinterpret_cast<ImTextureID>(theme_art.hero.view.Get());
-            draw->AddImage(texture,hero_pos,fade_end,uv0,{uv1.x,fade_v});
-            draw->AddRectFilledMultiColor(hero_pos,fade_end,
-                IM_COL32(0,0,0,95),IM_COL32(0,0,0,0),IM_COL32(0,0,0,24),IM_COL32(0,0,0,113));
-            const int fade_vertex = draw->VtxBuffer.Size;
-            draw->AddImage(texture,{hero_pos.x,fade_top},hero_end,{uv0.x,fade_v},uv1);
-            // Match the shading at the join and let the leather show through at the bottom.
-            draw->VtxBuffer[fade_vertex].col = IM_COL32(142,142,142,255);
-            draw->VtxBuffer[fade_vertex+1].col = IM_COL32(231,231,231,255);
-            draw->VtxBuffer[fade_vertex+2].col = IM_COL32(231,231,231,0);
-            draw->VtxBuffer[fade_vertex+3].col = IM_COL32(142,142,142,0);
-        } else {
-            constexpr ImU32 sky = IM_COL32(17,24,29,255);
-            draw->AddRectFilled(hero_pos,fade_end,sky);
-            draw->AddRectFilledMultiColor({hero_pos.x,fade_top},hero_end,sky,sky,0,0);
-        }
-        draw->PopClipRect();
-        const float title_x = content_start.x+S(2);
-        const float title_y = hero_pos.y+S(34+extra_height*.4f);
-        constexpr const char* title = "The hunt awaits.";
-        constexpr const char* subtitle = "Return to Yharnam. See it with your own eyes.";
-        ImGui::SetCursorScreenPos({title_x,title_y});
-        ImGui::PushFont(display_font);
-        const float title_width = ImGui::CalcTextSize(title).x;
-        const float divider_y = title_y+ImGui::GetFontSize()+S(8);
-        HunterTheme::WeatheredTitle(title,title_width,S(1));
-        ImGui::PopFont();
-        const float divider_width = title_width*.76f;
-        HunterTheme::Divider(draw,{title_x,divider_y},divider_width,S(1));
-        ImGui::PushFont(italic_font);
-        ImGui::SetCursorScreenPos({title_x,divider_y+S(10)});
-        ImGui::TextUnformatted(subtitle);
-        ImGui::PopFont();
-        ImGui::SetCursorScreenPos({content_start.x, hero_end.y - S(4)});
-        ValidatePlaySetup();
-        HuntStatus();
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + section_gap);
-        GameFolderPanel();
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + section_gap);
-#if BBVR_BRIDGE
-        BridgeNotice();
-#endif
-        const bool resolution_warning = HighResolutionWarning();
-        if (resolution_warning)
-            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + section_gap);
+#include "ui_play.inl"
+    void RefreshPlayDlc() {
         // Discover only when a selection changes (including reselecting the same folder).
         // Launch always rechecks; there is no directory scan in the UI's steady-state loop.
         if (!dlc_checked || dlc_game != profile.game || dlc_path != profile.dlc) {
@@ -1493,25 +1056,10 @@ struct App {
                                       : e.what(), false};
             }
         }
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + S(7));
-        ImGui::BeginDisabled(running || Busy());
-        SimplifiedRenderingOption();
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + S(7));
-        PlayStyleOption();
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + section_gap);
-        if (reveal_play_setup)
-            ImGui::SetNextItemOpen(true);
-        const bool setup_open = Header("Optional setup  /  Saves, DLC, runtime and mirror");
-        if (reveal_play_setup) {
-            ImGui::SetScrollHereY(0.0f);
-            reveal_play_setup = false;
-        }
-        if (setup_open) {
+    }
+    void OptionalSetup() {
             ImGui::SetCursorPosY(ImGui::GetCursorPosY() + S(5));
-            if (Field("Saves folder (optional)",
-                      "Leave as is, or pick another shadPS4's home or savedata folder to use its saves.",
-                      profile.saves, true))
-                ValidatePlaySetup();
+            LaunchOptions();
             if (dlc_game_found) {
                 Hint(dlc_status.message.c_str());
                 // Bundled or discovered DLC needs no folder picker unless one was set before.
@@ -1521,11 +1069,12 @@ struct App {
                           "Leave empty for automatic detection.", profile.dlc, true))
                     dlc_checked = false;
             }
-            // Always the included runtime (Profile::Load): no other shadPS4 is needed, nor used
-            // (another build lacks the VR renderer, its fixes and patches).
-            Hint(profile.runtime.empty()
-                     ? "The included runtime is missing. Reinstall Bldbrne-VR."
-                     : "Uses the included VR runtime. No other shadPS4 needed.");
+            if (Field("Saves folder (optional)",
+                      "Leave as is, or pick another shadPS4's home or savedata folder to use its saves.",
+                      profile.saves, true))
+                ValidatePlaySetup();
+            if (profile.runtime.empty())
+                Hint("The included runtime is missing. Reinstall Bldbrne-VR.");
             if (Button("Open system modules folder"))
                 Try([&] {
                     const auto modules = paths.User() / "sys_modules";
@@ -1533,21 +1082,8 @@ struct App {
                     OpenPath(modules);
                 });
             Hint("Optional system modules go in user / sys_modules in the data folder.");
-            LaunchOptions();
-        }
-        ImGui::EndDisabled();
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {S(10), S(5)});
-        const auto section_heading = [section_gap](const char* title) {
-            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + section_gap);
-            ImGui::Separator();
-            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + S(4));
-            ImGui::PushFont(brand_font);
-            ImGui::TextUnformatted(title);
-            ImGui::PopFont();
-        };
-        section_heading("System & headset");
-        StatusCards();
-        section_heading("Texture upgrades");
+    }
+    void TextureUpgrades() {
         DetailRows(sky, "Sharper skies",
                    "Sky, moon and clouds upscaled by AI on this PC, once (a few minutes).",
                    "Makes sharper copies of the game's sky, moon and cloud textures on your PC. "
@@ -1562,49 +1098,6 @@ struct App {
                    "The one-time job runs on your GPU for a few minutes and stores about 500 MB on your PC. "
                    "The game uses the copies on its next launch. Remove restores the original textures.",
                    "Sharper weapons removed: the game uses its own weapon textures.");
-        ImGui::PopStyleVar();
-        if (!resolution_warning)
-            NewPlayerGraphicsNote(section_gap);
-        ImGui::PopStyleVar();
-    }
-    void PlayButton(float height) {
-        if (!setup_issue.empty() && !running && !Working()) {
-            ImGui::PushStyleColor(ImGuiCol_Button, {.30f,.195f,.105f,1.f});
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, {.43f,.28f,.14f,1.f});
-            ImGui::PushStyleColor(ImGuiCol_ButtonActive, {.24f,.15f,.085f,1.f});
-            ImGui::PushFont(logo_font);
-            const char* action = game_folder_needed ? "CHOOSE GAME FOLDER" : "REVIEW SETUP";
-            if (Button(action, {-1, height}, HunterTheme::ButtonFace::Gilt)) {
-                if (game_folder_needed)
-                    ChooseGameFolder();
-                else {
-                    reveal_play_setup = true;
-                    repaint = 3; // open the section next frame, then apply its scroll target
-                }
-            }
-            ImGui::PopFont();
-            ImGui::PopStyleColor(3);
-            return;
-        }
-        ImGui::BeginDisabled(running || Working() || !setup_issue.empty());
-        ImGui::PushStyleColor(ImGuiCol_Button, {0.23f, 0.035f, 0.032f, 1});
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, {0.47f, 0.105f, 0.09f, 1});
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, {0.28f, 0.06f, 0.06f, 1});
-        ImGui::PushFont(launch_font);
-        const float letter_spacing = setup_issue.empty() ? (running ? 6.f : 5.f) : .3f;
-        if (HunterTheme::LetteredButton(running               ? "HUNT IN PROGRESS"
-                          : setup_issue.empty() ? "BEGIN THE HUNT"
-                                                : "COMPLETE SETUP TO PLAY",
-                          {-1, height}, theme_art, S(1), S(letter_spacing)))
-            Try([&] { StartGame(); });
-        ImGui::PopFont();
-        ImGui::PopStyleColor(3);
-        ImGui::EndDisabled();
-        Details(setup_issue.c_str());
-        if(pending_game_launch) {
-            Hint("Detecting headset refresh rate before launch (90 FPS fallback)...");
-            if(Button("Cancel launch")) benchmark_cancel=true;
-        }
     }
     void StartGame() {
         if(Working()) throw std::runtime_error("Wait for the current launcher operation to finish.");
@@ -1670,7 +1163,8 @@ struct App {
                std::to_string(system.ram >> 20) + " MB system memory\n";
         out += "OpenXR runtime " + (xr_runtime.empty() ? std::string("none") : xr_runtime) + "\n";
         out += std::string("Stereo preset ") + StereoLabel(profile.SelectedStereo(system)) + "\n";
-        out += std::string("Desktop mirror ") + (profile.fullscreen ? "fullscreen" : "windowed") +
+        out += std::string("Desktop mirror ") +
+               (profile.stream_mirror ? "fullscreen, full FPS wide (streaming)" : "windowed") +
                "\n";
         out += "graphics_config " +
                GraphicsText(ParseGraphics(VR::Ini::ValueOf(ini, "graphics_config"))) +
@@ -1685,53 +1179,8 @@ struct App {
         return out;
     }
     // Always visible on Play, below the editable launch options.
-    void StatusCards() {
-        constexpr double GB = double(1ull << 30);
-        ImGui::PushStyleColor(ImGuiCol_TableBorderLight, {.56f,.49f,.40f,.32f});
-        ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, {S(9), ImGui::GetStyle().CellPadding.y});
-        const bool visible = ImGui::BeginTable("setup-status", 3,
-            ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_BordersInnerV);
-        ImGui::PopStyleVar();
-        ImGui::PopStyleColor();
-        if (!visible)
-            return;
-        ImGui::TableNextColumn();
-        ImGui::TextColored(gold, "GAME FILES");
-        Hint(setup_issue.empty() ? "Game, runtime and save paths are set."
-             : game_folder_needed ? "Check the Game folder panel above."
-                                  : setup_issue.c_str());
-        ImGui::TableNextColumn();
-        if (xr_runtime.empty()) {
-            ImGui::TextColored(muted, "HEADSET SETUP");
-            Hint("Set SteamVR or Meta Quest Link as the active OpenXR runtime.");
-        } else {
-            ImGui::PushTextWrapPos(0.f);
-            ImGui::TextColored(gold, "HEADSET  /  %s", xr_runtime.c_str());
-            ImGui::PopTextWrapPos();
-            Hint("Connect your headset. The game waits for it.");
-        }
-        ImGui::TableNextColumn();
-        ImGui::TextColored(system.notes.empty() ? gold : muted, "GRAPHICS CARD");
-        std::string card = system.gpu.empty() ? "Not found" : system.gpu;
-        if (!system.gpu.empty()) {
-            char memory[40];
-            snprintf(memory, sizeof(memory), "%.0f GB VRAM", system.vram / GB);
-            std::string specs = memory;
-            if (!system.driver.empty()) {
-                const std::string driver = "driver " + system.driver;
-                const std::string combined = specs + "  /  " + driver;
-                specs = ImGui::CalcTextSize(combined.c_str()).x <= ImGui::GetContentRegionAvail().x
-                            ? combined : specs + "\n" + driver;
-            }
-            card += "\n" + specs;
-        }
-        for (const auto &note : system.notes)
-            card += "\n" + note;
-        if (profile.SelectedStereo(system) == StereoPreset::Dibr)
-            card += "\nRuns in Simplified Rendering (the Play page's option).";
-        Hint(card.c_str());
-        ImGui::EndTable();
-    }
+#include "ui_system_cards.inl"
+    void StatusCards() { DrawStatusCards("Set SteamVR or Meta Quest Link as the active OpenXR runtime."); }
     void BackupsWindow() {
         if (show_backups) {
             Try([&] { backups = SaveBackups(paths); });
@@ -1848,154 +1297,30 @@ struct App {
         auto it = edits.find(key);
         return it == edits.end() ? VR::Ini::ValueOf(ini, key) : it->second;
     }
-    static void Details(const char *text) {
-        if (text && *text && HunterTheme::TooltipHovered())
-            HunterTheme::Tooltip(S(1),text);
-    }
-    static void HelpMarker(const char *text) {
-        ImGui::SameLine(0.f, S(8));
-        ImGui::TextColored(gold, "(?)");
-        Details(text);
-    }
-    // The VR settings page's headings, drawn above the first row shown under them (a search shows
-    // only the tabs and groups it finds): a search result's tab, which opens it, and a group.
-    const char *pending_tab{}, *pending_group{}, *shown_group{};
-    const Setting *linked_setting{};
-    bool scroll_to_linked_setting{};
-    std::string needle; // the search, lower case
-    int found{};        // rows shown this frame
-    static bool SameText(const char *a, const char *b) {
-        return a == b || (a && b && std::string_view(a) == b);
-    }
-    static std::string Lower(std::string t) {
-        std::transform(t.begin(), t.end(), t.begin(),
-                       [](unsigned char c) { return char(std::tolower(c)); });
-        return t;
-    }
-    // A row's group from here on: its heading waits for the first row shown.
-    void Group(const char *group) {
-        if (!SameText(group, shown_group))
-            pending_group = shown_group = group;
-    }
-    void Headings() {
-        if (pending_tab) {
-            ImGui::Dummy({0, S(found ? 10 : 2)});
-            ImGui::PushFont(brand_font);
-            ImGui::PushStyleColor(ImGuiCol_Text, gold);
-            const std::string open = std::string(pending_tab) + "  >";
-            if (ImGui::Selectable(open.c_str(), false, 0, ImGui::CalcTextSize(open.c_str())))
-                OpenTab(pending_tab);
-            ImGui::PopStyleColor();
-            ImGui::PopFont();
-            if (HunterTheme::TooltipHovered()) {
-                const std::string tip = std::string("Open the ") + pending_tab + " tab.";
-                HunterTheme::Tooltip(S(1),tip.c_str());
-            }
-            pending_tab = nullptr;
-        }
-        if (pending_group) {
-            ImGui::Dummy({0, S(6)});
-            ImGui::PushFont(brand_font);
-            ImGui::TextColored(gold, "%s", pending_group);
-            ImGui::PopFont();
-            ImGui::Separator();
-            pending_group = nullptr;
-        }
-        ++found;
-    }
-    void OpenTab(std::string_view name) {
-        const auto &categories = Categories();
-        for (int i = 0; i < int(categories.size()); ++i)
-            if (name == categories[i])
-                category = i;
-        search.clear();
-        linked_setting = nullptr;
-        scroll_to_linked_setting = false;
-    }
+#include "ui_settings_navigation.inl"
     // One settings row: label and help on the left, the control on the right (ValueWidth: what
     // goes there fits it, one item to a line).
-    static constexpr float ValueWidth = 205;
-    template <class Control>
-    void Row(const char *label, const char *help, const char *details, Control control) {
-        Row(label, help, details, control, [] {});
-    }
-    // ... and `below` under the help: what is wider than the control (the Scaling row's sizes).
-    template <class Control, class Below>
-    void Row(const char *label, const char *help, const char *details, Control control,
-             Below below, bool show_help_marker = false) {
-        Headings();
-        ImGui::PushID(label);
-        if (ImGui::BeginTable("row", 2, ImGuiTableFlags_SizingStretchProp)) {
-            ImGui::TableSetupColumn("label", ImGuiTableColumnFlags_WidthStretch);
-            ImGui::TableSetupColumn("value", ImGuiTableColumnFlags_WidthFixed, S(ValueWidth));
-            ImGui::TableNextColumn();
-            ImGui::TextUnformatted(label);
-            Details(details);
-            if (show_help_marker)
-                HelpMarker(details);
-            Hint(help);
-            Details(details);
-            below();
-            ImGui::TableNextColumn();
-            ImGui::SetNextItemWidth(-1);
-            control();
-            Details(details);
-            ImGui::EndTable();
-        }
-        ImGui::Separator();
-        ImGui::PopID();
-    }
-    struct Pick {
-        const char *label;
-        bool selected, enabled;
-        const char *why; // tooltip when not enabled
-    };
-    // A list of choices; returns the index picked this frame, -1 for none.
-    int Combo(const char *current, const std::vector<Pick> &picks) {
-        int picked = -1;
-        // The list's own padding (the main window has none): the last choice clear of its edge.
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {S(6), S(6)});
-        const bool open = ImGui::BeginCombo("##value", current);
-        ImGui::PopStyleVar();
-        if (open) {
-            for (size_t i = 0; i < picks.size(); ++i) {
-                ImGui::BeginDisabled(!picks[i].enabled);
-                if (ImGui::Selectable(picks[i].label, picks[i].selected))
-                    picked = int(i);
-                ImGui::EndDisabled();
-                if (!picks[i].enabled)
-                    Details(picks[i].why);
-            }
-            ImGui::EndCombo();
-        }
-        return picked;
-    }
-    // A slider in the page's steps. Shows `text`; returns true with `value` snapped when moved.
-    static bool StepSlider(int &value, int min, int max, int step, std::string text) {
-        std::string format;
-        for (char c : text)
-            format += c == '%' ? std::string("%%") : std::string(1, c);
-        int v = value;
-        if (!ImGui::SliderInt("##value", &v, min, max, format.c_str(),
-                              ImGuiSliderFlags_AlwaysClamp))
-            return false;
-        v = std::min(max, min + (v - min + step / 2) / step * step);
-        if (v == value)
-            return false;
-        value = v;
-        return true;
-    }
-    void Edit(const std::string &key, std::optional<std::string> value) {
+    // (`unset_default`: a number row's own default in the file's words; choice rows' keys are
+    // looked up, CodeDefault.)
+    void Edit(const std::string &key, std::optional<std::string> value,
+              const std::optional<std::string> &unset_default = std::nullopt) {
         // A reset (the game default, a tab's defaults, a right-click) goes through ResetValue.
         const bool reset = !value;
         if (!value)
             value = ResetValue(key);
-        if (value == VR::Ini::ValueOf(ini, key))
+        const auto file = VR::Ini::ValueOf(ini, key);
+        bool same = value == file;
+        // Picking what the game already does without the line is no change (the user,
+        // 2026-12-08: the bottom line said "Unsaved settings" for it).
+        if (!same && !reset && !file && value) {
+            const auto fallback = unset_default ? unset_default : CodeDefault(key);
+            same = fallback && SameValue(*fallback, *value);
+        }
+        if (same)
             edits.erase(key);
         else
             edits[key] = value;
-        status = edits.empty() ? "Settings match the saved file."
-                               : "Unsaved settings. Save or launch to apply.";
+        status = edits.empty() ? ReadyStatus : PendingStatus;
         // A reset also removes the keys that would undo it (ResetAlsoRemoves: Light attack stamina's
         // old switch, when on), as the VR page's reset does.
         if (reset)
@@ -2021,206 +1346,16 @@ struct App {
         }
         return headset_request ? &*headset_request : nullptr;
     }
-    // Each eye's output and render size for these graphics fields, as the game computes them
-    // (graphics_resolution.h).
-    std::pair<VR::Graphics::Extent, VR::Graphics::Extent> EyeSizes(const HeadsetRequest &h,
-                                                                   const GraphicsFields &f) {
-        const VR::Graphics::Extent eye{h.width, h.height};
-        const auto output = VR::Graphics::OutputResolution(eye, eye, f[1],
-                                                            {h.max_width, h.max_height});
-        const auto config = VR::Graphics::Parse(GraphicsText(f));
-        const bool upscaled = config && config->upscaler != VR::Graphics::Upscaler::Off &&
-                              profile.SelectedStereo(system) == StereoPreset::Native;
-        return {output, upscaled ? VR::Graphics::WholeFrameResolution(output, *config) : output};
+    void ApplyFittingScale(const GraphicsFields& scaled, VR::Graphics::Extent fitted) {
+        Try([&] {
+            RequireStopped();
+            SetGraphics(scaled);
+            SaveIni();
+            status = "Scaled to " + std::to_string(fitted.width) + " x " +
+                     std::to_string(fitted.height) + ".";
+        });
     }
-    // The headset's panel (core/vr/headset_panels.h): the player's pick, else the one the
-    // runtime's name says; nullptr when neither.
-    const VR::Headsets::Headset *PanelHeadset(const HeadsetRequest &h) const {
-        if (!profile.headset.empty())
-            if (const auto *picked = VR::Headsets::ById(profile.headset))
-                return picked;
-        return VR::Headsets::FromSystemName(h.system);
-    }
-    // The scaling (whole percent) whose output is the panel's own width: the suggested one, as
-    // the runtime's request includes its supersampling (PS VR2 on SteamVR at 100%: 3400 wide).
-    std::optional<int> PanelScale(const HeadsetRequest &h) const {
-        const auto *panel = PanelHeadset(h);
-        if (!panel || !h.width)
-            return std::nullopt;
-        return std::clamp(int(std::lround(panel->width * 100.0 / h.width)) - 100, -50, 50);
-    }
-    // The suggested scaling: the panel's (else the current one, never above it), lowered in steps
-    // of 10 until the estimated graphics memory fits the card, and without a known panel until the
-    // output stays within HighEyeWidth too; -50 at most.
-    int FittingScale(const HeadsetRequest &h, GraphicsFields f) {
-        const auto panel = PanelScale(h);
-        if (panel)
-            f[1] = std::min(f[1], *panel);
-        for (f[1] = std::min(f[1], 50); f[1] > -50; f[1] -= 10)
-            if ((panel || EyeSizes(h, f).first.width <= HighEyeWidth) && VramFits(VramMb(h, f)))
-                break;
-        return std::max(f[1], -50);
-    }
-    // Scaling row: the headset the panel suggestion follows, to pick when its name does not say
-    // (SteamVR names Index, Vive and Beyond alike "lighthouse").
-    void HeadsetCombo(const HeadsetRequest &h) {
-        const auto *detected = VR::Headsets::FromSystemName(h.system);
-        const auto *picked = profile.headset.empty() ? nullptr : VR::Headsets::ById(profile.headset);
-        const std::string automatic =
-            detected ? "Auto (" + std::string(detected->model) + ")" : "Auto (not recognised)";
-        const std::string preview = picked ? std::string(picked->model) : automatic;
-        const auto choose = [&](std::string_view id) {
-            Try([&] {
-                auto updated = profile;
-                updated.headset = std::string(id);
-                updated.Save(paths);
-                profile.headset = updated.headset;
-                status = "Headset saved.";
-            });
-        };
-        ImGui::SetNextItemWidth(S(240));
-        if (ImGui::BeginCombo("##headset", preview.c_str())) {
-            if (ImGui::Selectable(automatic.c_str(), picked == nullptr))
-                choose({});
-            for (const auto &headset : VR::Headsets::All) {
-                const std::string label = std::string(headset.model) + "  " +
-                                          std::to_string(headset.width) + " x " +
-                                          std::to_string(headset.height);
-                if (ImGui::Selectable(label.c_str(), picked == &headset))
-                    choose(headset.id);
-            }
-            ImGui::EndCombo();
-        }
-    }
-    static constexpr ImVec4 high_red{0.93f, 0.33f, 0.28f, 1};
-    static constexpr ImVec4 ready_green{141 / 255.f, 160 / 255.f, 114 / 255.f, 1}; // HuntStatus's light
-    // The game's estimated graphics memory for these fields (EstimateVramMb), MB; 0 when it does
-    // not apply (DIBR renders one view: the fit is for native stereo).
-    double VramMb(const HeadsetRequest &h, const GraphicsFields &f) {
-        if (profile.SelectedStereo(system) != StereoPreset::Native)
-            return 0;
-        const auto [output, render] = EyeSizes(h, f);
-        return EstimateVramMb(render.width, render.height, output.width, output.height,
-                              render.width != output.width);
-    }
-    // Whether that estimate leaves the headset software and Windows their share of the card.
-    bool VramFits(double mb) const {
-        return VramFitsCard(mb, system.vram);
-    }
-    // A framed notice across the page, clear of the emblem (the scan suggestion's look): `ink` is
-    // its border, wash and title. EndBanner after it.
-    void BeginBanner(const char *id, ImVec4 ink, const char *title) {
-        ImGui::Dummy({0, S(8)});
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4{ink.x, ink.y, ink.z, 0.055f});
-        ImGui::PushStyleColor(ImGuiCol_Border, ink);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {S(14), S(12)});
-        ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, S(1));
-        ImGui::BeginChild(id, {ImGui::GetContentRegionAvail().x, 0},
-                          ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY |
-                              ImGuiChildFlags_AlwaysUseWindowPadding);
-        ImGui::PushFont(brand_font);
-        ImGui::TextColored(ink, "%s", title);
-        ImGui::PopFont();
-    }
-    void EndBanner() {
-        ImGui::EndChild();
-        ImGui::PopStyleVar(2);
-        ImGui::PopStyleColor(2);
-    }
-    // Primary actions share the dark crimson enamel treatment.
-    bool AccentButton(const char *label) {
-        HunterTheme::PushAccent();
-        const bool clicked = Button(label,{0,S(36)});
-        ImGui::PopStyleColor(4);
-        return clicked;
-    }
-    // Play page, at the top: a framed red banner, hard to miss (2026-10-30, the user: the red line
-    // was easy to overlook), when the saved scaling renders each eye wider than HighEyeWidth or
-    // may not fit in video memory: the fitting scale, a PERF SCAN (it finds smooth settings for
-    // this PC) and the Graphics settings. True when it is shown.
-    bool HighResolutionWarning() {
-        const auto *h = KnownHeadset();
-        if (!h)
-            return false;
-        auto f = PendingGraphics();
-        const auto [output, render] = EyeSizes(*h, f);
-        const double vram = VramMb(*h, f);
-        const bool high = output.width > HighEyeWidth;
-        if (!high && VramFits(vram))
-            return false;
-        BeginBanner("resolution-warning", high_red,
-                    high ? "RESOLUTION TOO HIGH" : "MAY NOT FIT IN GRAPHICS MEMORY");
-        if (high) {
-            if (render.width != output.width || render.height != output.height)
-                ImGui::TextWrapped("Render target per eye: %u x %u, upscaled output: %u x %u.",
-                                   render.width, render.height, output.width, output.height);
-            else
-                ImGui::TextWrapped("Requested output per eye: %u x %u.", output.width, output.height);
-            ImGui::TextWrapped("At this output size, demanding scenes may drop frames.");
-        }
-        if (!VramFits(vram))
-            ImGui::TextWrapped("These settings need about %.1f of your card's %.0f GB of video "
-                               "memory: expect stutters and missing textures.",
-                               vram / 1024, double(system.vram >> 20) / 1024);
-        ImGui::TextWrapped("Run a PERF SCAN: in 3-6 minutes it finds the smoothest settings for "
-                           "your PC (nothing changes until you press Apply). Or scale it down.");
-        ImGui::Dummy({0, S(4)});
-        if (AccentButton("RUN PERF SCAN"))
-            open_perf_scan = true;
-        auto scaled = f;
-        scaled[1] = FittingScale(*h, f);
-        const auto fitted = EyeSizes(*h, scaled).first;
-        const std::string label = "Scale to " + std::to_string(fitted.width) + " x " +
-                                  std::to_string(fitted.height);
-        if (scaled[1] != f[1]) {
-            ImGui::SameLine();
-            if (Button(label.c_str(), {0, S(36)}))
-                Try([&] {
-                    RequireStopped();
-                    SetGraphics(scaled);
-                    SaveIni();
-                    status = "Scaled to " + std::to_string(fitted.width) + " x " +
-                             std::to_string(fitted.height) + ".";
-                });
-        }
-        ImGui::SameLine();
-        if (Button("Settings", {0, S(36)})) {
-            page = 1;
-            search.clear();
-            const auto &categories = Categories();
-            for (int i = 0; i < int(categories.size()); ++i)
-                if (std::string_view(categories[i]) == "Graphics")
-                    category = i;
-        }
-        EndBanner();
-        return true;
-    }
-    // Below setup and system details. Urgent resolution warnings have their own spot above.
-    void NewPlayerGraphicsNote(float top_gap) {
-        if ((new_player_upscaler.empty() && !new_player_shadows_reduced) ||
-            (benchmark_report && benchmark_report->error.empty() && !benchmark_report->cancelled))
-            return;
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + top_gap);
-        BeginBanner("new-player-graphics", gold, "GRAPHICS PICKED FOR YOUR CARD");
-        if (!new_player_upscaler.empty())
-            ImGui::TextWrapped("%s is on for your %s, for a clean, sharp image.",
-                               new_player_upscaler.c_str(), system.gpu.c_str());
-        if (new_player_shadows_reduced)
-            ImGui::TextWrapped("Far shadows are set to Reduced for your %s. "
-                               "Change this in Picture > Performance.", system.gpu.c_str());
-        ImGui::TextWrapped("Run a PERF SCAN to fit your settings to your PC: in 3-6 minutes it "
-                           "finds the smoothest settings, and nothing changes until you press "
-                           "Apply.");
-        ImGui::Dummy({0, S(4)});
-        if (AccentButton("RUN PERF SCAN"))
-            open_perf_scan = true;
-        ImGui::SameLine();
-        if (Button("Later", {0, S(36)})) {
-            new_player_upscaler.clear();
-            new_player_shadows_reduced = false;
-        }
-        EndBanner();
-    }
+#include "ui_resolution_warning.inl"
     void SetGraphics(const GraphicsFields &fields) {
         const auto saved = VR::Ini::ValueOf(ini, "graphics_config");
         Edit("graphics_config", !saved && fields == DefaultGraphics
@@ -2233,9 +1368,6 @@ struct App {
             return {};
         }
     }
-    static std::string Signed(int value, const char *unit) {
-        return (value > 0 ? "+" : "") + std::to_string(value) + unit;
-    }
     void DetectBenchmarkHeadset() {
         if(Working() || running) return;
         benchmark_headset.reset();
@@ -2244,67 +1376,8 @@ struct App {
         benchmark_cancel=false;
         headset_task=std::async(std::launch::async,[this,runtime] { return Benchmark::ScanHeadset(runtime,&benchmark_cancel); });
     }
-    void BenchmarkPanel(bool sidebar = false) {
-        const bool clicked = sidebar
-            ? Button("PERF SCAN", {S(158), S(37)})
-            : Button("PERF SCAN");
-        if(clicked) open_perf_scan=true;
-        Details("Finds smooth settings for your PC in 3-6 minutes.");
-    }
-    void BenchmarkWindow() {
-        if(open_perf_scan) {
-            open_perf_scan=false;
-            ImGui::OpenPopup("PERF SCAN");
-            if(!preview && !benchmark_report && !benchmark_task.valid()) DetectBenchmarkHeadset();
-        }
-        const auto display=ImGui::GetIO().DisplaySize;
-        const float width = std::min(S(benchmark_report ? 780 : 640),display.x-S(40));
-        // Leave room for the launcher's frame and center clasp even on compact windows.
-        const float max_height = display.y-S(88);
-        ImGui::SetNextWindowPos({display.x*.5f,display.y*.5f},ImGuiCond_Always,{.5f,.5f});
-        ImGui::SetNextWindowSize({width,0});
-        ImGui::SetNextWindowSizeConstraints({width,0},{width,max_height});
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.f);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {S(26), S(24)});
-        const bool shown = ImGui::BeginPopupModal("PERF SCAN", nullptr,
-            ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize |
-            ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoBackground |
-            ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-        ImGui::PopStyleVar(2);
-        if (!shown)
-            return;
-
-        auto* window = ImGui::GetCurrentWindow();
-        HunterTheme::ScanCabinet(window,theme_art,S(1));
-        const auto header = ImGui::GetCursorScreenPos();
-        const float header_width = ImGui::GetContentRegionAvail().x;
-        const float header_height = S(43);
-        const float title_size = S(29);
-        constexpr const char* title = "Perf scan";
-        const float title_width = heading_font->CalcTextSizeA(title_size,FLT_MAX,0,title).x;
-        const float center = header.x+header_width*.5f;
-        auto* draw = ImGui::GetWindowDrawList();
-        draw->AddText(heading_font,title_size,{center-title_width*.5f,header.y},ImGui::GetColorU32(ImGuiCol_Text),title);
-        HunterTheme::Divider(draw,{center-S(109),header.y+S(37)},S(218),S(1));
-        ImGui::SetCursorScreenPos({header.x+header_width-S(33),header.y});
-        if (Button("×##close-scan",{S(33),S(29)},HunterTheme::ButtonFace::Utility))
-            ImGui::CloseCurrentPopup();
-        Details("Close PERF SCAN");
-        ImGui::SetCursorScreenPos(header);
-        ImGui::Dummy({header_width,header_height});
-
-        // Scroll the report inside the frame. The heading and Close stay in the outer window.
-        const float footer = ImGui::GetFrameHeight() + 2.f*ImGui::GetStyle().ItemSpacing.y;
-        const float body_max = max_height - header_height - ImGui::GetStyle().ItemSpacing.y
-                             - 2.f*window->WindowPadding.y - footer;
-        ImGui::SetNextWindowSizeConstraints({0,0}, {FLT_MAX,body_max});
-        if (ImGui::BeginChild("scan-body", {-1,0},
-                ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysAutoResize,
-                ImGuiWindowFlags_NoBackground)) {
-            Hint(ScanSuggestionInUse() ? "These settings are saved. The game uses them the next time you play."
-                 : benchmark_report ? "Review the measured settings. Nothing changes until you press Apply."
-                                    : "Finds smooth settings in 3-6 minutes. Nothing changes until you press Apply.");
-            ImGui::Separator();
+#include "ui_scan.inl"
+    void ScanBody() {
             if (benchmark_apply_task.valid()) {
                 Hint(close_after_benchmark_apply ? "Applying settings. The launcher will close when they are saved."
                                                  : "Verifying hardware and headset before applying settings...");
@@ -2314,11 +1387,6 @@ struct App {
                 BenchmarkSetup();
             BenchmarkResults();
             BenchmarkLog();
-        }
-        ImGui::EndChild();
-        ImGui::Separator();
-        if(Button(benchmark_task.valid() ? "Close (scan continues)" : "Close")) ImGui::CloseCurrentPopup();
-        ImGui::EndPopup();
     }
     void BenchmarkSetup() {
         if(headset_task.valid()) {
@@ -2385,23 +1453,10 @@ struct App {
             Hint("Controls are off during the scan; it plays by itself.");
             if(Button("Cancel scan")) benchmark_cancel=true;
         } else {
-            if(benchmark_headset) {
-                ImGui::BeginDisabled(Busy());
-                Checkbox("Use headset refresh rate (90 FPS fallback)",&benchmark_auto_hz);
-                if(!benchmark_auto_hz) { ImGui::SetNextItemWidth(S(180)); ImGui::SliderInt("Target FPS",&benchmark_hz,60,144); }
-                if(Header("Advanced scan options"))
-                    Checkbox("Thorough scan (30 minutes maximum)",&benchmark_thorough);
-                ImGui::EndDisabled();
-            }
-            if(benchmark_headset) {
-                ImGui::BeginDisabled(preview || Working() || running || !available || !edits.empty());
-                HunterTheme::PushAccent();
-                if(Button(benchmark_report ? "Re-run PERF SCAN" : "RUN PERF SCAN",{S(176),S(38)})) StartScan();
-                ImGui::PopStyleColor(4);
-                ImGui::EndDisabled();
-            }
+            ScanOptions(Working() || running || preview || !available || !edits.empty());
         }
     }
+#include "ui_scan_options.inl"
     fs::path ScanPackage() const { return ExecutableDirectory()/"benchmark"; }
     bool ScanFilesPresent() const { return fs::is_regular_file(ScanPackage()/"manifest.json"); }
     // Why a scan cannot start now (the setup's button and the applied suggestion's), nullptr when
@@ -2452,208 +1507,11 @@ struct App {
     }
     // A tick in the launcher's ready green (the Play page's ready light), a line of `font` tall,
     // before the heading on its right.
-    void Tick(ImFont* font) {
-        const float h=font->FontSize;
-        const auto p=ImGui::GetCursorScreenPos();
-        const ImVec2 points[]{{p.x+h*.12f,p.y+h*.54f},{p.x+h*.38f,p.y+h*.78f},{p.x+h*.86f,p.y+h*.24f}};
-        ImGui::GetWindowDrawList()->AddPolyline(points,3,ImGui::GetColorU32(ready_green),ImDrawFlags_None,S(2.2f));
-        ImGui::Dummy({h,h});
-        ImGui::SameLine(0,S(8));
-    }
-    // What a scan suggestion set, one setting a row: its name, what it was where that changed, and
-    // its value now, the changed ones in the tick's green. Nothing changed (already in use): the
-    // names and values alone.
-    void AppliedSettingsTable(const std::vector<Benchmark::AppliedSetting>& rows) {
-        constexpr const char* arrow="\xE2\x86\x92"; // from Segoe UI Symbol, merged into the text font
-        bool changed=false;
-        float name_width=0,before_width=0;
-        ImGui::PushFont(sidebar_tag_font);
-        const float heading_width=ImGui::CalcTextSize("BEFORE").x;
-        ImGui::PopFont();
-        for(const auto& r:rows) {
-            changed|=!r.before.empty();
-            name_width=std::max(name_width,ImGui::CalcTextSize(r.name.c_str()).x);
-            before_width=std::max(before_width,ImGui::CalcTextSize(r.before.c_str()).x);
-        }
-        const auto heading=[&](const char* text) {
-            ImGui::PushFont(sidebar_tag_font);
-            ImGui::TextColored(muted,"%s",text);
-            ImGui::PopFont();
-        };
-        ImGui::PushStyleVar(ImGuiStyleVar_CellPadding,{S(6),S(4)});
-        if(ImGui::BeginTable("scan-applied",changed?4:2,ImGuiTableFlags_BordersInnerH|ImGuiTableFlags_NoPadOuterX)) {
-            ImGui::TableSetupColumn("Setting",ImGuiTableColumnFlags_WidthFixed,name_width+S(28));
-            if(changed) {
-                ImGui::TableSetupColumn("Before",ImGuiTableColumnFlags_WidthFixed,std::max(before_width,heading_width)+S(10));
-                ImGui::TableSetupColumn("Arrow",ImGuiTableColumnFlags_WidthFixed,ImGui::CalcTextSize(arrow).x+S(10));
-            }
-            ImGui::TableSetupColumn("Now",ImGuiTableColumnFlags_WidthStretch);
-            if(changed) {
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(1);
-                heading("BEFORE");
-                ImGui::TableSetColumnIndex(3);
-                heading("NOW");
-            }
-            for(const auto& r:rows) {
-                ImGui::TableNextRow();
-                ImGui::TableNextColumn();
-                ImGui::TextColored(muted,"%s",r.name.c_str());
-                if(changed) {
-                    ImGui::TableNextColumn();
-                    if(!r.before.empty()) ImGui::TextColored(muted,"%s",r.before.c_str());
-                    ImGui::TableNextColumn();
-                    if(!r.before.empty()) ImGui::TextColored(muted,"%s",arrow);
-                }
-                ImGui::TableNextColumn();
-                if(r.before.empty()) ImGui::TextUnformatted(r.value.c_str());
-                else ImGui::TextColored(ready_green,"%s",r.value.c_str());
-            }
-            ImGui::EndTable();
-        }
-        ImGui::PopStyleVar();
-    }
-    void BenchmarkRecommendationDetails(const Benchmark::Result& winner, int target_hz) {
-        const auto& candidate = winner.candidate;
-        const int upscaler = candidate.graphics[2];
-        ImGui::Text("Stereo: %s | Output scale: %d%% of headset request",
-                    StereoLabel(candidate.stereo),
-                    100 + candidate.graphics[1]);
-        ImGui::Text("Upscaler: %s", upscaler == 1 ? "DLSS" : upscaler == 2 ? "FSR 4" :
-                                  upscaler == 3 ? "FSR 3.1.5" : "Off");
-        if (upscaler) {
-            const int preset = candidate.graphics[upscaler == 1 ? 3 : 4];
-            ImGui::Text("Preset: %s", PresetName(preset));
-            if (upscaler == 1)
-                ImGui::Text("DLSS model: %s", PresetDlssModel(preset));
-            if (candidate.upscale_focus == Benchmark::ScanFoveatedUpscale)
-                ImGui::TextUnformatted("Foveated upscale: Medium");
-        }
-        for (const auto& sample : winner.repeats) {
-            if (!sample.valid || !sample.input_width)
-                continue;
-            ImGui::Text("Output per eye: %u x %u", sample.output_width, sample.output_height);
-            ImGui::Text("Internal render per eye: %u x %u", sample.input_width, sample.input_height);
-            if (upscaler && sample.output_width && sample.output_height) {
-                ImGui::Text("Internal size: %.1f%% width / %.1f%% height of output",
-                            100.0*sample.input_width/sample.output_width,
-                            100.0*sample.input_height/sample.output_height);
-                Hint("Rendered smaller, then upscaled.");
-            } else {
-                Hint("No upscaling: rendered at full size.");
-            }
-            Hint("Percentages are per side, not total pixels.");
-            break;
-        }
-        ImGui::Text("Target cap: %d FPS | AA: %s", target_hz,
-                    upscaler ? "temporal upscaler (yours is bypassed)" : "yours, from the Picture tab");
-        ImGui::Text("Slower repeat: %.1f FPS | GPU: %.2f ms | FPS reserve: %+.1f%%",
-                    winner.fps, winner.gpu_ms, 100.0*(winner.fps/target_hz-1.0));
-    }
-    void BenchmarkResults() {
-        if(!benchmark_report)return;
-        auto& report=*benchmark_report;
-        const auto suggestion=report.recommended ? report.recommended : report.provisional;
-        const bool provisional=!report.recommended && report.provisional.has_value();
-        bool apply=false; // the suggestion box's Apply button, pressed this frame
-        // The applied box's Re-run, pressed this frame: the scan starts after this report is drawn
-        // (StartScan frees the report that `report`, `winner` and `c` refer to).
-        bool rerun=false;
-        if(!report.cancelled && report.error.empty())
-            ImGui::ProgressBar(1.0f,{-1,S(20)},"100% - Scan complete");
-        if(!report.error.empty())ImGui::TextWrapped("%s",report.error.c_str());
-        if(report.cancelled)Hint("Cancelled. Nothing applied.");
-        ImGui::Text("Measured target: %d FPS",report.target_hz);
-        if(suggestion && !report.cancelled && report.error.empty()) {
-            const auto& winner=report.results[*suggestion];
-            const auto& c=winner.candidate;
-            // Once the saved settings hold it, the box says so and lists them (2026-11-25, the user:
-            // after Apply the window only asked to apply again). Applied from this report: what each
-            // was before; a match without that (or after a later change) is already in use.
-            const bool in_use=Benchmark::SettingsInUse(profile,ini,c,report.target_hz);
-            if(!in_use) benchmark_applied.reset();
-            const bool applied_here=in_use && benchmark_applied &&
-                                    benchmark_applied->folder==report.folder && benchmark_applied->id==c.id;
-            // The suggestion in a gold box, its summary in the heading font, so it is the first thing
-            // seen (2026-10-25, the user: the results easier to see, the Apply button louder).
-            ImGui::Dummy({0,S(6)});
-            ImGui::PushStyleColor(ImGuiCol_ChildBg,{.084f,.073f,.058f,1});
-            ImGui::PushStyleColor(ImGuiCol_Border,in_use?ImVec4{.36f,.42f,.29f,1}:ImVec4{.42f,.35f,.25f,1});
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,{S(14),S(12)});
-            ImGui::BeginChild("scan-suggestion",{0,0},ImGuiChildFlags_Borders|ImGuiChildFlags_AutoResizeY|ImGuiChildFlags_AlwaysUseWindowPadding);
-            ImGui::PopStyleVar();
-            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {ImGui::GetStyle().ItemSpacing.x,S(9)});
-            if(in_use) {
-                ImGui::PushFont(brand_font);
-                Tick(brand_font);
-                ImGui::TextColored(ready_green,"%s",applied_here?"SETTINGS APPLIED":"ALREADY IN USE");
-                ImGui::PopFont();
-            } else
-                ImGui::TextColored(gold,provisional?"PROVISIONAL SETTINGS - NOT YET CONFIRMED":winner.meets_target?"RECOMMENDED SETTINGS":"LIMITED HEADROOM - FALLBACK ONLY");
-            {
-                std::string summary = StereoLabel(c.stereo);
-                if(c.graphics[2]) summary+=std::string(", ")+(c.graphics[2]==1?"DLSS":c.graphics[2]==2?"FSR 4":"FSR 3.1.5")+" "+PresetName(c.graphics[c.graphics[2]==1?3:4]);
-                summary+=", "+std::to_string(100+c.graphics[1])+"% output";
-                ImGui::PushFont(heading_font);
-                ImGui::TextWrapped("%s",summary.c_str());
-                ImGui::PopFont();
-                ImGui::Text("%.1f FPS on a %d FPS target (%+.1f%% reserve)",winner.fps,report.target_hz,100.0*(winner.fps/report.target_hz-1.0));
-                // The scan measured the player's own picture (Benchmark::PictureSettings).
-                Hint(report.picture==Benchmark::PictureSettings(ini)
-                         ? "Measured with your Picture settings: shadows, fog, ambient occlusion and the rest."
-                         : "Your Picture settings changed since this scan. Re-run it to match them.");
-            }
-            if(in_use) {
-                AppliedSettingsTable(Benchmark::AppliedSettings(applied_here ? benchmark_applied->before : profile,
-                                                                applied_here ? benchmark_applied->before_ini : ini,
-                                                                c,report.target_hz));
-                // What next: scan again, or see them among the launcher's settings. The preview
-                // shows the look, never scans.
-                const char* blocked=preview ? nullptr : ScanBlocked();
-                ImGui::BeginDisabled(blocked!=nullptr);
-                if(Button("Re-run PERF SCAN",{S(176),S(38)})) rerun=true;
-                ImGui::EndDisabled();
-                ImGui::SameLine(0,S(10));
-                if(Button("Open Graphics settings",{S(210),S(38)})) {
-                    page=1;
-                    OpenTab("Graphics");
-                    ImGui::CloseCurrentPopup();
-                }
-                if(blocked) Hint(blocked);
-            } else {
-                // Apply right under the summary, crimson and larger, as the other buttons that are the
-                // one thing to press (the details follow). The preview shows the look, never applies.
-                const bool can_apply=!(preview || Working() || running || !edits.empty());
-                const bool loud=can_apply || preview;
-                ImGui::BeginDisabled(!can_apply);
-                if(loud) {
-                    HunterTheme::PushAccent();
-                }
-                apply=Button(provisional?"APPLY PROVISIONAL SETTINGS":winner.meets_target?"APPLY RECOMMENDATION":"APPLY LIMITED-HEADROOM FALLBACK",
-                    loud?ImVec2{S(340),S(44)}:ImVec2{0,0});
-                if(loud) ImGui::PopStyleColor(4);
-                ImGui::EndDisabled();
-                if(!can_apply && running) Hint("Close the game to apply.");
-                else if(!can_apply && !edits.empty()) Hint("Save or discard your setting changes to apply.");
-            }
-            if(!winner.meets_target) Hint("Not confirmed smooth. Try a longer scan or a lower refresh rate.");
-            if(provisional) Hint(in_use ? "One run passed. Re-run the scan to confirm it."
-                                        : "One run passed. Run again to confirm, or try it now.");
-            if (Header("Render and timing details")) {
-                BenchmarkRecommendationDetails(winner,report.target_hz);
-            }
-            ImGui::PopStyleVar();
-            ImGui::EndChild();
-            ImGui::PopStyleColor(2);
-        }
-        if(!suggestion && !report.cancelled && report.error.empty()) {
-            ImGui::TextColored(gold,"NO CONFIRMED RECOMMENDATION");
-            Hint("Excluded runs are shown but not used.");
-            for(const auto& r:report.results) if(!r.reason.empty()) ImGui::TextWrapped("%s: %s",r.candidate.label.c_str(),r.reason.c_str());
-        }
-        if(suggestion && !report.cancelled && report.error.empty()) {
-            const auto& c=report.results[*suggestion].candidate;
-            if(apply) Try([&] {
+#include "ui_scan_results.inl"
+    bool HasUiEdits() const { return !edits.empty(); }
+    void OpenReportFolder(const fs::path& folder) { OpenPath(folder); }
+    void ApplyScanReport(const Benchmark::Report& report,const Benchmark::Candidate& c) {
+        Try([&] {
                 RequireStopped();
                 const auto hardware=Json::parse(Read(report.folder/"hardware.json"));
                 if (hardware.value("intel_sfx_workaround", Json{}) !=
@@ -2686,316 +1544,21 @@ struct App {
                 pending_benchmark_apply=std::move(pending);
                 status="Verifying hardware and headset before applying the recommendation...";
             });
-        } else if(!report.cancelled && report.error.empty() && !report.results.empty())
-            Hint("Nothing applied. Excluded runs don't mean your PC is too slow.");
-        ImGui::TextUnformatted("FPS REPORT AND TESTED SETTINGS");
-        if(ImGui::BeginTable("benchmark_results",5,ImGuiTableFlags_Borders|ImGuiTableFlags_RowBg)) {
-            ImGui::TableSetupColumn("Configuration",ImGuiTableColumnFlags_WidthStretch,2);ImGui::TableSetupColumn("Game FPS");ImGui::TableSetupColumn("Frame p99");ImGui::TableSetupColumn("Game GPU memory");ImGui::TableSetupColumn("Result",ImGuiTableColumnFlags_WidthStretch,2);ImGui::TableHeadersRow();
-            for(auto& r:report.results) {
-                ImGui::TableNextRow();ImGui::TableNextColumn();ImGui::TextWrapped("%s",r.candidate.label.c_str());
-                ImGui::TextWrapped("%s | output %d%% | %s",StereoLabel(r.candidate.stereo),100+r.candidate.graphics[1],r.candidate.graphics[2]==1?"DLSS":r.candidate.graphics[2]==3?"FSR 3.1.5":r.candidate.graphics[2]==2?"FSR 4":"Upscaler off");
-                if(r.candidate.graphics[2]) {
-                    const int preset=r.candidate.graphics[r.candidate.graphics[2]==1?3:4];
-                    ImGui::Text("%s",PresetName(preset));
-                    if(r.candidate.graphics[2]==1) ImGui::Text("Model %s",PresetDlssModel(preset));
-                }
-                for(const auto& sample:r.repeats)if(sample.input_width) {
-                    ImGui::TextWrapped("Internal: %u x %u",sample.input_width,sample.input_height);
-                    ImGui::TextWrapped("Output: %u x %u per eye",sample.output_width,sample.output_height);break;
-                }
-                ImGui::TableNextColumn();
-                if(r.reliable) ImGui::Text("%.1f confirmed",r.fps);
-                for(size_t i=0;i<r.repeats.size();++i) {
-                    const auto& sample=r.repeats[i];
-                    if(sample.fps>0) ImGui::TextWrapped("Run %u: %.1f%s",unsigned(i+1),sample.fps,sample.valid?"":" (excluded)");
-                    else ImGui::Text("Run %u: no data",unsigned(i+1));
-                }
-                ImGui::TableNextColumn();
-                double pacing=0;for(const auto& sample:r.repeats)if(sample.frame_p99>0)pacing=std::max(pacing,sample.frame_p99);
-                if(pacing>0)ImGui::Text("%.1f ms",pacing);else ImGui::TextUnformatted("--");
-                ImGui::TableNextColumn();
-                double memory=0;for(const auto& sample:r.repeats)if(sample.peak_device_heap_mib>0)memory=std::max(memory,sample.peak_device_heap_mib);
-                if(memory>0)ImGui::Text("%.0f MiB",memory);else ImGui::TextUnformatted("--");
-                ImGui::TableNextColumn();ImGui::TextWrapped("%s",r.provisional ? r.reason.c_str() : r.meets_target ? "Target + headroom" : r.reason.c_str());
-                for(const auto& sample:r.repeats) if(!sample.warning.empty()) ImGui::TextWrapped("Warning: %s",sample.warning.c_str());
-            }
-            ImGui::EndTable();
-        }
-        if(report.time_limited) Hint("Time limit reached: single-run results are unconfirmed.");
-        Hint("Best confirmed option of the settings tested.");
-        Hint("Measured in a test scene: busy areas can be slower. Check the look in VR.");
-        if(!report.folder.empty() && Button("Open benchmark report"))OpenPath(report.folder);
-        if(rerun) StartScan(); // last: nothing of the old report is read after this
     }
-    // A launcher-drawn row of the Graphics or Extras tab under `group`: whether the search (if
-    // any) finds it by these words, its group and its tab.
-    const char *tab_now{};
-    bool Finds(const char *group, std::string words) {
-        Group(group);
-        return needle.empty() ||
-               SearchFinds(needle, Lower(words + " " + (group ? group : "") + " " +
-                                         (tab_now ? tab_now : "")));
-    }
+#include "ui_settings_search.inl"
     // Graphics: the in-game Upscaling tab on graphics_config (vr_page.h graphics rows and
     // GraphicsDraftStore::Set; the page's read-only headset resolution is left out), DLSS 5 in the
     // Upscaler row with the player's own file below it, the stereo and frame-rate launch options,
     // then the Performance rows (Settings, drawn after this).
+#include "ui_graphics.inl"
+    void SaveUiProfile(const Profile& updated) { updated.Save(paths); }
     void GraphicsTab() {
-        if (needle.empty() ||
-            SearchFinds(needle, "perf scan benchmark test find smooth settings fps performance")) {
-            Headings();
-            BenchmarkPanel();
-            ImGui::SameLine();
-            Hint("Finds smooth settings for your PC in 3-6 minutes.");
-        }
-        const char *stereo_group = "Stereo & frame rate";
-        if (Finds(stereo_group, "stereo rendering simplified rendering dibr native stereo weaker graphics cards one view "
-                                "both eyes render"))
-            Row("Stereo rendering", "Applies next launch.",
-                "Native stereo renders each eye. Simplified Rendering uses one view for both eyes, "
-                "reducing GPU load with possible edge artifacts. Auto uses Simplified Rendering on "
-                "AMD RX 400, RX 500 and RX 5000 cards and when the driver lacks multiview.",
-                [&] {
-                    const char *labels[] = {StartupStereo(system) == StereoPreset::Dibr
-                                                ? "Auto (Simplified Rendering)"
-                                                : "Auto (native stereo)",
-                                            StereoLabel(StereoPreset::Dibr), StereoLabel(StereoPreset::Native)};
-                    const int selected = static_cast<int>(profile.stereo);
-                    if (ImGui::BeginCombo("##stereo", labels[selected])) {
-                        for (int i = 0; i < 3; ++i) {
-                            if (ImGui::Selectable(labels[i], selected == i)) {
-                                Try([&] {
-                                    auto updated = profile;
-                                    updated.stereo = static_cast<StereoChoice>(i);
-                                    updated.Save(paths);
-                                    profile.stereo = updated.stereo;
-                                    status = "Stereo saved. Applies next launch.";
-                                });
-                            }
-                        }
-                        ImGui::EndCombo();
-                    }
-                });
-        if (Finds(stereo_group, "native stereo eyes multiview layers amd white right eye driver"))
-            Row("Native stereo eyes", "Applies next launch.",
-                "How native stereo draws the second eye. Multiview: the graphics driver repeats each draw. Layers: the game draws each eye itself; this fixes a white right eye on AMD RX 6000 cards. Auto uses layers on AMD RX 400 to RX 6000 cards and multiview on all other cards.",
-                [&] {
-                    const char *labels[] = {system.auto_layers ? "Auto (layers: this AMD card)"
-                                                               : "Auto (multiview)",
-                                            "Multiview", "Layers"};
-                    const int selected = static_cast<int>(profile.native_views);
-                    if (ImGui::BeginCombo("##native-views", labels[selected])) {
-                        for (int i = 0; i < 3; ++i) {
-                            if (ImGui::Selectable(labels[i], selected == i)) {
-                                Try([&] {
-                                    auto updated = profile;
-                                    updated.native_views = static_cast<NativeViews>(i);
-                                    updated.Save(paths);
-                                    profile.native_views = updated.native_views;
-                                    status = "Native stereo eyes saved. Applies next launch.";
-                                });
-                            }
-                        }
-                        ImGui::EndCombo();
-                    }
-                    if (profile.SelectedStereo(system) == StereoPreset::Dibr)
-                        Hint("Only used with native stereo.");
-                });
-        if (Finds(stereo_group, "game frame-rate cap frame rate fps hz refresh rate follow headset "
-                                "72 80 90 120 144"))
-            Row("Game frame-rate cap", "Applies next launch.",
-                "Follow headset uses the headset's refresh rate (90 if unknown). Manual sets a fixed cap. Applying a PERF SCAN sets it too.", [&] {
-                    bool follow=profile.follow_headset;
-                    if(Checkbox("Follow headset",&follow)) Try([&] {
-                        RequireStopped();
-                        auto updated=profile; updated.follow_headset=follow;
-                        updated.Save(paths); profile=std::move(updated);
-                        frame_rate_editing=false;
-                        status=follow ? "Frame rate follows the headset next launch."
-                                      : "Manual frame-rate mode saved.";
-                    });
-                    if(profile.follow_headset) {
-                        Hint("The headset's rate, or 90 FPS if unknown.");
-                        return;
-                    }
-                    if(!frame_rate_editing) frame_rate_draft=profile.refresh_hz;
-                    ImGui::SetNextItemWidth(-1);
-                    ImGui::SliderInt("##game-fps", &frame_rate_draft, MinGameRefreshHz, MaxGameRefreshHz,
-                                     "%d FPS", ImGuiSliderFlags_AlwaysClamp);
-                    const bool commit=ImGui::IsItemDeactivatedAfterEdit();
-                    frame_rate_editing=ImGui::IsItemActive();
-                    const bool reset=Button("Reset to 90 FPS", {-1, 0});
-                    const int chosen=reset ? 90 : frame_rate_draft;
-                    if((commit || reset) && chosen!=profile.refresh_hz) Try([&] {
-                        RequireStopped();
-                        auto updated=profile; updated.refresh_hz=chosen;
-                        updated.Save(paths); profile=std::move(updated);
-                        status="Frame-rate cap saved.";
-                    });
-                });
-        const bool dibr = profile.SelectedStereo(system) == StereoPreset::Dibr;
-        auto f = PendingGraphics();
-        const bool dlss_ok = Available().dlss;
-        const bool fsr4_ok = Available().fsr4;
-        const bool neural = f[2] == 1 && f[5] == 1;
-        const bool rtx50 = system.nvidia && VR::Graphics::Rtx50(0x10de, system.gpu);
-        const bool dlss5_included = Available().dlss5;
         const bool dlss5_busy = dlss5_task.valid();
         const bool dlss5_file = dlss5_added && dlss5_added->ok;
-        const char *upscale_group = "Resolution & upscaling";
-        if (Finds(upscale_group, "scaling resolution supersampling render size sharp sharper per "
-                                 "eye panel headset graphics memory vram percent"))
-            Row("Scaling", "Output resolution per eye; based on the last VR launch.",
-                "Higher is sharper and slower. Launch in VR again after changing headset or runtime resolution.",
-                [&] {
-                    std::string label = Signed(f[1], "%");
-                    if (const auto *h = KnownHeadset()) {
-                        const auto output = EyeSizes(*h, f).first;
-                        label += " | " + std::to_string(output.width) + " x " +
-                                 std::to_string(output.height);
-                    }
-                    if (StepSlider(f[1], -50, 50, 10, label)) {
-                        SetGraphics(f);
-                    }
-                },
-                [&] {
-                    // The per-eye size (the headset's request from the game's last start), red
-                    // when high; nothing before the first launch.
-                    const auto *h = KnownHeadset();
-                    if (!h) {
-                        ImGui::TextDisabled("Launch in VR to see the per-eye resolution.");
-                        return;
-                    }
-                    const auto [output, render] = EyeSizes(*h, f);
-                    const bool high = output.width > HighEyeWidth;
-                    ImGui::TextColored(high ? high_red : ImGui::GetStyleColorVec4(ImGuiCol_Text),
-                                       "%u x %u per eye", output.width, output.height);
-                    if (render.width != output.width) {
-                        ImGui::SameLine();
-                        ImGui::TextDisabled("(renders %u x %u)", render.width, render.height);
-                    }
-                    if (high)
-                        ImGui::TextColored(high_red, "High resolution. Scale it down if it's too slow.");
-                    // The headset's own panel, the suggested size: the runtime's request includes
-                    // its supersampling.
-                    HeadsetCombo(*h);
-                    if (const auto *panel = PanelHeadset(*h)) {
-                        ImGui::TextDisabled("Panel: %u x %u per eye", panel->width, panel->height);
-                        if (const auto scale = PanelScale(*h); scale && *scale != f[1]) {
-                            ImGui::SameLine();
-                            const std::string label = "Use panel size (" + Signed(*scale, " %") + ")";
-                            if (SmallButton(label.c_str())) {
-                                f[1] = *scale;
-                                SetGraphics(f);
-                            }
-                        }
-                    }
-                    if (const double vram = VramMb(*h, f); vram && system.vram) {
-                        const bool fits = VramFits(vram);
-                        ImGui::TextColored(fits ? ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled)
-                                                : high_red,
-                                           "Estimated graphics memory: %.1f of %.0f GB%s", vram / 1024,
-                                           double(system.vram >> 20) / 1024,
-                                           fits ? "" : ". May not fit.");
-                        Details("Rough estimate from short RTX 5080 runs. Actual use varies by GPU, "
-                                "area and session length.");
-                    }
-                });
-        const char *no_dlss = !system.nvidia ? "DLSS needs an NVIDIA RTX graphics card."
-                                             : "This package has no DLSS files.";
-        // DLSS 5 (2026-10-27, the user: one setting, at full strength): NVIDIA's nvngx_dlssnr.dll
-        // is never shipped, so the player adds a copy (found on the PC or picked) below.
-        const bool dlss5_ok = rtx50 && dlss5_included && dlss5_file && !dibr;
-        const char *no_dlss5 = dibr             ? "DLSS 5 needs native stereo."
-                               : !rtx50          ? "DLSS 5 needs a GeForce RTX 50-series card."
-                               : !dlss5_included ? "This package has no DLSS 5 bridge."
-                                                 : "Add your DLSS 5 file first (below).";
-        // FSR 4.1 (2026-10-31): AMD's own, on AMD cards only (Upscalers::fsr41).
-        const char *no_fsr41 = !system.amd ? "FSR 4.1.2 is AMD's: Radeon cards only."
-                                           : "FSR 4.1.2 runtime files are missing.";
-        if (Finds(upscale_group, "upscaler upscaling dlss fsr fsr 4 fsr 4.1 fsr 4.1.2 fsr 3.1.5 dlss 5 neural "
-                                 "nvidia amd radeon render smaller off"))
-            Row("Upscaler", "Render smaller, then upscale.",
-                "DLSS needs an NVIDIA RTX card. FSR works on AMD and NVIDIA. Newer isn't always "
-                "faster. FSR 4.1.2 (AMD cards, experimental): AMD's own FSR Upscaling 4.1.2 on Radeon "
-                "RX 6000 and newer; where AMD offers no 4.1.2 (an older Radeon), the game runs FSR "
-                "3.1.5 instead. DLSS 5 (experimental): NVIDIA's neural lighting and detail at full "
-                "strength, replacing DLSS and FSR; it needs a GeForce RTX 50-series card, native "
-                "stereo and your own DLSS 5 file, and applies after a restart.",
-                [&] {
-                    const char *selected = neural    ? "DLSS 5"
-                                           : f[2] == 1 ? "DLSS"
-                                           : f[2] == 2 ? "FSR 4"
-                                           : f[2] == 3 ? "FSR 3.1.5"
-                                           : f[2] == 4 ? "FSR 4.1.2"
-                                                       : "Off";
-                    // The in-game Upscaler row's order (vr_page.h graphics_upscaler).
-                    const int pick = Combo(
-                        selected,
-                        {{"Off", f[2] == 0, true, ""},
-                         {"DLSS", f[2] == 1 && !neural, dlss_ok, no_dlss},
-                         {"FSR 4", f[2] == 2, fsr4_ok, "FSR 4 runtime files are missing."},
-                         {"FSR 4.1.2", f[2] == 4, Available().fsr41, no_fsr41},
-                         {"FSR 3.1.5", f[2] == 3, Available().fsr31,
-                          "FSR 3.1.5 runtime files are missing."},
-                         {"DLSS 5", neural, dlss5_ok, no_dlss5}});
-                    if (pick == 5) {
-                        // graphics_settings.h: Balanced, every strength at 100 (vr_page.h Set).
-                        f[2] = 1;
-                        f[5] = 1;
-                        f[6] = 1;
-                        f[7] = f[8] = f[9] = 100;
-                        SetGraphics(f);
-                    } else if (pick >= 0) {
-                        // The picks' providers: Off 0, DLSS 1, FSR 4 2, FSR 4.1 4, FSR 3.1.5 3.
-                        constexpr int providers[]{0, 1, 2, 4, 3};
-                        f[2] = providers[pick];
-                        f[5] = 0;
-                        SetGraphics(f);
-                    }
-                    // AMD (2026-10-25, GitHub #9): FSR 4 is its 8-bit model in compute shaders,
-                    // which even an RTX 5080 spent more on than it saved (native 8.76 ms, FSR
-                    // 3.1.5 Quality 7.38, FSR 4 Quality 10.1 per frame), and an RX 9070 XT showed
-                    // the HUD doubled with FSR 4 but not with FSR 3.1.5. FSR 4.1, AMD's own, has
-                    // not been tried on an AMD card here yet (2026-10-31).
-                    if (system.amd)
-                        Hint("AMD: FSR 3.1.5 Quality or Balanced is the tested choice. FSR 4.1.2 is "
-                             "AMD's own (RX 6000 and newer, experimental). FSR 4 is heavier and can "
-                             "show a doubled HUD. Simplified Rendering helps on weaker cards.");
-                    if (dibr)
-                        Hint("DLSS and FSR upscale the single view in Simplified Rendering. "
-                             "DLSS 5 needs native stereo.");
-                });
-        // FSR 4.1 uses the FSR preset field, as FSR 4 and FSR 3.1.5 do (graphics_settings.h IsFsr).
-        const bool dlss = f[2] == 1 && !f[5], fsr4 = f[2] == 2, fsr31 = f[2] == 3, fsr41 = f[2] == 4;
-        if (Finds(upscale_group, "quality preset ultra performance balanced plus quality ultra "
-                                 "quality render size dlss fsr"))
-            Row("Quality preset", "Render size before upscaling.",
-                "Ultra Performance 40%, Performance 50%, Balanced 58%, Balanced Plus 58% with DLSS's best model (62% with FSR), Quality 67%, Ultra Quality 67% with DLSS's best model (75% with FSR). DLSS 5 has its own: Balanced 58%.",
-                [&] {
-                    // Listed fastest first; the saved values keep their ids (3 = Ultra
-                    // Performance, 5 = Balanced Plus).
-                    constexpr int ids[]{3, 0, 1, 5, 2, 4};
-                    const int current = (fsr4 || fsr31 || fsr41) ? f[4] : f[3];
-                    const int shown = int(std::find(std::begin(ids), std::end(ids), current) - std::begin(ids)) % 6;
-                    // DLSS 5 renders at its own profile (graphics_config field 6), never this one.
-                    const char *now = neural ? (f[6] == 0 ? "DLSS 5: Performance 50%"
-                                                          : "DLSS 5: Balanced 58%")
-                                             : PresetName(ids[shown]);
-                    ImGui::BeginDisabled(!dlss && !fsr4 && !fsr31 && !fsr41);
-                    const int pick = Combo(now,
-                                           {{PresetName(ids[0]), shown == 0, true, ""},
-                                            {PresetName(ids[1]), shown == 1, true, ""},
-                                            {PresetName(ids[2]), shown == 2, true, ""},
-                                            {PresetName(ids[3]), shown == 3, true, ""},
-                                            {PresetName(ids[4]), shown == 4, true, ""},
-                                            {PresetName(ids[5]), shown == 5, true, ""}});
-                    ImGui::EndDisabled();
-                    if (pick >= 0) {
-                        f[(fsr4 || fsr31 || fsr41) ? 4 : 3] = ids[pick];
-                        SetGraphics(f);
-                    }
-                });
+        GraphicsControls(dlss5_file);
+        const bool rtx50 = system.nvidia && VR::Graphics::Rtx50(0x10de, system.gpu);
+        auto f = PendingGraphics();
+        const bool neural = f[2] == 1 && f[5] == 1;
         // The player's DLSS 5 file, on every card as the DLSS 5 tab had it (it runs on RTX 50).
         const auto user = paths.User();
         const char *dlss5_group = "DLSS 5 (experimental)";
@@ -3064,63 +1627,7 @@ struct App {
     }
     // Extras: the launch options outside the game's VR page (Launcher Profile), then the
     // launcher's own vr.ini rows (Settings).
-    void ExtrasTab() {
-        if (Finds(nullptr, "free camera fly flying sightseeing photo photo mode explore spectator"))
-            Row("Free camera", "Sightseeing in VR from the start of the next launch.",
-                LeftHandedNow() // left-handed play: the controllers trade jobs
-                    ? "Right stick: fly. Left stick: turn / height. The trigger, a grip or the right "
-                      "stick pressed: fast (two at once: faster). A: the view back to the hunter. B: "
-                      "free camera off. Menu: game menu. In the game: VR page > You > Free camera. "
-                      "Enemies ignore the hunter while it is on; distant areas may not load. The "
-                      "world does not pause."
-                    : "Left stick: fly. Right stick: turn / height. The trigger, a grip or the left "
-                      "stick pressed: fast (two at once: faster). X: the view back to the hunter. Y: "
-                      "free camera off. Menu: game menu. In the game: VR page > You > Free camera. "
-                      "Enemies ignore the hunter while it is on; distant areas may not load. The "
-                      "world does not pause.", [&] {
-                    bool enabled = profile.free_camera;
-                    if (Checkbox("Free camera next launch", &enabled)) Try([&] {
-                        RequireStopped();
-                        auto updated = profile;
-                        updated.free_camera = enabled;
-                        updated.Save(paths);
-                        profile = std::move(updated);
-                        status = enabled ? "Free camera on from the start of the next launch."
-                                         : "Normal camera on the next launch.";
-                    });
-                });
-        if (Finds(nullptr, "non-aggro non aggro mode enemies ignore me stealth peaceful passive "
-                           "explore"))
-            Row("Non-aggro mode", "Enemies ignore you until you attack. Applies next launch.",
-                "Kyo's Player Stealth patch: enemies do not see or react to you unless you hit them. "
-                "Bosses may still fight. Off by default; only here, not in the game's VR page.", [&] {
-                    bool enabled = profile.non_aggro;
-                    if (Checkbox("Enemies ignore me", &enabled)) Try([&] {
-                        RequireStopped();
-                        auto updated = profile;
-                        updated.non_aggro = enabled;
-                        updated.Save(paths);
-                        profile = std::move(updated);
-                        status = enabled ? "Non-aggro mode on from the next launch."
-                                         : "Non-aggro mode off from the next launch.";
-                    });
-                });
-        if (Finds(nullptr, "effects crash protection skip dangerous sfx intel 12th gen crash "
-                           "particles"))
-            Row("Effects crash protection", "Recommended. Applies next launch.",
-                "Skips effect code that crashes on Intel 12th Gen and newer. Some effects may be missing; turning it off can bring the crashes back.", [&] {
-                    bool enabled = profile.intel_sfx_workaround;
-                    if (Checkbox("Skip dangerous SFX", &enabled)) Try([&] {
-                        RequireStopped();
-                        auto updated = profile;
-                        updated.intel_sfx_workaround = enabled;
-                        updated.Save(paths);
-                        profile = std::move(updated);
-                        status = enabled ? "Dangerous SFX skipped on the next launch."
-                                         : "SFX protection off. Effect crashes may return.";
-                    });
-                });
-    }
+#include "ui_extras.inl"
     // Sharper skies and sharper weapons (sky_upscale.h): the game's sky, moon and cloud
     // textures, and its weapons' (2x), upscaled by the bundled Real-ESRGAN, once, from the
     // player's own game folder; the game uses them while sky_detail is on (its default), else and
@@ -3197,238 +1704,16 @@ struct App {
     bool LeftHandedNow() {
         return ControlsGuide::LeftHanded([this](const std::string &key) { return Value(key); });
     }
-    // A row's label and help as the game words them: the buttons of the Controls page's headset
-    // and of these settings ("Grip adjust (A+B)").
-    ControlsGuide::RowText Words(const Setting &row) {
-        if (!row.id)
-            return {row.label, row.help};
-        const ControlsGuide::Lookup value = [this](const std::string &key) { return Value(key); };
-        auto words = ControlsGuide::RowWords(
-            row.id, static_cast<ControlsGuide::Platform>(controls_platform), value);
-        if (words.label.empty())
-            return {row.label, row.help};
-        return words;
-    }
+#include "ui_settings_words.inl"
     // What the search looks through: the tab, the heading, the words, the tooltip, the choices,
     // the vr.ini keys (as written and as words) and the row's own search words.
-    static std::string SearchText(const Setting &row, const ControlsGuide::RowText &words) {
-        std::string t = std::string(row.category) + " " + (row.group ? row.group : "") + " " +
-                        words.label + " " + words.help + " " + row.details + " " + row.words;
-        for (const auto &o : row.options)
-            t += std::string(" ") + o.label;
-        for (const auto &key : row.keys) {
-            auto spaced = key;
-            std::replace(spaced.begin(), spaced.end(), '_', ' ');
-            t += " " + key + " " + spaced;
-        }
-        return Lower(t);
+    uint64_t CardBytes() const { return VR::CardMemoryBytes(); }
+#include "ui_setting_rows.inl"
+    void OpenSearchPlace(int target) {
+        if (target < 0) show_backups = true;
+        else page = target;
     }
-    void NumberRow(const Setting &row, const ControlsGuide::RowText &words) {
-        const auto &key = row.keys[0];
-        const auto value = Value(key);
-        const auto parsed = value ? NumberShown(row, *value) : std::nullopt;
-        const int shown = parsed.value_or(row.fallback);
-        const bool zero = row.zero && shown == 0;
-        std::string text = zero ? row.zero : row.sign ? Signed(shown, row.unit)
-                                                      : std::to_string(shown) + row.unit;
-        if (!value)
-            text += "  (default)";
-        else if (!parsed)
-            text = "Custom: " + *value;
-        const bool style_locked = LockedByPlayStyle(row);
-        if (style_locked)
-            text = PlayStyleLockedText;
-        const std::string sided = LeftHandedNow() ? LeftHandedDetails(row) : std::string{};
-        Row(words.label.c_str(), words.help.c_str(), sided.empty() ? row.details : sided.c_str(), [&] {
-            ImGui::BeginDisabled(style_locked);
-            const int min = row.zero ? row.min - 1 : row.min;
-            int slider = zero ? min : shown;
-            if (StepSlider(slider, min, row.max, row.zero && slider < row.min ? 1 : row.step, text))
-                Edit(key, row.zero && slider < row.min ? "0" : NumberValue(row, slider));
-            if (ImGui::IsItemClicked(ImGuiMouseButton_Right))
-                Edit(key, std::nullopt);
-            ImGui::EndDisabled();
-            Details(style_locked ? "The gamepad play style sets this while it plays."
-                                 : "Right-click to restore the game default.");
-        });
-    }
-    void SettingRow(const Setting &row, const ControlsGuide::RowText &words) {
-        if (row.keys.front() == "dynamic_resolution") {
-            const auto& key = row.keys.front();
-            const auto& on = row.options[0];
-            const auto& off = row.options[1];
-            const bool enabled = !SameValue(Value(key).value_or("1"), off.values[0]);
-            Row(words.label.c_str(), words.help.c_str(), row.details, [&] {
-                const int pick = Combo(enabled ? on.label : off.label,
-                                       {{on.label, enabled, true, ""}, {off.label, !enabled, true, ""}});
-                if (pick >= 0)
-                    Edit(key, row.options[size_t(pick)].values[0]);
-            });
-            return;
-        }
-        if (row.Number()) {
-            NumberRow(row, words);
-            return;
-        }
-        std::vector<std::optional<std::string>> values, effective, defaults;
-        const auto vram = VR::CardMemoryBytes();
-        bool any = false, defaults_known = true, by_card = false;
-        for (const auto &key : row.keys) {
-            values.push_back(ChoiceOverride(key, Value(key)));
-            // Light attack stamina as the game reads the lines (StaminaPctAsRead): an old
-            // melee_stamina=1 without a melee_stamina_pct line it reads is the full cost; a line it
-            // refuses is not a value.
-            if (key == "melee_stamina_pct")
-                values.back() = StaminaPctAsRead(LinesOf(key), LinesOf("melee_stamina"));
-            any |= bool(values.back());
-            // A key the file lacks counts as its game default where that is known (a row that
-            // sets two keys, one of them set by an older launcher's separate row).
-            const auto card_default = CardDefault(key, vram);
-            by_card |= card_default.has_value();
-            defaults.push_back(card_default ? card_default : CodeDefault(key));
-            defaults_known &= bool(defaults.back());
-            effective.push_back(values.back() ? values.back() : defaults.back());
-        }
-        // The first option these values pick, -1 for none. Keep matches any value: the page's
-        // snap turns leave the smooth speed as it is.
-        const auto match = [&](const std::vector<std::optional<std::string>> &now) {
-            for (size_t i = 0; i < row.options.size(); ++i) {
-                bool same = true;
-                for (size_t j = 0; j < now.size(); ++j)
-                    same &= row.options[i].values[j] == Keep ||
-                            (now[j] && SameValue(*now[j], row.options[i].values[j]));
-                if (same)
-                    return int(i);
-            }
-            return -1;
-        };
-        // 0: the game default (nothing in the file), i + 1: option i, -1: Custom.
-        const int picked = any ? match(effective) : -1;
-        const int selected = !any ? 0 : picked >= 0 ? picked + 1 : -1;
-        const int default_option = defaults_known ? match(defaults) : -1;
-        // Left-handed play: Move with names your thumb (the controllers trade hands); every other
-        // row (and right-handed play) shows its own words, nothing made per frame.
-        const bool sided_names = row.id && std::string_view(row.id) == "move_with" && LeftHandedNow();
-        std::vector<std::string> sided_labels;
-        if (sided_names)
-            for (const auto &o : row.options)
-                sided_labels.push_back(VR::Mirror::SideWords(o.label));
-        const auto shown = [&](size_t i) {
-            return sided_names ? sided_labels[i].c_str() : row.options[i].label;
-        };
-        std::string game_default = by_card ? "Auto" : "Game default";
-        if (default_option >= 0)
-            game_default += std::string(" (") + shown(size_t(default_option)) + ")";
-        std::string custom = "Custom";
-        for (const auto &v : values)
-            custom += " / " + v.value_or("default");
-        const auto& key = row.keys[0];
-        const bool style_locked = LockedByPlayStyle(row);
-        const bool fog_locked = key == "moon_shafts" && FogEnabled(Value("fog_banks"), vram);
-        bool locked = style_locked || fog_locked;
-        if (!locked && (key == "aa_mode" || key == "upscale_focus")) {
-            const auto graphics = PendingGraphics();
-            const auto stereo = profile.SelectedStereo(system);
-            locked = key == "aa_mode"
-                ? UpscalerBypassesAa(graphics, stereo)
-                : !FoveatedUpscaleAvailable(graphics, stereo);
-        }
-        const std::string sided = LeftHandedNow() ? LeftHandedDetails(row) : std::string{};
-        Row(words.label.c_str(), words.help.c_str(), sided.empty() ? row.details : sided.c_str(), [&] {
-            // An ini-only choice shows when the file holds it but is not offered (vr_page.h).
-            std::vector<Pick> picks{{game_default.c_str(), selected == 0, true, ""}};
-            std::vector<size_t> offered;
-            for (size_t i = 0; i < row.options.size(); ++i)
-                if (!row.options[i].ini_only) {
-                    picks.push_back({shown(i), selected == int(i) + 1, true, ""});
-                    offered.push_back(i);
-                }
-            ImGui::BeginDisabled(locked);
-            const int pick = Combo(fog_locked     ? VR::CardTier::MoonGlowRequired
-                                   : style_locked ? PlayStyleLockedText
-                                   : selected < 0 ? custom.c_str()
-                                   : selected == 0
-                                       ? game_default.c_str()
-                                       : shown(size_t(selected - 1)),
-                                   picks);
-            ImGui::EndDisabled();
-            if (style_locked)
-                Details("The gamepad play style sets this while it plays.");
-            if (pick == 0)
-                for (const auto &key : row.keys)
-                    Edit(key, std::nullopt);
-            else if (pick > 0) {
-                const auto &option = row.options[offered[size_t(pick - 1)]];
-                for (size_t j = 0; j < row.keys.size(); ++j)
-                    if (option.values[j] != Keep)
-                        Edit(row.keys[j], option.values[j]);
-            }
-        });
-    }
-    void CategoryDefaults(const std::string &name) {
-        // Anti-aliasing is left alone while an upscaler bypasses it, as the page does (DIBR
-        // runs every upscaler but DLSS 5).
-        const auto pending = PendingGraphics();
-        const bool aa_locked = UpscalerBypassesAa(pending, profile.SelectedStereo(system));
-        // Rows a gamepad play style sets are left alone too: they hold the player's motion values,
-        // which come back as they were on Motion.
-        for (const auto &row : Settings())
-            if (name == row.category && !(aa_locked && row.keys[0] == "aa_mode") &&
-                !LockedByPlayStyle(row))
-                for (const auto &key : row.keys)
-                    Edit(key, std::nullopt);
-        if (name == "Graphics") {
-            // Output scale back to the headset's panel (0 when it is not known), the upscaler off
-            // and DLSS 5's own fields at their defaults.
-            auto f = PendingGraphics();
-            const auto *h = KnownHeadset();
-            f[1] = (h ? PanelScale(*h) : std::nullopt).value_or(0);
-            f[2] = 0;
-            f[3] = f[4] = 1;
-            f[5] = 0;
-            for (const int i : {6, 7, 8, 9})
-                f[i] = DefaultGraphics[i];
-            SetGraphics(f);
-        }
-        status = edits.empty() ? "Already at the game defaults."
-                               : "Unsaved settings. Save or launch to apply.";
-    }
-    // Search results beyond the settings list: where the launcher's other things are.
-    void ElsewhereResults() {
-        struct Place {
-            const char *label, *where, *words;
-            int page; // the page to open; -1: the save backups window
-        };
-        static constexpr Place places[]{
-            {"Sharper skies", "On the Play page, at the bottom.",
-             "sharper skies sky moon clouds upscale ai real-esrgan textures", 0},
-            {"Sharper weapons", "On the Play page, at the bottom.",
-             "sharper weapons weapon textures upscale ai real-esrgan 2x", 0},
-            {"Save backups", "Back up or restore your saves (the sidebar's Save backups).",
-             "save saves backup backups restore savedata", -1},
-            {"Controls", "Every control for Quest, PSVR and Frame, and how to play.",
-             "controls buttons bindings quest psvr ps vr2 frame how to play gestures", 3},
-            {"Mod library", "Import a ZIP, review conflicts or switch installed mods.",
-             "mods mod library install import zip conflict enable disable remove", 4},
-            {"Updates", "New versions of Bldbrne-VR.", "updates update version download release",
-             2}};
-        pending_tab = nullptr;
-        pending_group = shown_group = nullptr;
-        for (const auto &place : places) {
-            if (!SearchFinds(needle, Lower(std::string(place.label) + " " + place.words)))
-                continue;
-            Group("Elsewhere in the launcher");
-            Row(place.label, place.where, "", [&] {
-                if (Button(place.page < 0 ? "Open" : "Go there", {-1, 0})) {
-                    if (place.page < 0)
-                        show_backups = true;
-                    else
-                        page = place.page;
-                    search.clear();
-                }
-            });
-        }
-    }
+#include "ui_settings_places.inl"
     int found_last{};      // rows the search found last frame
     float preview_scroll{-1}, settings_scroll_max{}; // --preview: the settings list's scroll
     bool preview_play_bottom{}; // --preview with BBVR_PREVIEW_PLAY_BOTTOM: the Play page scrolled down
@@ -3436,96 +1721,12 @@ struct App {
         if (status != FirstLaunchNote && status != "Ready when you are.")
             Hint(status.c_str());
     }
+#include "ui_settings_header.inl"
+#include "ui_settings_list.inl"
     void SettingsPage() {
-        Title("P R E F E R E N C E S", "Your way through the night.");
-        Hint("The in-game VR menu's tabs, then Graphics and Extras. Applies next launch.");
-        PageStatus();
-        ImGui::Dummy({0, S(2)});
-        const auto &categories = Categories();
-        category = std::clamp(category, 0, int(categories.size()) - 1);
-        // Wrap at narrow widths so the plaques keep their padding.
-        const float available = ImGui::GetContentRegionAvail().x;
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {S(12), S(9)});
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {S(6), S(7)});
-        float x = 0;
-        for (int i = 0; i < int(categories.size()); ++i) {
-            const float width =
-                ImGui::CalcTextSize(categories[i]).x + ImGui::GetStyle().FramePadding.x * 2;
-            if (i && x + ImGui::GetStyle().ItemSpacing.x + width <= available) {
-                ImGui::SameLine();
-                x += ImGui::GetStyle().ItemSpacing.x + width;
-            } else
-                x = width;
-            const bool active = i == category && search.empty();
-            if (Button(categories[i],{},HunterTheme::ButtonFace::Utility,active))
-                OpenTab(categories[i]);
-        }
-        ImGui::PopStyleVar(2);
-        needle = Lower(search);
-        if (needle.find_first_not_of(' ') == std::string::npos)
-            needle.clear();
-        ImGui::SetNextItemWidth(needle.empty() ? -1 : -S(150));
-        if (TextField("##search", search,
-                "Search all settings: a name, a choice, or a word like boss, fps, vial, turn...")) {
-            linked_setting = nullptr;
-            scroll_to_linked_setting = false;
-        }
-        if (!needle.empty()) {
-            ImGui::SameLine();
-            const std::string count = found_last == 1 ? "1 found" : std::to_string(found_last) + " found";
-            ImGui::TextDisabled("%s", count.c_str());
-            ImGui::SameLine();
-            if (Button("Clear", {}, HunterTheme::ButtonFace::Utility))
-                search.clear();
-        }
-        const bool settings_locked = running || Busy();
-        InsetList("settings-list",-S(100),theme_art);
-        // The child creates its scrollbar on entry. Disable the controls inside it.
-        ImGui::BeginDisabled(settings_locked);
-        if (preview_scroll >= 0)
-            ImGui::SetScrollY(preview_scroll);
-        found = 0;
-        for (const auto *name : categories) {
-            if (needle.empty() && name != categories[category])
-                continue;
-            ImGui::PushID(name);
-            tab_now = name;
-            pending_group = shown_group = nullptr;
-            pending_tab = needle.empty() ? nullptr : name;
-            const std::string_view tab = name;
-            if (tab == "Graphics")
-                GraphicsTab();
-            else if (tab == "Extras")
-                ExtrasTab();
-            for (const auto &row : Settings()) {
-                if (tab != row.category)
-                    continue;
-                Group(row.group);
-                const auto words = Words(row);
-                if (!needle.empty() && !SearchFinds(needle, SearchText(row, words)))
-                    continue;
-                const bool linked = &row == linked_setting;
-                if (linked && scroll_to_linked_setting) {
-                    const float row_y = ImGui::GetCursorScreenPos().y - ImGui::GetWindowPos().y;
-                    ImGui::SetScrollFromPosY(row_y, .16f);
-                    scroll_to_linked_setting = false;
-                }
-                if (linked) ImGui::PushStyleColor(ImGuiCol_Text, gold);
-                SettingRow(row, words);
-                if (linked) ImGui::PopStyleColor();
-            }
-            ImGui::PopID();
-        }
-        if (!needle.empty())
-            ElsewhereResults();
-        pending_tab = pending_group = shown_group = tab_now = nullptr;
-        found_last = needle.empty() ? 0 : found;
-        if (!needle.empty() && !found)
-            Hint("No matches. Try one word, such as boss, fps, vial, turn or shadow.");
-        settings_scroll_max = ImGui::GetScrollMaxY();
-        ImGui::EndDisabled();
-        EndInsetList();
-        ImGui::BeginDisabled(settings_locked);
+        SettingsList();
+        const auto& categories = Categories();
+        ImGui::BeginDisabled(running || Busy());
         const bool can_save = !edits.empty();
         ImGui::BeginDisabled(!can_save);
         if (can_save) HunterTheme::PushAccent();
@@ -3599,192 +1800,8 @@ struct App {
             ImGui::EndPopup();
         }
     }
-    // Controls (controls_guide.h, 2026-10-30, the user): every control of the chosen headset as
-    // the game's Show VR controls page words it, with the player's VR settings (unsaved edits
-    // included); the last tab, VR interactions, the guide to using things with the hands (in the
-    // names of the controller tab picked last); one search over the tab shown.
-    int controls_platform = 0;
-    bool controls_guide = false; // the VR interactions tab is shown
-    bool controls_diagram_menus = false;
-    ControlsGuide::ControllerArtCache controller_art;
-    ControlsGuide::DiagramSelection controls_selection;
-    int controls_select = -1; // a tab to select on the next frame (PlatformCount: the guide)
-    std::string controls_search;
-    int controls_found = 0, controls_found_last = 0;
-    // The launcher's row for a VR page row id (its tab and words), nullptr when it has none.
-    const Setting *SettingOf(const char *row) {
-        if (!row)
-            return nullptr;
-        for (const auto &s : Settings())
-            if (s.id && std::string_view(s.id) == row)
-                return &s;
-        return nullptr;
-    }
-    // A section's lines that have the search's words (all of them without a search); how many.
-    int ControlsSection(const ControlsGuide::Section &section, bool controls,
-                        const std::string &needle) {
-        std::vector<const ControlsGuide::Line *> shown;
-        for (const auto &line : section.lines)
-            if (needle.empty() || ControlsGuide::Finds(line, needle))
-                shown.push_back(&line);
-        if (shown.empty())
-            return 0;
-        ImGui::Dummy({0, S(10)});
-        ImGui::TextColored(gold, "%s", section.title.c_str());
-        ImGui::Separator();
-        if (!section.note.empty() && needle.empty())
-            Hint(section.note.c_str());
-        if (!ImGui::BeginTable(section.title.c_str(), 2, ImGuiTableFlags_SizingFixedFit))
-            return int(shown.size());
-        ImGui::TableSetupColumn("what", ImGuiTableColumnFlags_WidthFixed, S(190));
-        ImGui::TableSetupColumn("does", ImGuiTableColumnFlags_WidthStretch);
-        for (const auto *shown_line : shown) {
-            const auto &line = *shown_line;
-            // The guide is rebuilt every frame, so its row addresses aren't stable IDs.
-            ImGui::PushID(int(shown_line - section.lines.data()));
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0);
-            // A control's name; a gesture or a how-to: its title in the name's place.
-            const std::string &left = controls && !line.control.empty() ? line.control : line.title;
-            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + S(180));
-            ImGui::TextColored(gold, "%s", left.c_str());
-            ImGui::PopTextWrapPos();
-            ImGui::TableSetColumnIndex(1);
-            ImGui::PushTextWrapPos(0);
-            if (controls && !line.control.empty()) {
-                if (line.sub.empty())
-                    ImGui::TextUnformatted(line.title.c_str());
-                else
-                    ImGui::Text("%s  (%s)", line.title.c_str(), line.sub.c_str());
-            } else if (!line.sub.empty()) {
-                ImGui::TextUnformatted(line.sub.c_str());
-            }
-            if (!line.help.empty())
-                ImGui::TextColored(muted, "%s", line.help.c_str());
-            ImGui::PopTextWrapPos();
-            // The setting that changes it: its tab and name, a click away.
-            if (const Setting *setting = SettingOf(line.row)) {
-                const std::string where = std::string("Setting: ") + setting->category + " > " +
-                                          Words(*setting).label;
-                if (SmallButton(where.c_str())) {
-                    page = 1;
-                    OpenTab(setting->category);
-                    linked_setting = setting;
-                    scroll_to_linked_setting = true;
-                    repaint = 3;
-                }
-            }
-            ImGui::Dummy({0, S(2)});
-            ImGui::PopID();
-        }
-        ImGui::EndTable();
-        return int(shown.size());
-    }
-    void ControlsPage() {
-        Title("C O N T R O L S", "Your hands in Yharnam.");
-        PageStatus();
-        ImGui::Dummy({0, S(6)});
-        constexpr const char* guide_tab = "VR interactions";
-        const float gap = S(6);
-        float tab_width = ImGui::CalcTextSize(guide_tab).x + gap*ControlsGuide::PlatformCount;
-        for (const char* name : ControlsGuide::PlatformNames)
-            tab_width += ImGui::CalcTextSize(name).x;
-        // Compress horizontal padding before hiding any controller name.
-        const float pad = std::clamp((ImGui::GetContentRegionAvail().x-tab_width-S(4)) /
-                                     (2.f*(ControlsGuide::PlatformCount+1)), S(10), S(16));
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {std::floor(pad), S(11)});
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemInnerSpacing, {gap, ImGui::GetStyle().ItemInnerSpacing.y});
-        if (ImGui::BeginTabBar("controls-platform", ImGuiTabBarFlags_FittingPolicyScroll)) {
-            for (int p = 0; p <= ControlsGuide::PlatformCount; ++p) {
-                const bool guide = p == ControlsGuide::PlatformCount;
-                const ImGuiTabItemFlags flags =
-                    controls_select == p ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
-                if (HunterTheme::Tab(guide ? guide_tab : ControlsGuide::PlatformNames[p],
-                                     flags,theme_art,S(1))) {
-                    controls_guide = guide;
-                    if (!guide)
-                        controls_platform = p;
-                    ImGui::EndTabItem();
-                }
-            }
-            controls_select = -1;
-            ImGui::EndTabBar();
-        }
-        ImGui::PopStyleVar(2);
-        std::string needle = Lower(controls_search);
-        if (needle.find_first_not_of(' ') == std::string::npos)
-            needle.clear();
-        ImGui::SetNextItemWidth(needle.empty() ? -1 : -S(150));
-        TextField("##controls-search", controls_search,
-                  controls_guide
-                      ? "Search the guide: an item, a weapon, or a word like visceral, "
-                        "lantern, corpse, unarmed..."
-                      : "Search the controls: a button, or a word like dodge, menu, vial, sprint...");
-        if (!needle.empty()) {
-            ImGui::SameLine();
-            const std::string count = controls_found_last == 1
-                                          ? "1 found"
-                                          : std::to_string(controls_found_last) + " found";
-            ImGui::TextDisabled("%s", count.c_str());
-            ImGui::SameLine();
-            if (Button("Clear", {}, HunterTheme::ButtonFace::Utility))
-                controls_search.clear();
-        }
-        const auto platform = static_cast<ControlsGuide::Platform>(controls_platform);
-        const ControlsGuide::Lookup value = [this](const std::string &key) { return Value(key); };
-        ImGui::BeginChild("controls-list", {0, 0});
-        controls_found = 0;
-        ImGui::PushTextWrapPos(0);
-        if (needle.empty()) {
-            if (controls_guide)
-                Hint(("Buttons named for the " + std::string(ControlsGuide::PlatformNames[controls_platform]) +
-                      " controllers: pick another controller's tab to rename them.").c_str());
-        }
-        ImGui::PopTextWrapPos();
-        if (!controls_guide && needle.empty() && controls_platform < 4) {
-            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {S(16), S(8)});
-            for (int mode = 0; mode < 2; ++mode) {
-                if (mode) ImGui::SameLine();
-                const bool active = controls_diagram_menus == (mode == 1);
-                if (Button(mode ? "In menus##diagram" : "While playing##diagram",{},
-                           HunterTheme::ButtonFace::Utility,active))
-                    controls_diagram_menus = mode == 1;
-            }
-            ImGui::PopStyleVar();
-            Hint("Select a control to highlight it and read its full mapping.");
-            ControlsGuide::DrawDiagram(platform,
-                ControlsGuide::Diagram(platform, value, controls_diagram_menus, xr_runtime),
-                S(1), gold, controller_art.Get(device.Get(), controls_platform), controls_selection, theme_art);
-        }
-        if (!controls_guide && needle.empty() && Header("Controller and runtime notes")) {
-            ImGui::PushTextWrapPos(0);
-            Hint(ControlsGuide::PlatformNote(platform, LeftHandedNow()).c_str());
-            ImGui::PopTextWrapPos();
-        }
-        for (const auto &section : controls_guide ? ControlsGuide::Interactions(platform, value, xr_runtime)
-                                                  : ControlsGuide::Controls(platform, value, xr_runtime))
-            controls_found += ControlsSection(section, !controls_guide, needle);
-        if (!needle.empty() && controls_found == 0) {
-            ImGui::Dummy({0, S(10)});
-            Hint("No matches on this tab.");
-        }
-        // A search on a controller's tab that the guide answers: one click to it.
-        if (!needle.empty() && !controls_guide) {
-            int in_guide = 0;
-            for (const auto &section : ControlsGuide::Interactions(platform, value, xr_runtime))
-                for (const auto &line : section.lines)
-                    in_guide += ControlsGuide::Finds(line, needle) ? 1 : 0;
-            if (in_guide > 0) {
-                ImGui::Dummy({0, S(6)});
-                const std::string more = std::to_string(in_guide) + " found in VR interactions";
-                if (Button(more.c_str()))
-                    controls_select = ControlsGuide::PlatformCount;
-            }
-        }
-        controls_found_last = controls_found;
-        ImGui::Dummy({0, S(12)});
-        ImGui::EndChild();
-    }
+    AssetDevice* ArtDevice() { return device.Get(); }
+#include "ui_controller_guide.inl"
     void UpdatesPage() {
         Title("T H E   L A T E S T   B U I L D", "Keep the hunt going.");
         Hint("Check when you want. Install when you are ready.");
@@ -3890,13 +1907,8 @@ struct App {
         mod_game = game;
         mod_selection.reset();
     }
-    void ModsPage() {
-        Title(nullptr, "Mod library");
-        if (game_folder_needed) {
-            Hint("Choose your Bloodborne game folder on Play to see its installed mods.");
-            if (Button("Open Play", {}, HunterTheme::ButtonFace::Gilt)) page = 0;
-            return;
-        }
+    static constexpr const char* mod_import_hint = "Drop a mod ZIP here, or choose one to import. Imported mods start disabled.";
+    void RefreshMods() {
         const auto game = Mods::GameRoot(build_checked);
         if (game != mod_game) {
             mod_game = game;
@@ -3910,176 +1922,30 @@ struct App {
             mod_list_ok = false;
             Try([&] { mods = Mods::List(game); mod_list_ok = true; });
         }
-        const bool compact = ImGui::GetIO().DisplaySize.y < S(700);
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {S(10), S(compact ? 6 : 8)});
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {S(12), S(5)});
-        const float action_height = std::max(S(36), ImGui::GetFrameHeight());
-        const float review_height = std::max(S(30), ImGui::GetFrameHeight());
-        const float cell_pad_y = S(4);
-        const float row_content = std::max(review_height, 2 * ImGui::GetTextLineHeight());
-        const float row_height = row_content + 2 * cell_pad_y;
-        Hint("Drop a mod ZIP here, or choose one to import. Imported mods start disabled.");
-        ImGui::BeginDisabled(Working() || pending_game_launch.has_value());
-        ImGui::BeginDisabled(running);
-        // Lift the label about 1.5 logical pixels to center it inside the gilt rim.
-        ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, {0.5f, 0.35f});
-        const bool import_zip = Button("Import ZIP", {S(132), action_height}, HunterTheme::ButtonFace::Gilt);
-        ImGui::PopStyleVar();
-        if (import_zip)
-            Try([&] { if (auto file = PickPath(window_handle, false, L"Bloodborne mod ZIP", L"*.zip")) ImportMod(*file); });
-        ImGui::EndDisabled();
-        ImGui::SameLine();
-        if (Button("Rescan", {S(96), action_height}, HunterTheme::ButtonFace::Utility)) {
-            mod_selection.reset();
-            mod_note.clear();
-            mod_refresh = true;
-        }
-        ImGui::EndDisabled();
-        if (running) Hint("You can review files now. Close the game to import, switch or remove mods.");
-        if (!mod_note.empty()) ImGui::TextWrapped("%s", mod_note.c_str());
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + S(compact ? 4 : 8));
-        ImGui::PushFont(brand_font);
-        ImGui::TextColored(gold, "Imported mods");
-        ImGui::PopFont();
-        const auto rows = std::clamp<size_t>(mods.size(), 1, 4);
-        // InsetList has a 5 px rim and 4 px of inner padding on each end.
-        const float list_padding = 2 * (S(5) + S(4));
-        InsetList("mod-library", list_padding + rows * row_height, theme_art);
-        ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, {ImGui::GetStyle().CellPadding.x, cell_pad_y});
-        if (mods.empty())
-            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + std::floor((row_height - ImGui::GetTextLineHeight()) * .5f));
-        if (!mod_list_ok) Hint("The list could not be read. Check your game folder and select Rescan.");
-        else if (mods.empty()) Hint("No mods imported for this game folder yet.");
-        else if (ImGui::BeginTable("packages", 3, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_BordersInnerH)) {
-            ImGui::TableSetupColumn("Mod", ImGuiTableColumnFlags_WidthStretch);
-            ImGui::TableSetupColumn("State", ImGuiTableColumnFlags_WidthFixed, S(132));
-            ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, S(88));
-            for (const auto& pkg : mods) {
-                const auto name = PathText(pkg.path.stem());
-                const bool selected = mod_selection && mod_selection->path == pkg.path;
-                const char* state = pkg.Interrupted() ? (pkg.path.extension() == ".importing" ? "Import unfinished" : "Removal unfinished")
-                                                     : pkg.enabled ? "Enabled" : "Disabled";
-                ImGui::TableNextRow(0, row_height);
-                if (selected) ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, IM_COL32(118,88,50,44));
-                ImGui::TableSetColumnIndex(0);
-                // A long filename can wrap. Center all three cells against that actual height.
-                const float text_height = ImGui::CalcTextSize(name.c_str(), nullptr, false,
-                    std::max(1.f, ImGui::GetContentRegionAvail().x)).y;
-                const float content_height = std::max(row_content, text_height);
-                const auto center_cell = [content_height](float height) {
-                    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + std::floor((content_height - height) * .5f));
-                };
-                center_cell(text_height);
-                ImGui::TextWrapped("%s", name.c_str());
-                ImGui::TableSetColumnIndex(1);
-                center_cell(ImGui::GetTextLineHeight());
-                ImGui::TextColored(pkg.Interrupted() ? ImVec4{.96f,.70f,.50f,1} : pkg.enabled ? gold : muted, "%s", state);
-                ImGui::TableSetColumnIndex(2);
-                center_cell(review_height);
-                ImGui::PushID(PathText(pkg.path).c_str());
-                ImGui::BeginDisabled(Working() || pending_game_launch.has_value());
-                if (Button("Review", {S(82), review_height}, HunterTheme::ButtonFace::Utility, selected)) Try([&] {
-                    StartModTask("Checking " + name + "...", [game,pkg] { return ReviewMod(game,pkg); }, ModAccess::Read);
-                    mod_selection.reset();
-                });
-                ImGui::EndDisabled();
-                ImGui::PopID();
-            }
-            ImGui::EndTable();
-        }
-        ImGui::PopStyleVar();
-        EndInsetList();
-        if (mod_selection) {
-            const auto pkg = *mod_selection;
-            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + S(compact ? 4 : 8));
-            const auto title = PathText(pkg.path.stem());
-            ImGui::PushFont(brand_font);
-            ImGui::PushStyleColor(ImGuiCol_Text, gold);
-            ImGui::TextWrapped("%s", title.c_str());
-            ImGui::PopStyleColor();
-            ImGui::PopFont();
-            if (pkg.Interrupted())
-                ImGui::TextWrapped("This unfinished copy is inactive. Remove it before importing the ZIP again.");
-            else {
-                if (mod_report.files) {
-                    if (!mod_report.has_file_list)
-                        Hint("No original file list is available. Reimport the ZIP to check for missing or incomplete files.");
-                    const auto overlaps = mod_report.overrides.size();
-                    if (overlaps)
-                        ImGui::Text("%zu game file%s  /  %zu overlap%s with existing installation files",
-                                    mod_report.files, mod_report.files == 1 ? "" : "s",
-                                    overlaps, overlaps == 1 ? "" : "s");
-                    else if (mod_report.conflicts.empty())
-                        ImGui::Text("%zu game file%s  /  No overlaps with enabled mods", mod_report.files, mod_report.files == 1 ? "" : "s");
-                    else ImGui::Text("%zu game file%s", mod_report.files, mod_report.files == 1 ? "" : "s");
-                }
-                if (!mod_report.conflicts.empty())
-                    ImGui::TextColored(ImVec4{.96f,.70f,.50f,1}, "Needs attention");
-                if (!mod_report.overrides.empty())
-                    ImGui::TextWrapped("This mod's files take priority while enabled. Disabling it restores the existing copies.");
-                if (!mod_report.shared.empty())
-                    Hint("Gameplay or item-text archives are replaced whole. Changes inside them may conflict.");
-                const size_t count = mod_report.conflicts.size() + mod_report.overrides.size();
-                constexpr size_t per_page = 12;
-                if (count > per_page) {
-                    ImGui::Text("File checks %zu-%zu of %zu", mod_file_page + 1,
-                                std::min(count, mod_file_page + per_page), count);
-                    ImGui::BeginDisabled(mod_file_page == 0);
-                    if (Button("Previous files")) mod_file_page -= per_page;
-                    ImGui::EndDisabled();
-                    ImGui::SameLine();
-                    ImGui::BeginDisabled(mod_file_page + per_page >= count);
-                    if (Button("Next files")) mod_file_page += per_page;
-                    ImGui::EndDisabled();
-                }
-                if (mod_file_page < count) {
-                    const auto visible = std::min<size_t>(count - mod_file_page, 5);
-                    InsetList("mod-file-checks", list_padding + ImGui::GetTextLineHeight() +
-                        (visible - 1) * ImGui::GetTextLineHeightWithSpacing(), theme_art);
-                    for (size_t i = mod_file_page; i < std::min(count, mod_file_page + per_page); ++i) {
-                        if (i < mod_report.conflicts.size()) ImGui::TextWrapped("%s", mod_report.conflicts[i].c_str());
-                        else ImGui::TextWrapped("%s", mod_report.overrides[i - mod_report.conflicts.size()].c_str());
-                    }
-                    EndInsetList();
-                }
-            }
-            ImGui::BeginDisabled(running || Working() || pending_game_launch.has_value());
-            if (!pkg.Interrupted()) {
-                ImGui::BeginDisabled(!pkg.enabled && !mod_report.conflicts.empty());
-                const char* action = pkg.enabled ? "Disable" : mod_report.overrides.empty() ? "Enable" : "Enable with these overrides";
-                if (Button(action, {0, action_height}, HunterTheme::ButtonFace::Gilt))
-                    Try([&] {
-                        StartModTask(pkg.enabled ? "Disabling mod..." : "Checking files before enabling...", [game,pkg,report=mod_report,title] {
-                            const auto updated = Mods::Toggle(game, pkg, report);
-                            return ReviewMod(game, updated, title + (pkg.enabled ? " is disabled." : " is enabled for the next launch."));
-                        });
-                    });
-                ImGui::EndDisabled();
-            }
-            if (pkg.enabled) Hint("Disable the mod to remove its imported files.");
-            if (!pkg.enabled) {
-                if (!confirm_mod_removal) {
-                    if (!pkg.Interrupted()) ImGui::SameLine();
-                    if (Button(pkg.path.extension() == ".removing" ? "Retry removal" : "Remove mod",
-                               {S(120), action_height}, HunterTheme::ButtonFace::Standard))
-                        confirm_mod_removal = true;
-                } else {
-                    ImGui::TextWrapped("Delete the imported copy of %s? You can import the ZIP again.", title.c_str());
-                    if (Button("Delete imported copy", {0, action_height})) {
-                        Try([&] { StartModTask("Removing " + title + "...", [game,pkg,title] {
-                            Mods::Remove(game, pkg);
-                            return ModResult{{}, {}, "Removed the imported copy of " + title + ". Your ZIP was kept."};
-                        }); });
-                    }
-                    ImGui::SameLine();
-                    if (Button("Cancel removal", {0, action_height}, HunterTheme::ButtonFace::Utility))
-                        confirm_mod_removal = false;
-                }
-            }
-            ImGui::EndDisabled();
-        }
-        ImGui::PopStyleVar(2);
     }
+    void PickModZip() {
+        if (auto file = PickPath(window_handle, false, L"Bloodborne mod ZIP", L"*.zip")) ImportMod(*file);
+    }
+    void CheckMod(const Mods::Package& pkg) {
+        StartModTask("Checking " + PathText(pkg.path.stem()) + "...",
+                     [game=mod_game,pkg] { return ReviewMod(game,pkg); }, ModAccess::Read);
+    }
+    void ToggleMod(const Mods::Package& pkg) {
+        const auto title = PathText(pkg.path.stem());
+        StartModTask(pkg.enabled ? "Disabling mod..." : "Checking files before enabling...",
+                     [game=mod_game,pkg,report=mod_report,title] {
+                         const auto updated = Mods::Toggle(game, pkg, report);
+                         return ReviewMod(game, updated, title + (pkg.enabled ? " is disabled." : " is enabled for the next launch."));
+                     });
+    }
+    void RemoveMod(const Mods::Package& pkg) {
+        const auto title = PathText(pkg.path.stem());
+        StartModTask("Removing " + title + "...", [game=mod_game,pkg,title] {
+            Mods::Remove(game, pkg);
+            return ModResult{{}, {}, "Removed the imported copy of " + title + ". Your ZIP was kept."};
+        });
+    }
+#include "ui_mods.inl"
     std::string CloseEditSummary() {
         std::vector<std::string> names;
         for (const auto& [key, value] : edits) {
@@ -4128,57 +1994,10 @@ struct App {
         ImGui::PushStyleColor(ImGuiCol_ChildBg, {0.035f, 0.038f, 0.04f, 1});
         ImGui::BeginChild("sidebar", {S(205), 0});
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {S(10),S(7)});
-        auto* sidebar_draw = ImGui::GetWindowDrawList();
-        const auto sidebar_pos = ImGui::GetWindowPos();
-        HunterTheme::Leather(sidebar_draw, sidebar_pos,
-            {sidebar_pos.x + S(205), sidebar_pos.y + size.y}, theme_art, S(1),
-            IM_COL32(145,172,192,255),IM_COL32(30,34,40,40));
-        HunterTheme::Mullion(sidebar_draw,{sidebar_pos.x+S(200),sidebar_pos.y+S(12)},
-                            size.y-S(24),theme_art,S(1));
-        ImGui::PushFont(logo_font);
-        const float brand_shift = size.y/S(1) < 700 ? 0.f : 16.f;
-        // Center the artwork and controls between the outer rail and the inner mullion.
-        const float sidebar_center = S(112);
-        HunterTheme::Divider(sidebar_draw,{sidebar_pos.x+sidebar_center-S(39),sidebar_pos.y+S(26+brand_shift)},S(78),S(1));
-        ImGui::SetCursorPos({sidebar_center-ImGui::CalcTextSize("Bldbrne-VR").x*.5f, S(33+brand_shift)});
-        ImGui::TextColored(ImVec4{.85f,.80f,.68f,1}, "Bldbrne-VR");
-        ImGui::PopFont();
-        ImGui::PushFont(sidebar_tag_font);
-        float brand_y=81+brand_shift;
-        for (const char* line : {"BLOODBORNE IN", "VIRTUAL REALITY"}) {
-            HunterTheme::TrackedText(sidebar_draw,
-                {sidebar_pos.x+sidebar_center-HunterTheme::TrackedWidth(line,S(1.25f))*.5f,sidebar_pos.y+S(brand_y)},
-                line,S(1.25f),ImGui::GetColorU32(ImVec4{.81f,.76f,.67f,1}));
-            brand_y+=14;
-        }
-        ImGui::PopFont();
-        HunterTheme::Divider(sidebar_draw,{sidebar_pos.x+sidebar_center-S(74),sidebar_pos.y+S(119+brand_shift)},S(148),S(1));
-        ImGui::SetCursorPosY(S(146+brand_shift));
-        // Controls is page 3 (Play 0, VR settings 1, Updates 2 keep their numbers), listed after
-        // VR settings.
-        const char *pages[]{"Play", edits.empty() ? "VR settings" : "VR settings *",
-                            available ? "Updates (NEW)" : "Updates", "Controls", "Mods"};
-        ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign,{0.f,.5f});
-        const float padding_y = ImGui::GetStyle().FramePadding.y;
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{S(21),padding_y});
-        ImGui::PushFont(sidebar_nav_font);
-        for (const int i : {0, 1, 3, 4, 2}) {
-            ImGui::SetCursorPosX(S(33));
-            const bool selected = page == i;
-            if (selected) HunterTheme::PushAccent();
-            const bool long_label = ImGui::CalcTextSize(pages[i]).x > S(125);
-            if (long_label) ImGui::PushFont(brand_font);
-            if (Button(pages[i], {S(158), S(size.y < S(700) ? 30 : 37)})) {
-                if (i == 4 && page != 4) { mod_refresh = true; mod_selection.reset(); }
-                page = i;
-            }
-            if (long_label) ImGui::PopFont();
-            if (selected) ImGui::PopStyleColor(4);
-        }
-        ImGui::SetCursorPosX(S(33));
-        BenchmarkPanel(true);
-        ImGui::PopFont();
-        ImGui::PopStyleVar(2);
+        const float sidebar_center = DrawSidebar(size, !edits.empty(), bool(available), [&](int i) {
+            if (i == 4 && page != 4) { mod_refresh = true; mod_selection.reset(); }
+            page = i;
+        });
         const float utility_inset = sidebar_center-S(71);
         const ImVec2 utility_button{S(142),S(30)};
         const auto utility_face = HunterTheme::ButtonFace::Utility;
@@ -4187,10 +2006,10 @@ struct App {
         ImGui::PushFont(brand_font);
         if (Button("Desktop shortcut", utility_button,utility_face))
             Try([&] {
-                CreatePlayShortcut();
-                status = "\"Play Bldbrne-VR\" added to your desktop.";
+                CreateDesktopShortcut();
+                status = "\"Bldbrne-VR\" added to your desktop.";
             });
-        Details("Starts the game directly from your desktop.");
+        Details("Opens this launcher from your desktop.");
         ImGui::SetCursorPosX(utility_inset);
         if (Button("Save backups", utility_button,utility_face))
             show_backups = true;
@@ -4239,7 +2058,7 @@ struct App {
             if (!game_folder_needed && !setup_issue.empty() && !running && !Working())
                 footer = setup_issue; // Keep the reason visible when Review Setup scrolls past the status strip.
             else if (profile.game.empty() && (status == FirstLaunchNote || status == "Ready when you are."))
-                footer = "Have an existing shadPS4 save? Add it under Optional setup.";
+                footer = "Have an existing shadPS4 save? Add it under Optional Setup.";
             else
                 footer = status == "Ready when you are." ? "Settings and saves stay yours." : status;
             ImGui::PushFont(italic_font);
@@ -4273,22 +2092,7 @@ struct App {
                               ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
             PlayButton(button_height);
             ImGui::EndChild();
-            ImGui::PushFont(italic_font);
-            const float text_width = ImGui::CalcTextSize(footer.c_str()).x;
-            ImGui::SetCursorPosX(content_inset+std::max(0.f,(content_width-text_width)*.5f));
-            if (text_width+S(172) < content_width) {
-                const auto pos = ImGui::GetCursorScreenPos();
-                const float center_y = pos.y+ImGui::GetFontSize()*.55f;
-                auto* draw = ImGui::GetWindowDrawList();
-                constexpr ImU32 ornament = IM_COL32(128,113,89,160);
-                draw->AddLine({pos.x-S(86),center_y},{pos.x-S(13),center_y},ornament);
-                draw->AddLine({pos.x+text_width+S(13),center_y},
-                              {pos.x+text_width+S(86),center_y},ornament);
-            }
-            ImGui::PushTextWrapPos(content_inset+content_width);
-            ImGui::TextColored({.76f,.71f,.62f,1},"%s",footer.c_str());
-            ImGui::PopTextWrapPos();
-            ImGui::PopFont();
+            PlayFooter(footer, content_inset, content_width);
         }
         ImGui::PopStyleColor();
         ImGui::EndChild();
@@ -4370,7 +2174,34 @@ struct App {
             HunterTheme::PlayScrollEdge(play_scroll, theme_art, S(1));
     }
 };
+// The install folder's copy of the launcher only hands over to the updater (install_root.h).
+static std::optional<int> RunAsInstallRootCopy() {
+    std::wstring self(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, self.data(), DWORD(self.size()));
+    if (length == 0 || length >= self.size())
+        return std::nullopt;
+    self.resize(length);
+    const fs::path exe(self);
+    auto command = InstallRootHandOver(exe, GetCommandLineW());
+    if (!command)
+        return std::nullopt;
+    STARTUPINFOW startup{sizeof(startup)};
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(nullptr, command->data(), nullptr, nullptr, FALSE, 0, nullptr,
+                        exe.parent_path().c_str(), &startup, &process)) {
+        MessageBoxW(nullptr,
+                    L"Bldbrne-VR could not start its updater (Update.exe). Reinstall Bldbrne-VR.",
+                    L"Bldbrne-VR", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return 0;
+}
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+    if (const auto handed_over = RunAsInstallRootCopy())
+        return *handed_over;
     try {
         Velopack::VelopackApp::Build().SetAutoApplyOnStartup(false).Run();
         int argc = 0;
@@ -4426,7 +2257,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         }
 #endif
         if (argc == 2 && std::wstring_view(args[1]) == L"--play") {
-            // The desktop shortcut: start the game with the saved launcher settings, no window.
+            // The old "Play Bldbrne-VR" desktop shortcut (before 2026-11-29; the launcher replaces
+            // its own at start, another copy's may still use it): start the game with the saved
+            // launcher settings, no window.
             LocalFree(args);
             CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
             const HANDLE starting = CreateMutexW(nullptr, FALSE, L"Local\\" BBVR_LOCK L".Play");
@@ -4478,10 +2311,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         }
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         if (!preview) {
-            // A "Play Bldbrne-VR" shortcut made by a launcher before the rename points at
-            // BloodborneVR.exe, which an update removes: point it at this one.
+            // The desktop shortcut: an old "Play" one of this app's (it started the game) becomes
+            // the launcher's "Bldbrne-VR", and one made before the rename (it points at
+            // BloodborneVR.exe, which an update removes) points at this launcher.
             try {
-                RepairPlayShortcut();
+                RepairDesktopShortcut();
             } catch (const std::exception &) {
             }
         }

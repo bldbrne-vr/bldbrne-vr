@@ -5,7 +5,7 @@ controls in first person (`src/core/vr/weapon_voice.h`). Only weapons with a non
 interaction have one: simple ones (a squeeze or a held grip to transform, a trigger's shot or
 charge), left-hand weapons (guns, torches, shields) and the Hunter Axe (the user's choice) have
 none. Switching the right hand's weapon stops a line. A line counts as heard when it plays to its
-end, or after 3/4 of it. The lines run about 9 to 19 seconds with the reverb (the user: first "16s
+end, or after 3/4 of it. The lines run about 9 to 20 seconds with the reverb (the user: first "16s
 is the upper limit", then "maybe 18-20s so it doesn't feel rushed").
 
 **Recordings:** `make_recordings.py` writes each line dry into `dry/<key>.mp3`; `add_reverb.py` then
@@ -60,5 +60,6 @@ the game's actors.
 | chikage | Cainhurst noble | [coldly amused] The Chikage... a blade of Cainhurst, and a hungry one. Sheathe it at your hip, and it returns bloodied. Draw it swiftly, and you strike before they blink. Both hands upon it... and it feeds on you. |
 | amygdalan_arm | Hushed scholar | [whispers] An arm of the Great Ones... still twitching. Squeeze your grip, and it uncurls. Swing, and it lashes. Hold the trigger mid-lash... [awed] and it seizes what it touches. Pull them close... or cast them off. |
 | kos_parasite | Drowned fisherman | [gurgling] The parasite... it remembers the sea. With Milkweed in your blood, it lashes as you swing. Tap your other trigger, and it spits where you look. [whispers] Hold it... and the rite begins. |
+| church_pick | Church cleric | [gravely] The Church Pick. Squeeze your grip, take the haft with your other hand, and hold that hand's trigger. Where the point bites, haul on it... or plant it at a run, and leap. [low, amused] Many a Church hunter met their end after a leap of... faith. [wheezing laugh] Heh heh heh... |
 | boom_hammer | Powder Kegs smith | [laughs] A bomb in a hammer, eh? Pump yer grip till she catches, then hold it, or smack her head with yer other hand. Ay, ready to blast! |
 | whirligig_saw | Powder Kegs smith | [mischievously] Ahh, the Whirligig! Our finest work. Grab the long handle with yer other hand, and she opens into a wheel. Both hands on her, pull a trigger... [laughs] and listen to her sing! Beasts hate that sound. I love it! |

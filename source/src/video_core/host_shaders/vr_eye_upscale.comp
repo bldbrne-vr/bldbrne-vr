@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 // VR eye upscale and sharpen (vr.ini eye_upscale / eye_sharpen; renderer_vulkan/vr_eye_upscale.cpp).
 // The DIBR and late-warp eyes have the render's own pixels (about 9 - 12 px per degree at the
@@ -196,15 +196,10 @@ float VgRingProfile(float a) {
 }
 
 // The mesh's aux (angle in degrees, profile) as rasterised at plane radius r (its rings every 3
-// degrees from 26 to 59, then 66, 75, 85; linear in r between two rings); false off the mesh.
+// degrees from 26 to 59, then 66, 75, 85; linear in r between two rings). Called inside the mesh.
 // The ring pair from r's angle: no table (a dynamically indexed constant array is kept per
 // invocation).
-bool VgSampleRing(float r, out float angle, out float profile) {
-    angle = 0.0;
-    profile = 0.0;
-    if (!(r >= tan(radians(26.0)) * 0.99999) || r > tan(radians(85.0)) * 1.00001) {
-        return false;
-    }
+void VgSampleRing(float r, out float angle, out float profile) {
     const float a = degrees(atan(r));
     float lo;
     float hi;
@@ -227,7 +222,6 @@ bool VgSampleRing(float r, out float angle, out float profile) {
     angle = lo + (hi - lo) * f;
     const float pa = VgRingProfile(lo);
     profile = pa + (VgRingProfile(hi) - pa) * f;
-    return true;
 }
 
 #include "vr_status_veins.glsl"
@@ -240,20 +234,24 @@ float VgAlpha(uint i, vec2 t, out vec3 col) {
     const vec4 wedge_p = vg_item[7u * i + 6u];
     col = color.rgb;
     const float r = length(t);
-    float angle;
-    float ring;
-    if (!VgSampleRing(r, angle, ring)) {
+    if (!(r >= tan(radians(26.0)) * 0.99999) || r > tan(radians(85.0)) * 1.00001) {
         return 0.0;
     }
-    float profile = clamp(ring, 0.0, 1.0);
+    float profile;
     const int vmode = int(params.w + 0.5);
-    if (vmode != 0) {
-        if (vmode == 3) {
-            const vec4 f = vg_field.x > 1.0 ? vg_field : vec4(54.0, 54.0, 44.0, 55.0);
-            const vec2 ang = degrees(atan(t));
-            const vec2 q = vec2(ang.x / max(ang.x < 0.0 ? f.x : f.y, 1.0),
-                                ang.y / max(ang.y > 0.0 ? f.z : f.w, 1.0));
-            profile = smoothstep(params.x, params.y, length(q));
+    if (vmode == 3) {
+        // Lens-fitted rims use the visible field directly. Only the mesh bounds apply.
+        const vec4 f = vg_field.x > 1.0 ? vg_field : vec4(54.0, 54.0, 44.0, 55.0);
+        const vec2 ang = degrees(atan(t));
+        const vec2 q = vec2(ang.x / max(ang.x < 0.0 ? f.x : f.y, 1.0),
+                            ang.y / max(ang.y > 0.0 ? f.z : f.w, 1.0));
+        profile = smoothstep(params.x, params.y, length(q));
+    } else {
+        float angle;
+        float ring;
+        VgSampleRing(r, angle, ring);
+        if (vmode == 0) {
+            profile = clamp(ring, 0.0, 1.0);
         } else if (vmode == 1) {
             const float s = smoothstep(params.x, params.y, angle);
             profile = s * s;

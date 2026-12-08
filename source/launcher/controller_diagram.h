@@ -52,8 +52,8 @@ inline void DrawDiagram(Platform platform, const std::vector<DiagramButton>& but
             const auto point = [&](float x, float y) {
                 return ImVec2{top.x + x / 240 * image_width, top.y + y / 440 * image_height};
             };
-            if (image.view)
-                draw->AddImage((ImTextureID)(intptr_t)image.view.Get(), top,
+            if (image.Texture())
+                draw->AddImage(image.Texture(), top,
                                {top.x + image_width, top.y + image_height},
                                {0,0},{1,1},IM_COL32(222,213,192,255));
             int row = 0;

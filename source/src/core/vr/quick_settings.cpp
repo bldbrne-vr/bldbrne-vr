@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #include <algorithm>
 #include <cmath>
@@ -242,6 +242,8 @@ bool ParseQuickSetting(const std::string& key, const std::string& value) {
         s.molotov_burst = Flag(value);
     } else if (key == "molotov_burst_deg") {
         s.molotov_burst_deg = std::clamp(f(), 1.0f, 45.0f);
+    } else if (key == "molotov_wide_seen") {
+        s.molotov_wide_seen = Flag(value);
     } else if (key == "molotov_burst_bullet") {
         s.molotov_burst_bullet = static_cast<int>(std::lround(f()));
     } else if (key == "molotov_burst_radius_m") {
@@ -561,13 +563,15 @@ void WriteQuickDefaults(std::ostream& out) {
            "release pulse scales with the launch speed (0 = the same for every throw)\n"
         << "throw_sound=" << (d.throw_sound ? 1 : 0) << "\n"
         << "throw_haptic_scale=" << (d.throw_haptic_scale ? 1 : 0) << "\n"
-        << "# a Molotov in flight bursts in the air when your gun fires toward it (0 = off) / "
+        << "# a Molotov in flight (yours, or one an enemy threw) bursts in the air when your gun "
+           "fires toward it (0 = off) / "
            "within this many degrees of the barrel's ray / the air burst's bullet (701 = the "
            "Cannon's explosion, 0 = the Molotov's own) and its hit radius (m, 0 = its own) / then its fire "
            "also lands on the ground "
            "below (0 = the air only)\n"
         << "molotov_burst=" << (d.molotov_burst ? 1 : 0) << "\n"
         << "molotov_burst_deg=" << d.molotov_burst_deg << "\n"
+        << "molotov_wide_seen=1\n"
         << "molotov_burst_bullet=" << d.molotov_burst_bullet << "\n"
         << "molotov_burst_radius_m=" << d.molotov_burst_radius_m << "\n"
         << "# a Molotov's own burst and fire where it lands or hits: this many times its radius "

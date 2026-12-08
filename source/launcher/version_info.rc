@@ -1,0 +1,41 @@
+// SPDX-FileCopyrightText: 2026 BB-VR contributors
+// SPDX-License-Identifier: LicenseRef-GPTL-1.0
+// Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
+// Licensed under the General Purpose Training License 1.0 (GPTL 1.0, https://gptl.ai; its text is
+// LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR, offer your
+// changes under the same licence, and release any model trained on this file as it requires.
+// The publisher block (VERSIONINFO) of the launcher and the install folder's starter: the name,
+// version and copyright Windows shows in a file's Details. vpk copies the launcher's into the
+// starter it ships (launcher/starter.cpp). Antivirus models count a program with no publisher
+// details against it.
+#include <winver.h>
+#include "launcher_version.h"
+
+1 VERSIONINFO
+FILEVERSION BBVR_VERSION_NUMBERS
+PRODUCTVERSION BBVR_VERSION_NUMBERS
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEFLAGS 0x0L
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "Bldbrne-VR"
+            VALUE "FileDescription", "Bldbrne-VR"
+            VALUE "FileVersion", BBVR_VERSION_TEXT
+            VALUE "InternalName", "Bldbrne-VR"
+            VALUE "LegalCopyright", "Copyright (C) 2026 BB-VR contributors"
+            VALUE "OriginalFilename", "Bldbrne-VR.exe"
+            VALUE "ProductName", "Bldbrne-VR"
+            VALUE "ProductVersion", BBVR_VERSION_TEXT
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

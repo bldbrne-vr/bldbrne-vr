@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 // The hunter's body maps (renderer_vulkan/vr_body_maps.h): his triangles, as the moon's shadow
 // pass drew them this frame (each vertex's clip position stored by its capture variant, w the

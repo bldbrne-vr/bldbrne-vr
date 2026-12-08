@@ -18,9 +18,12 @@
 #include "core/libraries/kernel/time.h"
 #include "core/libraries/libs.h"
 #include "core/vr/game_sounds.h"
+#include "core/vr/bloodborne_iframes.h"
+#include "core/vr/dodge_audio.h"
 #include "core/vr/grind_audio.h"
 #include "core/vr/audio_settings.h"
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 #include "core/vr/whip_audio.h"
@@ -31,6 +34,10 @@
 #include "core/vr/quick_use_audio.h"
 #include "core/vr/tool_empty_audio.h"
 #include "core/vr/item_audio.h"
+#include "core/vr/arm_insect_pcm.h"
+#include "core/vr/shield_impact_pcm.h"
+#include "core/vr/cold_one_audio.h"
+#include "core/vr/cold_one_smash_pcm.h"
 #include "core/vr/furnace_audio.h"
 #include "core/vr/bell_audio.h"
 #include "core/vr/charge_audio.h"
@@ -222,8 +229,28 @@ static void AudioOutputThread(std::shared_ptr<PortOut> port, const std::stop_tok
     VR::WhistleAudio::Mixer whistle_audio;
     // An item used at once: the squeezed Augur's short splash, a swallow (core/vr/item_audio.h).
     VR::ItemAudio::Mixer splash_audio(VR::ItemAudio::Splash);
+    VR::ItemAudio::Mixer insect_audio(VR::ItemAudio::Insect);
+    insect_audio.SetPcm({reinterpret_cast<const char*>(VR::ItemAudio::ArmInsectPcm),
+                         sizeof(VR::ItemAudio::ArmInsectPcm)});
+    VR::ItemAudio::Mixer split_audio(VR::ItemAudio::ShieldSplit);
+    VR::ItemAudio::Mixer crush_audio(VR::ItemAudio::ShieldCrush);
+    split_audio.SetPcm({reinterpret_cast<const char*>(VR::ItemAudio::ShieldSplitPcm),
+                        sizeof(VR::ItemAudio::ShieldSplitPcm)});
+    crush_audio.SetPcm({reinterpret_cast<const char*>(VR::ItemAudio::ShieldCrushPcm),
+                        sizeof(VR::ItemAudio::ShieldCrushPcm)});
     VR::ItemAudio::Mixer gulp_audio(VR::ItemAudio::Gulp);
+    // The Great Cold One's hiss (opened, shaken): made here once, no recording.
+    static const std::vector<std::int16_t> fizz_pcm = VR::ColdOne::FizzPcm();
+    VR::ItemAudio::Mixer fizz_audio(VR::ItemAudio::Fizz);
+    fizz_audio.SetPcm({reinterpret_cast<const char*>(fizz_pcm.data()),
+                       fizz_pcm.size() * sizeof(std::int16_t)});
+    // ... and its crash when it is thrown and breaks.
+    VR::ItemAudio::Mixer smash_audio(VR::ItemAudio::Smash);
+    smash_audio.SetPcm({reinterpret_cast<const char*>(VR::ColdOne::SmashPcm),
+                        sizeof(VR::ColdOne::SmashPcm)});
     VR::ChargeAudio::Mixer charge_audio;
+    VR::DodgeAudio::LeanMixer lean_audio;
+    VR::DodgeAudio::Mixer duck_audio(VR::DodgeAudio::CoatAndAir, VR::DodgeAudio::DuckGain);
     VR::ThunderAudio::Mixer thunder_audio; // Tonitrus charged (core/vr/tonitrus_charge.h)
     // The Boom Hammer's furnace started by hand: its snap, its whoomph and its growl
     // (core/vr/furnace_audio.h).
@@ -268,6 +295,12 @@ static void AudioOutputThread(std::shared_ptr<PortOut> port, const std::stop_tok
         }
     };
 
+    // Private headset diagnostic. Observe the guest's PCM before any VR cue is mixed.
+    const char* trace_env = main_mix && Common::Log::Enabled ? std::getenv("VR_ARM_AUDIO_TRACE") : nullptr;
+    const bool trace_guest = trace_env && std::strcmp(trace_env, "1") == 0;
+    std::vector<u8> last_guest(trace_guest ? port->BufferSize() : 0);
+    s64 last_guest_ns{}, last_gap_log{};
+    u64 repeated_frames{};
     while (true) {
         if (!self_paced) {
             timer.Start();
@@ -291,6 +324,27 @@ static void AudioOutputThread(std::shared_ptr<PortOut> port, const std::stop_tok
                 if (main_mix) {
                     const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                         std::chrono::steady_clock::now().time_since_epoch()).count();
+                    if (trace_guest && !last_guest.empty()) {
+                        if (last_guest_ns && now - last_guest_ns >= 100'000'000 &&
+                            now - last_gap_log >= 1'000'000'000) {
+                            LOG_INFO(Lib_AudioOut, "VR audio trace: main output gap {:.1f} ms",
+                                     (now - last_guest_ns) * 1e-6);
+                            last_gap_log = now;
+                        }
+                        if (last_guest_ns && std::memcmp(last_guest.data(), port->output_buffer,
+                                                        last_guest.size()) == 0) {
+                            const auto previous = repeated_frames;
+                            repeated_frames += port->buffer_frames;
+                            if (previous < port->sample_rate / 4 && repeated_frames >= port->sample_rate / 4 &&
+                                std::any_of(last_guest.begin(), last_guest.end(), [](u8 v) { return v != 0; })) {
+                                LOG_INFO(Lib_AudioOut, "VR audio trace: identical nonzero guest PCM blocks for 250 ms before VR mixing");
+                            }
+                        } else {
+                            std::memcpy(last_guest.data(), port->output_buffer, last_guest.size());
+                            repeated_frames = 0;
+                        }
+                        last_guest_ns = now;
+                    }
                     if (!whip_close) {
                         whip_close = whip_audio.SetClink(VR::GameSounds::CutterClose(),
                                                          VR::Whip::CutterCloseGain);
@@ -364,10 +418,39 @@ static void AudioOutputThread(std::shared_ptr<PortOut> port, const std::stop_tok
                                          port->format_info.num_channels, port->sample_rate,
                                          port->format_info.is_float,
                                          VR::ItemAudio::Latest(VR::ItemAudio::Splash), now);
+                        insect_audio.Mix(port->output_buffer, port->buffer_frames,
+                                         port->format_info.num_channels, port->sample_rate,
+                                         port->format_info.is_float,
+                                         VR::ItemAudio::Latest(VR::ItemAudio::Insect), now);
+                        split_audio.Mix(port->output_buffer, port->buffer_frames,
+                                        port->format_info.num_channels, port->sample_rate,
+                                        port->format_info.is_float,
+                                        VR::ItemAudio::Latest(VR::ItemAudio::ShieldSplit), now);
+                        crush_audio.Mix(port->output_buffer, port->buffer_frames,
+                                        port->format_info.num_channels, port->sample_rate,
+                                        port->format_info.is_float,
+                                        VR::ItemAudio::Latest(VR::ItemAudio::ShieldCrush), now);
                         gulp_audio.Mix(port->output_buffer, port->buffer_frames,
                                        port->format_info.num_channels, port->sample_rate,
                                        port->format_info.is_float,
                                        VR::ItemAudio::Latest(VR::ItemAudio::Gulp), now);
+                        fizz_audio.Mix(port->output_buffer, port->buffer_frames,
+                                       port->format_info.num_channels, port->sample_rate,
+                                       port->format_info.is_float,
+                                       VR::ItemAudio::Latest(VR::ItemAudio::Fizz), now);
+                        lean_audio.Mix(port->output_buffer, port->buffer_frames,
+                                        port->format_info.num_channels, port->sample_rate,
+                                        port->format_info.is_float,
+                                        VR::Bloodborne::IframesLeanCueNs(), now);
+                        duck_audio.Mix(port->output_buffer, port->buffer_frames,
+                                       port->format_info.num_channels, port->sample_rate,
+                                       port->format_info.is_float,
+                                       VR::DodgeAudio::Mixer::Cue(VR::Bloodborne::IframesDuckCueNs()),
+                                       now);
+                        smash_audio.Mix(port->output_buffer, port->buffer_frames,
+                                        port->format_info.num_channels, port->sample_rate,
+                                        port->format_info.is_float,
+                                        VR::ItemAudio::Latest(VR::ItemAudio::Smash), now);
                         charge_audio.Mix(port->output_buffer, port->buffer_frames,
                                          port->format_info.num_channels, port->sample_rate,
                                          port->format_info.is_float, VR::ChargeAudio::Latest(),

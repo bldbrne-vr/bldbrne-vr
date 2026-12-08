@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 #include "video_core/renderer_vulkan/vr_shadow_hold.h"
 
@@ -11,9 +11,12 @@
 #include <cstring>
 #include <mutex>
 #include <span>
+#include <string>
 #include <utility>
 
 #include "video_core/native_stereo/lighting_reconstruction.h"
+#include <fmt/format.h>
+
 #include "common/logging/log.h"
 #include "core/vr/live_tune.h"
 #include "core/vr/vr_session.h"
@@ -103,10 +106,12 @@ constexpr double NearWindowM = 15.0;
 // (On by default from 2026-11-15 to 11-18. OFF by default since, the user's call for 0.9.6: with
 // the two far cascades held a carriage's shadow 8 to 15 m from the camera showed only from close
 // by and a piece of it blinked (third person, the Great Bridge), also with the steadying off; with
-// the cache off it was right. The cause is not found: the frame's start, the held matrices and the
-// clear were checked. VR_SHADOW_HOLD=4 or the live key lighting.shadow_hold=4: on, the two far
-// cascades drawn one frame in four.)
-inline constexpr u32 DefaultStride = 0;
+// the cache off it was right. The cause, found 2026-12-06: the frame's start could stay at the second
+// cascade (SkipDrawDecide: a round that goes back to a nearer cascade starts a frame now). The
+// user saw the fix in a third-person window that day ("yup it's working") and asked for the
+// cache ON by default again: the two far cascades drawn one frame in four. VR_SHADOW_HOLD=0 or
+// the live key lighting.shadow_hold=0: off, every frame drawn.)
+inline constexpr u32 DefaultStride = 4;
 // The cascades drawn every frame, from the nearest (vr_shadow_hold.h: NearCascades).
 // VR_SHADOW_HOLD_NEAR=0..2 (tests) names another count.
 const u32 g_near = [] {
@@ -187,6 +192,7 @@ struct State {
     bool atlas_held{};                       // ... and those before the last whole-atlas draw were
     u32 seen_cells{};                        // the atlas' cells drawn into since the frame's start
     u32 after_cells{};                       // ... of them, those a whole-atlas draw came after
+    int last_cascade{-1};                    // the cascade the last tile draw was into (-1: no tile's)
     u32 idle_atlas{};                        // whole-atlas draws in a row with no tile's between
     bool resolved{};                         // the frame's cascades were seen since its start
     u32 held{};                              // frames since the atlas was drawn
@@ -374,7 +380,57 @@ u32 HeldFrame() {
     return g_state.frames | 0x80000000u; // (never 0: 0 is "not a held frame's draw")
 }
 
+namespace {
+Verdict SkipDrawDecide(bool whole_atlas, u32 cell);
+}
+
 Verdict SkipDraw(bool whole_atlas, u32 cell) {
+    if constexpr (Common::Log::Enabled) {
+        // Tests (VR_SHADOW_HOLD_TRACE=<game frames>): every atlas event of a game frame (the
+        // camera update it is built on), run-length: the cell or W (a whole-atlas draw), the
+        // verdict (D drawn, S left out, N near), '^' where the cache counted a frame's start.
+        static const int window = [] {
+            const char* const env = std::getenv("VR_SHADOW_HOLD_TRACE");
+            return env ? std::atoi(env) : 0;
+        }();
+        if (window > 0) {
+            static u64 game_frame = 0, game_frames = 0;
+            static std::string line, last;
+            static u32 run = 0;
+            const auto flush_run = [&] {
+                if (run != 0) {
+                    line += run > 1 ? fmt::format("{}x{} ", last, run) : last + " ";
+                }
+                run = 0;
+            };
+            const u64 id = VR::DrawFrameRecord().id;
+            if (id != game_frame) {
+                flush_run();
+                if (!line.empty() && game_frames % 1500 < static_cast<u64>(window)) {
+                    LOG_INFO(Render_Vulkan, "VR shadow hold trace: game frame {} ({}): {}", game_frames, game_frame, line);
+                }
+                line.clear();
+                game_frame = id;
+                ++game_frames;
+            }
+            const u32 before = g_state.frames;
+            const Verdict verdict = SkipDrawDecide(whole_atlas, cell);
+            std::string token = g_state.frames != before ? "^" : "";
+            token += whole_atlas ? "W" : fmt::format("{}", cell);
+            token += verdict == Verdict::Draw ? "D" : verdict == Verdict::Skip ? "S" : "N";
+            if (token != last || token[0] == '^') {
+                flush_run();
+                last = token;
+            }
+            ++run;
+            return verdict;
+        }
+    }
+    return SkipDrawDecide(whole_atlas, cell);
+}
+
+namespace {
+Verdict SkipDrawDecide(bool whole_atlas, u32 cell) {
     State& s = g_state;
     // The game's whole-atlas draw (no depth test, no depth write, no colour: it makes the depth
     // readable) draws nothing here. Until 2026-11-18 it was taken for a frame's start. It is not
@@ -401,7 +457,21 @@ Verdict SkipDraw(bool whole_atlas, u32 cell) {
     // drew into with a whole-atlas draw since (every layout makes one after a cascade's last draw
     // of the frame at the latest).
     const u32 bit = 1u << (cell & 15u);
-    if ((s.after_cells & bit) != 0) {
+    // ... or a draw into a nearer cascade than the last one drawn into: the game draws a round
+    // from the nearest cascade to the farthest (cells 5, 7, 13, 15), each only when something
+    // casts into it. Without this the start could stay at the SECOND cascade (2026-12-06, the
+    // cause of 2026-11-18's far shadows that "showed only from close by" and blinked, third
+    // person at the Great Bridge's carriage): with nothing in the nearest cascade (third person:
+    // the camera stands behind the hunter) the round begins at cell 7, and so does the frame.
+    // When one caster then comes into the nearest cascade, its draw is in no cell a whole-atlas
+    // draw came after: it counted to the frame BEFORE, with that frame's verdict. After a held
+    // frame it took the game's clear along without clearing; after a drawn frame it was drawn
+    // with the game's clear of the whole atlas, and the frame that followed was held: the far
+    // cascades empty for three frames in four.
+    const int cascade = cell == 5 ? 0 : cell == 7 ? 1 : cell == 13 ? 2 : cell == 15 ? 3 : -1;
+    const bool round_again = cascade >= 0 && s.last_cascade >= 0 && cascade < s.last_cascade;
+    s.last_cascade = cascade;
+    if ((s.after_cells & bit) != 0 || round_again) {
         s.seen_cells = 0;
         s.after_cells = 0;
         const u32 turn = VR::DrawFrameRecord().turn_serial;
@@ -470,6 +540,7 @@ Verdict SkipDraw(bool whole_atlas, u32 cell) {
     }
     return Verdict::Skip;
 }
+} // Anonymous namespace
 
 void Camera(const float* scene) {
     // The scene's own camera: a perspective projection (the light's is orthographic: 0, 1), its

@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #include <algorithm>
 #include <array>
@@ -20,7 +20,10 @@
 #include "common/thread.h"
 #include "core/vr/bb_weapons.h"
 #include "core/vr/bloodborne_givekit.h"
+#include "core/vr/bloodborne_cold_one.h"
 #include "core/vr/cigarette.h"
+#include "core/vr/bloodborne_heal.h"
+#include "core/vr/cold_one.h"
 #include "core/vr/bloodborne_wheelchair.h"
 #include "core/vr/hook_util.h"
 #include "core/vr/test_stats.h"
@@ -1168,8 +1171,136 @@ void CigaretteGiftTick(u8* module, u8* player) {
     LOG_INFO(Core, "VR cigarettes: quick slots full; Kos Lights left in the inventory");
 }
 
+int ColdOneOwned(u8* module, u8* player) {
+    if (!Plausible(module) || !Plausible(player) ||
+        std::memcmp(module + FindRva, FindSig.data(), FindSig.size()) != 0) {
+        return -1;
+    }
+    u8* egd = nullptr;
+    if (WaitReason(module, player, egd) != nullptr) {
+        return -1;
+    }
+    const u32 item = CategoryGoods | static_cast<u32>(VR::ColdOne::Goods);
+    return reinterpret_cast<FindFn>(module + FindRva)(egd + OffsetInventory, &item) >= 0 ? 1 : 0;
+}
+
+const char* ColdOneLose(u8* module, u8* player) {
+    if (!Plausible(module) || !Plausible(player)) {
+        return "no player";
+    }
+    if (std::memcmp(module + FindRva, FindSig.data(), FindSig.size()) != 0 ||
+        std::memcmp(module + GoodsRowRva, GoodsRowSig.data(), GoodsRowSig.size()) != 0) {
+        return "an inventory function signature does not match";
+    }
+    u8* egd = nullptr;
+    if (const char* wait = WaitReason(module, player, egd); wait != nullptr) {
+        return wait;
+    }
+    const u32 item = CategoryGoods | static_cast<u32>(VR::ColdOne::Goods);
+    const auto owned = [&] {
+        return reinterpret_cast<FindFn>(module + FindRva)(egd + OffsetInventory, &item) >= 0;
+    };
+    if (!owned()) {
+        return nullptr; // not there (any more): nothing to take
+    }
+    GoodsRowOut out{};
+    reinterpret_cast<GoodsRowFn>(module + GoodsRowRva)(&out, VR::ColdOne::Goods);
+    const u8* const row = out.row;
+    // Our own row only (as ColdOneTake checks it): no effect, no use animation, kept on use.
+    if (!Plausible(row, 1) || Read<s32>(row) != -1 || Read<u8>(row + 0x60) != 0 ||
+        (Read<u8>(row + 0x44) & 0xC0) != 0x40) {
+        return "goods 9001 is not the Great Cold One's row (its fields differ)";
+    }
+    // The game's own use takes one out of the inventory when the row says the item is consumed:
+    // ours says so for this one call (it is kept on use otherwise: the game's own "use" must
+    // never eat it), on the thread that reads it.
+    u8* const flags = const_cast<u8*>(row) + 0x44;
+    const u8 kept = *flags;
+    *flags = static_cast<u8>(kept | 0x80);
+    const bool used = UseGoodsNow(player, VR::ColdOne::Goods);
+    *flags = kept;
+    if (!used) {
+        return "the game does not use an item now"; // (tried again)
+    }
+    // Used: done, whatever is left (never a second use for one throw: more than one held, or a
+    // game set never to consume items).
+    LOG_INFO(Core, "VR Great Cold One: thrown: the game's own use {}",
+             owned() ? "ran and it is still held (more than one, or items are not consumed)"
+                     : "took it out of the inventory");
+    return nullptr;
+}
+
+const char* ColdOneTake(u8* module, u8* player) {
+    if (!Plausible(module) || !Plausible(player)) {
+        return "no player";
+    }
+    if (!VR::IsImmersive() || VR::CinematicActive()) {
+        return "not immersive, or a cutscene";
+    }
+    const auto matches = [module](u64 offset, const auto& signature) {
+        return std::memcmp(module + offset, signature.data(), signature.size()) == 0;
+    };
+    if (!matches(AddItemRva, AddItemSig) || !matches(RoomRva, RoomSig) ||
+        !matches(RoomLeaRva, RoomLeaSig) || !matches(FindRva, FindSig) ||
+        !matches(GoodsRowRva, GoodsRowSig)) {
+        return "an inventory function signature does not match";
+    }
+    u8* egd = nullptr;
+    if (const char* wait = WaitReason(module, player, egd); wait != nullptr) {
+        return wait;
+    }
+    // Our own row (core/vr/bloodborne_kos_lights.cpp builds it), not a mod's item of the same id:
+    // its fields, and the icon it took (the Sedative's, or the fallback).
+    const auto row_of = [module](s32 goods) {
+        GoodsRowOut out{};
+        reinterpret_cast<GoodsRowFn>(module + GoodsRowRva)(&out, goods);
+        return out.row;
+    };
+    const u8* const row = row_of(VR::ColdOne::Goods);
+    if (!Plausible(row, 1)) {
+        return "no goods 9001 in the game (see the VR Kos Lights line at boot)";
+    }
+    const u8* const bottle = row_of(VR::ColdOne::IconFrom);
+    const u16 icon = Read<u16>(row + 0x2C);
+    if (Read<s32>(row) != -1 || Read<u8>(row + 0x60) != 0 || (Read<u8>(row + 0x44) & 0xC0) != 0x40 ||
+        (icon != VR::ColdOne::FallbackIcon &&
+         !(Plausible(bottle, 1) && icon == Read<u16>(bottle + 0x2C)))) {
+        return "goods 9001 is not the Great Cold One's row (its fields differ)";
+    }
+    const u32 item = CategoryGoods | static_cast<u32>(VR::ColdOne::Goods);
+    if (reinterpret_cast<FindFn>(module + FindRva)(egd + OffsetInventory, &item) >= 0) {
+        return "already owned";
+    }
+    if (reinterpret_cast<RoomFn>(module + RoomRva)(&item) < 1) {
+        return "no room for it in the inventory";
+    }
+    if (reinterpret_cast<AddItemFn>(module + AddItemRva)(egd, CategoryGoods, VR::ColdOne::Goods, 1, 1,
+                                                         0, 1) < 0) {
+        return "the game's AddItem refused it";
+    }
+    LOG_INFO(Core, "VR Great Cold One: added through the game's inventory");
+    if (!matches(MenuEquipRva, MenuEquipSig) || !matches(MenuManMovRva, MenuManMovSig)) {
+        return nullptr;
+    }
+    const s32 index = reinterpret_cast<FindFn>(module + FindRva)(egd + OffsetInventory, &item);
+    for (s32 k = 0; index >= 0 && k < QuickSlots; ++k) {
+        if (Read<s32>(egd + OffsetQuick + 8 * k) != -1) {
+            continue;
+        }
+        MenuEquip(QuickSlotBase + k, index, item,
+                  reinterpret_cast<MenuEquipFn>(module + MenuEquipRva));
+        LOG_INFO(Core, "VR Great Cold One: on quick slot {}{}", k + 1,
+                 Read<s32>(egd + OffsetQuick + 8 * k) == index ? ""
+                                                               : " UNEXPECTED: the slot did not change");
+        return nullptr;
+    }
+    LOG_INFO(Core, "VR Great Cold One: quick slots full; left in the inventory");
+    return nullptr;
+}
+
 void GiveKitSiteA(u8* module, u8* player) {
     CigaretteGiftTick(module, player);
+    ColdOneTick(module, player);
     MaxStatsTick(module, player);
     if (g.phase == Phase::Done && player != nullptr) {
         AttireTick(player);

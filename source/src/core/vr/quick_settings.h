@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #pragma once
 
@@ -355,9 +355,12 @@ struct QuickSettings {
     bool throw_sound{true};
     // A Molotov of yours in flight bursts in the air when your gun fires toward it (its centre
     // within molotov_burst_deg of the barrel's ray; no hit test), and with molotov_burst_ground
-    // the bottle then drops straight down and lights the ground below as well.
+    // the bottle then drops straight down and lights the ground below as well. An enemy's bottle
+    // too (the user, 2026-11-30: "easier to swat/shoot"): shot, it is yours (its burst and fire
+    // hurt your enemies). 16 degrees since then (12 before; "strengthen that a bit").
     bool molotov_burst{true};
-    float molotov_burst_deg{12.0f};
+    float molotov_burst_deg{16.0f};
+    bool molotov_wide_seen{false}; // the saved 12 degrees become 16 once
     // The air burst's bullet: 701 = the Cannon shell's explosion (its effect, sound and damage;
     // BehaviorParam 101500800 -> bullet 700 -> HitBulletID 701), <= 0 = the Molotov's own burst.
     int molotov_burst_bullet{MolotovBurstBullet};

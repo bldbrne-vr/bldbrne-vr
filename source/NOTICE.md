@@ -1,6 +1,6 @@
 <!--
 SPDX-FileCopyrightText: 2026 BB-VR contributors
-SPDX-License-Identifier: AGPL-3.0-or-later
+SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 -->
 
 # Notices
@@ -15,9 +15,26 @@ from upstream commit `7fb1a530` ("Http2 fixes (#4908)").
   the line `SPDX-FileCopyrightText: 2026 BB-VR contributors`, which marks the file as modified by
   this fork in 2026 (GPL-2.0, section 2(a)).
 - **The fork's own code and assets** (every file whose only copyright line is
-  `SPDX-FileCopyrightText: 2026 BB-VR contributors`) are licensed **AGPL-3.0-or-later**
-  (`LICENSES/AGPL-3.0-or-later.txt`), from version 0.5.0 on. Earlier releases were distributed under
-  GPL-2.0-or-later. Each file's `SPDX-License-Identifier` line states its licence.
+  `SPDX-FileCopyrightText: 2026 BB-VR contributors`) are offered under the **General Purpose
+  Training License 1.0** (GPTL 1.0, <https://gptl.ai>; `LICENSES/LicenseRef-GPTL-1.0.txt`), from
+  the source published with version 0.9.82 on:
+  - the fork's own programs and their assets (the launcher with its theme, its scripts, the voice
+    tools and the weapon voice recordings: `launcher/`, `scripts/`, `assets/voice/`) are licensed
+    under GPTL 1.0 alone;
+  - the fork's own files and assets that are compiled into the emulator (`src/`, with
+    `src/resources/vr/`) are licensed, at your option, under
+    their earlier licence (GPL-2.0-or-later or AGPL-3.0-or-later, as each file says) **or** under
+    GPTL 1.0. They have to stay available under the GPL family: the emulator is a single program
+    with shadPS4's code, and shadPS4's licence allows no further conditions on it;
+  - files that hold work ported, adapted or reimplemented from another project (bbport, the
+    third-person gamepad patch, BBMCC, Lantern Engine, Pillow: `CREDITS.md` names them and the
+    files) are **not** offered under GPTL 1.0: they keep their GPL-family licence alone, as their
+    `SPDX-License-Identifier` lines say.
+  Versions 0.5.0 to 0.9.81 offered the fork's own code under AGPL-3.0-or-later, earlier releases
+  under GPL-2.0-or-later; those releases keep those terms. The **0.9.82 download** was built
+  before this change: the notices inside it name the GPL alone, and it may be used under those
+  terms; downloads after 0.9.82 carry this notice and the GPTL text. Each file's
+  `SPDX-License-Identifier` line (or its entry in `REUSE.toml`) states its licence.
 - `vk_presenter_vr.cpp`, `vk_rasterizer_vr.cpp`, `vk_rasterizer_vr_aa.cpp` and
   `vk_rasterizer_vr_draws.cpp` (in `src/video_core/renderer_vulkan/`) add member functions to
   upstream classes, so they keep the upstream line next to the fork's.
@@ -36,8 +53,10 @@ Sony Interactive Entertainment, FromSoftware or the shadPS4 project. *Bloodborne
 
 ## Licence of a binary build
 
-A binary built from this tree combines GPL-2.0-or-later code (shadPS4), AGPL-3.0-or-later code (this
-fork) and Apache-2.0 code:
+The emulator binary built from this tree combines GPL-2.0-or-later code (shadPS4), the fork's own
+files under their GPL-family licence (GPL-2.0-or-later or AGPL-3.0-or-later; GPTL 1.0 is the other
+licence those files are offered under, and it is not the one the emulator binary is distributed
+under) and Apache-2.0 code:
 
 - the OpenXR loader's generated dispatch files, `xr_generated_loader.cpp` and
   `xr_generated_loader.hpp`, which are Apache-2.0 only;
@@ -49,8 +68,9 @@ GPL-3.0 code with AGPL-3.0 code. A distributed binary is therefore licensed unde
 applying to the fork's parts and to the combination as AGPL-3.0 section 13 requires. A binary
 release must ship all of the following:
 
-- the licence texts in `LICENSES/`, including `GPL-3.0-or-later.txt`, `AGPL-3.0-or-later.txt` and
-  `Apache-2.0.txt`;
+- the licence texts in `LICENSES/`, including `GPL-3.0-or-later.txt`, `AGPL-3.0-or-later.txt`,
+  `Apache-2.0.txt` and `LicenseRef-GPTL-1.0.txt` (the launcher shipped beside the emulator is under
+  GPTL 1.0);
 - the notices listed below;
 - the complete corresponding source, including every submodule, offered from the same place as the
   binary.

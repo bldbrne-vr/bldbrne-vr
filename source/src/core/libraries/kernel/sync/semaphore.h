@@ -12,15 +12,19 @@
 
 #ifdef _WIN64
 #include <windows.h>
+#include "common/crash_record.h"
+#include "core/libraries/kernel/sync/coalescing_wake.h"
 #elif defined(__APPLE__)
 #include <dispatch/dispatch.h>
 #else
 #include <semaphore>
+#include <type_traits>
+#include "core/libraries/kernel/sync/coalescing_wake.h"
 #endif
 
 namespace Libraries::Kernel {
 
-template <s64 max>
+template <s64 max, bool signal_notification = false>
 class Semaphore {
 public:
     Semaphore(s32 initialCount)
@@ -45,16 +49,28 @@ public:
 #endif
     }
 
-    void release() {
 #ifdef _WIN64
-        ASSERT_MSG(ReleaseSemaphore(sem, 1, nullptr) != 0, "Failed to release Win32 semaphore: {}",
-                   GetLastError());
-#elif defined(__APPLE__)
+    __forceinline void release(std::source_location caller = std::source_location::current()) {
+        if (!ReleaseSemaphore(sem, 1, nullptr)) [[unlikely]] {
+            const DWORD error = GetLastError();
+            // Only the notifications recover (signal_sema, SemaWake). Their sole waiter
+            // checks its pending signals or wake flags again before it can go back to sleep.
+            const bool recovered = signal_notification && error == ERROR_TOO_MANY_POSTS;
+            Common::CrashRecord::NoteSemaphoreRelease(error, caller, recovered);
+            if (!recovered) {
+                assert_fail_impl();
+            }
+        }
+    }
+#else
+    void release() {
+#ifdef __APPLE__
         dispatch_semaphore_signal(sem);
 #else
         sem.release();
 #endif
     }
+#endif
 
     void acquire() {
 #ifdef _WIN64
@@ -97,6 +113,16 @@ public:
         return dispatch_semaphore_wait(sem, DISPATCH_TIME_NOW) == 0;
 #else
         return sem.try_acquire();
+#endif
+    }
+
+    void DrainAfterDelivery() requires (signal_notification && max == 1) {
+#ifdef _WIN64
+        try_acquire_pending();
+#elif defined(__APPLE__)
+        while (try_acquire_pending()) {} // dispatch semaphores have no upper bound
+#else
+        sem.DrainAfterDelivery();
 #endif
     }
 
@@ -156,13 +182,20 @@ private:
 #elif defined(__APPLE__)
     dispatch_semaphore_t sem;
 #else
-    std::counting_semaphore<max> sem;
+    std::conditional_t<signal_notification, CoalescingWake<max>, std::counting_semaphore<max>> sem;
 #endif
 };
 
 using BinarySemaphore = Semaphore<1>;
 // A thread can receive one normal synchronization wake and one cancellation wake concurrently.
 using WakeSemaphore = Semaphore<2>;
+using SignalSemaphore = Semaphore<2, true>;
+// sceKernelWaitSema's per-thread wake: one count is all a sleeper needs, a second is dropped.
+#ifdef _WIN64
+using SemaWake = CoalescingWake<1, Semaphore<1, true>>;
+#else
+using SemaWake = Semaphore<1, true>;
+#endif
 using CountingSemaphore = Semaphore<0x7FFFFFFF /*ORBIS_KERNEL_SEM_VALUE_MAX*/>;
 
 } // namespace Libraries::Kernel

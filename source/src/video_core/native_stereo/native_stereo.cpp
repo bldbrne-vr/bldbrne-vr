@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 #include "core/vr/bloodborne_visceral_stage.h"
 #include "native_stereo.h"
 #include <mutex>
@@ -615,15 +615,21 @@ bool LightListBuffer(VideoCore::StreamBuffer& stream, const float* source, u32 s
     // VR_LAMP_GLOW (tests, core/vr/lamp_glow.h): the save lamps' dim glow brighter;
     // VR_CAMERA_LIGHT: the game's grey light on the camera dimmer, or off.
     if (list.kind == NativeProjection::LightKind::Point &&
-        (VR::LampGlow::Boost() > 1.0f || VR::CameraLight::Scale() < 1.0f)) {
+        (VR::CameraLight::Scale() < 1.0f || VR::LampGlow::Boost() > 1.0f)) {
+        const float camera = VR::CameraLight::Scale(), glow = VR::LampGlow::Boost();
+        const float near_eye = 0.7f * world_scale;
+        const float near_eye_sq = near_eye * near_eye;
         for (u32 i = 0; i < list.count; ++i) {
             float* p = center.data() + list.Stride() * i;
-            const float metres = std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]) / world_scale;
             float k = 1.0f;
-            if (VR::LampGlow::IsGlow(p[4], p[5], p[6], metres)) {
-                k = VR::LampGlow::Boost();
-            } else if (VR::CameraLight::Is(p[4], p[5], p[6], metres)) {
-                k = VR::CameraLight::Scale();
+            if (camera < 1.0f && VR::CameraLight::Matches(p[3], p[4], p[5], p[6]) &&
+                p[0] * p[0] + p[1] * p[1] + p[2] * p[2] < near_eye_sq) {
+                k = camera;
+            } else if (glow > 1.0f) {
+                const float metres = std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]) / world_scale;
+                if (VR::LampGlow::IsGlow(p[4], p[5], p[6], metres)) {
+                    k = glow;
+                }
             }
             if (k != 1.0f) {
                 for (u32 c : {4u, 5u, 6u, 8u, 9u, 10u}) {

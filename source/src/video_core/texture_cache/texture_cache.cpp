@@ -1095,6 +1095,24 @@ void TextureCache::RefreshImage(Image& image, u32 first_mip) {
 
     scheduler.EndRendering();
 
+    // The whole image from a range the game filled with zeros and nothing wrote since (a fill
+    // note, BufferCache::DeferFill: a new render target at a load): cleared, in place of a buffer
+    // of its size made only to be copied from once.
+    if (first_mip == 0 && image_copies.size() == num_mips && !image.info.props.is_depth &&
+        !image.info.props.is_block &&
+        buffer_cache.IsPendingZeroFill(image.info.guest_address, image.info.guest_size)) {
+        if (BufferCache::FillNoteVerify()) {
+            // (A test: the upload as before, the bytes it reads compared with zero.)
+            buffer_cache.VerifyZeroFill(image.info.guest_address, image.info.guest_size);
+        } else {
+            image.Clear(vk::ClearValue{}, SubresourceRange{.base = {.level = 0, .layer = 0},
+                                                           .extent = image.info.resources});
+            image.flags &= ~ImageFlagBits::Dirty;
+            buffer_cache.NoteFillCleared(image.info.guest_size);
+            return;
+        }
+    }
+
     // A bump map with a height made for it (bump_height.h): its own bytes with that height in
     // blue, while the guest's are still the ones it was made from.
     const u8* const bump_bytes =

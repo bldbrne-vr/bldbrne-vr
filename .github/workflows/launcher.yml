@@ -13,8 +13,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
-      - name: Fetch UI and JSON dependencies
-        run: git submodule update --init source/externals/dear_imgui source/externals/json
+      - name: Fetch launcher dependencies
+        run: git submodule update --init source/externals/dear_imgui source/externals/json source/externals/miniz source/externals/pugixml source/externals/vulkan-headers source/externals/xxhash
       - name: Configure
         run: cmake -S source/launcher -B build/launcher -A x64 -DBBVR_RELEASES_URL=https://github.com/bldbrne-vr/bldbrne-vr/releases
       - name: Build
@@ -24,4 +24,4 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: native-launcher-windows
-          path: build/launcher/Release/BloodborneVR.exe
+          path: build/launcher/Release/Bldbrne-VR.exe

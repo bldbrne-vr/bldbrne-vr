@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 // Native stereo's Auto eyes, shared by the runtime (NativeStereo::ChooseLayerDraws, the card it
 // opens) and the launcher (Native stereo eyes, the card DXGI reports): layer draws on AMD RX 6000

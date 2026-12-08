@@ -1,10 +1,9 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed under the General Purpose Training License 1.0 (GPTL 1.0, https://gptl.ai; its text is
+// LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR, offer your
+// changes under the same licence, and release any model trained on this file as it requires.
 #pragma once
 #include "core/vr/dlss5_file.h"
 #include "core/vr/vr_ini.h"
@@ -15,13 +14,14 @@
 #include <optional>
 #include <string>
 #include <vector>
+#ifdef _WIN32
 #include <windows.h>
+#endif
+#include "launch_settings.h"
 
 namespace Launcher {
 namespace fs = std::filesystem;
 using Json = nlohmann::json;
-inline constexpr int MinGameRefreshHz = 30, MaxGameRefreshHz = 240;
-constexpr bool ValidGameRefreshHz(int hz) { return hz >= MinGameRefreshHz && hz <= MaxGameRefreshHz; }
 // Follow mode samples the active headset rate at launch; unavailable/unsupported rates use 90.
 int GameRefreshRate(bool follow_headset, int manual_hz, float headset_hz);
 std::string Utf8(std::wstring_view text);
@@ -35,11 +35,6 @@ fs::path Write(const fs::path &path, const std::string &text,
 std::wstring Quote(std::wstring_view text);
 fs::path NormalizeSaveHome(const fs::path &path);
 fs::path GameExecutable(const fs::path &path);
-// config.json for a launch: the save home plus the headset preset's emulator settings. Unknown
-// keys are kept.
-std::string LaunchConfig(const std::string &text, const fs::path &home, int refresh_hz = 90,
-                         const std::optional<fs::path>& addons = std::nullopt);
-enum class StereoPreset { Native, Dibr };
 enum class StereoChoice { Auto, Dibr, Native };
 inline constexpr const char* StereoLabel(StereoPreset preset) {
     return preset == StereoPreset::Dibr ? "Simplified Rendering" : "Native stereo";
@@ -61,8 +56,6 @@ StereoPreset StartupStereo(uint64_t dedicated_bytes);
 // (SystemInfo::auto_dibr, 2026-10-26).
 struct SystemInfo;
 StereoPreset StartupStereo(const SystemInfo &system);
-// vr.ini with a consistent startup preset. The player's other keys stay.
-std::string LaunchIni(const std::string &text, StereoPreset preset = StereoPreset::Native, int refresh_hz = 90, bool follow_headset = false);
 // The game's one-time vr.ini changes of an old default that a row shows (vr_session.cpp
 // LoadSettings), made by the launcher too: an updated install shows the new default before the
 // game's next start, and a choice made in the launcher then is never changed by the game.
@@ -74,19 +67,6 @@ std::string MigrateIni(const std::string &text, const std::vector<VR::Ini::Edit>
 std::wstring NativeIpd(const std::string &ini, bool bundled_runtime);
 // bbvr_patch.xml next to the runtime, else next to the launcher.
 fs::path PatchFile(const fs::path &runtime);
-// Refuses an eboot whose frame-limiter code differs from the build the patch file was audited on.
-// Returns supported APP_VER metadata after the executable signature checks pass.
-std::string CheckGameBuild(const fs::path &eboot);
-// Adapt only the launch-time patch copy to the validated game metadata.
-std::string PatchFrameRate(const std::string& xml,int hz);
-std::string PatchForVersion(const std::string &xml, const std::string &version);
-// Optional effects workaround; verifies the supported function before enabling the launch copy.
-std::string PatchIntelSfx(const std::string &xml, const fs::path &eboot, bool enabled);
-// Non-aggro mode (the launcher only, off by default): Kyo's Player Stealth, one byte of the game's
-// own debug flags (zero-initialised data), so enemies do not see you until you attack them.
-std::string PatchNonAggro(const std::string &xml, bool enabled);
-// param.sfo's APP_VER ("01.00" or "01.09"), nullopt when it cannot be read.
-std::optional<std::string> AppVersion(const fs::path &param_sfo);
 // The game's save folder as the emulator picks it (core/libraries/save_data/savedata.cpp):
 // INSTALL_DIR_SAVEDATA, else TITLE_ID. CUSA03173 saves in CUSA00207, CUSA00900 in CUSA00900.
 // Throws when neither is a plain title id (four capitals, five digits).
@@ -135,10 +115,18 @@ struct Profile {
     std::string game;
     std::string saves;
     std::string runtime;
-    // The desktop mirror windowed unless the player chose fullscreen (fullscreen_chosen): a
-    // profile saved before 0.2.3 stored the old default, fullscreen, without anyone choosing it.
+    // The old "Fullscreen desktop mirror" box (gone 2026-11-30: fullscreen now goes with
+    // stream_mirror, Prepare). Still read and saved so an older launcher sharing this profile
+    // keeps its player's choice; a profile saved before 0.2.3 stored the old default,
+    // fullscreen, without anyone choosing it (fullscreen_chosen).
     bool fullscreen = false;
     bool fullscreen_chosen = false;
+    // The desktop mirror for streaming or recording (the user, 2026-11-28): every frame, both
+    // eyes in one wide picture centred on where you look (vr.ini desktop_mirror=1,
+    // desktop_mirror_view=wide; LaunchIni), fullscreen (Prepare). Off: the light 30 fps view
+    // of one eye, in a window.
+    bool stream_mirror = false;
+    bool mirror_stabilization = false; // crop smoothing for the wide desktop mirror
     // On unless the player turned it off (check_updates_chosen): a profile saved before 0.2.3
     // stored the old default, off, without anyone choosing it.
     bool check_updates = true;
@@ -358,10 +346,19 @@ struct SystemInfo {
     bool multiview_known{};
     bool multiview_limited{};
     std::vector<std::string> notes; // what has not been tested, plainly
+#ifdef __linux__
+    bool fsr4_supported{}, fsr31_supported{};
+    bool multiple_gpus{};
+    std::string gpu_uuid;
+#endif
 };
 // `probe_multiview`: also create a Vulkan instance to read multiview support (about 0.1 s the
 // first time, then cached); false leaves multiview_known false.
+#ifdef __linux__
+SystemInfo ReadSystem(std::string_view headset_gpu = {});
+#else
 SystemInfo ReadSystem(bool probe_multiview = true);
+#endif
 // A new player's upscaler, by graphics card (2026-10-30, the user: a new player starts with the
 // upscaler their card runs well, for a clean image; a player who already has a launcher profile
 // keeps their own settings). NVIDIA, DLSS: RTX 5090 Ultra Quality; RTX 5070 / 5080 and RTX
@@ -387,18 +384,25 @@ int StartupFoveation(const SystemInfo &system);
 // or a bigger card) writes nothing.
 bool StartupReducedShadows(const SystemInfo &system);
 std::string NvidiaDriver(uint64_t umd_version); // DXGI user-mode driver version -> "560.94"
-// A desktop shortcut that starts the game straight away (Bldbrne-VR.exe --play).
-fs::path CreatePlayShortcut();
-// The desktop Play shortcut (Play Bldbrne-VR, Play BB-VR before 0.2.7), made again for this
-// launcher when it is this app's to take over: its target gone, in this launcher's folder (a
-// portable ZIP over an older one), or in the old installer's folder. Another working copy's
+// The desktop shortcut "Bldbrne-VR": opens this launcher (before 2026-11-29 it was "Play
+// Bldbrne-VR", which started the game straight away with --play).
+fs::path CreateDesktopShortcut();
+// The desktop shortcut made again for this launcher when it is this app's to take over: its
+// target gone, in this launcher's folder (a portable ZIP over an older one), or in the old
+// installer's folder. An old Play shortcut (Play Bldbrne-VR, Play BB-VR before 0.2.7) that is
+// this app's, this launcher's included, is replaced by the new one. Another working copy's
 // shortcut stays. True when repaired.
-bool RepairPlayShortcut();
+bool RepairDesktopShortcut();
+// The same two in `folder` instead of the desktop (tests).
+fs::path CreateDesktopShortcut(const fs::path &folder);
+bool RepairDesktopShortcut(const fs::path &folder);
 // A graphics restart relaunches the game and the old process exits with 0 (emulator.cpp
 // Relaunch): the new one is a shadps4.exe whose parent is `pid`. 0 when there is none.
+#ifdef _WIN32
 DWORD RestartedProcess(DWORD pid);
 // What an exit code means, in plain words; empty for a normal exit (0).
 std::string ExitReason(DWORD code);
+#endif
 // The game log (user/log/shad_log.txt, or the newest *.log); empty when logging is off.
 fs::path LogFile(const Paths &paths);
 // The log's last Critical and Error lines, oldest first.
@@ -417,9 +421,11 @@ struct LaunchPlan {
 void ValidateSetup(const Profile &profile);
 LaunchPlan Prepare(const Profile &profile, const Paths &paths);
 LaunchPlan Prepare(const Profile &profile, const Paths &paths, StereoPreset preset);
-HANDLE Launch(const LaunchPlan &plan);
 bool RuntimeRunning();
+#ifdef _WIN32
+HANDLE Launch(const LaunchPlan &plan);
 std::optional<fs::path> PickPath(HWND owner, bool folder, const wchar_t *title,
                                  const wchar_t *pattern = L"*.*");
+#endif
 void OpenPath(const fs::path &path);
 } // namespace Launcher

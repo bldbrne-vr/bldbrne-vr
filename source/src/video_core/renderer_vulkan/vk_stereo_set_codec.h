@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 #pragma once
 
@@ -68,9 +68,7 @@ inline u32 EncodedBytes(std::span<const vk::WriteDescriptorSet> writes, const Ri
 /// Writes the encoding (EncodedBytes non-zero) to `dst`.
 inline void Encode(std::byte* dst, std::span<const vk::WriteDescriptorSet> writes,
                    const Rights& rights) {
-    const u32 base = SetWriteCodec::EncodedBytes(writes);
-    SetWriteCodec::Encode(dst, writes);
-    std::byte* tail = dst + base;
+    std::byte* tail = SetWriteCodec::Encode(dst, writes);
     std::memcpy(tail, rights.handles.data(), size_t{rights.paired} * sizeof(u64));
     tail += size_t{rights.paired} * sizeof(u64);
     const u32 table[2]{rights.cameras_used, 0};

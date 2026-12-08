@@ -1,0 +1,82 @@
+General Purpose Training License 1.0 (GPTL 1.0)
+https://gptl.ai
+
+The General Purpose Training License’s goal is to empower AI researchers, engineers, and labs to train with confidence on work that open source contributors choose to share. GPTL is a pro-AI license for people who want to build on that work and give back to the community. By sharing what we learn and how we learned it, we can align our efforts, help discoveries travel faster, and give everyone in the field a chance to make the next improvement. We believe alignment is one of the most important pursuits of our time. That includes alignment between AI models and humanity, and especially between AI research and the community that helped bring it to life.
+
+GPTL is inspired by the copyleft tradition of the GNU General Public License (GPL) and carries that tradition into AI training so the next researcher can build on the weights, code, and knowledge behind a model.
+
+1. Who and what this license covers
+
+“You” means the person or legal entity exercising rights under this license. If you act for a legal entity, you must have authority to act on its behalf. A “contributor” is a rights holder who expressly offers material under this license. “Covered material” means any work, data, or other material that the contributor expressly offers under GPTL 1.0, in any modality, combination of modalities, or format. Examples include text, source and executable code, images, artwork, audio, speech, music, video, three-dimensional and sensor data, annotations, datasets, and model architectures, checkpoints, weights, fine-tunes, and adapters. The designation may apply to an individual item or a collection. Each contributor licenses only the rights they control.
+
+A “covered model” is a model trained using even one example of covered material, a model consisting of covered parameters, or a model made by copying or adapting the parameters of a covered model. This includes fine-tunes, adapters, merges, and quantized versions. Using covered software solely as a training tool, using covered material solely for evaluation or retrieval at inference time, or receiving a model’s outputs does not by itself make a model covered. Section 7 governs outputs. If a model is covered by GPTL 1.0, the use of additional material under GPTL 1.0 Lite does not displace the release conditions in sections 4 through 6. A contributor may expressly offer the same material under either edition at your option. In that case you may choose the edition on which you rely for that material.
+
+2. Grant of rights
+
+Each contributor grants you a worldwide, nonexclusive, royalty-free license under the copyright, related rights (including rights in performances and recordings), and database rights they control in their covered material. You may use, copy, extract, reuse, modify, distribute, publicly display, perform, and make that material available for any purpose, including training and fine-tuning. You may sell copies and charge for products, hosting, or support. The grant lasts for the term of the applicable rights and is irrevocable except as provided in section 8.
+
+Each contributor also grants you a worldwide, nonexclusive, royalty-free license to make, have made, use, offer for sale, sell, and import their contribution under any patent claim they can license that would necessarily be infringed by the contribution as supplied, alone or in combination with the covered material to which they contributed it. This grant is subject to section 8.
+
+By exercising a right for which you need this license, you accept its conditions. You may exercise any right you already have under applicable law, including an exception or limitation to copyright, independently of this license.
+
+3. Distribution of covered material
+
+When you distribute a copy of covered material, include this license and retain the copyright, attribution, and license notices that apply to the material in the copy. If you modified the material, identify the changes, mark the modified version, and offer your modifications under GPTL 1.0. If you distribute covered software in executable form, also provide recipients with its corresponding source, including your changes and the scripts needed to build and install that version.
+
+When you publicly display or perform covered material, identify the work and credit its contributors in a form suited to the medium. Credits may accompany the work or appear on a directly linked page.
+
+Each recipient obtains the rights granted in section 2 directly from each applicable contributor. You may not impose terms or technical measures that prevent recipients from exercising those rights. You may offer paid services or warranties on your own behalf. Sections 4 through 6 also apply when you distribute or serve a covered model.
+
+4. When a model must be released
+
+You may train, test, and use a covered model privately. If you rely on this license to produce or use a covered model, you must make the release specified in sections 5 and 6 available to the public no later than the first time you do either of the following:
+
+(a) provide a copy of that version to a person outside your organization, including a copy embedded in a product, or
+
+(b) enable a person outside your organization to use that version through a service, application, or API, whether directly or through someone acting on your behalf.
+
+The same rule applies to paid and free access. If you are an individual acting on your own behalf, your private use includes work by a contractor acting solely for you. If you are an entity, your organization includes your personnel acting within their duties. In either case, entrusting material to a contractor solely to perform work for you, under your direction and without any right of independent use, is private use for purposes of section 4. You remain responsible for releases made on your behalf.
+
+5. Contents and availability of the release
+
+Provide the following for the exact version distributed or served. Make it available for download from a public page, free of charge and without requiring individual approval, for as long as you distribute or serve that version. Identify each released version so that a recipient or service user can find its corresponding materials.
+
+(a) Parameters. Provide the learned parameters in a documented, editable format, together with the architecture, configuration, and tokenizer, as applicable. Offer the parameters in which you control licensing rights under GPTL 1.0.
+
+(b) Training recipe and source. Provide the complete source actually used to prepare and filter training data, train or fine-tune the model, validate and test it, and run inference, as applicable. Include local changes, environment and dependency versions, build instructions, commands, the sequence of training stages, hyperparameters, and settings sufficient for a skilled practitioner to run and modify those steps. Supply the source in the form developers use to change it. Independent application code for functions such as billing or account management falls outside this requirement unless it is needed to perform one of those steps.
+
+(c) Training record. Provide the record specified in section 6. Offer the source and record under open source licenses approved by the Open Source Initiative that permit their use, modification, and redistribution, including commercially. You may supply components received under either GPTL edition, together with your changes to those components, under that same edition. This option concerns licensing terms only. The complete source and record must still be available as required above. Identify the license that applies to each component and preserve its upstream terms. You may offer an additional license only for rights you control.
+
+You may use working public links to exact revisions to supply any required materials that remain available on the required terms. You are responsible for continued availability during the period specified above. For an adapter or other separately distributed update, identify the exact base version and supply all materials for your changes. You may rely on the base release to supply the remaining required materials if anyone can obtain them without charge and has the rights to run, modify, and redistribute the combined model.
+
+Third-party rights remain with their holders. If the terms on a base model, code, or other required release material prevent you from complying, you must obtain the necessary permission or refrain from distributing or serving that version in reliance on this license. Using examples for training does not require you to publish those examples or the training set. Section 6 specifies the credits and information you must publish. If you distribute copies of covered examples, section 3 applies to those copies.
+
+6. Training credits and data description
+
+For each model version released under section 4, publish a human-readable training record on a public credits page. Link directly to the page from the model download page and from the user-facing documentation of any service that serves the model. Include a copy of the record with distributed weights.
+
+(a) GPTL credits. Identify every work under GPTL 1.0 or GPTL 1.0 Lite you used to produce that version, including original works and modified versions. This includes covered training examples, datasets, base models, adapters, and training software. Give the title or another identifier, the GPTL edition, the version or revision used where available, the credited contributors, and the source location where known. State how you used the work and identify any changes you made. Preserve the attribution notices supplied with it.
+
+(b) Collections and inherited credits. A dataset offered as a single work may have one entry. If a collection includes works separately offered under GPTL, identify each such work. You may carry those entries in a versioned list of credits linked directly from the page and included with the distributed record. For a fine-tune, merge, or adapter, identify each base version, carry forward its supplied GPTL credits, and distinguish the works you added. You may incorporate inherited credits by a direct link to the corresponding versioned list if you also include that list with distributed weights.
+
+(c) Other training data. Describe the training mix and how you selected, prepared, and combined the data in enough detail for a skilled practitioner to build a substantially equivalent model using comparable sources. You may describe other data in aggregate, including private or confidential collections. GPTL requires individual entries for GPTL-covered works. Attribution obligations under other licenses continue to apply on their own terms.
+
+7. Ownership, outputs, and names
+
+Each contributor retains the rights they hold in their contribution. As between you and a contributor, you retain any rights you hold in your own modifications, including learned parameters and code. The duty to license or publish material under sections 3 through 6 does not transfer ownership.
+
+You may use, share, or train on ordinary model outputs. This license applies to material reproduced in an output only to the extent that use of that material requires permission under this license. Third-party rights may apply independently, including rights of privacy or publicity and rights in underlying works, performances, and recordings.
+
+You may identify contributors and the origin of a work for purposes of attribution. This license grants no right to imply endorsement or to use a contributor’s names or marks as your own branding.
+
+8. Termination and reinstatement
+
+If you breach a condition of this license, the rights it grants you terminate automatically. Those rights are reinstated when you correct the breach in full, provided you do so within 30 days after you first learn of it. Otherwise, a contributor may expressly reinstate the rights they granted you. Reinstatement does not waive a claim arising from the breach.
+
+Termination of your rights does not terminate the grants received directly by others who remain in compliance. Sections 7 and 9 continue to apply after termination. Any rights available independently of this license remain available.
+
+9. Warranty, liability, and interpretation
+
+Contributors supply covered material as is. To the extent permitted by applicable law, each contributor disclaims express and implied warranties, including warranties of title, noninfringement, merchantability, fitness for a particular purpose, and accuracy. A contributor may give a separate written warranty on its own behalf.
+
+To the extent permitted by applicable law, a contributor is not liable to you for loss or damage arising from the material or its use, including loss of data, lost profits, interruption of service, or other direct or consequential damages, however the claim arises. This limitation is subject to any liability the contributor expressly assumes and any liability that applicable law does not allow it to exclude.

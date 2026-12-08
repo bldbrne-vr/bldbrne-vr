@@ -4,6 +4,7 @@
 
 #include "common/arch.h"
 #include "common/assert.h"
+#include "common/crash_record.h"
 #include "common/decoder.h"
 #include "common/signal_context.h"
 #include "common/slow_scope.h"
@@ -33,10 +34,31 @@ namespace Core {
 
 #if defined(_WIN32)
 
+// The game's threads run on the game's own stacks (pthread.cpp _runOnAnotherStack), outside the
+// limits Windows keeps for the thread. There Windows finds no handler in any frame and never
+// comes to the unhandled-exception filter: whatever leaves the vectored handlers unhandled ends
+// the process then and there, with the exception's code as the exit code and nothing written.
+// Tested 2026-12-06 (a stand-alone test): a C++ exception with its catch in
+// the very same function dies so; an access violation left no crash.txt (a player's report:
+// "0xC0000005, no crash.txt"). So such an exception's note is written here (crash_record.h).
+// Errors only (0xC..., 0xE...): a breakpoint or a debugger's message is none.
+static bool LostOffWindowsStack(const EXCEPTION_POINTERS* pExp) noexcept {
+    if (pExp == nullptr || pExp->ExceptionRecord == nullptr || pExp->ContextRecord == nullptr ||
+        (pExp->ExceptionRecord->ExceptionCode & 0xC0000000u) != 0xC0000000u) {
+        return false;
+    }
+    ULONG_PTR low = 0, high = 0;
+    GetCurrentThreadStackLimits(&low, &high);
+    const auto rsp = static_cast<ULONG_PTR>(pExp->ContextRecord->Rsp);
+    return rsp < low || rsp >= high;
+}
+
 static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
     if (ScratchDraw::IsSpeculativeReadFault(pExp)) return EXCEPTION_CONTINUE_SEARCH;
     // The stall sampler's stack reads fault into its own __except (slow_scope.h OnSamplerThread).
     if (Common::Slow::OnSamplerThread()) return EXCEPTION_CONTINUE_SEARCH;
+    // A fault inside the crash note itself goes to that note's own __except (crash_record.h).
+    if (Common::CrashRecord::NotingFatal()) return EXCEPTION_CONTINUE_SEARCH;
     using namespace Libraries::Kernel;
     const auto* signals = Signals::Instance();
     // Windows static guest red-zone protection
@@ -146,6 +168,10 @@ static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
     default:
         // Software exceptions (C++ throws 0xE06D7363, RPC errors, ...) raised by host libraries
         // such as the OpenXR runtime are caught by their own handlers; never report them.
+        // On one of the game's own stacks nothing can catch them (LostOffWindowsStack).
+        if (LostOffWindowsStack(pExp)) {
+            Common::CrashRecord::NoteFatalException(pExp);
+        }
         return EXCEPTION_CONTINUE_SEARCH;
     }
 
@@ -165,6 +191,11 @@ static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
                                       ? static_protection_exception
                                       : code != EXCEPTION_BREAKPOINT;
     if (report_unhandled) { // Windows static guest red-zone protection
+        // First the note that needs no memory (common/crash_record.h): the log lines and the
+        // shutdown below take some, and a filter another program put over the game's would
+        // never write crash.txt (2026-12-06: with the process's memory all taken, a fault here
+        // left no crash.txt and no last log line).
+        Common::CrashRecord::NoteFatalException(pExp);
         const auto* record = pExp ? pExp->ExceptionRecord : nullptr;
         LOG_CRITICAL(
             Debug, "Unhandled Exception code {:#x} at {} (access {} addr {:#x})", code, address,
@@ -181,6 +212,8 @@ static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
                 ctx->R13, ctx->Rsp, ctx->Rbp, ctx->Rax);
         }
         Common::Singleton<Core::Emulator>::Instance()->Shutdown();
+    } else if (LostOffWindowsStack(pExp)) {
+        Common::CrashRecord::NoteFatalException(pExp); // not reported above, and fatal all the same
     }
 
     return EXCEPTION_CONTINUE_SEARCH;

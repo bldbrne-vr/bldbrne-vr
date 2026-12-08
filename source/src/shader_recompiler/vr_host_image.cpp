@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 // VR host images (resource.h): the T#s the rasterizer captured for shaders that read an image of
 // another draw. Read by GetSharp on the recording thread, by preparation workers and by pipeline

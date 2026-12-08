@@ -1,12 +1,43 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed under the General Purpose Training License 1.0 (GPTL 1.0, https://gptl.ai; its text is
+// LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR, offer your
+// changes under the same licence, and release any model trained on this file as it requires.
 #include "mods.h"
+#ifdef _WIN32
 #include "core.h"
+#else
+#include <nlohmann/json.hpp>
+#include <fstream>
+#include <unistd.h>
+namespace Launcher {
+using Json = nlohmann::json;
+static std::string PathText(const std::filesystem::path& path) { return path.string(); }
+static std::string Read(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    const auto size = file.tellg();
+    if (size < 0 || size > 4 * 1024 * 1024) throw std::runtime_error("Invalid mod metadata: " + path.string());
+    std::string text(static_cast<size_t>(size), '\0');
+    file.seekg(0);
+    if (!file.read(text.data(), size)) throw std::runtime_error("Cannot read " + path.string());
+    return text;
+}
+static void Write(const std::filesystem::path& path, const std::string& text) {
+    auto tmp = path.string() + ".XXXXXX";
+    const int fd = mkstemp(tmp.data());
+    if (fd < 0) throw std::runtime_error("Cannot create " + path.string());
+    FILE* file = fdopen(fd, "wb");
+    if (!file) close(fd);
+    const bool written = file && fwrite(text.data(), 1, text.size(), file) == text.size();
+    const bool closed = file && fclose(file) == 0;
+    if (!written || !closed || rename(tmp.c_str(), path.c_str()) != 0) {
+        unlink(tmp.c_str());
+        throw std::runtime_error("Cannot save " + path.string());
+    }
+}
+}
+#endif
 #include "core/file_sys/mod_layers.h"
 #include <miniz.h>
 #include <algorithm>
@@ -19,6 +50,7 @@
 namespace Launcher::Mods {
 namespace {
 using File = std::unique_ptr<FILE, decltype(&fclose)>;
+constexpr unsigned ZipDosReparsePoint = 0x0400; // Windows file attribute stored in ZIP metadata
 constexpr unsigned MaxEntries = 20000;
 constexpr uint64_t MaxBytes = 8ull << 30;
 constexpr char ImportMetadata[] = "bbvr-import-v1";
@@ -32,9 +64,13 @@ void Check(bool ok, const std::string& why) {
     if (!ok) throw std::runtime_error(why);
 }
 bool Reparse(const fs::path& p) {
+#ifdef _WIN32
     auto flags = GetFileAttributesW(p.c_str());
     Check(flags != INVALID_FILE_ATTRIBUTES, "Cannot inspect " + PathText(p));
     return (flags & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+#else
+    return fs::is_symlink(fs::symlink_status(p));
+#endif
 }
 void PlainLibrary(const fs::path& p) {
     if (fs::exists(p)) Check(fs::is_directory(p) && !Reparse(p),
@@ -63,10 +99,17 @@ bool AssetFile(const std::string& s) {
     return types.contains(fs::path(s).extension().string());
 }
 fs::path Legacy(const fs::path& game) { auto p = game; return p += L"-mods"; }
+FILE* OpenFile(const fs::path& path, bool create) {
+#ifdef _WIN32
+    return _wfopen(path.c_str(), create ? L"wbx" : L"rb");
+#else
+    return fopen(path.c_str(), create ? "wbx" : "rb");
+#endif
+}
 struct Archive {
     File file;
     mz_zip_archive zip{};
-    explicit Archive(const fs::path& path) : file(_wfopen(path.c_str(), L"rb"), fclose) {
+    explicit Archive(const fs::path& path) : file(OpenFile(path, false), fclose) {
         // miniz reads the ZIP directory before exposing its entry count. Bound its allocations
         // even for a malformed ZIP64 header. File contents themselves are streamed to disk.
         // (static: the captureless allocators below may use it; clang-cl rejects a local one.)
@@ -103,7 +146,7 @@ std::vector<Entry> Entries(Archive& a) {
         std::replace(name.begin(), name.end(), '\\', '/');
         const unsigned kind = (st.m_external_attr >> 16) & 0170000;
         Check((kind == 0 || kind == 0100000 || kind == 0040000) &&
-              !(st.m_external_attr & FILE_ATTRIBUTE_REPARSE_POINT), "Links in a mod ZIP are unsupported.");
+              !(st.m_external_attr & ZipDosReparsePoint), "Links in a mod ZIP are unsupported.");
         if (name.ends_with('/')) name.pop_back();
         std::vector<std::string> parts;
         for (size_t start = 0;;) {
@@ -191,12 +234,12 @@ bool EmptyStage(const Package& p) {
 
 fs::path GameRoot(const fs::path& exe) {
     auto p = fs::absolute(exe).parent_path();
-    auto name = p.filename().wstring();
-    for (const std::wstring suffix : {L"-mods", L"-patch", L"-UPDATE"}) {
-        if (name.ends_with(suffix)) {
-            auto base = p.parent_path() / name.substr(0, name.size() - suffix.size());
+    auto name = p.filename().native();
+    for (const fs::path suffix : {"-mods", "-patch", "-UPDATE"}) {
+        if (name.ends_with(suffix.native())) {
+            auto base = p.parent_path() / name.substr(0, name.size() - suffix.native().size());
             auto archive = base;
-            archive += L".zar";
+            archive += ".zar";
             if (fs::is_directory(base) || fs::is_regular_file(archive)) return base;
         }
     }
@@ -222,7 +265,7 @@ std::vector<Package> List(const fs::path& game) {
 }
 
 Package Import(const fs::path& game, const fs::path& zip) {
-    Check(_wcsicmp(zip.extension().c_str(), L".zip") == 0, "Choose a ZIP file.");
+    Check(Lower(PathText(zip.extension())) == ".zip", "Choose a ZIP file.");
     Archive archive(zip);
     const auto entries = Entries(archive);
     const auto root = GameMods::Library(game);
@@ -249,7 +292,7 @@ Package Import(const fs::path& game, const fs::path& zip) {
     Check(fs::create_directory(stage), "This ZIP is already being imported. Wait for it to finish.");
     try {
         // Write the ownership marker before extracting the first asset so an interrupted import is recoverable.
-        File marker(_wfopen((stage / "bbvr-package").c_str(), L"wbx"), fclose);
+        File marker(OpenFile(stage / "bbvr-package", true), fclose);
         const auto owner = GameMods::Owner;
         Check(marker && fwrite(owner.data(), 1, owner.size(), marker.get()) == owner.size() &&
               fclose(marker.release()) == 0, "Cannot start the import. Check the free space and write access beside the game folder.");
@@ -263,7 +306,7 @@ Package Import(const fs::path& game, const fs::path& zip) {
             fs::create_directories(path.parent_path(), ec);
             Check(!ec, "Could not create the folder for " + PathText(e.dest) +
                   ". Check free space, write access, and whether the ZIP uses the same path for a file and a folder.");
-            File file(_wfopen(path.c_str(), L"wbx"), fclose);
+            File file(OpenFile(path, true), fclose);
             Check(file && mz_zip_reader_extract_to_cfile(&archive.zip, e.index, file.get(), 0) &&
                   fclose(file.release()) == 0, "Could not extract " + PathText(e.dest) + ". Check free disk space and try a fresh copy of the ZIP.");
             file_list << e.size << '\t' << e.dest.generic_string() << '\n';
@@ -319,7 +362,8 @@ Report Scan(const fs::path& game, const Package& pkg) {
         if (!entry.is_regular_file()) continue;
         ++report.files;
         const auto rel = entry.path().lexically_relative(content);
-        const auto text = Utf8(rel.generic_wstring());
+        const auto bytes = rel.generic_u8string();
+        const std::string text(bytes.begin(), bytes.end());
         if (expected) {
             const auto found = expected->find(Lower(text));
             if (found != expected->end()) {
@@ -422,10 +466,15 @@ void CheckForLaunch(const fs::path& game, const fs::path& runtime) {
     std::erase_if(packages, [](const auto& pkg) { return !pkg.enabled; });
     if (packages.empty()) return;
     // Inspect the executable's export table without starting it or invoking any code in it.
+#ifdef _WIN32
     const auto image = LoadLibraryExW(runtime.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
     const bool supported = image && GetProcAddress(image, "BldbrneVRManagedModsV1");
     if (image) FreeLibrary(image);
     Check(supported, "This emulator does not support launcher-managed mods. Select the updated Bldbrne-VR runtime or disable imported mods.");
+#else
+    // The native launcher ships with and starts only its sibling runtime.
+    (void)runtime;
+#endif
     for (const auto& active : packages) {
         auto r = Scan(game, active);
         if (!r.conflicts.empty()) throw std::runtime_error(PathText(active.path.stem()) + ": " + r.conflicts.front());

@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 #pragma once
 // The launcher's backup a soft save stands on (2026-10-30, the user: soft save for every player,
 // not only the portable trial). The launcher backs a player's saves up at every launch

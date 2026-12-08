@@ -187,7 +187,8 @@ enum class LampBinary : Word {
     FiveLampPass = 8, // same shortcut on High, which consumes the fifth packed verdict
 };
 constexpr Word ShaderBinaryVersion(Scope scope, LampBinary lamp = LampBinary::None,
-                                   bool fog_composite = false) {
+                                   bool fog_composite = false, bool unrolled_ao = false,
+                                   bool moon_shadow = false, bool stable_bounce = false) {
     static_assert((Tag & 1u) == 0);
     // The surface composite reads the sign of the shared light's core as its shadow mode: its own
     // bit of the revision, above every lamp kind, so every kind with or without it has a word of
@@ -195,10 +196,14 @@ constexpr Word ShaderBinaryVersion(Scope scope, LampBinary lamp = LampBinary::No
     // FiveLampPass's word. The loader checks each meta's word against that meta's own spec, so
     // no binary was ever taken for another; a word shared by two kinds was only ambiguous).
     constexpr Word FogCompositeBit = Word{1} << (RevisionBits - 1);
-    static_assert(VrRevision + static_cast<Word>(LampBinary::FiveLampPass) < FogCompositeBit,
-                  "the lamp kinds' revisions must stay below the fog composite's bit");
+    constexpr Word UnrolledAoBit = Word{1} << (RevisionBits - 2);
+    constexpr Word MoonShadowBit = Word{1} << (RevisionBits - 3);
+    constexpr Word BounceRevision = 4; // Four nearby donors with receiver-limited luminance.
+    static_assert(VrRevision + static_cast<Word>(LampBinary::FiveLampPass) + BounceRevision < MoonShadowBit,
+                  "the lamp revisions must fit below the effect bits");
     const Word revision =
-        (VrRevision + static_cast<Word>(lamp)) | (fog_composite ? FogCompositeBit : 0u);
+        (VrRevision + static_cast<Word>(lamp) + (stable_bounce ? BounceRevision : 0u)) | (fog_composite ? FogCompositeBit : 0u) |
+        (unrolled_ao ? UnrolledAoBit : 0u) | (moon_shadow ? MoonShadowBit : 0u);
     return Encode(UpstreamShaderVersion, ScopedRevision(scope), revision) |
            (lamp != LampBinary::None ? Word{1} << 28 : 0u);
 }

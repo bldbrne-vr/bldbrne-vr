@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #pragma once
 
@@ -61,21 +61,35 @@ struct Switches {
     bool operator==(const Switches&) const = default;
 };
 
-/// Global epoch of every memo here: a memo entry is valid only while its stored epoch equals the
-/// current one. Bumped by a switch toggle and by any change of the program cache's permutations.
-/// Never 0 (0 marks an empty entry).
+/// Adding a shader permutation advances the shared shader generation. Texture bindings
+/// retain their separate generation because their descriptors and image registry are unchanged.
+/// Zero marks an empty entry in both generations.
 inline std::atomic<u32> g_epoch{1};
+inline std::atomic<u32> g_texture_binding_epoch{1};
 
 inline u32 Epoch() noexcept {
     return g_epoch.load(std::memory_order_relaxed);
 }
 
-inline void BumpEpoch() noexcept {
-    u32 e = g_epoch.load(std::memory_order_relaxed) + 1;
-    if (e == 0) {
-        e = 1;
+inline u32 TextureBindingEpoch() noexcept {
+    return g_texture_binding_epoch.load(std::memory_order_relaxed);
+}
+
+inline void AdvanceEpoch(std::atomic<u32>& epoch) noexcept {
+    u32 next = epoch.load(std::memory_order_relaxed) + 1;
+    if (next == 0) {
+        next = 1;
     }
-    g_epoch.store(e, std::memory_order_relaxed);
+    epoch.store(next, std::memory_order_relaxed);
+}
+
+inline void BumpShaderPermutationEpoch() noexcept {
+    AdvanceEpoch(g_epoch);
+}
+
+inline void BumpEpoch() noexcept {
+    BumpShaderPermutationEpoch();
+    AdvanceEpoch(g_texture_binding_epoch);
 }
 
 /// The switches in force. Apply() replaces them; any difference bumps the epoch (returns true).

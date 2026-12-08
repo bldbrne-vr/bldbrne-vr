@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #include "core/vr/messenger_gift.h"
 #include <algorithm>
@@ -32,6 +32,7 @@
 #include "core/vr/bloodborne_respec.h"
 #include "core/vr/bloodborne_motion.h"
 #include "core/vr/bloodborne_pose.h"
+#include "core/vr/bloodborne_push.h"
 #include "core/vr/bloodborne_quickitems.h"
 #include "core/vr/bloodborne_status.h"
 #include "core/vr/bloodborne_transform.h"
@@ -178,6 +179,10 @@ bool g_heal = false;      // instant injection installed
 bool g_cinematic = false; // cinematic detection runs in the hook
 bool g_motion = false;    // the dodge comfort camera's motion signals are read in the hook
 UseGoodsFn g_use_goods = nullptr;
+// UseGoodsNow's own (another caller's item use): set whenever the function is matched, whatever
+// the injection is set to (inject = 0 leaves g_use_goods unset).
+UseGoodsFn g_use_goods_any = nullptr;
+u8* g_use_goods_base = nullptr;
 VialCountFn g_vial_count = nullptr;
 std::unique_ptr<Xbyak::CodeGenerator> g_code;
 std::atomic_bool g_busy{false}; // re-entrancy guard (main player only)
@@ -777,6 +782,7 @@ void OnMainPlayerUpdate(u8* player) {
     LampsSiteA(player);       // lamp requests: native game calls on the player update thread
     RespecSiteA(player);      // the Doll's respec: its menu closed, a crash's Blood Echoes back
     EnemyBarsUpdate();        // the enemy HP bars switch's log (ui_enemy_hp_bars)
+    PushUpdate(player);       // pushes of live characters: stale ones end (and VR_PUSH_TEST)
     TestHurt(player);         // VR_HEAL_TEST_HURT only
     HealSignalUpdate(player); // the heal vignette's item heals
     VitalsSiteA(g_base, player); // HP, rally, stamina, bullets for the wrist gauge (hud_vitals)
@@ -890,6 +896,10 @@ void InstallPlayerHook(VAddr base, u64 size) {
     // two functions it calls, the cinematic detection its own signatures (it logs them).
     const bool hook_ok = site_ok && main_ok;
     const bool heal_ok = settings.inject && hook_ok && use_goods_ok && vial_count_ok;
+    if (use_goods_ok) {
+        g_use_goods_base = module;
+        g_use_goods_any = reinterpret_cast<UseGoodsFn>(module + UseGoodsRva);
+    }
     if (settings.inject && !heal_ok) {
         LOG_WARNING(Core,
                     "VR heal: base={:#x} siteA sig={} usegoods={} vialcount={} ismain={} "
@@ -970,6 +980,20 @@ void InstallPlayerHook(VAddr base, u64 size) {
 
 bool IsHealInstalled() {
     return g_heal;
+}
+
+bool UseGoodsNow(u8* player, s32 goods) {
+    u8* const base = g_use_goods_base;
+    if (g_use_goods_any == nullptr || base == nullptr || !Plausible(player)) {
+        return false;
+    }
+    u8* const vtable = Read<u8*>(player);
+    u8* const use_goods = Plausible(vtable) ? Read<u8*>(vtable + OffsetVtableUseGoods) : nullptr;
+    if ((vtable != base + PlayerVtableRva && vtable != base + PlayerVtableRva2) ||
+        use_goods != base + UseGoodsRva || Read<s32>(player + OffsetItemUseState) != 0) {
+        return false;
+    }
+    return g_use_goods_any(player, goods, -1) != 0;
 }
 
 bool ItemUseForbidden(const u8* player) {

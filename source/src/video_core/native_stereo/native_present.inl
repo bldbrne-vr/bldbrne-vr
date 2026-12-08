@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 // Scratchpad native stereo: crop/format-copy the two rendered layers; no DIBR reconstruction.
 bool Presenter::RecordNativeStereo(vk::CommandBuffer cmd, Frame& frame, VideoCore::Image& source, vk::Extent2D size, vk::Format guest_view_format) {
     if (!openxr_presenter || !frame.vr_tag.immersive || !source.native_stereo) return false;
@@ -133,8 +133,11 @@ bool Presenter::RecordNativeStereo(vk::CommandBuffer cmd, Frame& frame, VideoCor
     const auto burst_now = std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
     const float visceral = settings.riposte_style ? VR::Riposte::Strength(burst_now) : 0.0f;
+    // (The Rifle Spear's impale: the roar's red, smaller; core/vr/rifle_spear.h ImpaleFlash.)
     const float roar = settings.riposte_style && !frame.vr_tag.record.menu
-                           ? VR::Bloodborne::BeastRoarScreenStrength(burst_now) : 0.0f;
+                           ? std::max(VR::Bloodborne::BeastRoarScreenStrength(burst_now),
+                                      VR::RifleSpear::ImpaleFlashNow(burst_now))
+                           : 0.0f;
     const float riposte = std::max(visceral, roar);
     static bool riposte_shown = false;
     if ((riposte > .0001f) != riposte_shown) {
@@ -155,12 +158,36 @@ bool Presenter::RecordNativeStereo(vk::CommandBuffer cmd, Frame& frame, VideoCor
         LOG_INFO(Render_Vulkan, "VR Kos: the ritual's vision {} (native eyes)",
                  ritual_on ? "shows" : "is gone");
     }
+    // The low-HP edges (core/vr/vitals.h EdgeDraw): the frame thread works them out, this pass
+    // draws them into the eyes (so the desktop window shows them), and the pair says so
+    // (StereoEyes::edges_baked), so the frame thread draws none over it.
+    // (TEST, VR_EDGE_OVERLAY_TEST=1: left to the frame thread's overlay as before, for old
+    // against new pictures.)
+    static const bool edge_here = std::getenv("VR_EDGE_OVERLAY_TEST") == nullptr;
+    const VR::Vitals::EdgeDraw edge = edge_here && !frame.vr_tag.record.menu
+                                          ? VR::Vitals::EdgeDrawNow(burst_now)
+                                          : VR::Vitals::EdgeDraw{};
+    const bool edge_on = edge.alpha > .0005f || edge.rim > .0005f;
+    std::array<float, 4> edge_field{};
+    if (edge_on) {
+        constexpr float Deg = 57.2957795f;
+        const auto& lf = frame.vr_tag.record.eye_located_fov;
+        edge_field = {std::max(-lf[0].angle_left, -lf[1].angle_left) * Deg,
+                      std::max(lf[0].angle_right, lf[1].angle_right) * Deg,
+                      std::max(lf[0].angle_up, lf[1].angle_up) * Deg,
+                      std::max(-lf[0].angle_down, -lf[1].angle_down) * Deg};
+    }
+    const float edge_shift = edge_on ? .5f * NativeStereo::Ipd(frame.vr_tag.record) / edge.depth_m
+                                     : 0.0f;
     const bool process = convert_format || feedback.health > .0001f ||
                          feedback.desaturation > .0001f || color.Active() || riposte > .0001f ||
-                         ritual_on;
+                         ritual_on || edge_on;
+    // (The pass is made with the first eyes too while the edges can come: never at the blow that
+    // first takes HP below 60%.)
     const bool riposte_unmade =
-        settings.riposte_style &&
-        (!native_feedback_pass || (!native_riposte_meter.Ready() && !native_riposte_meter_failed));
+        (settings.riposte_style &&
+         (!native_feedback_pass || (!native_riposte_meter.Ready() && !native_riposte_meter_failed))) ||
+        (settings.vitals_edge && !native_feedback_pass);
     if (process || riposte_unmade) {
         if (!native_feedback_pass) {
             native_feedback_pass = std::make_unique<HostPasses::PostProcessingPass>();
@@ -232,6 +259,7 @@ bool Presenter::RecordNativeStereo(vk::CommandBuffer cmd, Frame& frame, VideoCor
     static const bool fsr1_probe = std::getenv("VR_NATIVE_FSR1_PROBE") != nullptr;
     OpenXRPresenter::StereoEyes stereo{};
     stereo.image_format = format;
+    stereo.edges_baked = edge_on; // (edge_on makes `process`: the pass below draws them)
     for (u32 eye=0;eye<2;++eye) {
         const auto crop=crops[eye].rect;
         ASSERT(crop.offset.x>=0 && crop.offset.y>=0 && u32(crop.offset.x)+crop.extent.width<=world_size.width && u32(crop.offset.y)+crop.extent.height<=world_size.height);
@@ -281,9 +309,12 @@ bool Presenter::RecordNativeStereo(vk::CommandBuffer cmd, Frame& frame, VideoCor
                  .source_offset = {crop.offset.x, crop.offset.y},
                  .riposte = riposte, .roar_palette = roar > visceral ? 1u : 0u,
                  .ritual = ritual,
-                 .ritual_view = {float(crop.extent.width), float(crop.extent.height), 0, 0},
+                 .ritual_view = {float(crop.extent.width), float(crop.extent.height),
+                                 eye == 0 ? -edge_shift : edge_shift, 0},
                  .ritual_fov = {std::tan(crops[eye].fov.angle_left), std::tan(crops[eye].fov.angle_right),
-                                std::tan(crops[eye].fov.angle_up), std::tan(crops[eye].fov.angle_down)}},
+                                std::tan(crops[eye].fov.angle_up), std::tan(crops[eye].fov.angle_down)},
+                 .edge = {edge.alpha, edge.fit_inner, edge.fit_full, edge.rim},
+                 .edge_field = edge_field},
                 riposte_meter);
         } else {
             const vk::ImageCopy region{

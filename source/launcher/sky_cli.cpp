@@ -6,15 +6,19 @@ namespace fs = std::filesystem;
 // sky_cli [--weapons] <game folder> <user folder> [upscaler folder]: makes the sharper skies (the
 // sharper weapons) as the launcher's button does, printing its progress. sky_cli [--weapons]
 // --remove <user folder> deletes them.
+#ifdef _WIN32
 int wmain(int argc, wchar_t **argv) {
+#else
+int main(int argc, char **argv) {
+#endif
     try {
         Skies::Kind kind = Skies::Kind::Skies;
-        if (argc >= 2 && std::wstring_view(argv[1]) == L"--weapons") {
+        if (argc >= 2 && fs::path(argv[1]) == "--weapons") {
             kind = Skies::Kind::Weapons;
             ++argv;
             --argc;
         }
-        if (argc == 3 && std::wstring_view(argv[1]) == L"--remove") {
+        if (argc == 3 && fs::path(argv[1]) == "--remove") {
             Skies::Remove(argv[2], kind);
             std::cout << "removed\n";
             return 0;

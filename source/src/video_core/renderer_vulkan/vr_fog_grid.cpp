@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 #include "video_core/renderer_vulkan/vr_fog_grid.h"
 #include <array>
 #include <vk_mem_alloc.h>
@@ -93,6 +93,7 @@ bool VrFogGrid::Init() {
     // them, else four.
     const bool two = physical.getFeatures().shaderStorageImageExtendedFormats && usable(vk::Format::eR16G16Sfloat);
     world_format = two ? vk::Format::eR16G16Sfloat : vk::Format::eR16G16B16A16Sfloat;
+    const char* const rolling = Shader::Optimization::AirLight::Mist::RollingFog() ? "ROLLING_FOG=1" : "ROLLING_FOG=0";
     const char* const lit_define = one ? "LIT_FORMAT=r16f" : "LIT_FORMAT=rgba16f";
     const char* const world_define = two ? "WORLD_FORMAT=rg16f" : "WORLD_FORMAT=rgba16f";
     {
@@ -115,7 +116,7 @@ bool VrFogGrid::Init() {
         }
         world_layout = std::move(wl.value);
         const auto world_module =
-            Compile(HostShaders::VR_FOG_GRID_COMP, stage, device, {lit_define, world_define, "WORLD_VOLUME=1"});
+            Compile(HostShaders::VR_FOG_GRID_COMP, stage, device, {lit_define, world_define, "WORLD_VOLUME=1", rolling});
         if (!world_module) {
             return false;
         }
@@ -160,7 +161,7 @@ bool VrFogGrid::Init() {
         }
         stir_pipeline = std::move(sp.value);
     }
-    const auto module = Compile(HostShaders::VR_FOG_GRID_COMP, stage, device, {lit_define, world_define});
+    const auto module = Compile(HostShaders::VR_FOG_GRID_COMP, stage, device, {lit_define, world_define, rolling});
     if (!module) {
         return false;
     }

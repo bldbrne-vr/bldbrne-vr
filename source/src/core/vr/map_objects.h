@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 #pragma once
 
@@ -207,12 +207,20 @@ struct NoHaloSpot {
 // The Research Hall (m35_00, 2026-11-25): a steady warm light (5 m, 2.00 1.22 0.54) hung in the
 // middle of the archway past its lamp, nearly 10 m from any object: its glow floated mid-arch
 // between the candles on either side. The lamp's own light keeps its glow.
+// The Fishing Hamlet (m36_00, 2026-12-05, the user: "the brightest light is ... right outside the
+// shortcut gate" by the Lighthouse Hut): a steady warm light of the map's light file (4 m, 3.50
+// 2.46 1.78) hung in the air 2 m off the gate, no flame at it: a ball of glow in the Hamlet's mist.
+// And three of the candle poles' own kind (4 m, flickering) under the roof of the hut on the upper
+// level, no pole and no flame at them (the hut's candles stand on its posts): balls under the rafters.
 inline constexpr std::array NoHaloSpots{
     NoHaloSpot{0x2200, -449.84f, 1539.09f, -277.38f}, NoHaloSpot{0x2200, -445.24f, 1539.09f, -269.51f},
     NoHaloSpot{0x2200, -440.80f, 1539.09f, -261.64f}, NoHaloSpot{0x2200, -436.59f, 1539.09f, -254.46f},
     NoHaloSpot{0x2200, -438.28f, 1539.09f, -283.89f}, NoHaloSpot{0x2200, -433.68f, 1539.09f, -276.03f},
     NoHaloSpot{0x2200, -429.24f, 1539.09f, -268.16f}, NoHaloSpot{0x2200, -425.02f, 1539.09f, -260.98f},
     NoHaloSpot{0x2300, -327.46f, 1559.85f, -824.03f},
+    NoHaloSpot{0x2400, -632.44f, 1612.25f, -864.06f},
+    NoHaloSpot{0x2400, -614.97f, 1611.94f, -865.56f}, NoHaloSpot{0x2400, -610.71f, 1611.94f, -863.73f},
+    NoHaloSpot{0x2400, -607.05f, 1611.94f, -865.82f},
 };
 inline constexpr float NoHaloSpotM = 0.5f;
 // The maps a no-halo model lies in (MapFiles' area and block): their files are read. (The spots

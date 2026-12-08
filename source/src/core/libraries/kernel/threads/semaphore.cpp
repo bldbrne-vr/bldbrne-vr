@@ -2,18 +2,26 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <array>
+#include <atomic>
+#include <bit>
 #include <condition_variable>
 #include <list>
+#include <memory>
 #include <mutex>
+#include <new>
+#include <optional>
 #include <semaphore>
-
-#include "core/libraries/kernel/sync/semaphore.h"
+#include <thread>
+#include <vector>
 
 #include "common/logging/log.h"
 #include "common/slot_vector.h"
 #include "core/libraries/kernel/kernel.h"
 #include "core/libraries/kernel/orbis_error.h"
 #include "core/libraries/kernel/posix_error.h"
+#include "core/libraries/kernel/sync/sema_wake_delivery.h"
+#include "core/libraries/kernel/sync/semaphore.h"
 #include "core/libraries/kernel/threads/pthread.h"
 #include "core/libraries/kernel/time.h"
 #include "core/libraries/libs.h"
@@ -149,220 +157,397 @@ static s32 PthreadSemWait(PthreadSem* sem, const OrbisKernelTimespec* abstime, u
     }
 }
 
-class OrbisSem {
-public:
-    OrbisSem(s32 init_count, s32 max_count, std::string_view name, bool is_fifo)
-        : name{name}, token_count{init_count}, max_count{max_count}, init_count{init_count},
-          is_fifo{is_fifo} {}
-    ~OrbisSem() = default;
-
-    s32 Wait(bool can_block, s32 need_count, u32* timeout) {
-        std::unique_lock lk{mutex};
-        if (token_count >= need_count) {
-            token_count -= need_count;
-            return ORBIS_OK;
-        }
-        if (!can_block) {
-            return ORBIS_KERNEL_ERROR_EBUSY;
-        }
-
-        if (timeout && *timeout == 0) {
-            return ORBIS_KERNEL_ERROR_ETIMEDOUT;
-        }
-
-        // Create waiting thread object and add it into the list of waiters.
-        WaitingThread waiter{need_count, is_fifo};
-        const auto it = AddWaiter(&waiter);
-
-        // Perform the wait.
-        const s32 result = waiter.Wait(lk, timeout);
-        if (result == ORBIS_KERNEL_ERROR_ETIMEDOUT) {
-            wait_list.erase(it);
-        }
-        return result;
-    }
-
-    bool Signal(s32 signal_count) {
-        std::scoped_lock lk{mutex};
-        if (token_count + signal_count > max_count) {
-            return false;
-        }
-        token_count += signal_count;
-
-        // Wake up threads in order of priority.
-        for (auto it = wait_list.begin(); it != wait_list.end();) {
-            auto* waiter = *it;
-            if (waiter->need_count > token_count) {
-                ++it;
-                continue;
-            }
-            it = wait_list.erase(it);
-            token_count -= waiter->need_count;
-            waiter->was_signaled = true;
-            waiter->sem.release();
-        }
-
-        return true;
-    }
-
-    s32 Cancel(s32 set_count, s32* num_waiters) {
-        std::scoped_lock lk{mutex};
-        if (num_waiters) {
-            *num_waiters = static_cast<s32>(wait_list.size());
-        }
-        for (auto* waiter : wait_list) {
-            waiter->was_canceled = true;
-            waiter->sem.release();
-        }
-        wait_list.clear();
-        token_count = set_count < 0 ? init_count : set_count;
-        return ORBIS_OK;
-    }
-
-    void Delete() {
-        std::scoped_lock lk{mutex};
-        for (auto* waiter : wait_list) {
-            waiter->was_deleted = true;
-            waiter->sem.release();
-        }
-        wait_list.clear();
-    }
-
-public:
-    struct WaitingThread {
-        BinarySemaphore sem;
-        u32 priority;
-        s32 need_count;
-        std::string thr_name;
-        bool was_signaled{};
-        bool was_deleted{};
-        bool was_canceled{};
-
-        explicit WaitingThread(s32 need_count, bool is_fifo)
-            : sem{0}, priority{0}, need_count{need_count} {
-            // Retrieve calling thread priority for sorting into waiting threads list.
-            if (!is_fifo) {
-                priority = g_curthread->attr.prio;
-            }
-
-            thr_name = g_curthread->name;
-        }
-
-        [[nodiscard]] s32 GetResult() const {
-            if (was_signaled) {
-                return ORBIS_OK;
-            }
-            if (was_deleted) {
-                return ORBIS_KERNEL_ERROR_EACCES;
-            }
-            if (was_canceled) {
-                return ORBIS_KERNEL_ERROR_ECANCELED;
-            }
-            return ORBIS_KERNEL_ERROR_ETIMEDOUT;
-        }
-
-        s32 Wait(std::unique_lock<std::mutex>& lk, u32* timeout) {
-            lk.unlock();
-            if (!timeout) {
-                // Wait indefinitely until we are woken up.
-                sem.acquire();
-                lk.lock();
-            } else {
-                // Wait until timeout runs out, recording how much remaining time there was.
-                const auto start = std::chrono::high_resolution_clock::now();
-                sem.try_acquire_for(std::chrono::microseconds(*timeout));
-                const auto end = std::chrono::high_resolution_clock::now();
-                const auto time =
-                    std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
-                lk.lock();
-                if (was_signaled) {
-                    *timeout -= time;
-                } else {
-                    *timeout = 0;
-                }
-            }
-            return GetResult();
-        }
-    };
-
-    using WaitList = std::list<WaitingThread*>;
-
-    WaitList::iterator AddWaiter(WaitingThread* waiter) {
-        // Insert at the end of the list for FIFO order.
-        if (is_fifo) {
-            wait_list.push_back(waiter);
-            return --wait_list.end();
-        }
-        // Find the first with lower priority (greater number) than us and insert right before it.
-        auto it = wait_list.begin();
-        while (it != wait_list.end() && (*it)->priority <= waiter->priority) {
-            ++it;
-        }
-        return wait_list.insert(it, waiter);
-    }
-
-    WaitList wait_list;
-    std::string name;
-    std::atomic<s32> token_count;
-    std::mutex mutex;
-    s32 max_count;
-    s32 init_count;
-    bool is_fifo;
-};
-
 using OrbisKernelSema = Common::SlotId;
 
-static Common::SlotVector<std::unique_ptr<OrbisSem>> orbis_sems;
+// A sleeper in sceKernelWaitSema: a node on its own stack, linked into its semaphore's wait list
+// under that semaphore's lock.
+struct SemaWaiter {
+    // The sleeper's wake. Creating and closing a Windows semaphore for every sleep was two
+    // system calls under the semaphore's lock, about 12,000 times a second in Bloodborne, so a
+    // guest thread sleeps on its own (Pthread::sema_wake), which is empty between waits.
+    // A wait inside a wait (a signal handler's) and a caller with no thread record get a
+    // private one, as every wait once did.
+    // The flags below are the truth and the semaphore only says "look at them": a wait takes
+    // every wake it is sent, and a wake onto a count that is somehow already there is
+    // dropped by the semaphore (SemaWake), never a failed check.
+    std::optional<SemaWake> own;
+    Pthread* const lender;
+    SemaWake& sem;
+    SemaWaiter* prev{};
+    SemaWaiter* next{};
+    u32 priority{};
+    s32 need_count;
+    bool linked{};
+    bool was_signaled{};
+    bool was_deleted{};
+    bool was_canceled{};
+    // The waker's last touch of this node. A signal wakes its sleepers after it has let go of
+    // the semaphore's lock (see sceKernelSignalSema), so a woken sleeper stays in its wait
+    // until this is set: the node and its semaphore are never used after the wait has returned.
+    SemaWakeDelivery delivery;
+
+    explicit SemaWaiter(s32 need_count_)
+        : lender{g_curthread != nullptr && !g_curthread->sema_wake_lent ? g_curthread : nullptr},
+          sem{lender != nullptr ? lender->sema_wake : own.emplace(0)}, need_count{need_count_} {
+        if (lender != nullptr) {
+            lender->sema_wake_lent = true;
+        }
+    }
+
+    ~SemaWaiter() {
+        if (lender != nullptr) {
+            lender->sema_wake_lent = false;
+        }
+    }
+
+    SemaWaiter(const SemaWaiter&) = delete;
+    SemaWaiter& operator=(const SemaWaiter&) = delete;
+
+    [[nodiscard]] bool Woken() const {
+        return was_signaled || was_deleted || was_canceled;
+    }
+
+    [[nodiscard]] s32 GetResult() const {
+        if (was_signaled) {
+            return ORBIS_OK;
+        }
+        if (was_deleted) {
+            return ORBIS_KERNEL_ERROR_EACCES;
+        }
+        if (was_canceled) {
+            return ORBIS_KERNEL_ERROR_ECANCELED;
+        }
+        return ORBIS_KERNEL_ERROR_ETIMEDOUT;
+    }
+};
+
+// The lock of one semaphore. On Windows the bare slim lock: 8 bytes, so the lock, the token
+// count and the wait list of a semaphore share one cache line (std::mutex there is 80 bytes).
+#ifdef _WIN64
+class SemaLock {
+public:
+    void lock() noexcept {
+        AcquireSRWLockExclusive(&srw);
+    }
+    void unlock() noexcept {
+        ReleaseSRWLockExclusive(&srw);
+    }
+
+private:
+    SRWLOCK srw = SRWLOCK_INIT;
+};
+#else
+using SemaLock = std::mutex;
+#endif
+
+// One guest semaphore, whole, on one cache line of its own: a busy semaphore is handed between
+// the game's threads thousands of times a second, and every separate piece of memory a call
+// touches has to travel between cores each time (measured: a token passed between two cores
+// cost 2.5 times as much when the lock, the table entry and the state lived apart).
+//
+// Slots are never freed and never move, so a call that races a delete, or carries a stale or
+// reused handle, still finds valid memory: it takes the slot's lock and sees what is there now.
+// No reference counts, no table lock on the way in.
+struct alignas(64) SemaSlot {
+    SemaLock lock;
+    SemaWaiter* head{};
+    SemaWaiter* tail{};
+    s32 token_count{};
+    s32 max_count{};
+    s32 init_count{};
+    bool is_fifo{};
+    bool alive{};
+
+    void SpendTokens(s32 count) {
+        // Preserve the former atomic counter's 32-bit arithmetic for all guest inputs.
+        token_count = static_cast<s32>(static_cast<s64>(token_count) - count);
+    }
+
+    void Link(SemaWaiter* waiter) {
+        SemaWaiter* after = tail; // FIFO: at the end
+        if (!is_fifo) {
+            // Before the first with a lower priority (a greater number) than ours.
+            after = nullptr;
+            for (SemaWaiter* it = head; it != nullptr && it->priority <= waiter->priority;
+                 it = it->next) {
+                after = it;
+            }
+        }
+        waiter->prev = after;
+        waiter->next = after != nullptr ? after->next : head;
+        (after != nullptr ? after->next : head) = waiter;
+        (waiter->next != nullptr ? waiter->next->prev : tail) = waiter;
+        waiter->linked = true;
+    }
+
+    void Unlink(SemaWaiter* waiter) {
+        (waiter->prev != nullptr ? waiter->prev->next : head) = waiter->next;
+        (waiter->next != nullptr ? waiter->next->prev : tail) = waiter->prev;
+        waiter->prev = waiter->next = nullptr;
+        waiter->linked = false;
+    }
+
+    // Under the lock. Every sleeper is flagged, unlinked and woken.
+    template <typename Flag>
+    s32 WakeAll(Flag&& flag) {
+        s32 count = 0;
+        while (SemaWaiter* waiter = head) {
+            Unlink(waiter);
+            flag(*waiter);
+            waiter->delivery.Deliver(waiter->sem);
+            ++count;
+        }
+        return count;
+    }
+};
+#ifdef _WIN64
+static_assert(sizeof(SemaSlot) == 64, "a guest semaphore is one cache line");
+#endif
+
+// Handles are slot numbers. Slots live in blocks that are allocated once and kept for the life
+// of the process; the table of blocks is read without a lock.
+static constexpr u32 SemaBlockShift = 8;
+static constexpr u32 SemaBlockSlots = 1u << SemaBlockShift;
+static constexpr u32 SemaBlockCount = 4096; // 1,048,576 handles
+static std::array<std::atomic<SemaSlot*>, SemaBlockCount> sema_blocks;
+// Creation and deletion keep the guest's slot numbering and LIFO reuse. Only they take this
+// lock, and never together with a slot's lock.
+static std::mutex sema_ids_mutex;
+static std::vector<u32> free_sema_ids;
+static u32 next_sema_id = 0;
+
+static SemaSlot* SlotFor(OrbisKernelSema sem) {
+    const u32 block = sem.index >> SemaBlockShift;
+    if (block >= SemaBlockCount) {
+        return nullptr;
+    }
+    SemaSlot* const slots = sema_blocks[block].load(std::memory_order_acquire);
+    return slots != nullptr ? slots + (sem.index & (SemaBlockSlots - 1)) : nullptr;
+}
+
+// The sleep itself: the slot's lock is dropped while the thread sleeps and held again on return.
+static void SleepOnSlot(SemaSlot& slot, SemaWaiter& waiter, u32* timeout) {
+    slot.lock.unlock();
+    if (!timeout) {
+        // Wait indefinitely until we are woken up. Every waker sets its flag under the lock
+        // before it releases, so a return with no flag is not this wait's wake: sleep again.
+        for (;;) {
+            waiter.sem.acquire();
+            slot.lock.lock();
+            if (waiter.Woken()) {
+                break;
+            }
+            slot.lock.unlock();
+        }
+        return;
+    }
+    // Wait until timeout runs out, recording how much remaining time there was.
+    const auto budget = std::chrono::microseconds(*timeout);
+    const auto start = std::chrono::steady_clock::now();
+    auto left = budget;
+    auto elapsed = left;
+    bool taken;
+    for (;;) {
+        taken = waiter.sem.try_acquire_for(left);
+        elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - start);
+        slot.lock.lock();
+        // A count with no flag is not this wait's wake: sleep out the rest.
+        if (!taken || waiter.Woken() || elapsed >= budget) {
+            break;
+        }
+        left = budget - elapsed;
+        slot.lock.unlock();
+    }
+    // A wake that lands as the wait gives up leaves its count behind: settling the delivery takes it.
+    *timeout = waiter.was_signaled && elapsed < budget
+                   ? static_cast<u32>((budget - elapsed).count())
+                   : 0;
+}
 
 s32 PS4_SYSV_ABI sceKernelCreateSema(OrbisKernelSema* sem, const char* pName, u32 attr,
                                      s32 initCount, s32 maxCount, const void* pOptParam) {
-    if (!pName || attr > 2 || initCount < 0 || maxCount <= 0 || initCount > maxCount) {
+    if (!sem || !pName || attr > 2 || initCount < 0 || maxCount <= 0 || initCount > maxCount) {
         LOG_ERROR(Lib_Kernel, "Semaphore creation parameters are invalid!");
         return ORBIS_KERNEL_ERROR_EINVAL;
     }
-    *sem = orbis_sems.insert(
-        std::move(std::make_unique<OrbisSem>(initCount, maxCount, pName, attr == 1)));
+    OrbisKernelSema id{};
+    SemaSlot* slot{};
+    {
+        std::scoped_lock ids_lock{sema_ids_mutex};
+        if (!free_sema_ids.empty()) {
+            id = OrbisKernelSema{free_sema_ids.back()};
+            free_sema_ids.pop_back();
+        } else {
+            const u32 block = next_sema_id >> SemaBlockShift;
+            if (block >= SemaBlockCount) {
+                return ORBIS_KERNEL_ERROR_ENOMEM;
+            }
+            if (sema_blocks[block].load(std::memory_order_relaxed) == nullptr) {
+                auto* slots = new (std::nothrow) SemaSlot[SemaBlockSlots]{};
+                if (slots == nullptr) {
+                    return ORBIS_KERNEL_ERROR_ENOMEM;
+                }
+                sema_blocks[block].store(slots, std::memory_order_release);
+            }
+            id = OrbisKernelSema{next_sema_id++};
+            // Every issued handle can come back to the free list without allocating.
+            if (id.index >= free_sema_ids.capacity()) {
+                free_sema_ids.reserve(std::bit_ceil(static_cast<size_t>(id.index) + 1));
+            }
+        }
+        slot = SlotFor(id);
+    }
+    // The handle is nobody's yet: the slot is not alive, so a stray call finds nothing.
+    slot->lock.lock();
+    slot->token_count = initCount;
+    slot->max_count = maxCount;
+    slot->init_count = initCount;
+    slot->is_fifo = attr == 1;
+    slot->alive = true;
+    slot->lock.unlock();
+    *sem = id;
     return ORBIS_OK;
 }
 
 s32 PS4_SYSV_ABI sceKernelWaitSema(OrbisKernelSema sem, s32 needCount, u32* pTimeout) {
     ScratchPacing::Wait scratch_wait(3);
-    if (!orbis_sems.is_allocated(sem)) {
+    SemaSlot* const slot = SlotFor(sem);
+    if (slot == nullptr) {
         return ORBIS_KERNEL_ERROR_ESRCH;
     }
-    return orbis_sems[sem]->Wait(true, needCount, pTimeout);
+    slot->lock.lock();
+    if (!slot->alive) {
+        slot->lock.unlock();
+        return ORBIS_KERNEL_ERROR_ESRCH;
+    }
+    if (slot->token_count >= needCount) {
+        slot->SpendTokens(needCount);
+        slot->lock.unlock();
+        return ORBIS_OK;
+    }
+    if (pTimeout && *pTimeout == 0) {
+        slot->lock.unlock();
+        return ORBIS_KERNEL_ERROR_ETIMEDOUT;
+    }
+    SemaWaiter waiter{needCount};
+    if (!slot->is_fifo) {
+        // Retrieve calling thread priority for sorting into waiting threads list.
+        waiter.priority = g_curthread->attr.prio;
+    }
+    slot->Link(&waiter);
+    SleepOnSlot(*slot, waiter, pTimeout);
+    // Woken: the waker unlinked it. Timed out: still on this semaphore's list (a delete or a
+    // cancel in between would have woken it), so take it off.
+    if (waiter.linked) {
+        slot->Unlink(&waiter);
+    }
+    const s32 result = waiter.GetResult();
+    slot->lock.unlock();
+    if (waiter.Woken()) {
+        waiter.delivery.Settle(waiter.sem, waiter.lender != nullptr);
+    }
+    return result;
 }
 
 s32 PS4_SYSV_ABI sceKernelSignalSema(OrbisKernelSema sem, s32 signalCount) {
-    if (!orbis_sems.is_allocated(sem)) {
+    SemaSlot* const slot = SlotFor(sem);
+    if (slot == nullptr) {
         return ORBIS_KERNEL_ERROR_ESRCH;
     }
-    if (!orbis_sems[sem]->Signal(signalCount)) {
+    slot->lock.lock();
+    if (!slot->alive) {
+        slot->lock.unlock();
+        return ORBIS_KERNEL_ERROR_ESRCH;
+    }
+    const s64 next_count = static_cast<s64>(slot->token_count) + signalCount;
+    if (next_count > slot->max_count) {
+        slot->lock.unlock();
         return ORBIS_KERNEL_ERROR_EINVAL;
+    }
+    slot->token_count = static_cast<s32>(next_count);
+    // Wake up threads in order of priority. They are chosen, paid and flagged under the lock
+    // and woken after it is released: a sleeper woken while its waker still held the lock ran
+    // straight into that lock and went back to sleep on it (measured in the game: 2.4 us of a
+    // sleeper's own time per wait and 2.8 us per signal, 630 us of CPU a frame in the Woods).
+    constexpr int Batch = 16;
+    SemaWaiter* woken[Batch];
+    int count = 0;
+    for (SemaWaiter* waiter = slot->head; waiter != nullptr;) {
+        SemaWaiter* const following = waiter->next;
+        if (waiter->need_count <= slot->token_count) {
+            slot->Unlink(waiter);
+            slot->SpendTokens(waiter->need_count);
+            waiter->was_signaled = true;
+            if (count < Batch) {
+                woken[count++] = waiter;
+            } else {
+                waiter->delivery.Deliver(waiter->sem);
+            }
+        }
+        waiter = following;
+    }
+    slot->lock.unlock();
+    for (int i = 0; i < count; ++i) {
+        woken[i]->delivery.Deliver(woken[i]->sem);
     }
     return ORBIS_OK;
 }
 
 s32 PS4_SYSV_ABI sceKernelPollSema(OrbisKernelSema sem, s32 needCount) {
-    if (!orbis_sems.is_allocated(sem)) {
+    SemaSlot* const slot = SlotFor(sem);
+    if (slot == nullptr) {
         return ORBIS_KERNEL_ERROR_ESRCH;
     }
-    return orbis_sems[sem]->Wait(false, needCount, nullptr);
+    slot->lock.lock();
+    s32 result = ORBIS_KERNEL_ERROR_ESRCH;
+    if (slot->alive) {
+        if (slot->token_count >= needCount) {
+            slot->SpendTokens(needCount);
+            result = ORBIS_OK;
+        } else {
+            result = ORBIS_KERNEL_ERROR_EBUSY;
+        }
+    }
+    slot->lock.unlock();
+    return result;
 }
 
 s32 PS4_SYSV_ABI sceKernelCancelSema(OrbisKernelSema sem, s32 setCount, s32* pNumWaitThreads) {
-    if (!orbis_sems.is_allocated(sem)) {
+    SemaSlot* const slot = SlotFor(sem);
+    if (slot == nullptr) {
         return ORBIS_KERNEL_ERROR_ESRCH;
     }
-    return orbis_sems[sem]->Cancel(setCount, pNumWaitThreads);
+    slot->lock.lock();
+    if (!slot->alive) {
+        slot->lock.unlock();
+        return ORBIS_KERNEL_ERROR_ESRCH;
+    }
+    const s32 waiters = slot->WakeAll([](SemaWaiter& waiter) { waiter.was_canceled = true; });
+    if (pNumWaitThreads) {
+        *pNumWaitThreads = waiters;
+    }
+    slot->token_count = setCount < 0 ? slot->init_count : setCount;
+    slot->lock.unlock();
+    return ORBIS_OK;
 }
 
 s32 PS4_SYSV_ABI sceKernelDeleteSema(OrbisKernelSema sem) {
-    if (!orbis_sems.is_allocated(sem)) {
+    SemaSlot* const slot = SlotFor(sem);
+    if (slot == nullptr) {
         return ORBIS_KERNEL_ERROR_ESRCH;
     }
-    orbis_sems[sem]->Delete();
-    orbis_sems.erase(sem);
+    slot->lock.lock();
+    if (!slot->alive) {
+        slot->lock.unlock();
+        return ORBIS_KERNEL_ERROR_ESRCH;
+    }
+    slot->alive = false;
+    slot->WakeAll([](SemaWaiter& waiter) { waiter.was_deleted = true; });
+    slot->lock.unlock();
+    // Only now can the handle be given out again; the slot itself stays where it is.
+    std::scoped_lock ids_lock{sema_ids_mutex};
+    free_sema_ids.push_back(sem.index);
     return ORBIS_OK;
 }
 

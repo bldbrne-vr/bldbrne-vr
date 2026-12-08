@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 // The status build-ups at the corners of what the headset shows (core/vr/status_corners.h
 // StatusCorner mirrors this line by line; included by vr_overlay.frag and vr_eye_upscale.comp).

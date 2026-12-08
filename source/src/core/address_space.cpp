@@ -14,6 +14,8 @@
 #include "libraries/error_codes.h"
 
 #ifdef _WIN32
+#include "core/vr/graphics_heap_budget.h"
+#include "core/vr/vr_session.h"
 #include <windows.h>
 #else
 #include <fcntl.h>
@@ -110,7 +112,8 @@ struct MemoryRegion {
 };
 
 struct AddressSpace::Impl {
-    explicit Impl(u64 backing_size) : process{GetCurrentProcess()} {
+    explicit Impl(MemoryBackingLayout layout) : process{GetCurrentProcess()} {
+        const u64 backing_size = layout.size;
         // Determine the system's page alignment
         SYSTEM_INFO sys_info{};
         GetSystemInfo(&sys_info);
@@ -196,8 +199,13 @@ struct AddressSpace::Impl {
         user_size = supported_user_max - USER_MIN - 1;
 
         // Allocate backing file that represents the total physical memory.
+        if (VR::IsEnabled() && EmulatorSettings.GetExtraDmemInMBytes() ==
+                                   VR::Graphics::LauncherExtraDirectMiB) {
+            lazy_end = layout.flexible_offset;
+            lazy_begin = lazy_end - VR::Graphics::LauncherExtraDirectMiB * (1_MB);
+        }
         backing_handle = CreateFileMapping2(INVALID_HANDLE_VALUE, nullptr, FILE_MAP_ALL_ACCESS,
-                                            PAGE_EXECUTE_READWRITE, SEC_COMMIT, backing_size,
+                                            PAGE_EXECUTE_READWRITE, lazy_end ? SEC_RESERVE : SEC_COMMIT, backing_size,
                                             nullptr, nullptr, 0);
 
         ASSERT_MSG(backing_handle, "{}", Common::GetLastErrorMsg());
@@ -212,6 +220,10 @@ struct AddressSpace::Impl {
             MapViewOfFile3(backing_handle, process, backing_base, 0, backing_size,
                            MEM_REPLACE_PLACEHOLDER, PAGE_EXECUTE_READWRITE, nullptr, 0);
         ASSERT_MSG(ret == backing_base, "{}", Common::GetLastErrorMsg());
+        if (lazy_end) {
+            CommitBacking(0, lazy_begin);
+            CommitBacking(lazy_end, backing_size - lazy_end);
+        }
     }
 
     ~Impl() {
@@ -233,6 +245,29 @@ struct AddressSpace::Impl {
         }
     }
 
+    void CommitBacking(u64 offset, u64 size) {
+        if (!size) return;
+        auto* p = VirtualAlloc(backing_base + offset, size, MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+        ASSERT_MSG(p == backing_base + offset, "Guest RAM commit failed: {}", Common::GetLastErrorMsg());
+    }
+
+    // MapRegion already runs under the address-space mutex. Commit before publishing
+    // any alias, preserving the data when a guest unmaps and later remaps physical pages.
+    void CommitExtraDirect(u64 offset, u64 size) {
+        const u64 begin = std::max(offset, lazy_begin);
+        const u64 end = std::min(offset + size, lazy_end);
+        if (begin >= end) return;
+        constexpr u64 chunk = 64_MB;
+        static_assert(VR::Graphics::LauncherExtraDirectMiB <= 64 * 64);
+        for (u64 i = (begin - lazy_begin) / chunk; i <= (end - 1 - lazy_begin) / chunk; ++i) {
+            const u64 bit = u64{1} << i;
+            if (committed_chunks & bit) continue;
+            const u64 start = lazy_begin + i * chunk;
+            CommitBacking(start, std::min(chunk, lazy_end - start));
+            committed_chunks |= bit;
+        }
+    }
+
     void* MapRegion(MemoryRegion* region) {
         VAddr virtual_addr = region->base;
         PAddr phys_addr = region->phys_base;
@@ -242,6 +277,7 @@ struct AddressSpace::Impl {
 
         void* ptr = nullptr;
         if (phys_addr != -1) {
+            if (lazy_end && fd == -1) CommitExtraDirect(phys_addr, size);
             HANDLE backing = fd != -1 ? reinterpret_cast<HANDLE>(fd) : backing_handle;
             if (fd != -1 && prot == PAGE_READONLY) {
                 // Allocate the memory for the mapping
@@ -577,6 +613,7 @@ struct AddressSpace::Impl {
     std::mutex mutex;
     HANDLE process{};
     HANDLE backing_handle{};
+    u64 lazy_begin{}, lazy_end{}, committed_chunks{};
     u8* backing_base{};
     u8* virtual_base{};
     u8* system_managed_base{};
@@ -631,7 +668,8 @@ enum PosixPageProtection {
 }
 
 struct AddressSpace::Impl {
-    explicit Impl(u64 backing_size) {
+    explicit Impl(MemoryBackingLayout layout) {
+        const u64 backing_size = layout.size;
         // Allocate virtual address placeholder for our address space.
         system_managed_size = SystemManagedSize;
         system_reserved_size = SystemReservedSize;
@@ -807,7 +845,7 @@ struct AddressSpace::Impl {
 #endif
 
 AddressSpace::AddressSpace()
-    : backing{InitialMemoryBacking()}, impl{std::make_unique<Impl>(backing.size)} {
+    : backing{InitialMemoryBacking()}, impl{std::make_unique<Impl>(backing)} {
     backing_base = impl->backing_base;
     system_managed_base = impl->system_managed_base;
     system_managed_size = impl->system_managed_size;

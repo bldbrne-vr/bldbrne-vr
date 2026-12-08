@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #include <array>
 #include <atomic>
@@ -127,6 +127,12 @@ bool g_boss_moved_logged{false};
 u64 g_boss_hidden_logged{0};
 alignas(8) u64 g_boss_hidden = 0;
 std::atomic<s64> g_boss_seen_ns{0}; // the last update of a raised boss bar (BossBarUp)
+// The boss bars the game shows (its visibility on: a boss's fight is on), whatever ui_boss_bar
+// does with them: the stub's plain increments per slot, and when each last changed
+// (BossBarsShown; lock-on follow's bosses only).
+alignas(8) std::array<u64, BossTagCount> g_boss_shown{};
+std::array<std::atomic<u64>, BossTagCount> g_boss_shown_seen{};
+std::array<std::atomic<s64>, BossTagCount> g_boss_shown_ns{};
 
 // ---- The enemy tags' scale (SetEnemyTagScale) ----
 // The game places a tag with 0x1ACB8C0 (element, x, y: HUD stage px), which takes the element's
@@ -380,6 +386,24 @@ bool BossBarUp() {
     return seen != 0 && now - seen < 500'000'000;
 }
 
+int BossBarsShown() {
+    const s64 now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count();
+    int shown = 0;
+    for (int i = 0; i < BossTagCount; ++i) {
+        const u64 count = Load(g_boss_shown[i]);
+        if (g_boss_shown_seen[i].exchange(count, std::memory_order_relaxed) != count) {
+            g_boss_shown_ns[i].store(now, std::memory_order_relaxed);
+        }
+        const s64 seen = g_boss_shown_ns[i].load(std::memory_order_relaxed);
+        if (seen != 0 && now - seen < 500'000'000) {
+            ++shown;
+        }
+    }
+    return shown;
+}
+
 void SetEnemyTagScale(bool on, float half_w, float half_h) {
     g_scale_half_w.store(half_w, std::memory_order_relaxed);
     g_scale_half_h.store(half_h, std::memory_order_relaxed);
@@ -424,7 +448,7 @@ void InstallEnemyBars(VAddr base, u64 size) {
     void* entry = nullptr;
     try {
         using namespace Xbyak::util;
-        g_code = std::make_unique<Xbyak::CodeGenerator>(512);
+        g_code = std::make_unique<Xbyak::CodeGenerator>(1024);
         auto& c = *g_code;
         Xbyak::Label keep, enemy, boss, boss_on, set_visible, guard_slot, back;
         entry = const_cast<u8*>(c.getCurr());
@@ -439,12 +463,23 @@ void InstallEnemyBars(VAddr base, u64 size) {
             c.cmp(r14, qword[rcx + HudEnemyTags + 8 * i]);
             c.je(enemy, Xbyak::CodeGenerator::T_NEAR);
         }
+        std::array<Xbyak::Label, BossTagCount> boss_slot;
         for (int i = 0; i < BossTagCount; ++i) {
             c.cmp(r14, qword[rcx + HudBossTags + 8 * i]);
-            c.je(boss, Xbyak::CodeGenerator::T_NEAR);
+            c.je(boss_slot[i], Xbyak::CodeGenerator::T_NEAR);
         }
         // A RemotePCTag: as the game shows it.
         c.jmp(keep, Xbyak::CodeGenerator::T_NEAR);
+        // A boss bar the game shows (al): counted for its slot, whatever ui_boss_bar then does
+        // with it (BossBarsShown; rcx and the flags are set again at `boss`).
+        for (int i = 0; i < BossTagCount; ++i) {
+            c.L(boss_slot[i]);
+            c.test(al, al);
+            c.jz(boss, Xbyak::CodeGenerator::T_NEAR);
+            c.mov(rcx, reinterpret_cast<u64>(&g_boss_shown[i]));
+            c.inc(qword[rcx]);
+            c.jmp(boss, Xbyak::CodeGenerator::T_NEAR);
+        }
         // A boss bar: hidden (ui_boss_bar 0), else shown as the game shows it, moved up
         // (OnBossTag). The call keeps every register the code after the stub uses (al the
         // visibility, rdi the root, r14 the tag); 8 pushes keep the game's 16-byte alignment here

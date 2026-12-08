@@ -1,11 +1,12 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 #pragma once
 
 #include <algorithm>
 #include <cmath>
 
+#include "core/vr/body_frame.h"
 #include "core/vr/whip_chain.h"
 #include "core/vr/whip_settings.h"
 
@@ -31,7 +32,25 @@ struct PathFrame {
     bool forced_in{false}; // the trigger held, the flick back, a recall pull
     float impact{0.0f};    // the chain's last landing (Chain::Impact, m/s)
     float cap{1.0f};       // the reach cap (extension)
+    bool hold_overhead{false}; // Beast Cutter overhead chops delay the passive reel-in
 };
+
+// The swing read in the VIEW's frame instead of the hunter's: the controller `from_head` and its
+// line `line` (tracking space, metres) turned to the game's heading `base_yaw`, about the eye
+// (`pf.eye`, set before). The path's body frame is then the eye and that heading, so his walk, a
+// snap turn (the hand goes round the EYE in one frame) and his own body turning under still hands
+// (it follows the view at 8 degrees a frame) never read as a swing. Against his feet and facing
+// they all did: a body turn of 68 degrees with the hand still threw the Beast Cutter's chain out
+// to its full length (the user's recording of 2026-11-08; the Kos Parasite's tendrils have read
+// this frame since 2026-11-09, the Beast Cutter since 2026-12-01).
+inline void ReadFromView(PathFrame& pf, B::Vec3 from_head, B::Vec3 line, float base_yaw,
+                         float world_scale) {
+    pf.hand = pf.eye + B::TrackingToWorld(from_head, base_yaw, world_scale);
+    pf.weapon = B::TrackingToWorld(line, base_yaw, 1.0f);
+    pf.feet = pf.eye;
+    pf.facing = B::TrackingToWorld({0.0f, 0.0f, -1.0f}, base_yaw, 1.0f);
+    pf.body_ok = true;
+}
 
 // The Cutter Chain Lab's chain dials onto the Beast Cutter's config (whip_cutter_lab).
 inline void ApplyLabChain(const CutterLab& lab, ChainConfig& c) {
@@ -68,6 +87,7 @@ public:
     static constexpr float SpinBuildS = 0.12f; // ... and its lean built up over this (s)
     static constexpr float PickUpMs = 1.0f;    // the swing picking up again: this much over its low
     static constexpr float PickUpHoldS = 0.1f; // ... holds a reel-in this long after it
+    static constexpr float OverheadHoldS = 0.50f;
     static constexpr float FarM = 0.4f;        // the swing read this far out along the weapon (m)
 
     // One game frame: the extension asked for (1 = in); `Apply` then sets the chain's config.
@@ -155,6 +175,8 @@ public:
             momentum_ = 0.0f;
             lock_ = LockS;
             hit_ = 0.0f;
+            overhead_hold_ = 0.0f;
+            overhead_armed_ = false;
         } else {
             lock_ = std::max(0.0f, lock_ - dt);
             // A landing holds the momentum hithold, once a stroke (a chain bouncing on the
@@ -166,6 +188,21 @@ public:
                 hit_ = std::max(0.0f, hit_ - dt);
             }
             const float swing = lock_ > 0.0f ? 0.0f : speed_;
+            if (in.hold_overhead) {
+                overhead_hold_ = std::max(0.0f, overhead_hold_ - dt);
+                // Start near head height, then cross below it with a firm downward stroke.
+                const float grip_height = in.hand.y - in.eye.y;
+                if (!in.head_ok || dt >= 0.1f || !std::isfinite(grip_height)) {
+                    overhead_armed_ = false;
+                } else if (grip_height >= -0.08f) {
+                    overhead_armed_ = true;
+                } else if (grip_height <= -0.24f) {
+                    if (overhead_armed_ && swing > StartSpeed(lab) && vel.y < -0.45f * v) {
+                        overhead_hold_ = OverheadHoldS;
+                    }
+                    overhead_armed_ = false;
+                }
+            }
             // (The fade waits pturn of slowness first: a turn of the stroke keeps the length.)
             slow_ = swing >= momentum_ ? 0.0f : slow_ + dt;
             if (swing >= momentum_) {
@@ -173,7 +210,8 @@ public:
                 // longer once it stops.)
                 momentum_ = std::min(swing, std::max(lab.pout, lab.pin));
                 landing_ = true;
-            } else if (hit_ <= 0.0f && (slow_ > lab.pturn || lock_ > 0.0f)) {
+            } else if (hit_ <= 0.0f && (!in.hold_overhead || overhead_hold_ <= 0.0f) &&
+                       (slow_ > lab.pturn || lock_ > 0.0f)) {
                 momentum_ = std::max(swing, momentum_ * std::exp2(-dt / std::max(lab.mhold, 0.02f)));
             }
         }
@@ -193,11 +231,13 @@ public:
             pivot_ = in.feet + B::Vec3{0.0f, FeetUpM, 0.0f};
             pivot_ok_ = true;
         }
-        // Out from pin, at least pmin of the full length at once (no pop-and-close just above the
-        // start), and so until the momentum falls below 85% of pin; full from pout.
+        // Out from the start speed (pstart, pin at least), at least pmin of the full length at
+        // once (no pop-and-close just above the start), and so until the momentum falls below
+        // 85% of pin; full from pout. pstart is only the start: out, it is kept and sized by pin
+        // and pout, so a swing that slows keeps its chain as long as before.
         if (in.forced_in || momentum_ < lab.pin * 0.85f) {
             out_ = false;
-        } else if (momentum_ > lab.pin) {
+        } else if (momentum_ > StartSpeed(lab)) {
             out_ = true;
         }
         const float f = std::clamp((momentum_ - lab.pin) / std::max(lab.pout - lab.pin, 0.1f),
@@ -234,7 +274,9 @@ public:
         // The swing picking up again (to the start speed at least) stops a reel-in outright: the
         // next stroke pays it out again (the tester: "after I have started swinging it needs to
         // stop its reelback and go again").
-        if (!forced_ && lock_ <= 0.0f && settle_ < PickUpHoldS && speed_ > lab.pin) {
+        // (Still out: from pin. Asked in: only a swing that would throw it again.)
+        if (!forced_ && lock_ <= 0.0f && settle_ < PickUpHoldS &&
+            speed_ > (out_ ? lab.pin : StartSpeed(lab))) {
             c.t_in = 1e3f;
         } else if (!forced_ && lock_ <= 0.0f && lab.pslow > c.t_in) {
             const float k = lab.paccel > 0.0f ? std::clamp(settle_ / lab.paccel, 0.0f, 1.0f) : 0.0f;
@@ -245,6 +287,11 @@ public:
 
     void Reset() {
         *this = {};
+    }
+
+    // The swing's speed that starts an unroll: pstart, never under pin.
+    static float StartSpeed(const CutterLab& lab) {
+        return std::max(lab.pin, lab.pstart);
     }
 
     float Momentum() const {
@@ -266,6 +313,8 @@ private:
     float speed_{0.0f};    // the hand's speed around the hunter, smoothed (m/s)
     float momentum_{0.0f}; // the swing's momentum (m/s)
     float lock_{0.0f}, hit_{0.0f};
+    float overhead_hold_{0.0f};
+    bool overhead_armed_{false};
     bool landing_{false}; // the stroke's landing still to hold
     bool out_{false};     // paid out (pmin at least) since the momentum passed pin
     float slow_{0.0f};    // s the swing has been slower than its momentum

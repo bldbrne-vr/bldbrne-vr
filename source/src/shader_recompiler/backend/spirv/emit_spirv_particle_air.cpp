@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 // VrParticleAir (ir/passes/particle_air.h): the light the frame's strongest lights give a soft
 // particle's fragment. The fragment's view position from the vector to the camera in world axes

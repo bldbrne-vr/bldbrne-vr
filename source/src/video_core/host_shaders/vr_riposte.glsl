@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 // The riposte's burst (vr.ini riposte_style; core/vr/riposte_style.h, the timing): the view as
 // black / blood red / white with black ink lines, blended over it by `strength`. Its brightness,

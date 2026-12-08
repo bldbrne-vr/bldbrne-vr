@@ -1,14 +1,15 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #include <atomic>
 #include <cstdlib>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <fmt/format.h>
 
@@ -24,7 +25,6 @@
 #include "core/vr/visceral_channel.h"
 #include "core/vr/visceral_pull.h"
 #include "core/vr/visceral_camera.h"
-#include "core/vr/anim_classes.h"
 #include "core/vr/vr_session.h"
 
 namespace VR::Bloodborne {
@@ -112,7 +112,8 @@ int ThrowStateOf(const u8* chr, bool check_vtable) {
         return -1;
     }
     const u8* const node = Read<const u8*>(module + OffsetThrowNode);
-    return Plausible(node) ? Read<u8>(node + OffsetThrowState) : 0;
+    if (!node) return 0;
+    return Plausible(node) ? Read<u8>(node + OffsetThrowState) : -1;
 }
 
 bool IsChr(const u8* chr) {
@@ -123,10 +124,11 @@ bool IsChr(const u8* chr) {
     return vt == g_base + ChrInsVtableRva || vt == g_base + EnemyInsVtableRva;
 }
 
-int HpOf(const u8* chr) {
+std::optional<s32> HpOf(const u8* chr) {
     const u8* const bag = Read<const u8*>(chr + OffsetChrModules);
     const u8* const data = Plausible(bag) ? Read<const u8*>(bag + OffsetDataModule) : nullptr;
-    return Plausible(data) ? Read<s32>(data + OffsetHp) : 0;
+    if (!Plausible(data)) return std::nullopt;
+    return Read<s32>(data + OffsetHp);
 }
 
 P::Config ConfigOf(const VR::Melee::MeleeSettings& ms) {
@@ -213,7 +215,8 @@ const u64* VisceralPullWorldSlot() {
     return reinterpret_cast<const u64*>(&g_world);
 }
 
-float VisceralPullMain(u8* player, s32 clip, float clip_time, float dt, bool control) {
+float VisceralPullMain(u8* player, s32 clip, float clip_time, float dt, bool control,
+                      bool move_allowed) {
     if (!g_enabled || player == nullptr) {
         return 1.0f;
     }
@@ -250,11 +253,12 @@ float VisceralPullMain(u8* player, s32 clip, float clip_time, float dt, bool con
     }
     const int ts = target != nullptr && IsChr(target) ? ThrowStateOf(target, false) : -1;
     const bool partner_ok = ts > 0 && (ts & 1) == 0;
-    const int hp = HpOf(player);
+    const auto hp = HpOf(player);
     const bool held = g_hold.State() == P::Phase::Held;
     const char* abort = VR::IsGameMenuOpen()     ? "a menu"
-                        : hp <= 0                ? "the hunter died"
-                        : held && hp < g_hold_hp ? "the hunter was hit"
+                        : !hp                    ? "hunter health unavailable"
+                        : *hp <= 0               ? "the hunter died"
+                        : held && *hp < g_hold_hp ? "the hunter was hit"
                         : !partner_ok            ? "its target is not in the throw"
                                                  : nullptr;
     Cb::VisceralPulled pulled{};
@@ -304,7 +308,7 @@ float VisceralPullMain(u8* player, s32 clip, float clip_time, float dt, bool con
                     std::memory_order_release);
     g_world.store(throwing && world != 1.0f ? 1 : 0, std::memory_order_release);
     if (out.held_now) {
-        g_hold_hp = hp;
+        g_hold_hp = hp.value_or(0);
         LOG_INFO(Core,
                  "VR visceral pull: #{} CATCH {} at {:.3f} s: the heartbeat; the pull drives it{}",
                  g_hold.Serial(), ClipName(clip), clip_time,
@@ -329,25 +333,18 @@ float VisceralPullMain(u8* player, s32 clip, float clip_time, float dt, bool con
     }
     // The pull's partner/clip checks control animation pacing, not camera ownership.
     // Hold the camera through extraction even if the victim exits its throw or dies.
-    const auto kind = Body::ClassifyAnim(clip);
-    const bool cancel_action = control && !GrabCamera::IsVisceralAnimation(clip) &&
-        (kind == Body::AnimClass::Dodge || kind == Body::AnimClass::AttackRight ||
-         kind == Body::AnimClass::AttackBoth || kind == Body::AnimClass::AttackLeft ||
-         kind == Body::AnimClass::ItemUse || kind == Body::AnimClass::Transform ||
-         kind == Body::AnimClass::Event || kind == Body::AnimClass::Damage ||
-         kind == Body::AnimClass::Death);
     const char* camera_abort = VR::IsGameMenuOpen() ? "menu"
-        : hp <= 0 ? "hunter died"
-        : g_camera_hold.Active() && g_camera_hp > 0 && hp < g_camera_hp ? "hunter took damage"
+        : hp && *hp <= 0 ? "hunter died"
+        : hp && g_camera_hold.Active() && g_camera_hp > 0 && *hp < g_camera_hp ? "hunter took damage"
         : nullptr;
     const bool was_camera = g_camera_hold.Active();
     g_current.camera_active = g_camera_hold.Step(ms.visceral_pull && ms.visceral_freehand,
-                                                state, clip, clip_time, cancel_action,
-                                                camera_abort, now);
+                                                state, clip, clip_time, control, camera_abort, now,
+                                                {move_allowed, ripped, ts});
     g_current.camera_cancelled = g_camera_hold.Cancelled();
     UpdateVisceralStage(player, target, g_current.camera_active,
                         camera_abort != nullptr || g_current.camera_cancelled, now);
-    g_camera_hp = hp;
+    if (hp) g_camera_hp = *hp;
     if (was_camera != g_current.camera_active) {
         LOG_INFO(Core, "VR visceral camera: {} ({}) hunter state={} victim state={} "
                        "clip={} time={:.3f}s pull released={}",

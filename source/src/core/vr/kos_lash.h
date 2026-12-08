@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 #pragma once
 
@@ -104,6 +104,7 @@ inline CutterLab Lab() {
     l.pkeep = 0.4f;
     l.pout = 5.0f;
     l.pin = 1.8f;
+    l.pstart = 0.0f; // (the Beast Cutter's own: its tendril starts at pin)
     l.pmin = 0.45f;
     l.pslow = 0.25f;
     l.paccel = 0.12f;

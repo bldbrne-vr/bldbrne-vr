@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 #include "core/vr/readable_memory.h"
 
+#include "core/vr/linux_game_memory.h"
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -26,6 +27,9 @@ ReadableMemory::Region ReadableMemory::At(std::uintptr_t at) {
     }
     const auto lo = reinterpret_cast<std::uintptr_t>(m.BaseAddress);
     return {lo, lo + m.RegionSize};
+#elif defined(__linux__)
+    const auto region = LinuxGameMemory::At(at);
+    return region.read ? Region{region.begin, region.end} : Region{};
 #else
     return {at, ~std::uintptr_t{0}};
 #endif

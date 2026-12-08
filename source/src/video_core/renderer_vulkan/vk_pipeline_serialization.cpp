@@ -102,9 +102,17 @@ static u32 ShaderBinaryVersionOf(const Shader::RuntimeInfo& runtime_info) {
         }
     }
     const bool fog_composite = fragment && (runtime_info.vr_composite_light & Shader::RuntimeInfo::VrCompositeFog);
+    // The mask-only shader returns before the five-sample AO loop.
+    constexpr u8 ao_mode = Shader::RuntimeInfo::VrAmbientOcclusionBit | Shader::RuntimeInfo::VrAoMaskOnly;
+    const bool unrolled_ao = fragment &&
+        (runtime_info.vr_ambient_occlusion & ao_mode) == Shader::RuntimeInfo::VrAmbientOcclusionBit;
+    const bool moon_shadow = fragment &&
+        (runtime_info.vr_ambient_occlusion & Shader::RuntimeInfo::VrMoonShadows) != 0;
     // VR_EXP_EYE_INDEX / VR_EXP_CULL: every module of such a session is kept apart.
     return ShaderBinaryVersion(
-               ScopeOf(epilogue, fragment, fragment ? runtime_info.fs_info.vr_cut : 0u), lamp, fog_composite) ^
+               ScopeOf(epilogue, fragment, fragment ? runtime_info.fs_info.vr_cut : 0u), lamp,
+               fog_composite, unrolled_ao, moon_shadow,
+               fragment && (runtime_info.vr_composite_light & Shader::RuntimeInfo::VrCompositeBounce)) ^
            (eye_spec ? 0x8000'0000u : 0u) ^ (edges_in_shader ? 0x2000'0000u : 0u) ^
            Shader::EyeSpec::ExperimentWord();
 }

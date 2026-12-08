@@ -187,13 +187,15 @@ inline const std::vector<Row>& Rows() {
                       {"Smooth, very fast", {"0", "240"}}}});
         // Lock-on follow (core/vr/lock_follow.h; the tester, 2026-11-27: "making the targeting
         // work again ... it could be behind an option in settings", then "put it in settings
-        // under ON/OFF (on = this new smooth/follow target lock)"): On is Centred (3); Snap (1)
-        // and Smooth (2) are vr.ini only (the page shows them as Custom). Live.
+        // under ON/OFF (on = this new smooth/follow target lock)", then 2026-11-28: "let's turn
+        // on the new logic ... 2 modes. One for snap and one for smooth"): Smooth is Centred (3),
+        // the default; Snap (1); the zone smooth (2) is vr.ini only (the page shows it as Custom).
+        // Bosses only (lockon_follow_bosses_only; the user, 2026-11-28). Live.
         r.push_back({"lockon_follow", "Lock-on follow",
-                     "Locked on, the view smoothly keeps the target in the middle and you circle "
-                     "it. Look away to let go.",
+                     "Locked on to a boss, the view keeps it in front: Smooth glides, Snap "
+                     "steps. Turn stick or look away to let go.",
                      Widget::Choice, {"lockon_follow", nullptr},
-                     {{"Off", {"0", nullptr}}, {"On", {"3", nullptr}}}});
+                     {{"Off", {"0", nullptr}}, {"Snap", {"1", nullptr}}, {"Smooth", {"3", nullptr}}}});
         r.push_back({"vibration", "Vibration", "Strength of every vibration. 0 turns it off.",
                      Widget::Slider, {"haptic_gain", nullptr}, {}, 0, 10, 1, nullptr, "", 0,
                      1.0f / 7.0f});
@@ -299,6 +301,10 @@ inline const std::vector<Row>& Rows() {
         r.push_back({"hit_flash", "Hit flash", "The edges of your view flash red when you are hit.",
                      Widget::Choice, {"hit_vignette", nullptr},
                      {{"On", {"1", nullptr}}, {"Off", {"0", nullptr}}}});
+        r.push_back({"dodge_glow", "Dodge glow",
+                     "A blue glow on the side you lean or duck to while the dodge protects you.",
+                     Widget::Choice, {"dodge_glow", nullptr},
+                     {{"On", {"1", nullptr}}, {"Off", {"0", nullptr}}}});
         r.push_back({"hud_size", "HUD size", "The size of the health bars, items and prompts.",
                      Widget::Choice, {"ui_hud_scale_deg", nullptr},
                      {{"Small", {"0.035", nullptr}},
@@ -354,6 +360,15 @@ inline const std::vector<Row>& Rows() {
                      "stored.",
                      Widget::Number, {"empty_vial_refill", nullptr}, {},
                      Lamps::MinVialsWhenOut, Lamps::MaxVialsWhenOut, 1});
+        // Free bullets when low (core/vr/vial_refill.h; 5 by default): a
+        // refill at a death or a lamp tops the carried Quicksilver Bullets up to this many when
+        // it leaves fewer carried and none stored. On no tab (Difficulty's five slots are taken):
+        // vr.ini and the launcher. Read at each refill.
+        r.push_back({"low_bullet_refill", "Free bullets when low",
+                     "Quicksilver Bullets you are topped up to when you die or rest at a lamp "
+                     "with fewer carried and none stored.",
+                     Widget::Number, {"low_bullet_refill", nullptr}, {},
+                     Lamps::MinBulletsWhenLow, Lamps::MaxBulletsWhenLow, 1});
         r.push_back({"iframes", "Longer dodge invincibility",
                      "Extra frames of invincibility in a dodge. Changes apply to your next dodge.",
                      Widget::Choice, {"dodge_iframes_extra", nullptr},
@@ -954,9 +969,9 @@ inline const std::vector<Tab>& Tabs() {
                       RowIndex("hit_flash"), RowIndex("hud_size")},
                      {},
                      defaults,
-                     {{{"Color feedback", "Bars"},
+                     {{{"Color feedback", "Bars & dodge"},
                        {RowIndex("low_hp_edges"), RowIndex("exhaustion_color"),
-                        RowIndex("health_bars"), -1, -1}}},
+                        RowIndex("health_bars"), RowIndex("dodge_glow"), -1}}},
                      {"Vitals & display", "Colors & bars"}});
         // Frame overlap needs a restart and stays in vr.ini and the launcher.
         t.push_back({"Picture",
@@ -1241,12 +1256,17 @@ inline bool Enabled(const Row& row, Store& store) {
     const std::string_view id = row.id;
     if (row.widget == Widget::ReadOnly || FogRequiresMoonGlow(row, store))
         return false;
-    // A gamepad play style sets it (core/vr/play_style.h): shown, locked.
+    // A gamepad play style sets it (core/vr/play_style.h): shown, locked. A row of two settings
+    // of which the style sets one stays the player's for the other (Turning in gamepad third
+    // person: always smooth, the speed theirs; Step offers the choices that agree with the style).
     if (const auto style = PlayStyle::Parse(store.Get("play_style"))) {
+        int forced = 0, free = 0;
         for (const char* key : row.keys) {
-            if (key != nullptr && PlayStyle::IsForced(*style, key))
-                return false;
+            if (key != nullptr)
+                ++(PlayStyle::IsForced(*style, key) ? forced : free);
         }
+        if (forced != 0 && (free == 0 || row.widget != Widget::Choice))
+            return false;
     }
     // DIBR: DLSS, FSR 4 and FSR 3.1.5 reconstruct its centre view (graphics_dibr_upscale "1",
     // renderer_vulkan/vr_dibr_upscale.h); DLSS 5 needs native stereo's paired images. Without
@@ -1405,9 +1425,11 @@ inline std::string RowLabel(const Row& row, Store& store) {
 }
 inline std::string RowHelp(const Row& row, Store& store) {
     std::string help = row.help != nullptr ? row.help : "";
-    if (std::string_view(row.id) == "upscale_focus" && store.Get("upscale_focus_live_path") == "0")
+    // (A row made on the spot has no id: tests, a caller's own line.)
+    const std::string_view id = row.id != nullptr ? row.id : "";
+    if (id == "upscale_focus" && store.Get("upscale_focus_live_path") == "0")
         help = "Your choice is saved. Live preview needs native stereo with whole-frame DLSS or FSR active.";
-    if (std::string_view(row.id) == "foveation") {
+    if (id == "foveation") {
         const auto feedback = store.Get("foveation_feedback");
         if (!feedback.empty()) help += " " + feedback;
     }
@@ -1428,9 +1450,15 @@ inline std::string RowHelp(const Row& row, Store& store) {
 // A Choice row's current option (-1: a value the page does not offer, "Custom").
 inline int CurrentOption(const Row& row, Store& store) {
     std::array<std::string, 2> now{};
+    const auto style = PlayStyle::Parse(store.Get("play_style"));
     for (int k = 0; k < 2; ++k) {
         if (row.keys[k] != nullptr) {
             now[k] = store.Get(row.keys[k]);
+            // (What a gamepad play style sets is what plays, whatever the file holds.)
+            if (const auto forced = style ? PlayStyle::ForcedValue(*style, row.keys[k])
+                                          : std::nullopt) {
+                now[k] = std::string(*forced);
+            }
         }
     }
     // Turning: a snap angle above 0 is a snap option whatever the smooth speed.
@@ -1552,7 +1580,17 @@ inline Change Step(const Row& row, Store& store, int delta) {
                 ((SameValue("1", option.values[0]) && store.Get("graphics_fsr4_available") == "0") ||
                  (SameValue("2", option.values[0]) && store.Get("graphics_fsr31_available") == "0"))) ||
                 UpscalerChoiceMissing(row, option, store);
-            if (!option.ini_only && !missing_fsr) {
+            // A choice that sets a setting otherwise than the play style does is not offered.
+            bool against_style = false;
+            if (const auto style = PlayStyle::Parse(store.Get("play_style"))) {
+                for (int k = 0; k < 2; ++k) {
+                    if (row.keys[k] == nullptr || option.values[k] == nullptr)
+                        continue;
+                    const auto forced = PlayStyle::ForcedValue(*style, row.keys[k]);
+                    against_style |= forced && !SameValue(std::string(*forced), option.values[k]);
+                }
+            }
+            if (!option.ini_only && !missing_fsr && !against_style) {
                 offered.push_back(static_cast<int>(i));
             }
         }
@@ -1574,8 +1612,11 @@ inline Change Step(const Row& row, Store& store, int delta) {
         if (std::string_view(row.id) == "reflections")
             c.restart = !SameValue(store.Get("wet_streets"), opt.values[1]);
         store.SetChoice(row, opt);
+        const auto style = PlayStyle::Parse(store.Get("play_style"));
         for (int k = 0; k < 2; ++k) {
-            if (row.keys[k] != nullptr && opt.values[k] != nullptr) {
+            // (Never what the play style sets: that stays the player's own value in the file.)
+            if (row.keys[k] != nullptr && opt.values[k] != nullptr &&
+                !(style && PlayStyle::IsForced(*style, row.keys[k]))) {
                 c.set.emplace_back(row.keys[k], opt.values[k]);
             }
         }

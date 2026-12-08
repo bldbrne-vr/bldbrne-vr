@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 #version 450
 
 // VrFogGrid (renderer_vulkan/vr_fog_grid.h; shader_recompiler/ir/passes/fog_grid.h). One thread a
@@ -66,7 +66,7 @@ layout(std430, binding = 0) readonly buffer FogGridParams {
     vec4 lamp_shape;       // a lamp's light in the taken-over fog (fog_grid.h Lamps::Taken*): forward share, g, dim, cap
     vec4 lamp_free[2 * MAX_LAMPS]; // a lamp's free lengths before a wall along the world's axes: +x +y +z | -x -y -z
     vec4 organic;          // the taken-over banks (fog_patches.h Organic): billow, the merge's limit, the outline's break-up, its own shade (per unit of column)
-    vec4 patch_slope[MAX_PATCHES]; // each patch's ground: its rise per metre along the world's x and z, 0, 0 (fog_patches.h Slope)
+    vec4 patch_slope[MAX_PATCHES]; // each patch's ground: its rise along world x/z, self-shade gain, maximum crest height multiplier (fog_patches.h Slope)
     vec4 clearings;        // lanes of thinner fog through crowded banks (fog_patches.h Organic::ClearNow): the share, 2 pi / the width, the merge's limit by the banks' shapes (0 or 1), how much the wisps' wave bends the lanes
     vec4 layers;           // the wisps' strength by the height (fog_patches.h Organic::LayersNow): at the ground, 1 / the height's scale, high up, the share of the low fog that stays at the hunter's feet
     vec4 world_vol;        // the world-fixed volume (fog_grid.h World): its low corner in the world, 1 when it is on
@@ -78,7 +78,7 @@ layout(std430, binding = 0) readonly buffer FogGridParams {
     vec4 stir2;            // what a frame keeps: of the push aside, of the clearing, of the churn; the share that spreads
     vec4 mover[2 * MAX_MOVERS]; // a mover: its place (x, its low y, z), 1 / r^2 | its speed (x, z; m/s), its strength, its churn
     vec4 lamp_far;         // a lamp's light gets further in fog much darker than it (fog_grid.h Lamps::Far*): what it dies less by a metre past the even distance in the taken-over banks, in the mist; the contrast it begins at, 1 / the contrast's span
-    uvec4 held;            // x: the banks the world-fixed volume holds, a bit a bank (fog_grid.h HeldVec4)
+    uvec4 held;            // x: the banks the world-fixed volume holds, a bit a bank (fog_grid.h HeldVec4); z: Forbidden Woods; w: ground ribbons (1 Hemwick, 2 the Fishing Hamlet)
     vec4 lamp_soft;        // the lamps' light a ray gathers, softly limited (fog_grid.h Lamps::Soft*): the bare lamps' limit, the haloed lamps' (0: none), 0, 0
     vec4 blast[4 * MAX_BLASTS]; // (| its long way (x, z), the height (y) its fog has come back up to, 0) (| its ring: where (x), 1 / its width, how much thicker; the wisps' turn, a metre from its middle) a shot's or a swing's blast (core/vr/fog_impulse.h Blasts): its middle (x, z), 1 / r^2, the hole's depth | the wisps' carry (x, z; m), their shove outward (a metre from its middle), their churn
 } par;
@@ -222,6 +222,33 @@ float PatchAt(int i, vec3 p, float tall, float y_near, float y_far, vec2 half_ru
     rel.y -= rise;
     vec3 q = PatchAxes(i, rel) * radii.xyz;
     q.y *= spread;
+#if ROLLING_FOG
+    float density_scale = 1.0, fall_scale = 1.0;
+    if (more.z == -1.0) {
+        float h = clamp(rel.y * radii.y, 0.0, 1.0);
+        float bend = h * (6.0 - 8.0 * h);
+        float phase = dot(p.xz,vec2(1.55,.53)) - par.mist0.x * .94 + 1.30 * wave;
+        float roll = sin(phase + bend);
+        float crest = smoothstep(-.40,.92,roll);
+        float fringe = smoothstep(.08,.82,h);
+        fall_scale = mix(.92,1.20,crest);
+        q.y /= mix(1.0,fall_scale,fringe);
+        density_scale = mix(.68,1.46,crest) * (1.0 + .20 * fringe * roll);
+        // Break the long rolling ridges into pockets along their length.
+        float cross_phase = dot(p.xz, vec2(-.12,.33)) + .21 * wave - par.mist0.x * .018;
+        float pocket = smoothstep(.24,.82,abs(2.0 * fract(cross_phase) - 1.0));
+        density_scale *= mix(.95,1.22,pocket * crest);
+        density_scale *= 1.0 + .18 * (1.0 - smoothstep(.05,.50,h));
+    }
+    if (more.z == .25) {
+        // Tilt and fold the upper silhouette. Keep the bottom anchored.
+        float phase = dot(p.xz, vec2(.38,.21)) - par.mist0.x * .31 + 1.25 * wave;
+        float ridge = sin(phase) + .40 * sin(1.74 * phase + dot(p.xz,vec2(-.11,.18)));
+        float upper = smoothstep(.04,.78,q.y);
+        q.y /= 1.0 + upper * (.13 * ridge);
+        density_scale *= 1.0 + .11 * ridge;
+    }
+#endif
     const vec2 h2 = q.xz * q.xz;
     const float across = more.z > 0.5 ? sqrt(sqrt(dot(h2, h2))) : sqrt(h2.x + h2.y);
     const bool taken = par.fog_patch[4 * i + 3].x < 0.0;
@@ -229,6 +256,9 @@ float PatchAt(int i, vec3 p, float tall, float y_near, float y_far, vec2 half_ru
     float amount = 1.0 - Smooth01((r - (1.0 - radii.w)) / max(radii.w, 1e-3));
     // (As much fog in the column as before: thinner by what it is taller, by the fall's height
     // where it has one, which is the lower of the two.)
+#if ROLLING_FOG
+    amount *= density_scale;
+#endif
     if (more.y > 0.0) {
         // (The fall's mean over the cell's own heights, exact: all of it under the ground's height,
         // exp(-h / fall) over it. Read at the cell's middle a bank lower than the cell was there or
@@ -237,7 +267,11 @@ float PatchAt(int i, vec3 p, float tall, float y_near, float y_far, vec2 half_ru
         const float h_near = y_near + run - rise - more.x, h_far = y_far - run - rise - more.x;
         const float a = min(h_near, h_far) - tall, b = max(max(h_near, h_far) + tall, a + 1e-3);
         const float under = clamp(-a, 0.0, b - a);
+#if ROLLING_FOG
+        const float rate = taken ? (more.y / fall_scale) / clamp(1.0 + par.organic.x * wave, 0.35, 2.5) : more.y;
+#else
         const float rate = taken ? more.y / clamp(1.0 + par.organic.x * wave, 0.35, 2.5) : more.y;
+#endif
         const float ea = exp(-rate * max(a, 0.0)), eb = exp(-rate * max(b, 0.0));
         const float over = (ea - eb) / rate;
         if (taken && par.organic.w > 0.0 && amount > 0.0) {
@@ -278,6 +312,23 @@ float MistGround(vec2 xz, float level) {
     return mix(mix(par.ground[a >> 2][a & 3], par.ground[b >> 2][b & 3], f.x),
                mix(par.ground[c >> 2][c & 3], par.ground[d >> 2][d & 3], f.x), f.y);
 }
+// x: height from confirmed collision samples; y: their bilinear coverage.
+vec2 ConfirmedRibbonGround(vec2 xz) {
+    const vec2 g = clamp((xz - par.ground_head.xy) * par.ground_head.z - 0.5, vec2(0.0), vec2(float(GROUND_CELLS - 1)));
+    const ivec2 lo = ivec2(g), hi = min(lo + 1, ivec2(GROUND_CELLS - 1));
+    const vec2 f = g - vec2(lo);
+    const int a = lo.y * GROUND_CELLS + lo.x, b = lo.y * GROUND_CELLS + hi.x;
+    const int c = hi.y * GROUND_CELLS + lo.x, d = hi.y * GROUND_CELLS + hi.x;
+    vec4 heights = vec4(par.ground[a >> 2][a & 3], par.ground[b >> 2][b & 3],
+                        par.ground[c >> 2][c & 3], par.ground[d >> 2][d & 3]);
+    bvec4 missing = isnan(heights);
+    vec4 weights = vec4((1.0-f.x)*(1.0-f.y), f.x*(1.0-f.y), (1.0-f.x)*f.y, f.x*f.y);
+    weights = mix(weights, vec4(0.0), missing);
+    float coverage = dot(weights, vec4(1.0));
+    float height = dot(weights, mix(heights, vec4(0.0), missing)) / max(coverage, 1e-6);
+    return vec2(height, coverage);
+}
+
 
 // 1 / the square of how far lamp `i`'s light gets towards a place `d` from it (the grid's view)
 // before a wall (core/vr/map_lights.h ReachAlong: between its free lengths along the world's axes,
@@ -427,7 +478,10 @@ void main() {
         const vec3 q = PatchAxes(i, vec3(xz.x - centre.x, 0.0, xz.y - centre.z)) * radii.xyz;
         if (max(abs(q.x), abs(q.z)) < grow) {
             mask |= 1u << uint(i);
-            const float reach = grow / radii.y + WORLD_CUBE.z;
+            float reach = grow / radii.y + WORLD_CUBE.z;
+#if ROLLING_FOG
+            reach *= par.patch_slope[i].w;
+#endif
             // (Its middle's height here: with its ground's slope, PatchAt.)
             const float mid = centre.y + dot(par.patch_slope[i].xy, xz - centre.xz);
             y_lo = min(y_lo, mid - reach);
@@ -543,6 +597,63 @@ void main() {
     imageStore(stir_out, col, f);
 }
 #else
+#if ROLLING_FOG
+// Density of the low, world-anchored channels. Only Hemwick calls this.
+float HemwickRibbon(vec3 pos, float pad, float distance_m) {
+    vec2 support = ConfirmedRibbonGround(pos.xz);
+    float above = pos.y - support.x;
+    if (above <= -pad || above >= 1.15 + pad) {
+        return 0.0;
+    }
+    float along = dot(pos.xz, vec2(.78, .625));
+    float across = dot(pos.xz, vec2(-.625, .78));
+    float channel = across * .33 + 1.5 * sin(along * .115 + .65 * sin(across * .09))
+                    + .68 * sin(along * .224 + across * .07);
+    float course = 1.0 - smoothstep(.18, .79, abs(sin(channel)));
+    float wave = sin(along * 1.02 + .83 * sin(channel * 2.0 + along * .18)
+                     - par.mist0.x * .57 + above * 2.5);
+    float crest = smoothstep(-.65, .78, wave);
+    float top = .26 + .58 * crest;
+    float band = smoothstep(-pad, .09, above) * (1.0 - smoothstep(top - pad, top + pad, above));
+    return support.y * .23 * course * course * band * mix(.28, 1.0, crest) * (1.0 - smoothstep(40.0, 55.0, distance_m));
+}
+
+// The Orphan of Kos's beach (air_light.h Mist::KosBeach: keep them equal): 1 inside its box, 0
+// outside, a soft edge. None of the Hamlet's fog there.
+float KosBeach(vec3 pos) {
+    vec2 lo = vec2(-751.2, -1006.2), hi = vec2(-651.2, -906.2);
+    vec2 inside = clamp(min(pos.xz - lo, hi - pos.xz) / 5.0 + .5, 0.0, 1.0);
+    float below = clamp((1588.0 - pos.y) / 5.0 + .5, 0.0, 1.0);
+    float s = inside.x * inside.y * below;
+    return s * s * (3.0 - 2.0 * s);
+}
+
+// The Fishing Hamlet's channels (the user, 2026-12-04): Hemwick's rule, lower (15 to 65 cm over the
+// confirmed ground) and running down from the village toward the sea (the way from its lamp to the
+// beach), none on the Kos beach.
+float HamletRibbon(vec3 pos, float pad, float distance_m) {
+    vec2 support = ConfirmedRibbonGround(pos.xz);
+    float above = pos.y - support.x;
+    if (above <= -pad || above >= .9 + pad) {
+        return 0.0;
+    }
+    float along = dot(pos.xz, vec2(-.51, -.86));
+    float across = dot(pos.xz, vec2(.86, -.51));
+    float channel = across * .36 + 1.4 * sin(along * .12 + .7 * sin(across * .085))
+                    + .6 * sin(along * .21 + across * .08);
+    float course = 1.0 - smoothstep(.2, .8, abs(sin(channel)));
+    float wave = sin(along * .95 + .8 * sin(channel * 2.0 + along * .17)
+                     - par.mist0.x * .5 + above * 2.8);
+    float crest = smoothstep(-.65, .78, wave);
+    float top = .15 + .5 * crest;
+    float band = smoothstep(-pad, .08, above) * (1.0 - smoothstep(top - pad, top + pad, above));
+    // (Over Hemwick's: the Hamlet is darker, its channels were lost in it. 1.1 until 2026-12-05,
+    // the user: "slightly weaken the extra mist", 1.02; 1.04 after the headset.)
+    return support.y * 1.04 * course * course * band * mix(.3, 1.0, crest)
+           * (1.0 - smoothstep(40.0, 55.0, distance_m)) * (1.0 - KosBeach(pos));
+}
+#endif
+
 void main() {
     const ivec2 column = ivec2(gl_GlobalInvocationID.xy);
     // The header (one thread).
@@ -621,7 +732,11 @@ void main() {
         }
         const vec3 from = origin - par.fog_patch[4 * i].xyz;
         // (As tall as PatchAt makes it at its far side: a low bank spread over a far cell's height.)
-        inv.y /= 1.0 + 0.5 * (length(from) + 1.0 / min(inv.x, inv.z)) * cell_tan.y * inv.y;
+        float spread = 1.0 + 0.5 * (length(from) + 1.0 / min(inv.x, inv.z)) * cell_tan.y * inv.y;
+#if ROLLING_FOG
+        spread *= par.patch_slope[i].w;
+#endif
+        inv.y /= spread;
         // (A patch on a slope: the ray and the eye's place sheared by it, the patch level.)
         const vec2 slope = par.patch_slope[i].xy;
         const vec3 o = PatchAxes(i, vec3(from.x, from.y - dot(slope, from.xz), from.z)) * inv;
@@ -672,6 +787,9 @@ void main() {
         }
     }
     const vec3 patch_drift = drift * par.patches1.z + vec3(0.0, par.mist0.x * par.patches1.w, 0.0);
+#if ROLLING_FOG
+    const int pool = findLSB(patch_mask & par.held.y);
+#endif
     const uint held_mask = par.held.x; // (the banks the volume holds: for its check)
     const float patch_near = 1.0 / max(par.patches0.z - par.patches0.y, 1e-3);
     const float patch_far = 1.0 / max(par.patches1.y - par.patches1.x, 1e-3);
@@ -703,6 +821,106 @@ void main() {
         // The mist here (per metre): the layer over the ground and the thin haze above it, the
         // drifting banks, clear near the eye.
         float mist = 0.0;
+#if ROLLING_FOG
+        float weather_bank = 1.0;
+        float low_drift = 0.0;
+        const float crest_near = 1.25, crest_far = 32.0;
+        bool sample_mist = density > 0.0;
+        // The base layer fades in from near start and ends at reach. The low crest
+        // has its own distance window, even when the base layer contributes nothing.
+        // In this mix neither field changes placed patches or the moon shafts.
+        sample_mist = sample_mist &&
+                      ((t > par.mist3.x && t0 < reach) || (t > crest_near && t < crest_far));
+        float ribbon = 0.0;
+        if (par.held.w == 1u) {
+            if (par.ground_head.w > .5 && t0 < 55.0) {
+                ribbon = HemwickRibbon(origin + world_ray * zm, min(.48, .12 + abs(world_ray.y) * len * .35), t);
+                mist = ribbon;
+            }
+        } else {
+        if (sample_mist) {
+            // (Over the map's own ground at the place, core/vr/mist_ground.h: the layer lies on
+            // each street at that street's height, and stays there as the hunter climbs or goes
+            // down. Without the lattice: over one level plane at his feet.)
+            const vec3 at = origin + world_ray * zm;
+            const float height = max(at.y - MistGround(at.xz, origin.y - par.mist0.w), 0.0);
+            const float ground_layer = exp(-height * par.mist0.z);
+            // (The Fishing Hamlet's haze stays low: its upper haze caught the moon's shafts and the
+            // cliffs' shadows as hard columns over the village, 2026-12-04.)
+            const float upper_haze = par.held.w == 2u ? 0.0 : par.mist3.w * exp(-height * par.mist4.x);
+            const vec3 weather_drift = drift * .95;
+            vec3 q = at * par.mist1.z + weather_drift;
+            // Broad swells shift the smaller streamers. Both are world-locked and
+            // use the two noise evaluations already budgeted for ground mist.
+            const float swell = Gyroid(q * vec3(.58, 1.30, .79));
+            const vec3 ribs = q * vec3(1.14, 3.12, 1.68) +
+                              vec3(.78, -.56, .46) * swell + vec3(1.7, 4.1, 2.9);
+            const float filament = Gyroid(ribs);
+            // Shape the whole low bank in world space. The previous fine noise is
+            // averaged out when many misty cells are integrated along a ray.
+            // Reuse both weather waves to vary the bank height and open gaps.
+            if (t < 48.0 && height < 6.2) {
+                const float pocket = smoothstep(-.62, .78, swell + .24 * filament);
+                const float crest = .35 + 3.15 * pocket + .32 * filament;
+                const float footprint = min(.85, .10 + .5 * abs(world_ray.y) * (z1 - z0));
+                const float bank = 1.0 - smoothstep(crest - footprint, crest + .55 + footprint, height);
+                // The Woods ease from subtle foreground wisps to stronger distant banks.
+                const float crest_strength = par.held.z != 0u ? mix(.28, .88, smoothstep(4.0, 12.0, t)) : .58;
+                const float shape = mix(.07, 2.45, pocket * bank);
+                const float ground_band = 1.0 - smoothstep(3.6, 6.2, height);
+                weather_bank = mix(1.0, shape, crest_strength * ground_band * (1.0 - smoothstep(32.0, 48.0, t)));
+                if (t > crest_near && t < crest_far && height < 3.5) {
+                    // A short, folded crest crosses the ground. Fade its thickness over
+                    // a froxel so the top cannot pop between rows as the head moves.
+                    const float fray = Gyroid(q * vec3(7.2, 2.6, 5.9) +
+                                              vec3(.84 * filament, -.68 * swell, .72 * filament));
+                    const float roll = sin(q.x * 3.4 + q.z * 2.8 + 1.85 * swell + .77 * filament + 1.25 * fray);
+                    const float ridge = smoothstep(-.59, .72, roll);
+                    const float gap = smoothstep(-.70, .66, fray + .38 * filament);
+                    const float top = .16 + ridge * (.87 + .35 * fray + .22 * filament);
+                    const float blur = .26 + footprint;
+                    const float body = 1.0 - smoothstep(top - blur, top + blur, height);
+                    const float edge = max(0.0, 1.0 - abs(height - top + .15) / (.35 + blur));
+                    const float distance_weight = smoothstep(crest_near, 3.0, t) * (1.0 - smoothstep(18.0, crest_far, t));
+                    low_drift = density * (4.0 * crest_strength) * ridge * (.10 + .90 * gap)
+                                * (.65 * body + .65 * edge) * distance_weight;
+                }
+            }
+            const float fill = smoothstep(-.38, .50, swell + .37 * filament);
+            // Thin lanes and denser banks. Leave high haze continuous.
+            const float low = mix(.16, 1.75, fill);
+            const float weight = clamp(par.mist2.w, 0.0, 1.0);
+            const float layer = ground_layer * mix(1.0, low, weight) + upper_haze;
+            const float near = Smooth01((t - par.mist3.x) / max(par.mist3.y - par.mist3.x, 1e-3));
+            // The march ended at the mist's reach along the ray: the share of this cell's stretch
+            // within it (a cell the reach cuts through counts in part: no step from column to column).
+            const float within = clamp((reach - t0) / max(len, 1e-4), 0.0, 1.0);
+            mist = density * layer * near * within;
+            mist = mist * weather_bank + low_drift;
+            // Let the rolling area mist settle into the hand-placed pool on the bridge approach.
+            // The gap and the other banks keep their wind. Blend densities at the rim so a long
+            // elapsed wind time cannot shift the fog pattern as the hunter crosses it.
+            if (pool >= 0 && zm > patch_in[pool] && zm < patch_out[pool]) {
+                const vec3 offset = (at - par.fog_patch[4 * pool].xyz) * par.fog_patch[4 * pool + 1].xyz;
+                const float sheltered = 1.0 - smoothstep(0.25, 1.0, dot(offset, offset));
+                float settled = density * (ground_layer + upper_haze) * near * within;
+                mist = mix(mist, settled, sheltered);
+            }
+            mist = (isnan(mist) || isinf(mist)) ? 0.0 : clamp(mist, 0.0, 16.0);
+            if (par.held.w == 2u) {
+                // (The Hamlet's haze: none on the Kos beach, and only over the ground the lattice
+                // knows round him: past it the ground is taken at his feet, and the village and the
+                // sea 20 m below came out as full-strength columns in the distance, 2026-12-04.)
+                mist *= (1.0 - KosBeach(at)) * (1.0 - smoothstep(25.0, 40.0, t));
+            }
+        }
+        // The Fishing Hamlet: its channels with its haze.
+        if (par.held.w == 2u && par.ground_head.w > .5 && t0 < 55.0) {
+            ribbon = HamletRibbon(origin + world_ray * zm, min(.48, .12 + abs(world_ray.y) * len * .35), t);
+            mist += ribbon;
+        }
+        }
+#else
         if (density > 0.0) {
             // (Over the map's own ground at the place, core/vr/mist_ground.h: the layer lies on
             // each street at that street's height, and stays there as the hunter climbs or goes
@@ -721,6 +939,7 @@ void main() {
             mist = density * layer * (1.0 + par.mist2.w * (banks - 1.0)) * near * within;
             mist = (isnan(mist) || isinf(mist)) ? 0.0 : clamp(mist, 0.0, 16.0);
         }
+#endif
         // The fog patches here (fog_patches.h), added to the mist: two places along the cell's
         // depth (a far cell is deeper than a low patch is wide), each patch whose box the place is
         // in, a slow drifting noise of the world place; clear near the eye, thinning out far off.
@@ -1021,7 +1240,16 @@ void main() {
         const float e = par.mist1.w * mist;
         const float slab = exp(-e * len);
         const float sent = e > 1e-6 ? (1.0 - slab) / e : len;
-        sum += mix(par.air_colour.rgb, par.patches2.rgb, patch_share * par.patches2.w) * (through * mist_light * sent);
+        vec3 mist_colour = mix(par.air_colour.rgb, par.patches2.rgb, patch_share * par.patches2.w);
+#if ROLLING_FOG
+        if (ribbon > 0.0) {
+            float luminance = dot(par.air_colour.rgb, vec3(.2126, .7152, .0722));
+            // (Hemwick's silver; the Hamlet's a sea haze's grey-green.)
+            vec3 tint = par.held.w == 2u ? vec3(1.02, 1.12, 1.06) : vec3(1.13, 1.19, 1.24);
+            mist_colour = mix(mist_colour, luminance * tint, clamp(ribbon / max(mist, 1e-5), 0.0, 1.0));
+        }
+#endif
+        sum += mist_colour * (through * mist_light * sent);
         // The lamps in this cell's mist: the lights of its tile (four at most), each its colour
         // times the game's falloff, softened by the cell's own length. Only with a light this
         // frame, only a cell with mist, only a tile a light reaches.
@@ -1044,7 +1272,7 @@ void main() {
                 // (1 / the fog's own light here for its amount: what a lamp's light stands out
                 // from, fog_grid.h Lamps::Far*.)
                 const float per_own =
-                    mist / max(dot(mix(par.air_colour.rgb, par.patches2.rgb, patch_share * par.patches2.w), vec3(0.3, 0.6, 0.1)) * mist_light, 1e-6 * mist);
+                    mist / max(dot(mist_colour, vec3(0.3, 0.6, 0.1)) * mist_light, 1e-6 * mist);
                 if (!lamps_all) {
                     for (uint w = lamp_word; (w & 255u) != 255u; w = (w >> 8) | 0xFF000000u) {
                         const vec4 a = par.lamp[2u * (w & 255u)], b = par.lamp[2u * (w & 255u) + 1u];

@@ -18,8 +18,10 @@ layout (push_constant) uniform settings {
     float riposte; // native VR: a visceral's burst (vr_riposte.glsl), 0 .. 1
     uint roar_palette;
     vec4 ritual;      // native VR: the Kos ritual's vision (vr_kos_ritual.glsl)
-    vec4 ritual_view; // eye size in pixels
+    vec4 ritual_view; // eye size in pixels; z: the head-centred rings' shift (tangent units)
     vec4 ritual_fov; // tangent left, right, up, down
+    vec4 edge;       // native VR: the low-HP edges (dark opacity, clear, full, rally rim opacity)
+    vec4 edge_field; // ... the displayed field, degrees left, right, up, down
 } pp;
 
 const float cutoff = 0.0031308, a = 1.055, b = 0.055, d = 12.92;
@@ -106,6 +108,27 @@ void main() {
         const vec2 f = gl_FragCoord.xy / max(pp.ritual_view.xy, vec2(1.0));
         const vec2 c = mix(pp.ritual_fov.xz, pp.ritual_fov.yw, f) * KosRitualScale;
         color_linear.rgb = KosRitual(color_linear.rgb, c, pp.ritual);
+    }
+    // The low-HP edges (core/vr/vitals.h EdgeDraw; vr.ini vitals_edge), over everything else of
+    // the pass: the overlay's own two rings (vr_overlay.frag ShadeVignette, modes 3 and 2: keep
+    // them alike) worked out per pixel: the dried-blood dark fitted to the displayed field, and
+    // the rally's amber rim at 54..62 degrees off the view's axis; both about the head's centre.
+    if (pp.edge.x > 0.0005 || pp.edge.w > 0.0005) {
+        const vec2 f = gl_FragCoord.xy / max(pp.ritual_view.xy, vec2(1.0));
+        vec2 t = mix(pp.ritual_fov.xz, pp.ritual_fov.yw, f); // x right, y up
+        t.x += pp.ritual_view.z;
+        const vec2 ang = degrees(atan(t));
+        const vec4 field = pp.edge_field.x > 1.0 ? pp.edge_field : vec4(54.0, 54.0, 44.0, 55.0);
+        const vec2 q = vec2(ang.x / max(ang.x < 0.0 ? field.x : field.y, 1.0),
+                            ang.y / max(ang.y > 0.0 ? field.z : field.w, 1.0));
+        float dark = smoothstep(pp.edge.y, pp.edge.z, length(q));
+        dark *= dark;
+        color_linear.rgb = mix(color_linear.rgb, vec3(0.02317, 0.001821, 0.001821),
+                               clamp(pp.edge.x * dark, 0.0, 0.9));
+        const float off = degrees(atan(length(t)));
+        const float rim = smoothstep(51.0, 55.0, off) * (1.0 - smoothstep(61.0, 65.0, off));
+        color_linear.rgb = mix(color_linear.rgb, vec3(0.5840, 0.2232, 0.02842),
+                               clamp(pp.edge.w * rim, 0.0, 0.5));
     }
     color = color_linear;
 #else

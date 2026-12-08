@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 #pragma once
 
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 
@@ -35,23 +36,40 @@ inline bool IsGlow(float r, float g, float b, float metres) {
 // lum 0.47, rgb 0.47 0.47 0.47; light list audit, Central Yharnam and the Grand Cathedral). In the
 // flat game it keeps the hunter out of the dark from the third-person camera; in VR it lights the
 // hands, the weapon and the ground near the eye from the eye. VR_CAMERA_LIGHT=k scales it (0: off;
-// 1, the default: as the game has it).
+// 0.70 by default; 1 restores the game's intensity).
 namespace VR::CameraLight {
+
+inline constexpr float DefaultScale = 0.70f;
 
 inline float Scale() {
     static const float k = [] {
         const char* const env = std::getenv("VR_CAMERA_LIGHT");
-        const float v = env != nullptr ? float(std::atof(env)) : 1.0f;
-        return std::isfinite(v) && v >= 0.0f && v <= 1.0f ? v : 1.0f;
+        if (!env) {
+            return DefaultScale;
+        }
+        char* end = nullptr;
+        const float v = std::strtof(env, &end);
+        if (end == env) {
+            return DefaultScale;
+        }
+        while (std::isspace(static_cast<unsigned char>(*end))) {
+            ++end;
+        }
+        return *end == '\0' && v >= 0.0f && v <= 1.0f ? v : DefaultScale;
     }();
     return k;
 }
 
-// A light of colour (r, g, b) at `metres` from the eye: the camera's (grey, within 0.7 m).
-inline bool Is(float r, float g, float b, float metres) {
+// Match the audited 3.5-unit reach and grey colour before testing distance from the eye.
+// The point-light record stores inverse squared reach in game units.
+inline bool Matches(float falloff, float r, float g, float b) {
+    if (!(falloff >= 1.0f / (3.75f * 3.75f) && falloff <= 1.0f / (3.25f * 3.25f) &&
+          r >= 0.42f && r <= 0.52f && std::isfinite(g) && std::isfinite(b))) {
+        return false;
+    }
     const float hi = r > g ? (r > b ? r : b) : (g > b ? g : b);
     const float lo = r < g ? (r < b ? r : b) : (g < b ? g : b);
-    return metres < 0.7f && hi > 0.0f && hi - lo < 0.05f * hi;
+    return hi - lo < 0.05f * hi;
 }
 
 } // namespace VR::CameraLight

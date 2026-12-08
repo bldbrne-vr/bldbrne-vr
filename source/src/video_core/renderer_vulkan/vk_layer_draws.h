@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 // Layer draws (NativeStereo::LayerDraws): native stereo's both-eye draws without the driver's
 // multiview. The pass renders both layers of its attachments (Scheduler::BeginRendering), the

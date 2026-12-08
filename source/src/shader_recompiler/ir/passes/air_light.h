@@ -10,6 +10,7 @@
 #include <cstdlib>
 
 #include "common/types.h"
+#include "core/vr/rolling_mist.h"
 
 // The air pass (2026-11-13: the moon beams "shimmer or blink or show grid like
 // patterns", and neither they nor the lamps' halos can be seen against the sky).
@@ -220,7 +221,72 @@ inline bool Enabled() {
 // eased over AreaEaseS as the hunter crosses into another; 0 where the area is not known. A thin
 // veil for another area is one line here. Live key lighting.mist_area (0..1; tests: the share
 // whatever the area). vr.ini ground_mist turns it off everywhere.
-inline constexpr float AreaShare(u32 area) {
+// vr.ini rolling_mist (core/vr/rolling_mist.h, read at start); tests: VR_ROLLING_FOG=0/1 wins.
+inline bool RollingFog() {
+    static const int env = [] {
+        const char* value = std::getenv("VR_ROLLING_FOG");
+        return value == nullptr ? -1 : value[0] != '0' ? 1 : 0;
+    }();
+    return env >= 0 ? env != 0 : VR::RollingMistSetting().load(std::memory_order_relaxed);
+}
+
+// Hemwick ribbons follow the terrain grid independently of the uniform area mist.
+inline bool HemwickRibbons(u32 map_id) {
+    if (map_id != 0x1600 || !RollingFog()) {
+        return false;
+    }
+    static const bool enabled = [] {
+        const char* value = std::getenv("VR_HEMWICK_RIBBONS");
+        return value == nullptr || value[0] != '0';
+    }();
+    return enabled;
+}
+
+// The Fishing Hamlet (m36_00: map 0x2400; the user, 2026-12-04: "fog rivers and haze ... in the
+// fishing hamlet, but not in the Orphan of Kos arena"): grey-green rivers running down to the sea
+// over the ground the mist lattice confirms, and a thin haze. VR_HAMLET_FOG=0 turns both off.
+inline bool HamletFog(u32 map_id) {
+    if (map_id != 0x2400 || !RollingFog()) {
+        return false;
+    }
+    static const bool enabled = [] {
+        const char* value = std::getenv("VR_HAMLET_FOG");
+        return value == nullptr || value[0] != '0';
+    }();
+    return enabled;
+}
+
+// Which channels the fog grid draws (vr_fog_grid.comp held.w): 0 none, 1 Hemwick's, 2 the Hamlet's.
+inline u32 RibbonArea(u32 map_id) {
+    return HemwickRibbons(map_id) ? 1u : HamletFog(map_id) ? 2u : 0u;
+}
+
+// The Orphan of Kos's beach, in the Hamlet's own map: none of the Hamlet's fog there. Its box from
+// the map's boss music region (centre -701.2, 1575.4, -956.2, 100 x 100 m) up to y 1588 (the
+// Hamlet's own ground is about 18 m higher), with a soft edge. Kept equal to vr_fog_grid.comp
+// KosBeach. 1 inside, 0 outside.
+namespace KosBeach {
+inline constexpr float MinX = -751.2f, MaxX = -651.2f, MinZ = -1006.2f, MaxZ = -906.2f;
+inline constexpr float TopY = 1588.0f, EdgeM = 5.0f;
+inline float Share(float x, float y, float z) {
+    const auto in = [](float v, float lo, float hi) {
+        const float t = std::min(v - lo, hi - v) / EdgeM + 0.5f;
+        return std::clamp(t, 0.0f, 1.0f);
+    };
+    const float below = std::clamp((TopY - y) / EdgeM + 0.5f, 0.0f, 1.0f);
+    const float s = in(x, MinX, MaxX) * in(z, MinZ, MaxZ) * below;
+    return s * s * (3.0f - 2.0f * s);
+}
+} // namespace KosBeach
+
+inline float AreaShare(u32 map) {
+    if ((map >> 16) == 0x1500 && RollingFog()) {
+        return 0.08f;
+    }
+    if (HamletFog(map >> 16)) {
+        return 0.125f; // (a thin haze: 0.15 from 12-04 to 12-05, then 0.135, then 0.125 after the headset, the user's numbers; the Dream's is 0.08, the Woods' 1)
+    }
+    const u32 area = map >> 24;
     switch (area) {
     case 27: // the Forbidden Woods
         return 1.0f;

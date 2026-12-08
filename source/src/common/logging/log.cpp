@@ -18,6 +18,7 @@
 #endif
 
 #include "common/assert.h"
+#include "common/crash_record.h"
 #include "common/logging/log.h"
 #include "common/logging/log_file_sink.h"
 #include "common/types.h"
@@ -433,16 +434,19 @@ void Terminate() {
             std::rethrow_exception(eptr);
         }
 
+        Common::CrashRecord::NoteEnd("std::terminate, with no exception"); // the play build's
         LOG_CRITICAL(Debug, "Exiting without exception");
         LOG_BENCHMARK_WARNING(Debug, "Benchmark fatal: exiting without exception");
 
         std::quick_exit(std::to_underlying(ShadPs4ReturnCode::TERMINATE_WITHOUT_EXCEPTION));
     } catch (const std::exception& exception) {
+        Common::CrashRecord::NoteEnd(exception.what());
         LOG_CRITICAL(Debug, "Exception: {}", exception);
         LOG_BENCHMARK_WARNING(Debug, "Benchmark fatal exception: {}", exception.what());
 
         std::quick_exit(std::to_underlying(ShadPs4ReturnCode::TERMINATE_WITH_EXCEPTION));
     } catch (...) {
+        Common::CrashRecord::NoteEnd("an exception of an unknown kind");
         LOG_CRITICAL(Debug, "Unknown exception caught");
         LOG_BENCHMARK_WARNING(Debug, "Benchmark fatal: unknown exception");
 

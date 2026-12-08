@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #include "core/vr/messenger_gift.h"
 #include "core/vr/blacksky_eye.h"
@@ -51,6 +51,7 @@
 #include "core/vr/bloodborne_whip.h"
 #include "core/vr/hook_util.h"
 #include "core/vr/hook_wrap.h"
+#include "core/vr/cold_one_audio.h"
 #include "core/vr/inframe.h"
 #include "core/vr/live_tune.h"
 #include "core/vr/grip_preview.h"
@@ -63,6 +64,7 @@
 #include "core/vr/call_beyond_sky.h"
 #include "core/vr/executioner_glove.h"
 #include "core/vr/old_hunter_bone.h"
+#include "core/vr/amygdalan_hook.h"
 #include "core/vr/augur.h"
 #include "core/vr/deferred_tool.h"
 #include "core/vr/augur_creature.h"
@@ -75,6 +77,7 @@
 #include "core/vr/player_body.h"
 #include "core/vr/seqlock.h"
 #include "core/vr/tonitrus_charge.h"
+#include "core/vr/sparks.h"
 #include "core/vr/weapon_wall.h"
 #include "core/vr/vial_drain.h"
 #include "core/vr/vial_liquid.h"
@@ -237,8 +240,9 @@ constexpr u32 OffsetPHandle = 0x08;
 constexpr u32 OffsetPFlags = 0x7F1; // bit 0: alive
 constexpr u32 OffsetModeId = 0x08;
 constexpr u32 OffsetModeRow = 0x10;
-// BulletParam row (0xA4 bytes).
-constexpr size_t BulletRowSize = 0xA4;
+// BulletParam row: 0xA0 bytes (the game's Bullet.param: every row 160 bytes after the one
+// before; 0xA4 here until 2026-12-08: the copies read 4 bytes of the next row).
+constexpr size_t BulletRowSize = 0xA0;
 constexpr u32 RowLife = 0x10;
 constexpr u32 RowDist = 0x14;
 constexpr u32 RowGravityIn = 0x1C;
@@ -292,6 +296,7 @@ constexpr u32 OffsetPChild = 0x850;   // P: the HitBulletID its end of flight sp
 // P's per-mode objects (modes 1 / 2 / 3; each: +0x08 the bullet id, +0x10 its BulletParam row,
 // read every update: the hit radius 0x19F8CD3).
 constexpr std::array<u32, 3> OffsetPModes = {0x7F8, 0x820, 0x848};
+constexpr u32 RowFlyEffect = 0x04;    // the effect it flies as (a bottle: Deflect::IsBottle)
 constexpr u32 RowHitRadius = 0x44;    // m (the radius at launch)
 constexpr u32 RowHitRadiusMax = 0x48; // m, < 0: none (the radius grows to it over spreadTime)
 constexpr u32 RowHitFilter = 0x99;
@@ -745,6 +750,23 @@ struct HeldPoint {
     std::array<float, 3> tracking{};
 };
 SeqLock<HeldPoint> g_held_point;
+// The Great Cold One in the hand, as drawn: its own mouth (tracking space) and how far it is
+// tipped (the up part of its neck's direction): the sip's gate (ColdOneDrawn).
+struct ColdOnePose {
+    s64 ns{0};
+    u32 space_serial{0};
+    std::array<float, 3> mouth{};
+    float tip{1.0f};
+};
+SeqLock<ColdOnePose> g_cold_one_pose;
+// ... and found, standing where its urn stood: its foot and its top (tracking space), for the
+// hand that closes on it (ColdOneFound).
+struct ColdOneStand {
+    s64 ns{0};
+    u32 space_serial{0};
+    std::array<float, 3> foot{}, top{};
+};
+SeqLock<ColdOneStand> g_cold_one_stand;
 struct BladeSample {
     s64 ns{}, session{};
     u32 space{};
@@ -992,7 +1014,8 @@ constexpr bool IsMolotov(s32 bullet) {
 }
 
 // molotov_burst: his Molotovs in flight (registered by the launch hook, any throw of his, ours or
-// the game's own) and the gun's newest shot (the emitter); the render tick looks once per shot.
+// the game's own), an enemy's bottles too (the user, 2026-11-30: "easier to swat/shoot"), and the
+// gun's newest shot (the emitter); the render tick looks once per shot.
 struct Flying {
     u8* p{nullptr};
     u32 handle{0};
@@ -1000,10 +1023,24 @@ struct Flying {
     s64 ns{0};
     std::array<float, 3> from{}; // where it was launched
     bool tested{false};          // VR_BURST_TEST's shot taken
+    bool enemy{false};           // an enemy's bottle: the hunter's once it is shot
 };
 std::mutex g_flying_mutex;
 std::array<Flying, 8> g_flying{}; // under g_flying_mutex
 u32 g_flying_next = 0;
+// A whip's lash (QuickItemsLash): the chain's points for the next render tick, and whether an
+// enemy's bottle may be in flight at all (set at its launch, cleared by the tick that finds none:
+// the whip hands its chain over, and the tick looks, only meanwhile).
+struct Lash {
+    u32 serial{0};
+    s64 ns{0};
+    int n{0};
+    std::array<std::array<float, 3>, LashMaxPoints> points{};
+};
+SeqLock<Lash> g_lash;
+std::atomic<u32> g_lash_serial{0};
+u32 g_lash_taken = 0; // the render tick's
+std::atomic<bool> g_enemy_bottle{false};
 struct GunShot {
     u32 serial{0};
     s64 ns{0};
@@ -1018,6 +1055,7 @@ u32 g_gun_shot_taken = 0; // the render tick's
 std::atomic<s32> g_burst_spawning{-1};
 float g_burst_radius_from = -1.0f;
 float g_burst_radius_to = -1.0f;
+u32 g_burst_owner = 0; // ... and whose it is (the burst's own owner, as the launch hook saw it)
 // VR_BURST_TEST=<ms> (tests, no gun needed): a shot from its launch point straight at each
 // Molotov this long after its launch.
 s64 g_burst_test_ms = 0;
@@ -1032,8 +1070,18 @@ std::atomic<s64> g_fire_ns{0};
 constexpr s64 FireChainNs = 2000 * Ms;
 u32 g_fire_logs = 0;
 
-void RegisterMolotov(u8* p, s32 bullet, s64 now) {
+// An enemy's projectile that flies as a bottle (a Molotov; mode 2, as the hunter's own).
+bool EnemyBottle(const u8* p, u32 owner, u32 hunter) {
+    if (hunter == 0 || owner == hunter || (owner >> 28) != 1) {
+        return false; // (not a character's: a bullet's child, nobody's)
+    }
     const u8* const row = Read<u8*>(p + OffsetPMode2 + OffsetModeRow);
+    return Plausible(row, 4) && VR::Deflect::IsBottle(Read<s32>(row + RowFlyEffect));
+}
+
+void RegisterMolotov(u8* p, s32 bullet, s64 now, bool enemy) {
+    // (molotov_fire_scale's children are learned from the hunter's own throws only.)
+    const u8* const row = enemy ? nullptr : Read<u8*>(p + OffsetPMode2 + OffsetModeRow);
     if (const s32 child = Plausible(row, 4) ? Read<s32>(row + RowHitBullet) : -1; child > 0) {
         bool known = false;
         for (const auto& c : g_fire_children) {
@@ -1047,9 +1095,163 @@ void RegisterMolotov(u8* p, s32 bullet, s64 now) {
         }
     }
     std::scoped_lock lock{g_flying_mutex};
-    g_flying[g_flying_next++ % g_flying.size()] = {p, Read<u32>(p + OffsetPHandle), bullet, now,
-                                                   Read3(p + OffsetPPos)};
+    // One entry a projectile: the game hands a thrower the same pool slot again and again, and
+    // an older entry for it (never shot at) would burst the new bottle a second time.
+    for (Flying& f : g_flying) {
+        if (f.p == p) {
+            f = {};
+        }
+    }
+    Flying& slot = g_flying[g_flying_next++ % g_flying.size()];
+    slot = {p, Read<u32>(p + OffsetPHandle), bullet, now, Read3(p + OffsetPPos)};
+    slot.enemy = enemy;
+    if (enemy) {
+        g_enemy_bottle.store(true, std::memory_order_release);
+    }
 }
+
+// A registered bottle still flying as it was registered (not ended, burst or reused).
+bool StillFlying(const Flying& f, s64 now) {
+    const u8* const p = f.p;
+    return now - f.ns < 10'000 * Ms && Plausible(p) && Read<u32>(p + OffsetPHandle) == f.handle &&
+           (Read<u8>(p + OffsetPFlags) & 1) != 0 &&
+           (Read<u8>(p + OffsetPFlags) & FlagChildSpawned) == 0 &&
+           Read<s32>(p + OffsetPBullet) == f.bullet && Read<s32>(p + OffsetPMode) == 2;
+}
+
+// The air burst of the bottle `f` where it is (`at`), by the hunter's shot or his whip's lash
+// (`how`, for the log): the game's own end of flight spawns molotov_burst_bullet (the Cannon's
+// explosion) there; with molotov_burst_ground the bottle then falls straight down and its own
+// landing spawns its own child (the fire) on the ground (bit 7 cleared), else its life is ended
+// (bit 7 stays). An enemy's bottle is the hunter's from here on. False: not burst (no hunter
+// yet); the entry stays. Under g_flying_mutex.
+bool BurstFlying(Flying& f, const std::array<float, 3>& at, const Q::QuickSettings& s,
+                 const std::string& how) {
+    u8* const p = f.p;
+    // The row's hit filter: 0xFF never spawns the child on hit -1 (the life running out),
+    // any other hit kind does.
+    const u8* const row = Read<u8*>(p + OffsetPMode2 + OffsetModeRow);
+    const u8 filter = Plausible(row, 4) ? Read<u8>(row + RowHitFilter) : 0;
+    const s32 hit = filter == 0xFF ? 0 : -1;
+    if (f.enemy) {
+        // An enemy's bottle burst out of the air is the hunter's from here on (as one swatted
+        // is, bloodborne_deflect.cpp Redirect): its burst and its fire hurt his enemies, not
+        // him.
+        const u32 hunter = g_player_handle.load(std::memory_order_relaxed);
+        if (hunter == 0) {
+            return false;
+        }
+        std::memcpy(p + OffsetPOwner, &hunter, sizeof(hunter));
+    }
+    // molotov_burst_bullet: the air burst spawns that bullet (the Cannon's explosion) in place
+    // of the Molotov's own child, which its landing then spawns below.
+    const s32 child = Read<s32>(p + OffsetPChild);
+    const s32 burst = s.molotov_burst_bullet > 0 ? s.molotov_burst_bullet : child;
+    std::memcpy(p + OffsetPChild, &burst, sizeof(burst));
+    alignas(16) std::array<float, 4> where{at[0], at[1], at[2], 1.0f};
+    g_burst_radius_from = g_burst_radius_to = -1.0f;
+    g_burst_owner = 0;
+    g_burst_spawning.store(burst, std::memory_order_relaxed);
+    g_end_flight(p, hit, where.data());
+    g_burst_spawning.store(-1, std::memory_order_relaxed);
+    std::memcpy(p + OffsetPChild, &child, sizeof(child));
+    const bool spawned = (Read<u8>(p + OffsetPFlags) & FlagChildSpawned) != 0;
+    const bool drop = spawned && s.molotov_burst_ground;
+    // The swat's follower lets go of it (a bottle sent back was being steered at its thrower).
+    DeflectForget(p);
+    if (drop) {
+        const u8 flags = Read<u8>(p + OffsetPFlags) & static_cast<u8>(~FlagChildSpawned);
+        std::memcpy(p + OffsetPFlags, &flags, sizeof(flags));
+        const std::array<float, 4> down{0.0f, -BurstDropMps, 0.0f, 0.0f};
+        std::memcpy(p + OffsetPVel, down.data(), sizeof(down));
+        std::memcpy(p + OffsetPPrevVel, down.data(), sizeof(down));
+    } else {
+        const float zero = 0.0f;
+        std::memcpy(p + OffsetPLife, &zero, sizeof(zero));
+    }
+    LOG_INFO(Core,
+             "VR quick: BURST bullet {}{} at ({:.2f},{:.2f},{:.2f}), {} (hit filter {:#x} -> {}): "
+             "bullet {} (its own child {}) {}{}{}{} [{}]",
+             f.bullet, f.enemy ? " (an enemy's bottle, the hunter's now)" : "", at[0], at[1],
+             at[2], how, filter, hit, burst, child,
+             spawned ? "spawned in the air" : "NOT spawned",
+             g_burst_owner != 0 ? fmt::format(", owner {:#x}", g_burst_owner) : std::string{},
+             g_burst_radius_to >= 0.0f
+                 ? fmt::format(" (radius {:.2f} -> {:.2f} m)", g_burst_radius_from,
+                               g_burst_radius_to)
+                 : std::string{},
+             drop ? ", the bottle drops to light the ground" : ", its flight ended",
+             Common::GetCurrentThreadName());
+    return true;
+}
+
+// The render tick: the whip's newest lash against the enemy bottles in flight (those only: his
+// own Molotov leaves his other hand beside the whip). Nothing while no enemy bottle flies.
+void LashBottles(s64 now) {
+    if (!g_enemy_bottle.load(std::memory_order_acquire)) {
+        return;
+    }
+    const auto& s = Q::GetQuickSettings();
+    Lash lash{};
+    const bool fresh = g_lash_serial.load(std::memory_order_acquire) != g_lash_taken &&
+                       g_lash.Load(lash) && lash.serial != g_lash_taken;
+    if (fresh) {
+        g_lash_taken = lash.serial;
+    }
+    const bool lashing = fresh && s.molotov_burst && g_end_flight != nullptr && lash.n > 0 &&
+                         lash.n <= LashMaxPoints && now >= lash.ns && now - lash.ns < 100 * Ms;
+    std::array<VR::Deflect::Vec3, LashMaxPoints> chain{};
+    for (int i = 0; lashing && i < lash.n; ++i) {
+        const auto& q = lash.points[static_cast<size_t>(i)];
+        chain[static_cast<size_t>(i)] = {q[0], q[1], q[2]};
+    }
+    bool any = false;
+    std::scoped_lock lock{g_flying_mutex};
+    for (Flying& f : g_flying) {
+        if (f.p == nullptr || !f.enemy) {
+            continue;
+        }
+        if (!StillFlying(f, now)) {
+            f = {};
+            continue;
+        }
+        any = true;
+        if (!lashing) {
+            continue;
+        }
+        const auto at = Read3(f.p + OffsetPPos);
+        if (VR::Deflect::LashReaches(chain.data(), lash.n, {at[0], at[1], at[2]},
+                                     VR::Deflect::BottleSwatM) &&
+            BurstFlying(f, at, s, "lashed by the whip's chain")) {
+            f = {};
+        }
+    }
+    if (!any) {
+        g_enemy_bottle.store(false, std::memory_order_release);
+    }
+}
+
+} // Anonymous namespace
+
+bool QuickItemsLashWanted() {
+    return g_enemy_bottle.load(std::memory_order_acquire) && g_end_flight != nullptr &&
+           Q::GetQuickSettings().molotov_burst;
+}
+
+void QuickItemsLash(const std::array<float, 3>* points, int n) {
+    if (points == nullptr || n < 1 || n > LashMaxPoints) {
+        return;
+    }
+    Lash lash{};
+    lash.serial = g_lash_serial.load(std::memory_order_relaxed) + 1;
+    lash.ns = NowNs();
+    lash.n = n;
+    std::copy_n(points, n, lash.points.begin());
+    g_lash.Store(lash);
+    g_lash_serial.fetch_add(1, std::memory_order_release);
+}
+
+namespace {
 
 // The gun's shot for the next render tick (QuickItemsGunShot, VR_BURST_TEST).
 void QuickItemsGunShotAt(const std::array<float, 3>& start, const std::array<float, 3>& ray) {
@@ -1094,6 +1296,7 @@ void MolotovBurstTick(s64 now) {
             QuickItemsGunShotAt(from, ray);
         }
     }
+    LashBottles(now);
     if (g_gun_shot_serial.load(std::memory_order_acquire) == g_gun_shot_taken) {
         return;
     }
@@ -1114,18 +1317,11 @@ void MolotovBurstTick(s64 now) {
         if (f.p == nullptr) {
             continue;
         }
-        u8* const p = f.p;
-        const bool alive = now - f.ns < 10'000 * Ms && Plausible(p) &&
-                           Read<u32>(p + OffsetPHandle) == f.handle &&
-                           (Read<u8>(p + OffsetPFlags) & 1) != 0 &&
-                           (Read<u8>(p + OffsetPFlags) & FlagChildSpawned) == 0 &&
-                           Read<s32>(p + OffsetPBullet) == f.bullet &&
-                           Read<s32>(p + OffsetPMode) == 2;
-        if (!alive) {
+        if (!StillFlying(f, now)) {
             f = {};
             continue;
         }
-        const auto at = Read3(p + OffsetPPos);
+        const auto at = Read3(f.p + OffsetPPos);
         const Q::V3 to = Q::V3{at[0], at[1], at[2]} - start;
         const float dist = Q::Length(to);
         if (dist < 1.0f || dist > 60.0f) {
@@ -1135,49 +1331,13 @@ void MolotovBurstTick(s64 now) {
         if (cos_off < cos_max) {
             continue;
         }
-        // The row's hit filter: 0xFF never spawns the child on hit -1 (the life running out),
-        // any other hit kind does.
-        const u8* const row = Read<u8*>(p + OffsetPMode2 + OffsetModeRow);
-        const u8 filter = Plausible(row, 4) ? Read<u8>(row + RowHitFilter) : 0;
-        const s32 hit = filter == 0xFF ? 0 : -1;
-        // molotov_burst_bullet: the air burst spawns that bullet (the Cannon's explosion) in place
-        // of the Molotov's own child, which its landing then spawns below.
-        const s32 child = Read<s32>(p + OffsetPChild);
-        const s32 burst = s.molotov_burst_bullet > 0 ? s.molotov_burst_bullet : child;
-        std::memcpy(p + OffsetPChild, &burst, sizeof(burst));
-        alignas(16) std::array<float, 4> where{at[0], at[1], at[2], 1.0f};
-        g_burst_radius_from = g_burst_radius_to = -1.0f;
-        g_burst_spawning.store(burst, std::memory_order_relaxed);
-        g_end_flight(p, hit, where.data());
-        g_burst_spawning.store(-1, std::memory_order_relaxed);
-        std::memcpy(p + OffsetPChild, &child, sizeof(child));
-        const bool spawned = (Read<u8>(p + OffsetPFlags) & FlagChildSpawned) != 0;
-        const bool drop = spawned && s.molotov_burst_ground;
-        if (drop) {
-            const u8 flags = Read<u8>(p + OffsetPFlags) & static_cast<u8>(~FlagChildSpawned);
-            std::memcpy(p + OffsetPFlags, &flags, sizeof(flags));
-            const std::array<float, 4> down{0.0f, -BurstDropMps, 0.0f, 0.0f};
-            std::memcpy(p + OffsetPVel, down.data(), sizeof(down));
-            std::memcpy(p + OffsetPPrevVel, down.data(), sizeof(down));
-        } else {
-            const float zero = 0.0f;
-            std::memcpy(p + OffsetPLife, &zero, sizeof(zero));
+        if (BurstFlying(f, at, s,
+                        fmt::format("{:.1f} m out, {:.1f} deg off the shot ({:.0f} ms after it)",
+                                    dist,
+                                    std::acos(std::clamp(cos_off, -1.0f, 1.0f)) * 57.2957795f,
+                                    static_cast<float>(now - shot.ns) * 1e-6f))) {
+            f = {};
         }
-        LOG_INFO(Core,
-                 "VR quick: BURST bullet {} at ({:.2f},{:.2f},{:.2f}), {:.1f} m out, {:.1f} deg off "
-                 "the shot ({:.0f} ms after it; hit filter {:#x} -> {}): bullet {} (its own child {}) {}{}{} "
-                 "[{}]",
-                 f.bullet, at[0], at[1], at[2], dist,
-                 std::acos(std::clamp(cos_off, -1.0f, 1.0f)) * 57.2957795f,
-                 static_cast<float>(now - shot.ns) * 1e-6f, filter, hit, burst, child,
-                 spawned ? "spawned in the air" : "NOT spawned",
-                 g_burst_radius_to >= 0.0f
-                     ? fmt::format(" (radius {:.2f} -> {:.2f} m)", g_burst_radius_from,
-                                   g_burst_radius_to)
-                     : std::string{},
-                 drop ? ", the bottle drops to light the ground" : ", its flight ended",
-                 Common::GetCurrentThreadName());
-        f = {};
     }
 }
 
@@ -1383,13 +1543,22 @@ void PS4_SYSV_ABI LaunchHook(u8* p, u8* saved_ymm) {
     if (!g_ready) {
         return; // installed for melee_deflect alone (quick items off or not installed)
     }
-    if (g_end_flight != nullptr && p != nullptr && IsMolotov(Read<s32>(p + OffsetPBullet)) &&
-        Read<s32>(p + OffsetPMode) == 2 &&
-        Read<u32>(p + OffsetPOwner) == g_player_handle.load(std::memory_order_relaxed)) {
-        RegisterMolotov(p, Read<s32>(p + OffsetPBullet), NowNs()); // molotov_burst
+    const s32 burst = g_burst_spawning.load(std::memory_order_relaxed);
+    // molotov_burst: his own Molotovs, and an enemy's bottles. Never from inside the air burst's
+    // own spawn (burst >= 0: MolotovBurstTick holds g_flying_mutex around it, on this thread).
+    if (g_end_flight != nullptr && p != nullptr && burst < 0) {
+        const s32 bullet = Read<s32>(p + OffsetPBullet);
+        const u32 owner = Read<u32>(p + OffsetPOwner);
+        const u32 hunter = g_player_handle.load(std::memory_order_relaxed);
+        const bool mine = owner == hunter;
+        // (The row is the mode-2 object's: read only once the mode is known to be 2.)
+        if ((mine ? IsMolotov(bullet) : Q::GetQuickSettings().molotov_burst) &&
+            Read<s32>(p + OffsetPMode) == 2 && (mine || EnemyBottle(p, owner, hunter))) {
+            RegisterMolotov(p, bullet, NowNs(), !mine);
+        }
     }
-    if (const s32 burst = g_burst_spawning.load(std::memory_order_relaxed);
-        burst >= 0 && p != nullptr && Read<s32>(p + OffsetPBullet) == burst) {
+    if (burst >= 0 && p != nullptr && Read<s32>(p + OffsetPBullet) == burst) {
+        g_burst_owner = Read<u32>(p + OffsetPOwner); // (the burst tick's log; the same thread)
         WidenBurst(p, burst); // molotov_burst_radius_m
     } else if (p != nullptr && IsFireChild(Read<s32>(p + OffsetPBullet)) &&
                Read<u32>(p + OffsetPOwner) == g_player_handle.load(std::memory_order_relaxed)) {
@@ -2218,6 +2387,8 @@ const char* UseBlocked(u8* player, const Pointers& p) {
 void Act(u8* player, const Pointers& p, const Q::Request& r) {
     if (r.goods == VR::Cigarette::Goods)
         return Answer(r, Q::Outcome::Denied, "cigarettes are cosmetic: bring to mouth");
+    if (r.goods == VR::ColdOne::Goods)
+        return Answer(r, Q::Outcome::Denied, "the Great Cold One is cosmetic: bring to mouth");
     const Q::GoodsClass cls = Q::Classify(r.goods);
     const bool throwing = r.action == Q::Action::Throw;
     if (const char* why = UseBlocked(player, p); why != nullptr)
@@ -2577,7 +2748,9 @@ void Publish(u8* player, const Pointers* p) {
                         ? (info.icon == VR::Cigarette::Icon ||
                            info.icon == VR::Cigarette::LegacyIcon) && info.ref == -1 &&
                           info.cost == 0 && !info.consume
-                        : CanUse(player, slot.goods);
+                        : slot.goods == VR::ColdOne::Goods
+                              ? info.ref == -1 && info.cost == 0 && !info.consume // (our row)
+                              : CanUse(player, slot.goods);
                 }
                 slot.usable = g_site.usable[static_cast<size_t>(k)];
                 if (slot.qty > 0 && slot.inv_idx == selected && s.selected < 0) {
@@ -3475,9 +3648,30 @@ void AddRub(F::List& list, const RubLook& rub, Q::V3 origin, Q::V3 x, Q::V3 y, Q
 struct GoodsPart {
     F::MeshId mesh{F::MeshId::Count};
     std::array<float, 3> tint{1.0f, 1.0f, 1.0f};
+    // Nonzero: a picture on the mesh (Shade::Icon, the icon file of that number; its aux the
+    // picture's u, v), not a Shade::Goods material.
+    u32 icon{0};
 };
+// A picture part's draw data (the icon files are 400 x 400 in 416 x 416).
+void ShadeAsPicture(F::Item& item, const GoodsPart& part) {
+    item.shade = F::Shade::Icon;
+    item.tex = F::Tex::Icon;
+    item.tex_key = part.icon;
+    item.color = {part.tint[0], part.tint[1], part.tint[2], 1.0f};
+    item.uv = {0.0f, 0.0f, 400.0f / 416.0f, 400.0f / 416.0f};
+    item.emissive = {0.0f, 0.0f, 0.0f, 1.0f}; // (a: paper on a held thing: lit as it is)
+    // Left-handed play flips the finished eyes left to right (core/vr/mirror_world.h): a label
+    // would read backwards. The Great Cold One's two halves then trade pictures and each is
+    // drawn reversed, so that the flip sets the label right.
+    const bool left_half = part.mesh == F::MeshId::ColdOneLabelLeft;
+    if (VR::MirrorWorld() && (left_half || part.mesh == F::MeshId::ColdOneLabelRight)) {
+        item.tex_key = static_cast<u32>(left_half ? VR::ColdOne::LabelRightIcon
+                                                  : VR::ColdOne::LabelLeftIcon);
+        std::swap(item.uv[0], item.uv[2]);
+    }
+}
 struct GoodsLook {
-    std::array<GoodsPart, 2> parts{};
+    std::array<GoodsPart, 3> parts{};
     int count{0};
     int liquid{-1};                          // the part drawn as the vial's glass, -1 none
     float bottom{}, top{}, radius{}, fill{}; // its chamber
@@ -3506,6 +3700,14 @@ GoodsLook GoodsLookOf(s32 goods, bool stored = false) {
     case VR::Cigarette::Goods:
         return stored ? reused(M::CigarettePacket,{-.027f,-.043f,-.011f},{.027f,.043f,.011f})
                       : reused(M::Cigarette,{-.004f,-.012f,-.004f},{.005f,.064f,.004f});
+    case VR::ColdOne::Goods: { // the bottle (its beer the shader's) and its label's two halves
+        namespace Beer = VR::ColdOne;
+        return {{{{M::ColdOneBottle},
+                  {M::ColdOneLabelLeft, {1.0f, 1.0f, 1.0f}, static_cast<u32>(Beer::LabelLeftIcon)},
+                  {M::ColdOneLabelRight, {1.0f, 1.0f, 1.0f}, static_cast<u32>(Beer::LabelRightIcon)}}},
+                3, 0, Beer::ChamberBottomM, Beer::ChamberTopM, Beer::ChamberRadiusM, Beer::FullFill,
+                true, 0.229f, {-.031f, 0, -.031f}, {.031f, .229f, .031f}};
+    }
     case 100:
     case 1400: return reused(M::HunterMark,{-.015f,-.030f,-.025f},{.095f,.040f,.012f});
     case 130: return {{{{M::RegisterBook}}}, 1, -1, 0, 0, 0, 0, false, .12f,
@@ -3567,6 +3769,29 @@ GoodsLook GoodsLookOf(s32 goods, bool stored = false) {
 // The held liquid's free surface (a goods model's, as the vial's own), reset per item.
 VR::Held::Liquid::Motion g_goods_liquid{};
 s32 g_goods_liquid_for{-1};
+// The Great Cold One's bubbles' clock (core/vr/cold_one.h BubbleClock) and when it last moved.
+float g_cold_one_bubbles{};
+s64 g_cold_one_bubbles_ns{};
+// The eye in it (core/vr/cold_one.h Eye).
+VR::ColdOne::Eye g_cold_one_eye{};
+
+// The Great Cold One's glass carries its eye: where it lies and how it is turned, packed into
+// the slots the shader does not need for the beer (uv.xy, emissive.xy), and its picture as the
+// glass's texture. No picture (the icon's number not found): no eye.
+void PutColdOneEye(F::Item& glass, const VR::ColdOne::EyePose& eye) {
+    const s32 icon = VR::ColdOne::World().eye_icon.load(std::memory_order_relaxed);
+    if (icon <= 0) {
+        glass.uv[0] = glass.uv[1] = glass.emissive[0] = glass.emissive[1] = 0.0f;
+        return;
+    }
+    const auto packed = VR::ColdOne::PackEye(eye);
+    glass.uv[0] = packed[0];
+    glass.uv[1] = packed[1];
+    glass.emissive[0] = packed[2];
+    glass.emissive[1] = packed[3];
+    glass.tex = F::Tex::Icon;
+    glass.tex_key = static_cast<u32>(icon);
+}
 
 // Use the same carried vessel as the renderer, in tracking metres. Head turns and walking
 // through the game do not become fake liquid impulses; recentering changes the space serial.
@@ -3640,6 +3865,244 @@ void AddSprayBurst(F::List& list,const Mapping& map,const Q::Scene& scene,s64 no
     const auto down=map.DirToView({0,-map.scale,0});
     spray.emissive={down.x,down.y,down.z,0};
     list.Add(spray);
+}
+// The Amygdalan Arm's latch draws blood (core/vr/amygdalan_hook.h Puncture): the Augur's burst,
+// smaller, in the Arm's green (uv.w 1: vr_inframe.frag), out of the wound where it was made in
+// the world. One relaxed load a camera update while none is due.
+// TEST (VR_ARM_GUSH_TEST=<seconds>): a gush 2.2 m ahead of the camera every so often, with no
+// weapon and no enemy (the mock's clips; its real trigger is the latch's puncture). 0: off.
+float ArmGushTestS() {
+    static const float test_s = [] {
+        const char* value = std::getenv("VR_ARM_GUSH_TEST");
+        const float s = value != nullptr ? std::strtof(value, nullptr) : 0.0f;
+        return s > 0.0f ? std::clamp(s, 1.5f, 60.0f) : 0.0f; // (0 or no number: off)
+    }();
+    return test_s;
+}
+// A gush is due at `now`: the render tick must not leave early with nothing else to draw.
+bool ArmGushDue(s64 now) {
+    namespace H = VR::AmygdalanHook;
+    return (H::GushAge(now, H::puncture_ns.load(std::memory_order_relaxed)) >= 0.0f ||
+            ArmGushTestS() > 0.0f) &&
+           Q::GetQuickSettings().inframe; // (drawn by the in-frame renderer: none without it)
+}
+void AddArmGush(F::List& list, const Mapping& map, s64 now) {
+    namespace H = VR::AmygdalanHook;
+    const float test_s = ArmGushTestS();
+    if (test_s > 0.0f) {
+        static s64 next = 0;
+        if (now >= next) {
+            next = now + static_cast<s64>(test_s * 1e9f);
+            const VR::Body::Vec3 ahead = map.ViewToWorld({0.0f, -0.2f * map.scale, 2.2f * map.scale});
+            H::StorePuncture(now, map.ViewToWorld({0.0f, 0.0f, 0.0f}), ahead);
+        }
+    }
+    H::Puncture wound{};
+    if (H::GushAge(now, H::puncture_ns.load(std::memory_order_relaxed)) < 0.0f ||
+        !std::isfinite(map.scale) || map.scale < .01f || map.scale > 100 ||
+        !H::puncture.Load(wound) || !VR::Body::IsFinite(wound.point) ||
+        !VR::Body::IsFinite(wound.out)) {
+        return;
+    }
+    const float age = H::GushAge(now, wound.ns); // (the copy's own time)
+    if (age < 0.0f) {
+        return;
+    }
+    // Its frame: y out of the wound, x level across it (as the cuts' gushes: bloodborne_sever.cpp).
+    const VR::Body::Vec3 y = VR::Body::Normalize(wound.out, {0.0f, 1.0f, 0.0f});
+    const VR::Body::Vec3 x =
+        VR::Body::Normalize(VR::Body::Cross(y, {0.0f, 1.0f, 0.0f}), {1.0f, 0.0f, 0.0f});
+    const VR::Body::Vec3 z = VR::Body::Cross(x, y);
+    const float size = H::GushSize * map.scale;
+    auto gush = MakeItem(F::MeshId::AugurSpray, map.WorldToView(wound.point),
+                         map.DirToView(x * size), map.DirToView(y * size),
+                         map.DirToView(z * size), 1, 1, 1);
+    gush.shade = F::Shade::Unlit;
+    gush.uv = {-2000, age, 0.0f, 1.0f}; // the blood's motion and shape; w 1: the Arm's green
+    const auto down = map.DirToView({0, -size, 0});
+    gush.emissive = {down.x, down.y, down.z, 0};
+    list.Add(gush);
+}
+// The weapons' sparks in the game's own frame (core/vr/sparks.h Bursts; the user, 2026-12-03:
+// sparks in the desktop window too): the solid weapons' contacts (WW::Channel, the overlay's own
+// source) throw bursts kept in the world, each one draw of the burst mesh flown by the vertex
+// shader. Hidden by what stands in front of them, in every picture mode, nothing simulated.
+// TEST: VR_SPARK_BURST_TEST=<m/s> scrapes a point 0.55 m ahead at that speed, with no weapon.
+struct SparkState {
+    VR::Sparks::Bursts bursts{};
+    std::array<float, 3> carry{};
+    std::array<int, 3> open{-1, -1, -1};
+    std::array<std::uint32_t, 3> token{};
+    std::array<std::uint32_t, 3> strike_seen{};
+    bool seen{false}; // (the serials are known: never a burst for strikes before the first read)
+    s64 last_ns{0};
+    float test_carry{0.0f};
+    int test_open{-1};
+    std::uint32_t test_token{0};
+};
+// The gap after which an update only takes note of the strikes so far (a menu, a camera the body
+// does not drive: nothing thrown late for what happened meanwhile).
+constexpr s64 SparkResyncNs = 250'000'000;
+// The overlay throws none while this builder's sparks are sure to be drawn (the renderer has its
+// translucent pipeline, it draws what is submitted, and the tick is not hiding the hunter's items
+// for a disguise): stamped then, and only then. (The disguise asked of its own state each time,
+// never a flag kept by the tick: its end hands the sparks back at once, not at the next spark.)
+void StampSparks(s64 now) {
+    if (F::translucent_state.load(std::memory_order_relaxed) == 1 &&
+        !VR::MessengerGift::Hidden(now) && F::Available()) {
+        VR::Sparks::inframe_ns.store(now, std::memory_order_relaxed);
+    }
+}
+SparkState g_sparks{};
+float SparkTestSpeed() {
+    static const float speed = [] {
+        const char* value = std::getenv("VR_SPARK_BURST_TEST");
+        const float v = value != nullptr ? std::strtof(value, nullptr) : 0.0f;
+        return v > 0.0f ? std::clamp(v, 0.2f, 6.0f) : 0.0f;
+    }();
+    return speed;
+}
+// Bursts on screen, or a weapon on something: the render tick must not leave early.
+// (weapon_wall off: nothing is read; idle: one channel read.)
+bool SparksDue(s64 now) {
+    if (!VR::Tricks::GetTrickSettings().weapon_wall || !Q::GetQuickSettings().inframe ||
+        F::translucent_state.load(std::memory_order_relaxed) == 2 ||
+        VR::Sparks::OverlayTestSpeed() > 0.0f) {
+        return false; // (no way to draw them: the overlay's as before)
+    }
+    // (Stamped here too: an update that leaves early still keeps the overlay from throwing the
+    // same contact's sparks.)
+    StampSparks(now);
+    if (g_sparks.bursts.Any(now) || SparkTestSpeed() > 0.0f) {
+        return true;
+    }
+    // A quiet update is an update all the same: the clock runs on (AddSparks' `resumed` is for
+    // real gaps, a menu; without this the first strike after a quiet moment was taken for old
+    // news and thrown by nobody).
+    // (Only reached with no strike waiting: what happened during a real gap is still taken note
+    // of by AddSparks first, the clock as the gap left it.) A quiet update with the contacts read
+    // also takes note of their strikes so far (a wood or bare-hand knock, never a spark: no strike
+    // burst for it when steel next scrapes; the overlay's bookkeeping, every update).
+    const auto quiet = [now](const VR::WeaponWall::State* read) {
+        g_sparks.last_ns = now;
+        if (read != nullptr) {
+            g_sparks.strike_seen = {read->hand[0].strike_serial, read->hand[1].strike_serial,
+                                    read->clash.strike_serial};
+        }
+        return false;
+    };
+    VR::WeaponWall::State st{};
+    if (!VR::WeaponWall::Channel().Load(st, 4)) {
+        return quiet(nullptr);
+    }
+    const std::array<const VR::WeaponWall::Touching*, 3> touch{&st.hand[0], &st.hand[1], &st.clash};
+    if (!g_sparks.seen) {
+        // The strikes so far, taken here the first time (AddSparks may not have run yet).
+        for (std::size_t k = 0; k < touch.size(); ++k) {
+            g_sparks.strike_seen[k] = touch[k]->strike_serial;
+        }
+        g_sparks.seen = true;
+    }
+    if (now - st.ns > 150'000'000) {
+        return quiet(&st); // (seen even when stale: never a late spray)
+    }
+    for (std::size_t k = 0; k < touch.size(); ++k) {
+        if (touch[k]->steel &&
+            (touch[k]->scraping || touch[k]->strike_serial != g_sparks.strike_seen[k])) {
+            return true;
+        }
+    }
+    return quiet(&st);
+}
+void AddSparks(F::List& list, const Mapping& map, s64 now) {
+    namespace Sp = VR::Sparks;
+    namespace WW = VR::WeaponWall;
+    SparkState& g = g_sparks;
+    if (!VR::Tricks::GetTrickSettings().weapon_wall || !std::isfinite(map.scale) ||
+        map.scale < .01f || map.scale > 100) {
+        if (g.last_ns != 0) {
+            g = {};
+        }
+        return;
+    }
+    if (F::translucent_state.load(std::memory_order_relaxed) == 2 ||
+        VR::Sparks::OverlayTestSpeed() > 0.0f) {
+        return; // (they could not be drawn: the overlay's as before)
+    }
+    StampSparks(now);
+    // The update before this one was a while ago (nothing kept the tick alive, a menu): no time
+    // is owed for it, and the strikes meanwhile are only taken note of.
+    const bool resumed = g.last_ns == 0 || now <= g.last_ns || now - g.last_ns > SparkResyncNs;
+    const float dt = resumed ? 0.0f : static_cast<float>(now - g.last_ns) * 1e-9f;
+    g.last_ns = now;
+    WW::State st{};
+    const bool loaded = WW::Channel().Load(st, 4);
+    const bool fresh = loaded && now - st.ns < 150'000'000 && st.anchor_scale > 0.0f &&
+                       std::isfinite(st.anchor_scale) && std::isfinite(st.anchor_yaw);
+    // Back into the world with the mapping they were written with (WW::State's anchor).
+    const auto dir = [&st](const float (&a)[3]) {
+        return VR::Body::TrackingToWorld({a[0], a[1], a[2]}, st.anchor_yaw, 1.0f);
+    };
+    const auto world = [&st](const float (&a)[3]) {
+        return VR::Body::Vec3{st.anchor_eye[0], st.anchor_eye[1], st.anchor_eye[2]} +
+               VR::Body::TrackingToWorld({a[0] - st.anchor_head[0], a[1] - st.anchor_head[1],
+                                          a[2] - st.anchor_head[2]},
+                                         st.anchor_yaw, st.anchor_scale);
+    };
+    const std::array<const WW::Touching*, 3> touch{&st.hand[0], &st.hand[1], &st.clash};
+    for (std::size_t k = 0; k < touch.size(); ++k) {
+        const WW::Touching& t = *touch[k];
+        const bool strike =
+            loaded && g.seen && !resumed && t.strike_serial != g.strike_seen[k];
+        if (loaded) {
+            g.strike_seen[k] = t.strike_serial; // (seen even when stale: never a late spray)
+        }
+        if (fresh && t.steel && strike) {
+            g.bursts.Strike(now, world(t.point), dir(t.normal), dir(t.slide), t.strike_speed);
+            if (static bool logged = false; !logged) {
+                logged = true;
+                LOG_INFO(Core, "VR sparks: the first strike's burst in the game's frame ({:.2f} m/s)",
+                         t.strike_speed);
+            }
+        }
+        if (fresh && t.steel && t.scraping) {
+            g.bursts.Scrape(now, g.carry[k], g.open[k], g.token[k], world(t.point), dir(t.normal),
+                            dir(t.slide), dt);
+        } else {
+            g.carry[k] = 0.0f;
+            g.open[k] = -1;
+        }
+    }
+    g.seen = g.seen || loaded;
+    if (const float test = SparkTestSpeed(); test > 0.0f) {
+        const VR::Body::Vec3 at = map.ViewToWorld({0.12f * map.scale, -0.22f * map.scale, 0.55f * map.scale});
+        const VR::Body::Vec3 across = VR::Body::Normalize(
+            map.ViewToWorld({1.0f, 0.0f, 0.0f}) - map.ViewToWorld({0.0f, 0.0f, 0.0f}),
+            {1.0f, 0.0f, 0.0f});
+        g.bursts.Scrape(now, g.test_carry, g.test_open, g.test_token, at, {0.0f, 1.0f, 0.0f},
+                        across * test, dt);
+    }
+    const float size = map.scale;
+    for (const Sp::Burst& b : g.bursts.All()) {
+        const float age = Sp::BurstAge(b, now);
+        if (age < 0.0f || !(b.count > 0.0f)) {
+            continue;
+        }
+        const VR::Body::Vec3 side = VR::Body::Cross(b.normal, b.along);
+        auto item = MakeItem(F::MeshId::AugurSpray, map.WorldToView(b.origin),
+                             map.DirToView(b.along * size), map.DirToView(b.normal * size),
+                             map.DirToView(side * size), 1, 1, 1);
+        item.shade = F::Shade::Unlit;
+        item.translucent = true; // light only: never writes depth
+        item.uv = {-2035, age, std::min(b.count, Sp::BurstQuads),
+                   static_cast<float>(b.seed & 0xFFFFu)};
+        const auto down = map.DirToView({0.0f, -size, 0.0f});
+        item.emissive = {down.x, down.y, down.z, b.path_m};
+        item.color = {b.speed, b.out_share, b.life_scale, b.window_s};
+        if (!list.Add(item)) {
+            break; // (a full list: the rest next update)
+        }
+    }
 }
 void AddAugurSpray(F::List& list,const Mapping& map,const Q::Scene& scene,s64 now,
                    VR::Augur::Use use,const VR::Body::Vec3& origin,
@@ -4327,19 +4790,79 @@ void BuildHeld(F::List& list, const Mapping& map, const std::array<float, 12>& m
                     g_goods_liquid_for = goods;
                 }
                 const auto normal = LiquidSurface(g_goods_liquid, map, item.mv,
-                                                   0.5f * (goods_look.bottom + goods_look.top), now);
+                                                   0.5f * (goods_look.bottom + goods_look.top), now,
+                                                   L::ResponseForGoods(goods));
                 const float half = 0.5f * (goods_look.top - goods_look.bottom);
-                const float distance =
-                    L::Plane(normal, goods_look.radius, half, goods_look.fill);
+                // The Great Cold One: as full as it has been drunk down to, and its fizz with the
+                // bubbles' phase (vr_inframe.frag's beer).
+                // (held.cold_one_level / held.cold_one_fizz, tests: a fixed look.)
+                const bool beer = goods == VR::ColdOne::Goods;
+                const float tune_level = VR::Tune::Get("held.cold_one_level", -1.0f);
+                const float tune_fizz = VR::Tune::Get("held.cold_one_fizz", -1.0f);
+                const float beer_level =
+                    std::clamp(tune_level >= 0.0f ? tune_level : scene.cold_one_level, 0.0f, 1.0f);
+                const float beer_fizz =
+                    std::clamp(tune_fizz >= 0.0f ? tune_fizz : scene.cold_one_fizz, 0.0f, 1.0f);
+                const float fill = goods_look.fill * (beer ? beer_level : 1.0f);
+                float beer_dt = 0.0f; // since its last frame
+                if (beer) {
+                    // Its own mouth and its tip, for the sip (the hand's logic has only the grip).
+                    const VR::Body::Vec3 neck = VR::Body::Normalize(to_world_dir(axes[1]));
+                    // Its bubbles go toward whichever end is up, by how far it leans.
+                    beer_dt = static_cast<float>(now - g_cold_one_bubbles_ns) * 1e-9f;
+                    g_cold_one_bubbles = VR::ColdOne::BubbleClock(g_cold_one_bubbles, beer_dt, neck.y);
+                    g_cold_one_bubbles_ns = now;
+                    const VR::Body::Vec3 mouth_w =
+                        map.Carried(at + to_world_dir(axes[1]) * (k * VR::ColdOne::ChamberTopM));
+                    if (const Q::V3 m = map.ToTracking(mouth_w);
+                        std::isfinite(m.x) && std::isfinite(m.y) && std::isfinite(m.z) &&
+                        std::isfinite(neck.y)) {
+                        g_cold_one_pose.Store({now, map.space_serial, {m.x, m.y, m.z}, neck.y});
+                    }
+                }
+                const float distance = L::Plane(normal, goods_look.radius, half, fill);
                 item.shade = F::Shade::Syringe;
                 item.color = {normal[0], normal[1], normal[2], distance};
-                item.uv = {goods_look.bottom, goods_look.top, goods_look.radius, goods_look.fill};
-                // A potion's bubbles loop over 4 s (its emissive.z); the grip's mesh y for the
-                // hand's light.
-                const float phase = goods_look.potion
+                // (The beer's inside is the shader's own, BeerRadius: its radius' slot carries
+                // how high its surface ripples on the glass, by its slosh and its fizz.)
+                item.uv = {goods_look.bottom, goods_look.top,
+                           beer ? VR::ColdOne::Ripple(g_goods_liquid.Wave(), beer_fizz)
+                                : goods_look.radius,
+                           fill};
+                // A potion's bubbles loop over 4 s (its emissive.z), the beer's by their own
+                // clock; the grip's mesh y for the hand's light.
+                const float phase = beer ? g_cold_one_bubbles
+                                    : goods_look.potion
                                         ? static_cast<float>(now % 4'000'000'000LL) / 4.0e9f
                                         : 0.0f;
-                item.emissive = {0.0f, 0.0f, phase, look.hold_y};
+                const float fizz = beer ? std::floor(beer_fizz * 63.0f) : 0.0f;
+                item.emissive = {0.0f, 0.0f, phase + fizz, look.hold_y};
+                if (beer) {
+                    // Its eye: it lies where the bottle's lean and its swings put it, under the
+                    // beer while its middle is below the beer's surface.
+                    const auto& was = g_cold_one_eye.Pose();
+                    const float mid = 0.5f * (goods_look.bottom + goods_look.top);
+                    const bool sunk = fill > 0.0f && normal[0] * was.at[0] + normal[1] * (was.at[1] - mid) +
+                                                         normal[2] * was.at[2] < distance;
+                    // Where you are, in the bottle's axes (the camera of this view: mv is
+                    // view <- mesh, so it is -R^T t over the scale squared): what its iris
+                    // swims round to under the beer.
+                    const auto& mv = item.mv;
+                    const float scale2 = mv[0] * mv[0] + mv[4] * mv[4] + mv[8] * mv[8];
+                    VR::ColdOne::EyeV3 viewer{};
+                    for (size_t a = 0; a < 3; ++a) {
+                        viewer[a] = -(mv[a] * mv[3] + mv[4 + a] * mv[7] + mv[8 + a] * mv[11]) /
+                                    std::max(scale2, 1e-12f);
+                    }
+                    const bool seen = std::isfinite(viewer[0] + viewer[1] + viewer[2]);
+                    PutColdOneEye(item, g_cold_one_eye.Update(beer_dt, g_goods_liquid.Up(),
+                                                              g_goods_liquid.Acceleration(), sunk,
+                                                              seen ? &viewer : nullptr,
+                                                              g_goods_liquid.WaveSpeed(),
+                                                              beer_fizz));
+                }
+            } else if (part.icon != 0) {
+                ShadeAsPicture(item, part);
             } else {
                 item.shade = F::Shade::Goods;
                 item.color = {part.tint[0], part.tint[1], part.tint[2], 1.0f};
@@ -4420,7 +4943,10 @@ void BuildHeld(F::List& list, const Mapping& map, const std::array<float, 12>& m
                     }
                 }
             }
-            if (!VR::Augur::Concealed(augur_squeeze) && item.color[3]>.01f)
+            // (A liquid part's color.a is its surface's plane, not an opacity: under half full
+            // it is negative, and the Great Cold One's bottle was not drawn.)
+            if (!VR::Augur::Concealed(augur_squeeze) &&
+                (i == goods_look.liquid || item.color[3] > .01f))
                 list.Add(item);
             if(goods==VR::HunterRelics::Tonitrus && i==0) {
                 AddTonitrusArcs(list,map,item,now);
@@ -5460,8 +5986,8 @@ void BuildMusicBox(F::List& list, const Mapping& map, const VR::MusicBox::Scene&
     list.Add(knob);
 }
 
-// H2 is shared. If only the bow needs it, dispatch just its lifetime adjustment.
-bool InstallLaunchHook(u8* module, bool bow_only) {
+// With throws and deflection off, dispatch only the weapon launch work.
+bool InstallLaunchHook(u8* module, bool weapons_only) {
     if (g_launch_hook) {
         return true;
     }
@@ -5476,7 +6002,7 @@ bool InstallLaunchHook(u8* module, bool bow_only) {
     try {
         g_code = std::make_unique<Xbyak::CodeGenerator>(1024);
         void* const stub = Hook::EmitHostCallStub(
-            *g_code, reinterpret_cast<void*>(bow_only ? &BowRangeLaunch : &LaunchHook),
+            *g_code, reinterpret_cast<void*>(weapons_only ? &WeaponLaunch : &LaunchHook),
             LaunchCtxSig.data() + LaunchSiteOffset,
             LaunchLen, reinterpret_cast<u64>(site + LaunchLen), Xbyak::util::r14);
         Hook::WriteJump(site, LaunchLen, stub);
@@ -5517,13 +6043,14 @@ void InstallQuickItems(VAddr base, u64 size) {
     const auto setup_launch = [&](bool throws) -> std::string {
         const bool deflect = DeflectWanted();
         const bool bow = Bow::GetBowSettings().enabled;
-        if (!throws && !deflect && !bow) {
+        const bool wave = Tricks::GetTrickSettings().moon_wave;
+        if (!throws && !deflect && !bow && !wave) {
             return "off";
         }
         const bool hooked = launch_ok && InstallLaunchHook(module, !throws && !deflect);
-        return fmt::format("{} (throws {}, deflection {}, bow range {})",
+        return fmt::format("{} (throws {}, deflection {}, bow range {}, moon wave range {})",
                            hooked ? "hooked" : launch_ok ? "not hooked" : "MISMATCH",
-                           throws, deflect, bow);
+                           throws, deflect, bow, wave);
     };
     if (!qs.quick_items) {
         const auto launch = setup_launch(false);
@@ -5712,6 +6239,29 @@ bool BlackskyPupil(s64 now_ns, std::array<float, 3>& centre, float& radius) {
     }
     centre = p.centre;
     radius = p.radius;
+    return true;
+}
+
+bool ColdOneFound(u32 space_serial, s64 now_ns, std::array<float, 3>& foot,
+                  std::array<float, 3>& top) {
+    ColdOneStand s{};
+    if (!g_cold_one_stand.Load(s) || s.space_serial != space_serial || now_ns < s.ns ||
+        now_ns - s.ns > 120 * Ms) {
+        return false;
+    }
+    foot = s.foot;
+    top = s.top;
+    return true;
+}
+
+bool ColdOneDrawn(u32 space_serial, s64 now_ns, std::array<float, 3>& mouth, float& tip) {
+    ColdOnePose p{};
+    if (!g_cold_one_pose.Load(p) || p.space_serial != space_serial || now_ns < p.ns ||
+        now_ns - p.ns > 120 * Ms) {
+        return false;
+    }
+    mouth = p.mouth;
+    tip = p.tip;
     return true;
 }
 
@@ -6316,6 +6866,8 @@ VR::Holsters::Targets BuildHolsters(F::List& list, const Mapping& map, const Q::
                         stored.uv = {goods_look.bottom, goods_look.top, goods_look.radius,
                                      goods_look.fill};
                         stored.emissive = {0, 0, 0, 0};
+                    } else if (part.icon != 0) {
+                        ShadeAsPicture(stored, part);
                     } else {
                         stored.shade = F::Shade::Goods;
                         stored.uv[0] = slot.goods == VR::MessengerGift::Goods ? 2.0f :
@@ -6752,6 +7304,12 @@ void QuickItemsRenderTick(u64 record_id, const float* rows, const float* positio
     const bool kos_toss = have_scene && scene.cigarette_toss.ns > 0 &&
                           now >= scene.cigarette_toss.ns &&
                           now - scene.cigarette_toss.ns < VR::Cigarette::TossNs;
+    // The Great Cold One found: standing where its urn stood (drawn below).
+    const bool cold_one_found = VR::ColdOne::World().shown.load(std::memory_order_acquire);
+    // ... or thrown: drawn as it flies, and its wreck where it broke (below).
+    const bool cold_one_thrown = have_scene && scene.cold_one_thrown.ns > 0 &&
+                                 now >= scene.cold_one_thrown.ns &&
+                                 now - scene.cold_one_thrown.ns < VR::ColdOne::ThrownNs;
     // Tonitrus just charged: its bolt from the sky (AddTonitrusSkyBolt, below).
     VR::TonitrusCharge::State tonitrus{};
     const bool tonitrus_known = VR::TonitrusCharge::Latest(tonitrus) && tonitrus.serial > 0;
@@ -6796,8 +7354,8 @@ void QuickItemsRenderTick(u64 record_id, const float* rows, const float* positio
                           steady - status.scabbard_pose_ns < VR::Chikage::DrawFreshNs &&
                           status.weapon_family == VR::Chikage::Family;
     if (!scabbard && !open && !folding && !held_mesh && !flashing && !g_markers && !drain && !syringe &&
-        !holsters && g_solid_shapes == 0 && !gift_visual.active && !kos_notice && !kos_toss &&
-        !tonitrus_bolt && !blade_shine) {
+        !holsters && g_solid_shapes == 0 && !gift_visual.active && !kos_notice && !kos_toss && !cold_one_found && !cold_one_thrown &&
+        !tonitrus_bolt && !blade_shine && !ArmGushDue(now) && !SparksDue(now)) {
         return;
     }
     u8* const world = Read<u8*>(g_base + WorldChrManRva);
@@ -7122,6 +7680,40 @@ void QuickItemsRenderTick(u64 record_id, const float* rows, const float* positio
         AddHoldRing(list, map, map.WorldToView(g_ring_place.at), g_ring_place.size, scene, now,
                     false);
     }
+    {
+        // The Great Cold One's sounds (core/vr/cold_one_audio.h): its hiss as it is opened (taken
+        // into the hand), the game's own swallow at each gulp, a fizz as it is shaken (each time
+        // its fizz has risen a step).
+        namespace Beer = VR::ColdOne;
+        static bool held = false;
+        static u32 gulps = 0;
+        static float said = 0.0f;
+        static s64 said_ns = 0;
+        const bool holding = held_mesh && scene.held_goods == Beer::Goods;
+        if (holding && !held) {
+            VR::ItemAudio::Play(VR::ItemAudio::Fizz, now);
+            gulps = scene.cold_one_gulps;
+            said = scene.cold_one_fizz;
+            said_ns = now;
+            LOG_INFO(Core, "VR Great Cold One: opened (its hiss)");
+        } else if (holding) {
+            if (scene.cold_one_gulps > gulps) {
+                VR::ItemAudio::Play(VR::ItemAudio::Gulp, now);
+                LOG_INFO(Core, "VR Great Cold One: a swallow ({} of {}), {:.0f}% left",
+                         scene.cold_one_gulps, Beer::BottleSips, 100.0f * scene.cold_one_level);
+            }
+            gulps = scene.cold_one_gulps;
+            said = std::min(said, scene.cold_one_fizz); // (settling: the next rise counts from here)
+            if (scene.cold_one_fizz >= said + Beer::FizzSayStep && now - said_ns >= Beer::FizzSayNs) {
+                VR::ItemAudio::Play(VR::ItemAudio::Fizz, now, 0.35f + 0.65f * scene.cold_one_fizz,
+                                    1.3f);
+                LOG_INFO(Core, "VR Great Cold One: shaken, it fizzes ({:.2f})", scene.cold_one_fizz);
+                said = scene.cold_one_fizz;
+                said_ns = now;
+            }
+        }
+        held = holding;
+    }
     const auto& puff = scene.cigarette_puff;
     if constexpr (Common::Log::Enabled) {
         // Each cigarette's hold, once it leaves the hand: how near the mouth it came against the
@@ -7171,6 +7763,299 @@ void QuickItemsRenderTick(u64 record_id, const float* rows, const float* positio
             smoke.uv = {-9000.0f, t, float(w), 0};
             smoke.color = {.48f,.46f,.42f,.18f * (1.0f-t/1.4f)};
             list.Add(smoke);
+        }
+    }
+    {
+        // The Great Cold One found (core/vr/cold_one.h): its urn smashed, the bottle tumbles out of
+        // the wreck toward where you stood and comes to lie on its side, capped and full, its
+        // label up (where the urn stood, the urn's own shards and bones bury it: the mock,
+        // 2026-11-30), half a second after the smash and clear of the pieces (2026-12-07); drawn in
+        // the world until a hand takes it. Its ends go to the hands' logic.
+        namespace Beer = VR::ColdOne;
+        static s64 shown_ns = 0;
+        static VR::Body::Vec3 front{0.0f, 0.0f, -1.0f};
+        static float out_m = Beer::TumbleOutM;
+        if (!cold_one_found) {
+            shown_ns = 0;
+        } else {
+            const auto& world = Beer::World();
+            const VR::Body::Vec3 urn{world.foot[0].load(std::memory_order_relaxed),
+                                     world.foot[1].load(std::memory_order_relaxed),
+                                     world.foot[2].load(std::memory_order_relaxed)};
+            const float k = map.scale;
+            if (shown_ns == 0) {
+                shown_ns = now;
+                const VR::Body::Vec3 eye = map.ViewToWorld({0.0f, 0.0f, 0.0f});
+                const VR::Body::Vec3 to{eye.x - urn.x, 0.0f, eye.z - urn.z};
+                const float eye_m = VR::Body::Length(to) / std::max(k, 1e-3f);
+                front = eye_m > 1e-3f ? VR::Body::Normalize(to) : VR::Body::Vec3{0.0f, 0.0f, -1.0f};
+                out_m = Beer::TumbleOut(eye_m);
+                // Toward the chapel's lamp when its way was chosen (cold_one.h TumbleWays).
+                if (const float way_m = world.way_m.load(std::memory_order_relaxed); way_m > 0.0f) {
+                    front = {world.way[0].load(std::memory_order_relaxed), 0.0f,
+                             world.way[1].load(std::memory_order_relaxed)};
+                    out_m = way_m;
+                }
+                LOG_INFO(Core, "VR Great Cold One: out of its urn at ({:.2f}, {:.2f}, {:.2f}), "
+                               "{:.2f} m from the eye; it comes to lie {:.2f} m this way",
+                         urn.x, urn.y, urn.z, eye_m, out_m);
+            }
+            // Not yet out while the urn's pieces fall (Beer::TumbleDelayS): neither drawn nor there
+            // for a hand.
+            const float since_s =
+                static_cast<float>(now - shown_ns) * 1e-9f - Beer::TumbleDelayS;
+            if (since_s >= 0.0f) {
+                // Standing in the urn (its mesh axes: x to your right, y up, z away from you), then
+                // over onto its side: y along your right, its label (-z) up.
+                const VR::Body::Vec3 up{0.0f, 1.0f, 0.0f}, back{-front.x, 0.0f, -front.z};
+                const VR::Body::Vec3 side = VR::Body::Cross(up, back);
+                const float s = Beer::Tumble(since_s);
+                const auto blend = [s](VR::Body::Vec3 from, VR::Body::Vec3 to) {
+                    return VR::Body::Normalize(from + (to - from) * s);
+                };
+                VR::Body::Vec3 y = blend(up, side);
+                VR::Body::Vec3 z = blend(back, VR::Body::Vec3{0.0f, -1.0f, 0.0f});
+                z = VR::Body::Normalize(z - y * VR::Body::Dot(z, y));
+                const VR::Body::Vec3 x = VR::Body::Cross(y, z);
+                // Its middle: from inside the urn, over a small hop, to the floor beside the wreck (the
+                // glass's radius above it); its mesh origin is its foot, half its length back along y.
+                const float lift = Beer::TumbleFromM + (Beer::RestM - Beer::TumbleFromM) * s +
+                                   Beer::TumbleHopM * std::sin(3.14159265f * s);
+                const VR::Body::Vec3 middle = urn + front * (k * out_m * s) + up * (k * lift);
+                const VR::Body::Vec3 foot = middle - y * (k * 0.5f * Beer::BottleHeightM);
+                const VR::Body::Vec3 top = middle + y * (k * 0.5f * Beer::BottleHeightM);
+                const Q::V3 c = map.WorldToView(foot);
+                const Q::V3 ax = map.DirToView(x), ay = map.DirToView(y), az = map.DirToView(z);
+                const GoodsLook look = GoodsLookOf(Beer::Goods);
+                // (Tests, VR_COLD_ONE_WHERE=1, once a second: where it lies and where that is in
+                // the view. A capture of 2026-12-08 could not find it.)
+                if constexpr (Common::Log::Enabled) {
+                    static const bool where = std::getenv("VR_COLD_ONE_WHERE") != nullptr;
+                    static s64 told = 0;
+                    if (where && now - told >= 1'000'000'000) {
+                        told = now;
+                        const Q::V3 m = map.WorldToView(middle);
+                        LOG_INFO(Core, "VR Great Cold One: lies at ({:.2f}, {:.2f}, {:.2f}), {:.2f} m "
+                                       "from its urn (tumble {:.2f}); in the view at ({:.2f}, {:.2f}, "
+                                       "{:.2f}) m, eye at ({:.2f}, {:.2f}, {:.2f})",
+                                 middle.x, middle.y, middle.z,
+                                 std::hypot(middle.x - urn.x, middle.z - urn.z) / std::max(k, 1e-3f),
+                                 s, m.x, m.y, m.z, map.ViewToWorld({0.0f, 0.0f, 0.0f}).x,
+                                 map.ViewToWorld({0.0f, 0.0f, 0.0f}).y,
+                                 map.ViewToWorld({0.0f, 0.0f, 0.0f}).z);
+                    }
+                }
+                const float half = 0.5f * (look.top - look.bottom);
+                // It lies on the game's collision floor; the stones one sees may lie a few cm over
+                // it (as under its own wreck, below): drawn as if that much nearer once it is down,
+                // so the floor one sees does not swallow it (the mock, 2026-12-08: not to be seen
+                // 1.1 m out toward the lamp). (Tests: VR_COLD_ONE_PULL=<metres>, 0 = none.)
+                static const float pull_m = [] {
+                    const char* const v = std::getenv("VR_COLD_ONE_PULL");
+                    return v != nullptr ? std::clamp(std::strtof(v, nullptr), 0.0f, 0.5f) : 0.0f; // (0: it made no difference, 2026-12-08)
+                }();
+                const float over_floor = k * pull_m * s;
+                // The beer's surface: the world's up in the mesh's axes.
+                const std::array<float, 3> surface{x.y, y.y, z.y};
+                F::Item glass = MakeItem(F::MeshId::ColdOneBottle, c, ax, ay, az, k, k, k);
+                glass.depth_pull = over_floor;
+                glass.shade = F::Shade::Syringe;
+                glass.color = {surface[0], surface[1], surface[2],
+                               VR::Held::Liquid::Plane({surface[0], surface[1], surface[2]}, look.radius,
+                                                       half, look.fill)};
+                glass.uv = {look.bottom, look.top, 0.0f, look.fill}; // (lying still: no ripple)
+                glass.emissive = {0.0f, 0.0f, 0.0f, Beer::HoldM};
+                PutColdOneEye(glass, Beer::EyeLying(surface)); // its eye against the side that is down
+                list.Add(glass);
+                for (int half = 1; half <= 2; ++half) { // its label's two halves
+                    const GoodsPart& part = look.parts[static_cast<size_t>(half)];
+                    F::Item paper = MakeItem(part.mesh, c, ax, ay, az, k, k, k);
+                    ShadeAsPicture(paper, part);
+                    paper.depth_pull = over_floor;
+                    list.Add(paper);
+                }
+                F::Item cap = MakeItem(F::MeshId::ColdOneCap, c, ax, ay, az, k, k, k);
+                cap.shade = F::Shade::Goods;
+                cap.color = {1.0f, 1.0f, 1.0f, 1.0f};
+                cap.depth_pull = over_floor;
+                list.Add(cap);
+                if constexpr (Common::Log::Enabled) {
+                    // (Tests, VR_COLD_ONE_MARK=1: a red square 0.3 m over it, seen through things.)
+                    static const bool mark_on = std::getenv("VR_COLD_ONE_MARK") != nullptr;
+                    if (mark_on) {
+                        auto mark = MakeItem(F::MeshId::Quad, map.WorldToView(middle + up * (k * 0.3f)),
+                                             {1, 0, 0}, {0, 1, 0}, {0, 0, 1}, 0.04f * k, 0.04f * k, 1.0f);
+                        mark.shade = F::Shade::Unlit;
+                        mark.color = {1.0f, 0.05f, 0.05f, 1.0f};
+                        mark.depth_pull = 3.0f;
+                        list.Add(mark);
+                    }
+                }
+                if (const Q::V3 a = map.ToTracking(foot), b = map.ToTracking(top);
+                    std::isfinite(a.x) && std::isfinite(a.y) && std::isfinite(a.z) &&
+                    std::isfinite(b.x) && std::isfinite(b.y) && std::isfinite(b.z)) {
+                    g_cold_one_stand.Store({now, map.space_serial, {a.x, a.y, a.z}, {b.x, b.y, b.z}});
+                }
+            }
+        }
+    }
+    {
+        // The Great Cold One thrown (core/vr/cold_one.h Thrown): taken into the world as it leaves
+        // the hand, it flies end over end, lands on the floor he stands on and smashes: its
+        // pieces scatter the way it flew, its eye rolls on and lies still (no puddle: the user,
+        // 2026-11-30: "just borken glass and the eye is enough"). Only drawn and heard: no physics, no hit. The game's side takes the one out
+        // of the inventory (World().thrown counts the throws).
+        namespace Beer = VR::ColdOne;
+        static s64 throw_ns = 0, smashed_ns = 0;
+        static VR::Body::Vec3 throw_at{}, throw_v{};
+        static float throw_floor = 0.0f, throw_g = 9.8f, throw_level = 1.0f;
+        const auto& thrown = scene.cold_one_thrown;
+        if (have_scene && thrown.ns > 0 && thrown.ns != throw_ns && thrown.space == map.space_serial &&
+            now >= thrown.ns && now - thrown.ns < Beer::ThrownNs &&
+            std::isfinite(thrown.origin[0] + thrown.origin[1] + thrown.origin[2] +
+                          thrown.velocity[0] + thrown.velocity[1] + thrown.velocity[2])) {
+            throw_ns = thrown.ns;
+            throw_at = map.ToWorld({thrown.origin[0], thrown.origin[1], thrown.origin[2]});
+            throw_v = VR::Body::TrackingToWorld(
+                {thrown.velocity[0], thrown.velocity[1], thrown.velocity[2]}, map.base_yaw, map.scale);
+            // (His feet, as the thrown cigarette's floor is found, below.)
+            u8* const ctrl = Read<u8*>(chr + OffsetChrCtrl);
+            const float feet = Plausible(ctrl) ? Read<float>(ctrl + OffsetChrFrame + 0x1C) : NAN;
+            throw_floor = std::isfinite(feet) && feet < throw_at.y ? feet : throw_at.y - map.scale;
+            throw_g = 9.8f * map.scale;
+            throw_level = std::clamp(thrown.level, 0.0f, 1.0f);
+            Beer::World().thrown.fetch_add(1, std::memory_order_relaxed);
+            LOG_INFO(Core, "VR Great Cold One: thrown at {:.1f} m/s, {:.0f}% full",
+                     VR::Body::Length(throw_v) / std::max(map.scale, 1e-3f), 100.0f * throw_level);
+        }
+        if (throw_ns > 0 && now >= throw_ns && now - throw_ns < Beer::ThrownNs &&
+            std::isfinite(throw_at.x + throw_at.y + throw_at.z + throw_v.x + throw_v.y + throw_v.z)) {
+            const float k = map.scale;
+            const float t = static_cast<float>(now - throw_ns) * 1e-9f;
+            const float land = Beer::LandS(throw_v.y, throw_at.y - throw_floor, throw_g);
+            const float along_speed = std::hypot(throw_v.x, throw_v.z);
+            const VR::Body::Vec3 up{0.0f, 1.0f, 0.0f};
+            const VR::Body::Vec3 ahead = along_speed > 1e-4f
+                                             ? VR::Body::Vec3{throw_v.x / along_speed, 0.0f,
+                                                              throw_v.z / along_speed}
+                                             : VR::Body::Vec3{1.0f, 0.0f, 0.0f};
+            const VR::Body::Vec3 aside = VR::Body::Cross(up, ahead);
+            const GoodsLook look = GoodsLookOf(Beer::Goods);
+            // A piece of glass (the whole bottle, or one of its pieces) with its axes x, y, z.
+            const auto glass_at = [&](F::MeshId mesh, VR::Body::Vec3 origin, VR::Body::Vec3 x,
+                                      VR::Body::Vec3 y, VR::Body::Vec3 z, float size, float fill) {
+                F::Item glass = MakeItem(mesh, map.WorldToView(origin), map.DirToView(x),
+                                         map.DirToView(y), map.DirToView(z), k * size, k * size,
+                                         k * size);
+                const std::array<float, 3> surface{x.y, y.y, z.y}; // the world's up in its axes
+                glass.shade = F::Shade::Syringe;
+                glass.color = {surface[0], surface[1], surface[2],
+                               fill > 0.0f
+                                   ? VR::Held::Liquid::Plane({surface[0], surface[1], surface[2]},
+                                                             look.radius, 0.5f * (look.top - look.bottom),
+                                                             fill)
+                                   : -1.0f};
+                glass.uv = {0.0f, 0.0f, 0.0f, fill};
+                glass.emissive = {0.0f, 0.0f, 0.0f, Beer::HoldM};
+                return glass;
+            };
+            if (t < land) {
+                // Its flight: its middle on the throw's arc, end over end about the throw's side.
+                VR::Body::Vec3 middle = throw_at + throw_v * t;
+                middle.y -= 0.5f * throw_g * t * t;
+                const float a = Beer::ThrowSpin * t;
+                const VR::Body::Vec3 y = ahead * std::sin(a) + up * std::cos(a);
+                const VR::Body::Vec3 x = aside;
+                const VR::Body::Vec3 z = VR::Body::Cross(x, y);
+                const VR::Body::Vec3 foot = middle - y * (k * 0.5f * Beer::BottleHeightM);
+                F::Item glass = glass_at(F::MeshId::ColdOneBottle, foot, x, y, z, 1.0f,
+                                         look.fill * throw_level);
+                PutColdOneEye(glass, Beer::EyeLying({x.y, y.y, z.y}));
+                list.Add(glass);
+                for (int half = 1; half <= 2; ++half) { // its label's two halves
+                    const GoodsPart& part = look.parts[static_cast<size_t>(half)];
+                    F::Item paper = MakeItem(part.mesh, map.WorldToView(foot), map.DirToView(x),
+                                             map.DirToView(y), map.DirToView(z), k, k, k);
+                    ShadeAsPicture(paper, part);
+                    list.Add(paper);
+                }
+            } else {
+                const float since = t - land;
+                VR::Body::Vec3 landed = throw_at + throw_v * land;
+                landed.y = throw_floor;
+                if (smashed_ns != throw_ns) {
+                    smashed_ns = throw_ns;
+                    // Its crash, quieter the further from the head it broke.
+                    const VR::Body::Vec3 head = map.ViewToWorld({0.0f, 0.0f, 0.0f});
+                    const float far_m = VR::Body::Length(landed - head) / std::max(k, 1e-3f);
+                    VR::ItemAudio::Play(VR::ItemAudio::Smash, now,
+                                        std::clamp(1.6f / (0.6f + far_m), 0.25f, 1.0f));
+                    LOG_INFO(Core, "VR Great Cold One: smashed after {:.2f} s, {:.1f} m from the head",
+                             land, far_m);
+                }
+                // Gone at the end: its wreck sinks out of sight over its last second.
+                const float left = static_cast<float>(Beer::ThrownNs - (now - throw_ns)) * 1e-9f;
+                const float there = std::clamp(left, 0.0f, 1.0f);
+                const float s = Beer::Settle(since, Beer::WreckS);
+                // The floor he stands on is the game's collision floor; the stones one sees may
+                // lie a few cm over it (carved floors do). The wreck is drawn as if that much
+                // nearer (its pixels stay where they are), so it lies on what one sees.
+                const float over_floor = k * 0.07f * there;
+                static constexpr std::array<F::MeshId, 5> PieceMesh{
+                    F::MeshId::ColdOneNeck, F::MeshId::ColdOneHeel, F::MeshId::ColdOneShardA,
+                    F::MeshId::ColdOneShardB, F::MeshId::ColdOneShardC};
+                for (const Beer::WreckPiece& piece : Beer::Wreck) {
+                    // It skips out from where the bottle broke to its place, turning, and lies:
+                    // the piece's own "up" to the world's up, its second axis along the floor.
+                    const Beer::PieceLie lie = Beer::LieOf(piece.piece);
+                    const float turn = piece.turn + 5.0f * (1.0f - s);
+                    const VR::Body::Vec3 flat = ahead * std::cos(turn) + aside * std::sin(turn);
+                    const VR::Body::Vec3 a{lie.up[0], lie.up[1], lie.up[2]};
+                    const VR::Body::Vec3 b = std::abs(a.y) > 0.5f ? VR::Body::Vec3{0.0f, 0.0f, 1.0f}
+                                                                  : VR::Body::Vec3{0.0f, 1.0f, 0.0f};
+                    const VR::Body::Vec3 c = VR::Body::Cross(a, b);
+                    const VR::Body::Vec3 third = VR::Body::Cross(up, flat);
+                    const auto image = [&](VR::Body::Vec3 v) {
+                        return up * VR::Body::Dot(v, a) + flat * VR::Body::Dot(v, b) +
+                               third * VR::Body::Dot(v, c);
+                    };
+                    const VR::Body::Vec3 x = image({1.0f, 0.0f, 0.0f}), y = image({0.0f, 1.0f, 0.0f}),
+                                         z = image({0.0f, 0.0f, 1.0f});
+                    const float size = k * piece.size;
+                    const VR::Body::Vec3 rest =
+                        landed + ahead * (k * piece.along * s) + aside * (k * piece.aside * s) +
+                        up * (k * (0.002f + 0.05f * std::sin(3.14159265f * s)) - k * 0.03f * (1.0f - there));
+                    const VR::Body::Vec3 origin = rest - x * (size * lie.middle[0]) -
+                                                  y * (size * lie.middle[1]) - z * (size * lie.middle[2]);
+                    F::Item shard = glass_at(PieceMesh[static_cast<size_t>(piece.piece)], origin, x,
+                                             y, z, piece.size, 0.0f);
+                    shard.depth_pull = over_floor;
+                    list.Add(shard);
+                }
+                if (Beer::World().eye_icon.load(std::memory_order_relaxed) > 0) {
+                    // Its eye: out of the wreck, it rolls on the way the bottle flew and lies still.
+                    const float roll = Beer::EyeRollM(along_speed / std::max(k, 1e-3f)) *
+                                       Beer::Settle(since, Beer::EyeRollS);
+                    const VR::Body::Vec3 at = landed + ahead * (k * (0.06f + roll)) +
+                                              aside * (k * 0.12f * Beer::Settle(since, Beer::EyeRollS)) +
+                                              up * (k * (Beer::EyeRadiusM - 0.03f * (1.0f - there)));
+                    // Rolled about (up x its way) by its way over its radius, from its first turn.
+                    const VR::Body::Vec3 axis = VR::Body::Cross(up, ahead);
+                    const float half = 0.5f * roll / Beer::EyeRadiusM;
+                    Beer::EyePose eye{};
+                    eye.at = {0.0f, 0.050f, 0.0f};
+                    eye.turn = Beer::QuatMul({axis.x * std::sin(half), axis.y * std::sin(half),
+                                              axis.z * std::sin(half), std::cos(half)},
+                                             eye.turn);
+                    // (Its ball's axes are the world's, so its turn is told in the world's.)
+                    F::Item ball = glass_at(F::MeshId::ColdOneEyeBall,
+                                            at - up * (k * 0.050f), {1.0f, 0.0f, 0.0f},
+                                            {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, 1.0f, 0.0f);
+                    PutColdOneEye(ball, eye);
+                    ball.depth_pull = over_floor;
+                    list.Add(ball);
+                }
+            }
         }
     }
     {
@@ -7252,17 +8137,35 @@ void QuickItemsRenderTick(u64 record_id, const float* rows, const float* positio
         const Q::V3 up = Q::Normalize(world_up - n * Q::Dot(world_up, n), world_up);
         const Q::V3 right = Q::Cross(n, up);
         const float size = .10f * map.scale;
-        F::Item icon = MakeItem(F::MeshId::Quad, at, right, up, n, size, size, 1.0f);
-        icon.shade = F::Shade::Icon;
-        icon.tex = F::Tex::Icon;
-        // Our packet (served in memory as icon file 9000, core/vr/bloodborne_kos_lights.cpp).
-        icon.tex_key = static_cast<u32>(VR::Cigarette::CardIcon);
-        icon.color = Linear(1.0f, 1.0f, 1.0f, a);
-        icon.uv = {0.0f, 0.0f, 400.0f / 416.0f, 400.0f / 416.0f}; // BC7 padding
-        list.Add(icon);
-        std::string name = VR::Assets::GoodsName(VR::Cigarette::Goods);
-        if (name.empty()) name = "Kos Lights";
-        // Worded as a pickup (2026-11-05); the game's own item-get popup is not shown
+        // Whose card: Kos Lights' packet (square), or the Great Cold One's label (its picture is
+        // squeezed into the square: drawn at its own shape, 1500 : 1100).
+        const bool beer_card = scene.notice_goods == VR::ColdOne::Goods;
+        const float wide = beer_card ? 1.25f * size : size;
+        const float tall = beer_card ? 1.25f * size / VR::ColdOne::LabelAspect : size;
+        // Our art (served in memory as icon files 9000, 9001 and 9002,
+        // core/vr/bloodborne_kos_lights.cpp): the packet's one picture, or the label's two halves
+        // side by side.
+        for (int half = 0; half < (beer_card ? 2 : 1); ++half) {
+            // (Left-handed play flips the finished eyes: each quad is drawn mirrored about its
+            // own middle by the renderer, and the two halves trade places here.)
+            const float flip = VR::MirrorWorld() ? -1.0f : 1.0f;
+            const Q::V3 centre =
+                beer_card ? at + right * (flip * (half == 0 ? -0.25f : 0.25f) * wide) : at;
+            F::Item icon = MakeItem(F::MeshId::Quad, centre, right, up, n,
+                                    beer_card ? 0.5f * wide : wide, tall, 1.0f);
+            icon.shade = F::Shade::Icon;
+            icon.tex = F::Tex::Icon;
+            icon.tex_key = static_cast<u32>(
+                !beer_card ? VR::Cigarette::CardIcon
+                           : half == 0 ? VR::ColdOne::LabelLeftIcon : VR::ColdOne::LabelRightIcon);
+            icon.color = Linear(1.0f, 1.0f, 1.0f, a);
+            icon.uv = {0.0f, 0.0f, 400.0f / 416.0f, 400.0f / 416.0f}; // BC7 padding
+            list.Add(icon);
+        }
+        std::string name =
+            VR::Assets::GoodsName(beer_card ? VR::ColdOne::Goods : VR::Cigarette::Goods);
+        if (name.empty()) name = beer_card ? "Great Cold One" : "Kos Lights";
+        // Worded as a pickup (the user, 2026-11-05); the game's own item-get popup is not shown
         // for a raw AddItem.
         name = "Acquired, " + name;
         if (const int label = list.AddLabel(name.c_str(), 48); label >= 0) {
@@ -7375,6 +8278,8 @@ void QuickItemsRenderTick(u64 record_id, const float* rows, const float* positio
     if (blade_shine) {
         AddBladeShine(list, map, chr, blade_lines, blade_looks, steady, blade_blood, overlay_clip);
     }
+    AddArmGush(list, map, now); // (the Amygdalan Arm's latch: its blood; nothing while none is due)
+    AddSparks(list, map, now);  // (the weapons' sparks: nothing while none fly and nothing touches)
     if (list.count > 0 || list.world_storm > 0.0f) { // the flash outlasts the bolt
         F::Submit(list);
     }

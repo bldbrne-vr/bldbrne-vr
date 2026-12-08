@@ -1,9 +1,9 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 #pragma once
 #include <algorithm>
 #include <cmath>
@@ -37,6 +37,28 @@ constexpr float HoldGraceS = .15f;
 // carries on as a hold. Another button pressed meanwhile, the hand untracked or the game's menus
 // drop it.
 constexpr float RememberS = .30f;
+// The touch tick as a hand reaches its own shoulder (Output::touch; the user, 2026-12-01: "Add
+// tiny vibration bump like we added for left hand on right shoulder, but for left hand left
+// shoulder, and right hand right shoulder. Tiny and very faint. So people know they can press B to
+// switch weapons there"): the frame the hand comes well into the zone, and only where a press
+// would switch (the arm ours, no swing going out, the last switch's rest over, the button and the
+// buttons that block it up) and the hand is not at something else (Input::busy: its trigger or
+// grip squeezed, the bow out). Fainter than the pockets' tick (TouchAmplitude for TouchMs, times
+// the quick items' strength; theirs is 0.32 for 14 ms): with the haptic floor it plays at 0.36
+// where theirs plays at 0.52, with the faintest ticks there are (core/vr/haptic_output.h).
+// The weapon hand also comes here to cock a swing: in the recorded Beast Cutter sessions (425 s)
+// 8 times a minute, and it stops there, so a slow arrival
+// does not tell the two apart. A hand that swung lately does: no tick unless the hand (against
+// the head) stayed under TouchQuietSpeed for TouchQuietS before it came in (1 a minute left in
+// those sessions; a calm reach is 1.5 to 2 m/s).
+// Well in: TouchRadiusM of the zone's axis, 6 cm inside its edge (review, 2026-12-01). The edge
+// is also where a hand at the mouth is (21 to 24 cm from either shoulder's axis) and where the
+// left hand passes on its way to the right shoulder's vial (19 to 24 cm from its own on the
+// shorter ways there). A press there still switches. Once
+// ticked, not again until the hand has left the whole zone, and never within TouchGapS.
+constexpr float TouchAmplitude = .08f, TouchMs = 8.f;
+constexpr float TouchRadiusM = .18f;
+constexpr float TouchQuietSpeed = 3.5f, TouchQuietS = 2.f, TouchGapS = .6f;
 class Confirmation {
   public:
     void Reset() { *this = {}; }
@@ -101,12 +123,18 @@ struct Input {
     Body::Vec3 head{}, forward{0, 0, -1}, hand{}, velocity{};
     float angular_speed{}, scale{1};
     bool left{}; // mirrored left-shoulder target, activated by physical Y
+    // The hand is at something else (its trigger or grip squeezed, the bow out): no touch tick.
+    // Never stops a press.
+    bool busy{};
 };
 struct Output {
     bool request{}, consume{}, rejected{}, unarm{};
     // A fresh press NearMissM or less outside the zone, not the shoulder's (see NearMissM); set on
     // the press's first frame only (Output::fresh).
     bool near_miss{}, fresh{};
+    // This frame: the hand came well into its shoulder's zone, a switch to be had (TouchRadiusM).
+    bool touch{};
+    float reach{}; // with `touch` (the log's): the hand's distance from the zone's axis, m
 };
 class Gate {
   public:
@@ -125,6 +153,10 @@ class Gate {
                 owned_ = false;
             remembered_ = 0;
             torso_.Reset();
+            // (Tracking or the game back with the hand already there is no arrival; nor is the
+            // hand's speed known meanwhile.)
+            in_zone_ = true;
+            quiet_ = 0;
             out.consume = owned_ && in.b;
             return out;
         }
@@ -141,6 +173,19 @@ class Gate {
         // hand's speed and turn, its grip and its trigger never matter: RememberS).
         const bool free = !in.attacking && in.available;
         cooldown_ = std::max(0.f, cooldown_ - dt);
+        // The touch tick (TouchQuietS above). The arrival's own frame counts as quiet time, so its
+        // speed is tested too.
+        const float speed = Body::Length(in.velocity);
+        quiet_ = std::isfinite(speed) && speed < TouchQuietSpeed ? std::min(quiet_ + dt, 60.f) : 0.f;
+        touch_gap_ = std::max(0.f, touch_gap_ - dt);
+        const bool well_in = reach < TouchRadiusM * zone.k;
+        if (well_in && !in_zone_ && free && cooldown_ <= 0 && !in.b && !in.chord && !in.busy &&
+            quiet_ >= TouchQuietS && touch_gap_ <= 0) {
+            out.touch = true;
+            out.reach = reach;
+            touch_gap_ = TouchGapS;
+        }
+        in_zone_ = well_in || (in_zone_ && inside);
         out.near_miss = fresh && !inside && close_by && !in.chord;
         if (fresh && inside && !in.chord) {
             owned_ = true;
@@ -216,5 +261,8 @@ class Gate {
     bool let_go_{}; // the remembered press was let go (a tap)
     float cooldown_{}, held_{}, out_{};
     float remembered_{}; // s left for a press the switch could not take yet (RememberS)
+    // The hand came well into the zone and has not left it since (startup there is no arrival).
+    bool in_zone_{true};
+    float quiet_{}, touch_gap_{}; // s the hand has been calm; s until the next touch tick may come
 };
 } // namespace VR::ShoulderSwitch

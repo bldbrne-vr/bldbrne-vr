@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #pragma once
 
@@ -80,7 +80,16 @@ struct MeleeSettings {
     bool bite{true};        // the blade bites: the hand lags the controller for a moment on a hit
     bool whoosh{true};      // the weapon's swing sound at the commit
     bool trail{true};       // the blade trail effect while the window is open
-    float charge_s{1.25f};  // right trigger held this long: a charged swing (0.36 s: heavy)
+    // Time from the trigger press to the full-charge cue. The heavy tick has its own timer.
+    static constexpr float DefaultChargeS = 1.46f;
+    float charge_s{DefaultChargeS};
+    bool charge_135_seen{false};
+    bool charge_148_seen{false};
+    bool charge_146_seen{false};
+    bool UsesOldChargeDefault() const {
+        if (charge_148_seen) return charge_s == 1.48f;
+        return charge_s == (charge_135_seen ? 1.35f : 1.25f);
+    }
     // A swing begun while a kept stagger (or, with dodge_attack=0, a dodge) has not yet handed
     // the attack back waits this long for the game's attack window, then opens its attack on the
     // swing under way (core/vr/melee_window.h SwingBuffer); later: refused (the deny tick). 0 =
@@ -145,17 +154,11 @@ struct MeleeSettings {
     float plunge_min_drop_m{1.2f};
     float plunge_damage{1.35f}; // (1.5 until 2026-10-16: the tester)
     float plunge_hold_s{2.5f}; // the attack never held longer than this after it opened
-    // Bullet deflection (core/vr/bullet_deflect.h, bloodborne_deflect.cpp; 2026-10-31, not yet
-    // tried in the game): an enemy's bullet meeting the right weapon bounces off it (the swing
-    // turns it its way) and becomes the hunter's. Only a swat sends it back at the shooter
-    // (bullet_deflect.h ReturnChance): the highest chance when its bounce heads within
-    // deflect_snap_deg of him, less and less to none at deflect_return_deg (0 = never). A bullet
-    // sent back is steered at him on its way; any other is drawn a little back toward the line
-    // it came in on (BackPull) and kept deflect_snap_deg clear of him. deflect_margin_cm
-    // catches a bullet this much short of the blade; projectiles wider than deflect_max_radius_m
-    // (boulders, fireballs) are never deflected.
+    // Holding the blade blocks eligible ballistic shots. Swats can redirect a projectile and
+    // return it to its shooter, with the best odds inside deflect_snap_deg and none beyond
+    // deflect_return_deg. See bullet_deflect.h for collision margins and bottle handling.
     bool deflect{true};
-    int deflect_stamina{15}; // passive impact; 0 free, committed swats never pay twice
+    int deflect_stamina{18}; // passive impact; 0 free, committed swats never pay twice
     float deflect_snap_deg{20.0f};
     float deflect_return_deg{45.0f};
     float deflect_margin_cm{5.0f};

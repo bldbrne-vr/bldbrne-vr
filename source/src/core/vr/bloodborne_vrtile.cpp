@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #include <array>
 #include <atomic>
@@ -36,6 +36,7 @@
 #include "core/vr/gfx_title.h"
 #include "core/vr/hook_util.h"
 #include "core/vr/key_glyphs.h"
+#include "core/vr/loading_tips.h"
 #include "core/vr/near_code.h"
 #include "core/vr/tile_icon_compose.h"
 #include "core/vr/tpf_patch.h"
@@ -726,6 +727,107 @@ void InstallTile() {
              TileSitesPatched(g_base, g_size) ? "patched" : "NOT as expected");
 }
 
+// The native NowLoading2 movie has its own title and body setters. Its item artwork and the
+// underlying messages are shared with the rest of the game and must never be edited here.
+constexpr u32 FillLoadingPageRva = 0x1BDD240;
+using FillLoadingPage = void(PS4_SYSV_ABI*)(void*);
+using SetLoadingText = void(PS4_SYSV_ABI*)(void*, void*, const char16_t*, int);
+
+std::mutex g_loading_page_mutex;
+LoadingTips::Rotation g_loading_rotation{1};
+thread_local LoadingTips::Tip g_filling_tip{};
+
+// Both callers enter the native card filler, which advances the item index even on
+// an already-open movie. Pick once per fill so its title and body describe one card.
+void PS4_SYSV_ABI PopulateLoadingPage(void* movie) {
+    const auto previous = g_filling_tip;
+    if (VR::GetSettings().loading_tips) {
+        std::scoped_lock lock{g_loading_page_mutex};
+        g_filling_tip = LoadingTips::Text(g_loading_rotation.Next(),
+            LoadingTips::controls.load(std::memory_order_relaxed),
+            LoadingTips::family.load(std::memory_order_relaxed), VR::MirrorWorld());
+    } else {
+        g_filling_tip = {};
+    }
+    reinterpret_cast<FillLoadingPage>(g_base + FillLoadingPageRva)(movie);
+    g_filling_tip = previous;
+}
+
+template <bool Title>
+void PS4_SYSV_ABI WriteLoadingText(void* self, void* field, const char16_t* text, int type) {
+    if (g_filling_tip.title) {
+        text = Title ? g_filling_tip.title : g_filling_tip.body;
+    }
+    const auto* table = Read<const u8*>(static_cast<const u8*>(self));
+    Read<SetLoadingText>(table + 0x138)(self, field, text, type);
+}
+
+void InstallLoadingTips() {
+    // Retail 1.09. Agree on both calls to the page filler and the two text fields before
+    // redirecting anything. A different executable or an overlapping mod keeps its own page.
+    constexpr u8 prologue[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53};
+    constexpr u8 setter[]{0x48, 0x8b, 0x07, 0xb9, 0x01, 0x00, 0x00,
+                          0x00, 0xff, 0x90, 0x38, 0x01, 0x00, 0x00};
+    constexpr u32 title = 0x1BDD423, body = 0x1BDD4FB;
+    if (g_size < body + 6 || std::memcmp(g_base + FillLoadingPageRva, prologue, sizeof(prologue)) ||
+        std::memcmp(g_base + title - 8, setter, sizeof(setter)) ||
+        std::memcmp(g_base + body - 8, setter, sizeof(setter))) {
+        LOG_INFO(Core, "VR loading tips: off (the loading page's code is not as expected: the "
+                       "game's own pages)");
+        return;
+    }
+    struct Site {
+        u32 rva;
+        u32 length;
+        void* target;
+    };
+    const std::array sites{
+        Site{0x1BCE4BA, 5, reinterpret_cast<void*>(&PopulateLoadingPage)},
+        Site{0x1BCE678, 5, reinterpret_cast<void*>(&PopulateLoadingPage)},
+        Site{title, 6, reinterpret_cast<void*>(&WriteLoadingText<true>)},
+        Site{body, 6, reinterpret_cast<void*>(&WriteLoadingText<false>)}};
+    for (const auto& site : sites) {
+        if (site.length == 5 && (g_base[site.rva] != 0xe8 ||
+            Read<s32>(g_base + site.rva + 1) != static_cast<s32>(FillLoadingPageRva - site.rva - 5))) {
+            return;
+        }
+    }
+    constexpr size_t stride = 16;
+    auto* thunks = Hook::NearAlloc(reinterpret_cast<u64>(g_base), g_size, sites.size() * stride);
+    if (!thunks) {
+        return;
+    }
+    std::array<s32, sites.size()> offsets{};
+    for (size_t i = 0; i < sites.size(); ++i) {
+        const auto& site = sites[i];
+        auto* at = g_base + site.rva;
+        if (!Hook::Rel32(reinterpret_cast<u64>(at + 5), reinterpret_cast<u64>(thunks + i * stride),
+                         offsets[i]) || !Hook::MakeWritable(at, site.length)) {
+            return;
+        }
+    }
+    // Each new guest boot gets its two opening pages, even if the host process is reused.
+    {
+        std::scoped_lock lock{g_loading_page_mutex};
+        g_loading_rotation = LoadingTips::Rotation{
+            static_cast<u32>(std::chrono::steady_clock::now().time_since_epoch().count())};
+    }
+    for (size_t i = 0; i < sites.size(); ++i) {
+        const auto& site = sites[i];
+        Hook::WriteJump(thunks + i * stride, stride, site.target);
+        auto* at = g_base + site.rva;
+        at[0] = 0xe8;
+        std::memcpy(at + 1, &offsets[i], sizeof(offsets[i]));
+        if (site.length == 6) {
+            at[5] = 0x90;
+        }
+        Hook::FlushCode(at, site.length);
+    }
+    LOG_INFO(Core, "VR loading tips: installed (the first three loading pages and one in three "
+                   "after show a VR tip; vr.ini loading_tips={})",
+             VR::GetSettings().loading_tips ? 1 : 0);
+}
+
 } // Anonymous namespace
 
 void VrTileEbootLoaded(VAddr base, u64 size) {
@@ -733,6 +835,7 @@ void VrTileEbootLoaded(VAddr base, u64 size) {
     InstallAreaNameDim();
     g_base = reinterpret_cast<u8*>(base);
     g_size = size;
+    InstallLoadingTips();
     if (VR::GetSettings().vr_menu == 0) {
         // Read only: whether the sites hold the game's own bytes (they are never written).
         const std::string mismatch = CheckTileSites(g_base, g_size);

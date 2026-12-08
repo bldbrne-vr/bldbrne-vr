@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 // Generated from the approved fits; do not hand-edit.
     {222, InFrame::MeshId::Model, 11401, {0.0f, -0.679574329f, 0.493739612f, 0.0548311372f, 0.0f, 0.493739612f, 0.679574221f, 0.0740752092f, -0.84f, 0.0f, 0.0f, -0.107574801f}, {-0.01f, 0.0f, -0.074f}, {0.000639850274f, 0.00119482726f, -0.108112276f, 0.171656468f}}, // Silencing Blank / waist
     {223, InFrame::MeshId::Model, 11401, {0.144921792f, 1.4770118f, -1.10450614f, -0.120628325f, -0.172711067f, 1.11391064f, 1.46692671f, 0.15856719f, 1.83621038f, -0.011799575f, 0.225149303f, -0.0849316734f}, {0.0f, -0.008f, 0.0f}, {0.000639850274f, 0.00119482726f, -0.108112276f, 0.378052936f}}, // Silencing Blank / chest

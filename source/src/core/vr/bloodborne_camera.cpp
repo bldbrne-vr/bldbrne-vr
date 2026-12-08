@@ -36,6 +36,7 @@
 #include "core/vr/bloodborne_enemy_bars.h"
 #include "core/vr/bloodborne_kos_lights.h"
 #include "core/vr/bloodborne_ebrietas.h"
+#include "core/vr/bloodborne_star_sheet.h"
 #include "core/vr/bloodborne_lamp_light.h"
 #include "core/vr/bloodborne_woods_shadows.h"
 #include "core/vr/bloodborne_lights.h"
@@ -65,6 +66,7 @@
 #include "core/vr/bloodborne_sever.h"
 #include "core/vr/bloodborne_ragdoll.h"
 #include "core/vr/bloodborne_pose.h"
+#include "core/vr/bloodborne_push.h"
 #include "core/vr/bloodborne_transform.h"
 #include "core/vr/bloodborne_tuning.h"
 #include "core/vr/bloodborne_visceral_pull.h"
@@ -591,7 +593,7 @@ HandSync g_hand_sync{};
 // Before the producers (HeldRenderTick, VitalsRenderTick, QuickItemsRenderTick): this update's
 // carry, published for them (VR::InFrame::SetHandCarry: the vial's depth proxy, the arc's hover
 // point, the use ring's place and the throw's start move with it, as the hand items do).
-void HandSyncBegin(u64 record_id, const float* rows, const float* position) {
+void HandSyncBegin(u64 record_id, const float* rows, const float* position, float applied_turn) {
     auto& h = g_hand_sync;
     h.carry = {};
     VR::InFrame::SetHandCarry({});
@@ -618,9 +620,9 @@ void HandSyncBegin(u64 record_id, const float* rows, const float* position) {
     }
     ++h.ticks;
     // Your play space's move between the two updates (its origin, and its turn).
-    const VR::InFrame::CarryStep step = VR::InFrame::CarryStepOf(from, to);
+    const VR::InFrame::CarryStep step = VR::InFrame::CarryStepOf(from, to, applied_turn);
     if (!step.apply) {
-        ++h.skipped; // a teleport, a snap turn, a scale change: nothing to carry across
+        ++h.skipped; // a discontinuity in position, heading or scale
         return;
     }
     if (step.still) {
@@ -660,7 +662,7 @@ void HandSyncTick(u64 record_id) {
     if (h.ticks % 3600 == 0) {
         LOG_INFO(Core,
                  "VR inframe: hand sync: {} of {} updates carried {} hand items (avg {:.3f} m, max "
-                 "{:.3f} m), {} not (teleport / snap turn)",
+                 "{:.3f} m), {} skipped (camera discontinuity)",
                  h.carried, h.ticks, h.items,
                  h.carried > 0 ? h.moved_sum / static_cast<double>(h.carried) : 0.0, h.moved_max,
                  h.skipped);
@@ -1335,6 +1337,24 @@ void PS4_SYSV_ABI RenderCameraHook(u8* field_camera, u8* /*saved_ymm*/, u8* rend
                 p[2] = pivot[2] + dz * k;
             }
         }
+        // (Tests, VR_TP_TURN_LOG=1: each frame of the follow camera, the yaw the view is drawn
+        // with against the bearing from the camera to the hunter's pivot. A snap turn in third
+        // person showed "one old frame", 2026-12-07: the game eases the camera's position round
+        // after the yaw, 30 degrees behind at the snap; third person with a gamepad turns smoothly
+        // since, play_style.h.)
+        if constexpr (Common::Log::Enabled) {
+            static const bool turn_log = std::getenv("VR_TP_TURN_LOG") != nullptr;
+            if (turn_log && !VR::IsFirstPerson() && mode == 0 && follow_cam != nullptr) {
+                float pivot[3];
+                std::memcpy(pivot, follow_cam + OffsetFollowPivot, sizeof(pivot));
+                const float bearing = std::atan2(pivot[0] - p[0], pivot[2] - p[2]);
+                LOG_INFO(Core, "VR tp turn: record {} view yaw {:.2f} deg, orbit yaw {:.2f} deg, "
+                               "camera to pivot bearing {:.2f} deg, {:.2f} m away",
+                         result.record_id, result.view_yaw * 57.29578f, result.yaw * 57.29578f,
+                         bearing * 57.29578f,
+                         std::hypot(pivot[0] - p[0], pivot[2] - p[2]));
+            }
+        }
         const bool restart = g_legacy_reset; // the comfort camera drove the last frame
         static bool have_height = false;
         static float height = 0.0f;
@@ -1429,7 +1449,8 @@ void PS4_SYSV_ABI RenderCameraHook(u8* field_camera, u8* /*saved_ymm*/, u8* rend
         BodyLateRootFix(result, p);
     }
     // inframe_hand_sync: this update's carry, for the producers below (HandSyncBegin).
-    HandSyncBegin(result.record_id, reinterpret_cast<const float*>(render + OffsetMatrix), p);
+    HandSyncBegin(result.record_id, reinterpret_cast<const float*>(render + OffsetMatrix), p,
+                  result.hand_carry_turn);
     // The game's vial in the hunter's hand: its depth proxy in this frame's view (DIBR).
     HeldRenderTick(result.record_id, reinterpret_cast<const float*>(render + OffsetMatrix), p);
     // The Blood Gauge on the hunter's left wrist (hud_vitals=wrist): its own in-frame list.
@@ -1684,6 +1705,7 @@ void OnEbootLoaded(VAddr base, u64 size) {
         return;
     }
     LampLightEbootLoaded(); // vr_interactions: the lamp scripts, before the game opens them
+    StarSheetEbootLoaded(); // the Living Failures' night sky sized to the headset's view
     WoodsShadowsEbootLoaded(); // the Forbidden Woods' moon shadows (a test switch for now)
     ReflectionsEbootLoaded(base, size); // reflections: before the render settings are made
     // Instant Blood Vial injection and the cinematic detection share their own hook and do not
@@ -1717,6 +1739,7 @@ void OnEbootLoaded(VAddr base, u64 size) {
     RespecEbootLoaded(base, size); // the Doll's respec (doll_respec)
     SoftSave::EbootLoaded(base, size);
     InstallEnemyBars(base, size); // ui_enemy_hp_bars: the enemies' HP bars on / off, live
+    InstallPush(base, size); // a live character pushed with no hit reaction (the Wheel's grind)
     InstallLights(base, size); // body_fill_lights: camera-attached fill lights follow the hunter
     InstallShadowCascadeOverlap(base, size); // the moon cascades overlap (moon_shadows)
     InstallStatus(base, size); // status build-ups: the faster drain and the meter's rows

@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 // DLSS focus (renderer_vulkan/vr_dlss_focus.h): this eye's rectangle cut out of DLSS's inputs into
 // images of its own, so DLSS gets them as it gets any whole eye (origin at the corner, the

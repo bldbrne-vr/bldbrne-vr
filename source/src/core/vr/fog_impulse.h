@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 #pragma once
 
@@ -229,16 +229,18 @@ inline constexpr float BlastCarryShare = 0.2f; // of its radius: the wisps carri
 // (3.2 until the evening, the user: "make the closing of the fog a little slower, it's nice now
 // but feels too fast": the way back took 1.9 s of it, 0.8 to 2.7 s; now 3.2 s, 0.8 to 4.0 s.)
 inline constexpr float BlastLifeS = 4.9f + BlastCloseLongerS; // (4.9 until 2026-11-26) (4.7, then 4.88, until 2026-11-21: BlastFrontFromS) (1.6 before; the user, the same day: "it either happens too fast or it's too abrupt ... it needs to close naturally")
-// A shot's: from its puff (a pistol's 0.8 m, a cannon's 1.15): 2.1 m and 3 m wide.
-inline constexpr float GunBlastRadius = 2.6f;  // times the puff's radius
-// A shot along the ground opens a channel along its way instead (2026-11-20: "YES IF IT
+// A shot's: from its puff (a pistol's 0.8 m, a cannon's 1.15): 2.3 m and 3.3 m wide.
+// (2.6 until 2026-12-05, the user: "make the hole in a fog a bullet or an explosion opens be a
+// little bit bigger (not by much ...)": about an eighth wider, the channel and the explosion's too.)
+inline constexpr float GunBlastRadius = 2.9f;  // times the puff's radius
+// A shot along the ground opens a channel along its way instead (the user, 2026-11-20: "YES IF IT
 // CAN BE SUPER LIGHTWEIGHT"; the round blast at the muzzle opened only the fog round the hunter,
 // which his own wake and the banks' clear distance from the eye had thinned already: nobody saw
 // it). As wide as GunChannelWidth puffs (a pistol's 1.1 m to a side, a cannon's 1.55), GunChannelStretch
 // times as long from its middle, begun at the puff: a pistol's reaches 10 m, a cannon's 14. By
 // how level the shot is: under GunChannelLevel of its way along the ground, the round one.
-inline constexpr float GunChannelWidth = 1.5f;   // (1.35 at first; a pistol's 1.2 m to a side now, a cannon's 1.73)
-inline constexpr float GunChannelStretch = 5.0f; // (4.5 at first; a pistol's reaches 12 m now, a cannon's 17)
+inline constexpr float GunChannelWidth = 1.7f;   // (1.35 at first, 1.5 until 2026-12-05; a pistol's 1.36 m to a side now, a cannon's 1.96)
+inline constexpr float GunChannelStretch = 5.0f; // (4.5 at first; a pistol's reaches 13.6 m now, a cannon's 19.6)
 inline constexpr float GunChannelLevel = 0.35f;
 struct Lane {
     float x{}, z{}, radius{}, stretch{1.0f};
@@ -416,8 +418,9 @@ inline Channel bursts;
 inline constexpr float BurstFromM = 1.0f;
 inline constexpr float BurstStillMPerS = 0.5f; // its launch speed at most (a flying sphere is no blast)
 inline Puff Burst(Point at, float hit_radius) {
-    // (1.5 x + 1 m, 2.5 to 5 m at first; a Molotov's 4 m now, the delayed one's 5.5, the Cannon shell's 4.7.)
-    return {at, 0.0f, 0.0f, std::clamp(1.9f * hit_radius + 1.3f, 3.2f, 6.5f), 1.0f};
+    // (1.5 x + 1 m, 2.5 to 5 m at first; 1.9 x + 1.3 m, 3.2 to 6.5 m until 2026-12-05: a Molotov's 4 m,
+    // the delayed one's 5.5, the Cannon shell's 4.7. An eighth wider now: 4.4, 6.1 and 5.3 m.)
+    return {at, 0.0f, 0.0f, std::clamp(2.15f * hit_radius + 1.4f, 3.6f, 7.3f), 1.0f};
 }
 // Anywhere the world volume reaches round him (its box is 64 m), by its height over his feet: all
 // of it from 2.5 m under them (thrown downhill) to 2.5 m over them, none from 4.5 m (a burst high

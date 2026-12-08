@@ -1,13 +1,14 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 #pragma once
 #include <algorithm>
 #include <span>
+#include "core/vr/cold_one.h"
 #include "video_core/renderer_vulkan/vr_overlay_meshes.h"
 
 namespace Vulkan::VrOverlay {
@@ -285,6 +286,138 @@ inline MeshData IosefkaLabelMesh() {
         }
     }
     mesh.closed = false;
+    return mesh;
+}
+
+// The Great Cold One (core/vr/cold_one.h): a brown glass longneck beer bottle with a crown
+// finish, 229 mm tall and 61 mm across, its foot at y = 0 (the user, 2026-11-30: "like an actual
+// beer bottle"). A thick glass shell: up the outside, over the lip, back down the inside. The
+// beer, its head and its bubbles are the shader's (Shade::Syringe, aux.x 3: vr_inframe.frag's
+// beer; the held item's GoodsLook passes its inside).
+inline MeshData ColdOneBottleMesh() {
+    const std::array<ProfilePoint, 45> glass{{
+        // the foot and the body
+        {0, .0045f}, {.0180f, .0030f}, {.0255f, .0006f}, {.0270f, 0}, {.0285f, .0008f},
+        {.0300f, .0035f}, {.0305f, .0080f}, {.0305f, .1050f},
+        // the shoulder and the neck
+        {.0302f, .1130f}, {.0290f, .1210f}, {.0268f, .1290f}, {.0238f, .1365f}, {.0206f, .1440f},
+        {.0180f, .1520f}, {.0163f, .1610f}, {.0150f, .1750f}, {.0140f, .1900f}, {.0133f, .2050f},
+        {.0130f, .2130f},
+        // the crown finish: a collar, a groove, the lip the cap bites
+        {.0142f, .2150f, true}, {.0142f, .2175f, true}, {.0128f, .2188f, true},
+        {.0128f, .2215f, true}, {.0134f, .2228f}, {.0134f, .2265f}, {.0128f, .2285f},
+        {.0100f, .2290f},
+        // the inside, down to its floor
+        {.0095f, .2280f}, {.0095f, .2130f}, {.0100f, .2050f}, {.0107f, .1900f}, {.0117f, .1750f},
+        {.0130f, .1610f}, {.0148f, .1520f}, {.0175f, .1440f}, {.0207f, .1365f}, {.0238f, .1290f},
+        {.0260f, .1210f}, {.0272f, .1130f}, {.0275f, .1050f}, {.0275f, .0110f}, {.0265f, .0075f},
+        {.0235f, .0058f}, {.0150f, .0068f}, {0, .0080f}}};
+    MeshData mesh = Lathe(glass, 56);
+    for (auto& v : mesh.vertices) v.aux = {3.0f, 0.0f}; // Shade::Syringe: beer in brown glass
+    return mesh;
+}
+
+// Its paper label round the front of the body (-Z), the picture's own shape (1500 : 1100, 74 by
+// 54 mm), in two halves, a picture to each (the picture's left half, or with `right` its right
+// one): Shade::Icon, aux = that half picture's (u, v), its top up.
+inline MeshData ColdOneLabelMesh(bool right) {
+    MeshData mesh{};
+    constexpr u32 Nu = 14, Nv = 3;
+    constexpr float Radius = .03072f, Low = .037f, High = .091f;
+    const float span = (High - Low) * (1500.0f / 1100.0f) / Radius;
+    for (u32 j = 0; j <= Nv; ++j) {
+        for (u32 i = 0; i <= Nu; ++i) {
+            // `s`: across the whole label (the picture's u is 1 - s); this half is its s 0 .. 0.5
+            // (the picture's right half) or 0.5 .. 1 (its left).
+            const float s = (right ? 0.0f : 0.5f) + 0.5f * float(i) / Nu, t = float(j) / Nv;
+            const float a = Pi + (s - .5f) * span;
+            const float u = right ? (0.5f - s) * 2.0f : (1.0f - s) * 2.0f;
+            mesh.vertices.push_back({{Radius * std::sin(a), Low + (High - Low) * t, Radius * std::cos(a)},
+                                     {std::sin(a), 0, std::cos(a)}, {u, 1.0f - t}});
+        }
+    }
+    for (u32 j = 0; j < Nv; ++j) {
+        for (u32 i = 0; i < Nu; ++i) {
+            const u32 a = j * (Nu + 1) + i, b = a + Nu + 1;
+            mesh.indices.insert(mesh.indices.end(), {a, a + 1, b + 1, a, b + 1, b});
+        }
+    }
+    mesh.closed = false;
+    return mesh;
+}
+
+// A piece of the smashed bottle (core/vr/cold_one.h Piece): the triangles of the bottle's own
+// mesh that the piece owns, its edge ragged (each triangle's own number moves it), in the
+// bottle's own axes, so the glass's shader draws it as the same glass.
+inline MeshData ColdOnePieceMesh(VR::ColdOne::Piece piece) {
+    const MeshData whole = ColdOneBottleMesh();
+    MeshData mesh{};
+    mesh.closed = false;
+    std::vector<u32> moved(whole.vertices.size(), 0xFFFFFFFFu);
+    for (size_t i = 0; i + 2 < whole.indices.size(); i += 3) {
+        Vec3 middle{};
+        bool known = true;
+        for (size_t k = 0; k < 3; ++k) {
+            known = known && whole.indices[i + k] < whole.vertices.size();
+            if (known) {
+                const Vec3& p = whole.vertices[whole.indices[i + k]].position;
+                middle.x += p.x / 3.0f;
+                middle.y += p.y / 3.0f;
+                middle.z += p.z / 3.0f;
+            }
+        }
+        const u32 number = static_cast<u32>(i / 3) * 2654435761u;
+        if (!known || !VR::ColdOne::InPiece(piece, middle.x, middle.y, middle.z,
+                                            static_cast<float>(number >> 8) / 16777216.0f)) {
+            continue;
+        }
+        for (size_t k = 0; k < 3; ++k) {
+            const u32 from = whole.indices[i + k];
+            if (moved[from] == 0xFFFFFFFFu) {
+                moved[from] = static_cast<u32>(mesh.vertices.size());
+                mesh.vertices.push_back(whole.vertices[from]);
+            }
+            mesh.indices.push_back(moved[from]);
+        }
+    }
+    return mesh;
+}
+
+// Its eye out of the bottle (the smashed bottle's): a ball a little larger than the eye, round
+// where the eye lies in the bottle's axes (0, 50 mm, 0), for the glass's shader to draw the eye
+// in (aux.x 4: the eye alone, no glass).
+inline MeshData ColdOneEyeBallMesh() {
+    constexpr float R = 0.0135f, Middle = 0.050f;
+    std::array<ProfilePoint, 9> ball{};
+    for (size_t i = 0; i < ball.size(); ++i) {
+        const float a = Pi * float(i) / float(ball.size() - 1);
+        ball[i] = {R * std::sin(a), Middle - R * std::cos(a)};
+    }
+    MeshData mesh = Lathe(ball, 18);
+    for (auto& v : mesh.vertices) v.aux = {4.0f, 0.0f};
+    return mesh;
+}
+
+// Its crown cap, on the bottle as it is found (opened in the hand, it has none): old tin, the
+// skirt crimped in 21 flutes (GoodsMat::Iron; aux.y darkens the crimps).
+inline MeshData ColdOneCapMesh() {
+    const std::array<ProfilePoint, 13> tin{{
+        {0, .2304f}, {.0120f, .2302f}, {.0131f, .2294f}, {.0138f, .2280f}, {.0145f, .2260f},
+        {.0152f, .2242f, true}, {.0156f, .2244f, true}, {.0149f, .2262f}, {.0142f, .2282f},
+        {.0135f, .2298f}, {.0122f, .2308f}, {.0090f, .2312f}, {0, .2312f}}};
+    MeshData mesh = Lathe(tin, 84); // four to a flute
+    for (auto& v : mesh.vertices) {
+        const float r = std::sqrt(v.position.x * v.position.x + v.position.z * v.position.z);
+        const float skirt = std::clamp((.2300f - v.position.y) / .0056f, 0.0f, 1.0f);
+        float crimp = 0.0f;
+        if (r > 1e-5f && skirt > 0.0f) {
+            crimp = std::cos(21.0f * std::atan2(v.position.x, v.position.z));
+            const float pushed = (r + .0011f * skirt * crimp) / r;
+            v.position.x *= pushed;
+            v.position.z *= pushed;
+        }
+        v.aux = {GoodsMat::Iron, .45f * skirt * (.5f - .5f * crimp)};
+    }
     return mesh;
 }
 

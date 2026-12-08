@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #pragma once
 
@@ -69,6 +69,14 @@ struct CutterLab {
     float pkeep{0.3f};
     float pout{9.0f}; // (the swing's speed 40 cm out along the weapon)
     float pin{2.5f};
+    // The swing's speed that starts an unroll (m/s; 0 or under pin: pin, as before 2026-12-01).
+    // Only the start: out, the chain is kept and sized by pin and pout as before. The user,
+    // 2026-12-01: "I want it to require a bit more force/velocity to unroll as it unrolls too
+    // much easily now", then "do, 3.7". In their two recorded sessions the slips (under 0.85 m
+    // of chain) came at 2.3 to 5.4 m/s, the real throws at 12 to 25.5 (10% to 90%). vr.ini
+    // whip_cutter_unroll_speed. The startup migration updates earlier saved defaults once.
+    static constexpr float DefaultStartSpeed = 3.05f;
+    float pstart{DefaultStartSpeed};
     float pmin{0.5f}; // once out, at least this share of the full length (until it falls below pin)
     float pturn{0.0f};  // s of slowness before the momentum fades (a turn of the stroke keeps it)
     float pslow{0.7f};  // s from full to closed as the swing slows (0: tin) ...
@@ -102,6 +110,10 @@ struct WhipSettings {
     // ... in any direction (whip_flick_recall=any, as before 2026-10-15: a crack reels it in too);
     // else (=1) only a snap lifting the weapon back, never a crack thrown out (whip_flick.h)
     bool flick_any{false};
+    // The Beast Cutter's reel-in sound (the scrape and the closing clink) only once this much
+    // chain has been out (m; 0: every reel-in, as before 2026-11-30). The trigger bringing it in
+    // always sounds. core/vr/whip_audio.h RecallSoundGate.
+    float recall_sound_min_m{0.85f};
     // The Beast Cutter thrown more like the game's chain (core/vr/whip_chain.h; the user,
     // 2026-11-08: tuned live, one dial at a time; every default as before):
     // whip_cutter_start: the share of whip_payout_speed that starts a payout (0.45; 0.8 tried)
@@ -129,6 +141,15 @@ struct WhipSettings {
     float cutter_full{0.0f};
     // whip_cutter_lab: 0 off, 1 the lab's free-swing setting, or its values as name=value,...
     CutterLab cutter_lab{};
+    // The earlier migration distinguishes saved overrides of the original defaults (vr_session.cpp).
+    bool cutter_unroll_28_seen{false};
+    bool cutter_unroll_305_seen{false};
+
+    bool UsesOldCutterUnrollDefault() const {
+        const float speed = cutter_lab.pstart;
+        return speed == 2.8f || speed == 2.82f ||
+               (!cutter_unroll_28_seen && (speed == 3.7f || speed == 2.85f || speed == 2.5f));
+    }
     // whip_cutter_reel_s: the passive reel-in, s from out to closed (0: the chain's 0.40 s); the
     // flick back, the trigger and a turn stay their own
     float cutter_reel_s{0.0f};
@@ -138,6 +159,43 @@ struct WhipSettings {
     // that move's recovery it is early. 0: every whip window that registers hits in full (before
     // 2026-10-15).
     bool pace{true};
+    // whip_heavy_speed (m/s): the Threaded Cane's and the Beast Cutter's whip forms go heavy
+    // only when the stroke is wide AND the hand this fast (its peak, from the head); a wide swing
+    // slower than this is a light (core/vr/windup_weapon.h HeavySpeedFor; the user, 2026-12-01).
+    // 0 = as every weapon (2.5 m/s). 6.5: in the user's recorded Cutter sessions about a fifth to
+    // a third of the strokes, where half passed before.
+    // 6.8 since later that day ("we need to make the whip heavies a little harder to trigger
+    // again... (a tiny, tiny bit). for all of them, including the amygdala"): 6.5 first. On the
+    // same sessions 118 strokes go heavy where 134 did (one heavy in eight is a light now).
+    // 8.3 since that evening, with every weapon's own speed (windup_weapon.h HeavySpeeds): "a
+    // heavy should be hard to happen (unless we actually hold the trigger then it's easy)"; the
+    // Cane's whip hits of that night's session had the hand at 7.3 m/s at the median, 8.7 at most.
+    // At any width (no share of swing_detector.h HeavyForceShare: a lash is always wide): on the
+    // two recorded Cutter sessions 57 of 490 strokes go heavy, where 118 did at 6.8.
+    // 7.3 since 2026-12-02 (the user: "make heavies a tiny bit easier, especially for the Cane
+    // whip", then his own number): that morning's seven Cane lashes had the hand at 4.9 to 8.3
+    // m/s, the four wound-up ones 4.9 to 6.9, and none went heavy at 8.3; the night session's
+    // Cane hits, 7.3 at the median.
+    float heavy_speed{7.3f};
+    // whip_cutter_heavy_speed (m/s): the Beast Cutter's whip has its own (0 = the whips' above):
+    // Previously 7.2 (the user, 2026-12-01 night: "maybe shorten the amygdala and beast cutter"). At 8.3 none
+    // of its 23 lashes of that night's session was a heavy (its two heavy hits had the hand at
+    // 6.8 and 7.4 m/s); on the recorded Cutter sessions 7.2 is 103 of 490 strokes, a fifth.
+    // 6.96 since 2026-12-02 (the same ask; the user: "beastcutter change should be tiny too",
+    // then his own number).
+    float cutter_heavy_speed{6.96f};
+    // whip_arm_heavy_speed (m/s): the same rule for the Amygdalan Arm's lash (its form B), a bit
+    // weaker (the user, 2026-12-01: "the same rule but a bit weaker"): between every weapon's 2.5
+    // and the whips' own. 0 = as every weapon. My pick of the value, to be tuned in the headset.
+    // 5.2 since the same ask (5.0 first: the same share more).
+    // 7.8 that evening, as the whips' (its lash hits that night: 6.9 at the median, 8.9 at most);
+    // 7.0 since that night (the same ask as the Cutter's): at 7.8 two of its 91 lashes of the
+    // session stay heavies where 32 were, at 7.0 about ten.
+    // 7.2 since 2026-12-02 (the user's number; 7.0 before).
+    float arm_heavy_speed{7.2f};
+    // whip_arm_latch_blood: the Arm's latch throws a spurt of its green blood out of the wound
+    // (the user, 2026-12-02; core/vr/amygdalan_hook.h Puncture). vr.ini only. 0 = none.
+    bool arm_latch_blood{true};
 };
 
 WhipSettings& GetWhipSettings();
@@ -148,12 +206,19 @@ std::string WhipSettingsText();
 
 // ---- Between the presenter and the game's update (lock-free, latest value) ---------------------
 
-// One coherent presenter sample: speed and compact-mode intent must belong to the same frame.
+enum class ArmTrigger : std::uint8_t { Unavailable, Open, Held };
+
+constexpr ArmTrigger ArmTriggerFor(bool owns, bool tracked, bool physically_down, bool routed) {
+    if (!owns || !tracked || (physically_down && !routed)) return ArmTrigger::Unavailable;
+    return physically_down ? ArmTrigger::Held : ArmTrigger::Open;
+}
+
+// One coherent presenter sample: weapon modes and motion belong to the same frame.
 struct SwingInput {
     std::int64_t ns{0};
     float speed{0.0f};
     bool compact{false}; // Beast Cutter in physical form B; right trigger held
-    bool arm_lash{false}; // Amygdalan Arm in physical form B, its hook on; right trigger held
+    ArmTrigger arm_trigger{}; // routed physical right trigger; unavailable cancels without a throw
     float arm_speed{0.0f}; // raw controller motion relative to the head, with a 0.5 m lever
     std::array<float, 3> arm_direction{}, arm_velocity{}; // tracking axes, metres/s
 };

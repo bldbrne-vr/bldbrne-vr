@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #pragma once
 
@@ -68,7 +68,7 @@ void ArmHookHooksReady();
 // impulses and ragdoll requests run only on the watched enemy's own update.
 using ArmHookInput = AmygdalanHook::HoldInput;
 struct ArmHookStatus {
-    s64 ns{};
+    s64 ns{}, fling_ns{}; // free strike reached native dynamic bodies
     u64 player{};
     u32 target{0xffffffffu};
     Body::Vec3 point{}, pelvis{}, original_root{}, root{};
@@ -76,19 +76,52 @@ struct ArmHookStatus {
 };
 // `rope`: the tether's length (m, world scale removed; below 0: the contact's distance from the
 // grip now), e.g. the latch's from before the yank that stretched it.
-bool BeginArmHook(u8* target, const ArmHookInput& input, Body::Vec3 contact, float rope = -1.f);
+bool BeginArmHook(u8* target, const ArmHookInput& input, Body::Vec3 contact, float rope = -1.f,
+                  Body::Vec3 launch_velocity = {}, bool free_fling = false,
+                  AmygdalanHook::YankBudget budget = {});
+// The final damage callback, after the enemy is known to survive a physical hammer swing.
+// Weigh only the struck actor, then ask its physics owner to play a living knockdown.
+bool TryHammerKnockdown(u8* player, u8* target, Body::Vec3 contact, Body::Vec3 drive,
+                        float max_chance, float roll);
 void UpdateArmHook(const ArmHookInput& input);
 ArmHookStatus ArmHookNow();
+// The hunter's own update, once each: a hold whose enemy has stopped updating is forgotten.
+void ArmHookPlayerTick();
+// A kill ragdoll is armed or at work on `target` (its body is the kill's: no knockdown, no push).
+bool RagdollKillPending(const u8* target);
 // Game:Main only, after the native handle resolver confirms it no longer exists.
 void ForgetArmHook(u32 missing_handle);
 const std::atomic<u64>* ArmHookTargetSlot();
 float ArmHookAnimationRate(u8* chr);
+// The animation rate of an enemy the Amygdalan Arm has hooked and that is still on its feet (the
+// user, 2026-12-07: "amygdala hook should do 0.4 in speed not 0.5"; 0.5 before).
+// (0.46 since 2026-12-07 evening, the user: "amygdala up to 0.46".)
+inline constexpr float ArmStandingRate = 0.46f;
+// `rate`: its animation rate while held (the Arm's standing hold; a Rifle Spear pin slower).
+// `follow`: its planar step while held, none (the Arm's) or toward (x, z) world metres (a Rifle
+// Spear pin: the spear's point, core/vr/rifle_spear.h FollowStep; `scale` the world's metre).
+struct StandingFollow {
+    bool on{};
+    float x{}, z{}, scale{1.0f};
+};
+void SetArmStandingTarget(u8* target, const u8* ctrl, u32 handle, s64 sample,
+                          float rate = ArmStandingRate,
+                          StandingFollow follow = {});
+// The held character's follow (call after ArmHoldsStandingMovement said it is held).
+bool ArmStandingFollow(const u8* chr, StandingFollow& out);
+const std::atomic<u64>* ArmStandingTargetSlot();
+// Movement supplies its callback controller. Animation has only the actor. Both validate
+// the controller captured at contact against the actor's current controller.
+bool ArmHoldsStandingMovement(u8* chr, const u8* ctrl = nullptr);
+bool ArmBlocksIncomingHit(const u8* attacker, const u8* hunter);
 
 // The final-damage detour (DamageStep, Game:Main), for every hit whose attacker is the main player,
 // after the physical swing's scaling: a lethal right-hand weapon attack arms its target. Returns the
 // damage to apply: unchanged (test aids: VR_RAGDOLL_ONESHOT=1 makes such a hit lethal, =any every
 // hit of the hunter's; VR_RAGDOLL_LOG=1 logs the armed blow and the ragdoll's state after it).
-float RagdollOnPlayerHit(u8* res, u8* player, float damage);
+// `spear_shot`: the Rifle Spear's shot into its pinned enemy's wound, a bullet that kills as the
+// stake's blast does (limp at once, blasted away).
+float RagdollOnPlayerHit(u8* res, u8* player, float damage, bool spear_shot = false);
 
 // Beast Claw dismemberment (core/vr/sever_policy.h), the same detour with the hit's FINAL damage:
 // LOG ONLY for now (no enemy's mesh is verified for cutting yet). VR_SEVER_LOG=1 logs each of the

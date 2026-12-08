@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 #pragma once
 
 #include "core/vr/body_frame.h"
@@ -58,10 +58,8 @@ inline Profile AuthoredWeapon(int family, bool form_b) {
     case 220: return form_b ? Profile{} : Profile{.8f, .8f, .28f};
     case 230: return form_b ? Profile{1.3f, .6f, .28f} : Profile{1.3f, .95f, .48f};
     case 240: return form_b ? Profile{} : Profile{2.8f, .9f, .55f, .95f, .16f, .05f, .120f}; // Beast Cutter; B uses its chain solver
-    // The Amygdalan Arm: 5.5 kg (3.5 until 2026-11-09, the user: "very light given how massive
-    // it is"; 5.0 until 2026-11-21, the user: "a tiny bit heavier too"); its form B is the lash's
-    // (core/vr/amygdalan_arm.h).
-    case 250: return form_b ? Profile{} : Profile{5.5f, 1.0f, .65f};
+    // The club carries its weight near the head. The transformed lash uses its own solver.
+    case 250: return form_b ? Profile{4.8f, .85f, .53f} : Profile{7.f, 1.0f, .74f};
     case 260: return form_b ? Profile{3.0f, 1.4f, .65f} : Profile{2.0f, 1.1f, .45f};
     case 280: return {3.5f, .9f, .65f};
     // The Bloodletter: its transformed flail 6.8 kg (3.5 until 2026-11-09, the user: heavier, "a bit
@@ -69,7 +67,7 @@ inline Profile AuthoredWeapon(int family, bool form_b) {
     // left hand on its hilt takes much of it, Body's support).
     case 290: return form_b ? Profile{6.8f, 1.25f, .80f} : Profile{1.6f, .65f, .43f};
     case 300: return form_b ? Profile{2.0f, 1.25f, .65f} : Profile{1.2f, .85f, .32f};
-    case 310: return form_b ? Profile{4.0f, 1.35f, .85f} : Profile{1.8f, .7f, .43f};
+    case 310: return form_b ? Profile{4.8f, 1.35f, .98f} : Profile{2.3f, .7f, .43f}; // Whirligig: weight at the saw head
     case 320: return form_b ? Profile{} : Profile{1.1f, .85f, .30f};
     default: return {};
     }
@@ -83,9 +81,9 @@ inline float Heft(int family, bool form_b) {
     switch (family) {
     case 80: return form_b ? 1.35f : 1.0f;  // Kirkhammer: the stone hammer
     case 120: return 1.30f;                 // Logarius' Wheel
-    case 310: return form_b ? 1.28f : 1.08f; // Whirligig Saw: the saw on its pole
+    case 310: return form_b ? 1.33f : 1.12f; // Whirligig Saw: the saw on its pole
     case 280: return 1.25f;                 // Boom Hammer
-    case 250: return form_b ? 1.0f : 1.32f; // Amygdalan Arm (1.25 until 2026-11-09)
+    case 250: return form_b ? 1.12f : 1.35f; // Amygdalan Arm: head-heavy club
     case 290: return form_b ? 1.28f : 1.0f; // Bloodletter (its form B 1.18 until 2026-11-09)
     case 81: return form_b ? 1.15f : 1.0f;  // Ludwig's Holy Blade: the greatsword
     case 50: return form_b ? 1.15f : 1.0f;  // Hunter Axe: the long axe
@@ -100,6 +98,7 @@ inline float Heft(int family, bool form_b) {
 
 inline Profile ForWeapon(int family, bool form_b, bool mesh=false, float scale=1.0f) {
     auto p = AuthoredWeapon(family,form_b);
+    if (family == 250 && form_b) return p; // Only the rigid club contributes to the grip load.
     if (!mesh || p.mass <= 0 || !std::isfinite(scale) || scale <= 0) return p;
     for (const auto& g : Measured::Shapes) {
         if (g.family != family || g.form_b != form_b) continue;

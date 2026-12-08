@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 #pragma once
 #include <algorithm>
 #include <bit>
@@ -29,6 +29,7 @@ struct Settings {
     float inner{0.47f};
     float outer{1.05f};
     float ring{0.15f};
+    bool horizontal_detail{};
 };
 
 inline Settings Parse(const char* value) {
@@ -142,9 +143,18 @@ inline bool WriteMap(std::span<std::uint8_t> map, std::uint32_t width, std::uint
             }
             const float dx = (u - cx) / 0.5f, dy = (v - cy) / (v < cy ? above : below);
             const float d = std::sqrt(dx * dx + dy * dy);
-            map[std::size_t(y) * nx + x] = d < s.inner                    ? Rate(1, 1)
-                                           : d < s.inner + s.ring         ? Rate(2, 1)
-                                           : d < s.outer || !four_by_four ? Rate(2, 2)
+            float ring_distance = d;
+            if (s.horizontal_detail && d >= s.inner) {
+                // A narrow horizontal ellipse extends the 2x1 transition where coarse rows
+                // compound across geometry and lighting. The 1x1 centre keeps its size.
+                constexpr float lateral_x = 0.45f;
+                constexpr float lateral_y = 2.60f;
+                const float ex = dx * lateral_x, ey = dy * lateral_y;
+                ring_distance = std::min(d, std::sqrt(ex * ex + ey * ey));
+            }
+            map[std::size_t(y) * nx + x] = d < s.inner ? Rate(1, 1)
+                                           : ring_distance < s.inner + s.ring ? Rate(2, 1)
+                                           : ring_distance < s.outer || !four_by_four ? Rate(2, 2)
                                                                           : Rate(4, 4);
         }
     }

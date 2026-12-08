@@ -1,7 +1,9 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: 2026 BB-VR contributors
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <vector>
@@ -39,6 +41,7 @@ inline constexpr float ReachM = 3.5f;
 inline constexpr float TautStretch = 1.5f; // x its own middle links, hooked
 // The spent lash droops first, then recalls quickly from that pose.
 inline constexpr float LashOutS = 0.12f, LashInS = 0.22f;
+inline constexpr float BreakawayRecallS = 0.23f;
 inline constexpr float NoSagRecallS = LashInS + 0.06f;
 // Let the spent lash sag for 0.42 s before the quick recall.
 inline constexpr float HangS = 0.42f, HangMps = 1.0f;
@@ -73,7 +76,7 @@ inline float SagVariation(std::uint32_t& state) {
 inline constexpr float SkipHoldS = 0.12f;
 inline constexpr float JabToLashS = 0.12f;
 // A swing that throws it: the hand this fast, or turning as fast HandTurnM out (m/s). It leaves
-// at the swing's peak, the hand back under ReleaseShare of its fastest (the arm then about the
+// by default at the swing's peak, the hand back under ReleaseShare of its fastest (the arm then about the
 // swing's middle: a chop's throw goes forward, not up and back from the wind-up), or once the hand
 // has swung that fast FireHoldS. The next throw waits for the tentacle back in and the hand
 // slowed under RearmShare of FireMps.
@@ -146,12 +149,11 @@ inline constexpr float FreeFireMps = 2.0f, RecrackBlendS = 0.08f;
 // the last AimS, its fastest motion counting most, until CrackLeadS before the crack. Kept from the
 // swing's first peak on, a wind-up's way (back, before the swing) sent it the wrong way.
 inline constexpr float AimS = 0.05f;
-// The jab (the tester: "if I am holding the weapon still, and press trigger to make it fly forward
-// 3m for a brief moment"): the trigger pressed with the hand under JabStillMps for JabCalmS, and no
-// swing starting in JabWaitS, throws it straight out along the arm to JabM (its own length) in
+// The jab (the user: "if I am holding the weapon still, and press trigger to make it fly forward
+// 3m for a brief moment"): a fresh squeeze throws it straight along the arm to JabM in
 // LashOutS and holds it there JabHoldS (or for as long as its tip latched on an enemy), then it is
 // back in in LashInS. A swing while it is out cracks it from there (as a new stroke does).
-inline constexpr float JabM = 3.0f, JabStillMps = 0.6f, JabCalmS = 0.1f, JabWaitS = 0.06f;
+inline constexpr float JabM = 3.0f;
 inline constexpr float JabHoldS = 0.12f;
 
 // The lash as the game's limb moves (2026-11-10, approving the study page that set the
@@ -160,8 +162,8 @@ inline constexpr float JabHoldS = 0.12f;
 // AFTER the crack:
 // - Coil, then crack: a free throw only on a stroke that does not point behind you, the
 //   controller's line (level) under acos(CoilAheadCos) from the hunter's facing: drawn right back
-//   behind you (a wind-up) it stays folded for the strike. Every other stroke throws as it always
-//   did, at its peak (2026-11-10: "I would have expected it to be delayed compared to
+//   behind you (a wind-up) it stays folded for the strike. A confirmed forward cast can unfold
+//   early. Other strokes throw at their peak (the user, 2026-11-10: "I would have expected it to be delayed compared to
 //   ours today": the study's proposal also threw any stroke ahead as it started, earlier than
 //   today). The game's limb only loops on its wind-up and unfolds for the hit. No heading known:
 //   as before. The user's "mostly
@@ -208,8 +210,45 @@ inline constexpr float LegGravity = 2.7f;
 inline constexpr float LegMinPitchDeg = 35.0f;
 // - The sag judged on your swing, not the tip (a 3.5 m tip nearly always runs 13-17 m/s against
 //   the hand at a slowdown, so the 3-6 m/s cut-off refused only 54 of the user's 685): the
-//   hand's fastest over the last SagPeakS through SagSeconds (none to 3 m/s, all of HangS from 6).
+//   hand's fastest over the last SagPeakS through SagSeconds.
 inline constexpr float SagPeakS = 0.3f;
+
+// Keep recent speeds until the slowdown actually asks for a peak. A single peak plus an
+// expiry loses the following samples if the old peak happens to expire just as the hand stops.
+struct SwingSpeedHistory {
+    void Clear() { count = 0; }
+
+    void Record(float speed, float dt) {
+        // Pack sub-frame samples only when their entire interval fits in 10 ms. At normal
+        // headset rates each frame gets its own entry. Adjacent entries together span at
+        // least 10 ms, so 64 entries always cover the 300 ms window, even at tiny deltas.
+        if (count && samples[last].dt + dt <= 0.01f) {
+            samples[last].speed = std::max(samples[last].speed, speed);
+            samples[last].dt += dt;
+            return;
+        }
+        last = (last + 1) % samples.size();
+        samples[last] = {speed, dt};
+        if (count < samples.size()) ++count;
+    }
+
+    float SagPeak() const {
+        float age = 0.0f, peak = 0.0f;
+        unsigned i = last;
+        for (unsigned n = 0; n < count && age <= SagPeakS; ++n) {
+            peak = std::max(peak, samples[i].speed);
+            if (peak >= SagFullMps) return SagFullMps;
+            age += samples[i].dt;
+            i = (i + samples.size() - 1) % samples.size();
+        }
+        return peak;
+    }
+
+private:
+    struct Sample { float speed, dt; };
+    std::array<Sample, 64> samples{};
+    unsigned last{}, count{};
+};
 // - The slam (the game's R2 and charged R2 smash the limb into the ground 3 m ahead): a chop, the
 //   controller's line raised SlamRaisedY or more during the stroke and the hand going down (its
 //   motion SlamDownShare downward, SlamMps or faster), throws it up along the raised arm and brings
@@ -373,10 +412,11 @@ public:
     // A gap (a stall, the body not driven): the chain starts again; the neutral pose is kept.
     // The game may still be showing our last bend, and capturing that would keep it bent.
     void Pause() {
+        breakaway_left_ = 0.f;
         running_ = tracked_ = have_last_ = have_track_ = out_ = playing_ = false;
-        jab_ = latched_ = trigger_ = false;
+        jab_ = latched_ = false;
+        trigger_ = true; // require an open sample after tracking resumes
         fade_ = lash_ = hang_w_ = 0.0f;
-        jab_wait_ = -1.0f;
         was_out_ = false;
         recall_lash_ = droop_ = 0.0f;
         have_sag_ = skip_sag_ = false;
@@ -386,7 +426,7 @@ public:
         stroke_samples_ = 0;
         extended_attack_ = false;
         since_full_ = -1.0f;
-        hard_calm_ = open_v_ = hand_peak_ = hand_peak_age_ = full_wait_ = 0.0f;
+        hard_calm_ = open_v_ = full_wait_ = 0.0f;
         open_ = 1.0f;
         slam_ = false;
         have_leg_heading_ = false;
@@ -402,8 +442,22 @@ public:
     // Slammed down onto the ground ahead (a chop), until it has lain there SlamHoldS.
     bool Slamming() const { return slam_; }
     // Out or on its way (a strike, a jab, a hook or folding back): its arm is ours, not a clip's.
+    void DisarmCast() { trigger_ = true; }
+    bool Sagging() const { return out_ && have_sag_ && !skip_sag_ && sag_s_ > 0.f && calm_ > .04f; }
     bool Out() const { return playing_ || out_ || lash_ > 0.0f; }
+    unsigned Stroke() const { return stroke_; }
+    bool Casting() const { return out_ && jab_; }
     bool HasNeutralPose() const { return have_neutral_; }
+    bool Recoiling() const { return breakaway_left_ > 0.f; }
+    void BeginBreakaway(const std::array<B::QsTransform, 3>& pinned) {
+        if (!have_neutral_) return;
+        Pause();
+        breakaway_from_ = pinned;
+        breakaway_left_ = BreakawayRecallS;
+        trigger_ = true; // holding through the escape is not another jab
+        chain_.SetRest(fold_.data());
+        reach_ = rest_reach_ = 1.f;
+    }
     float StrikeTime() const { return tau_; }
     float StrikeTurn() const { return turn_now_; } // rad about the arm
     // Locomotion/turning moves the reference frame, not the player's physical swing.
@@ -432,9 +486,24 @@ public:
         // Captured once per part, never again after a gap or an attack (above).
         if (!have_neutral_ && !Capture(sampled)) return false;
         out = neutral_;
+        if (Recoiling()) {
+            // A fresh squeeze or a new confirmed contact takes priority over the flourish.
+            if (dt < 0.f || dt > .1f || hooked || (lash && !trigger_)) {
+                breakaway_left_ = 0.f;
+            } else {
+                trigger_ = lash;
+                breakaway_left_ = std::max(0.f, breakaway_left_ - dt);
+                const float left = breakaway_left_ / BreakawayRecallS;
+                const float weight = 1.f - left * left * left;
+                for (int i = 1; i <= 3; ++i)
+                    out[i] = B::Blend(breakaway_from_[i - 1], neutral_[i], weight);
+                return true;
+            }
+        }
         if (!running_) {
             // From the attack that just ended (its follow-through, with its motion), else at rest
             // on the hand.
+            hand_speeds_.Clear();
             std::array<B::Vec3, 4> points{};
             running_ = true;
             if (tracked_ && Points(tracked_pose_, tracked_grip_, points)) {
@@ -491,8 +560,9 @@ public:
             stroke_m_ = std::min(FreeStrokeM, stroke_m_ + swing * dt);
             stroke_samples_ = std::min(stroke_samples_ + 1u, 2u);
         }
-        const bool deliberate = lash || (!jumped && stroke_samples_ >= 2 &&
-                                         stroke_s_ >= FreeStrokeS && stroke_m_ >= FreeStrokeM);
+        const bool confirmed_stroke = !jumped && stroke_samples_ >= 2 &&
+                                      stroke_s_ >= FreeStrokeS && stroke_m_ >= FreeStrokeM;
+        const bool deliberate = lash || confirmed_stroke;
         if (swing < FireMps * RearmShare) {
             rearmed_ = true;
             peak_ = fast_ = 0.0f;
@@ -504,14 +574,8 @@ public:
         }
         if (!jumped) {
             calm_ = swing < HangMps ? calm_ + dt : 0.0f;
-            still_ = swing < JabStillMps ? still_ + dt : 0.0f;
             hard_calm_ = swing >= HardSwingMps ? 0.0f : hard_calm_ + dt;
-            // The hand's fastest over about the last SagPeakS (held, then let go to the hand's now).
-            hand_peak_age_ += dt;
-            if (swing >= hand_peak_ || hand_peak_age_ > SagPeakS) {
-                hand_peak_ = swing;
-                hand_peak_age_ = 0.0f;
-            }
+            hand_speeds_.Record(swing, dt);
             // How high the controller's line has been in this stroke (a chop starts raised), and
             // your hand's height in it from where it started (walking is carried, so left out) and
             // its highest.
@@ -548,30 +612,25 @@ public:
             crack = B::Normalize(crack);
             turn = std::atan2(B::Dot(B::Cross(crack, way), along_), B::Dot(crack, way));
         };
-        // The trigger pressed with the hand still: a jab, unless a swing starts in JabWaitS.
+        // A fresh press casts along the controller. A later release only opens the hook.
         const bool pressed = lash && !trigger_;
         trigger_ = lash;
-        if (can_launch && !jumped && pressed && !out_ && !playing_ && lash_ <= 0.0f &&
-            still_ >= JabCalmS)
-            jab_wait_ = JabWaitS;
-        if (jab_wait_ >= 0.0f) {
-            if (jumped || !can_launch || !lash || on || swing >= FireMps * RearmShare) {
-                jab_wait_ = -1.0f;
-            } else if (dt > 0.0f && dt <= 0.1f && (jab_wait_ -= dt) < 0.0f) {
-                out_ = jab_ = true;
-                latched_ = false;
-                thrown_ = 0.0f;
-                reach_ = jab_stretch_;
-                const B::Vec3 along = launch_direction();
-                for (int i = 1; i <= 3; ++i)
-                    chain_.SetVelocity(i, chain_.Velocity(i) + along * (LaunchMps * i / 3.0f));
-            }
+        if (can_launch && !jumped && pressed && !(out_ && !jab_ && swing >= FireMps) && !on && !latched_) {
+            ++stroke_; // Each fresh cast gets its own brush attempt.
+            out_ = jab_ = true;
+            playing_ = slam_ = false;
+            thrown_ = calm_ = 0.f;
+            reach_ = jab_stretch_;
+            const B::Vec3 along = launch_direction();
+            for (int i = 1; i <= 3; ++i)
+                chain_.SetVelocity(i, chain_.Velocity(i) + along * (LaunchMps * i / 3.f));
         }
         const float fire = lash ? FireMps : FreeFireMps;
-        if (can_launch && deliberate && strike_ == nullptr && !jumped && !on && rearmed_ &&
+        if (can_launch && !pressed && deliberate && strike_ == nullptr && !jumped && !on && rearmed_ &&
             swing >= fire && (jab_ || (!out_ && lash_ > 0.0f))) {
             // A deliberate swing after a jab carries the existing extension on as a lash.
             // It must not finish the jab's timer and fold in during the new stroke.
+            ++stroke_;
             jab_ = false;
             out_ = true;
             rearmed_ = false;
@@ -582,6 +641,7 @@ public:
                                               : 0.0f;
         if (deliberate && !on && !out_ && lash_ <= 0.0f && rearmed_ &&
             strike_ != nullptr && swing >= fire) {
+            ++stroke_;
             // The game's strike, from the swing's start.
             out_ = playing_ = true;
             rearmed_ = aimed_ = jab_ = latched_ = false;
@@ -594,6 +654,7 @@ public:
                    ((playing_ && tau_ >= strike_->hold) || (jab_ && lash_ >= 0.5f))) {
             // A new stroke with it out (carried on round, or jabbed): cracked again from there,
             // aimed anew (out straight, its turn about itself unseen).
+            ++stroke_;
             if (!playing_) hang_w_ = lash_;
             out_ = playing_ = true;
             rearmed_ = aimed_ = jab_ = false;
@@ -632,8 +693,17 @@ public:
         // that stroke's fastest moment.
         if (dt > 0.0f && dt <= 0.1f) coiled_ = std::max(0.0f, coiled_ - dt);
         if (could && release && !ahead) coiled_ = CoilHoldS;
-        if (could && ahead && (release || (coiled_ > 0.0f && swing >= fire && !chop))) {
+        // A folded limb needs time to pay out. When the tracked stroke is already travelling
+        // forward and aimed ahead, start it during the stroke. Raised wind-ups keep their
+        // peak timing so the hand has time to come down into a chop.
+        const bool forward_cast = could && confirmed_stroke && launch_valid && swing >= fire &&
+            stroke_raise_ < SlamRaisedY &&
+            B::Dot(controller_launch->direction, controller_launch->heading) > 0.5f &&
+            B::Dot(controller_launch->velocity, controller_launch->heading) >= FireMps;
+        if (could && ahead &&
+            (release || forward_cast || (coiled_ > 0.0f && swing >= fire && !chop))) {
             coiled_ = 0.0f;
+            ++stroke_;
             // Physical swing: reach out with the hand's momentum, without a canned loop.
             out_ = true;
             rearmed_ = jab_ = latched_ = false;
@@ -688,7 +758,7 @@ public:
             sag_s_ = HangS;
         } else if (!playing_ && lash_ >= 1.0f && !have_sag_ && !jumped && !slam_) {
             // Judged on how hard you just swung (SagPeakS), not on the limb's own tip.
-            sag_s_ = extended_attack_ ? SagSeconds(hand_peak_) : 0.0f;
+            sag_s_ = extended_attack_ ? SagSeconds(hand_speeds_.SagPeak()) : 0.0f;
             if (sag_s_ > 0.0f) {
                 const float variation = SagVariation(sag_random_);
                 skip_sag_ = variation <= 0.0f;
@@ -854,6 +924,7 @@ public:
         droop_ = droop;
         was_out_ = out_;
         if (jumped) {
+            hand_speeds_.Clear();
             chain_.Reset(grip);
             previous_ = grip;
             Keep(out);
@@ -937,6 +1008,7 @@ public:
     // FadeS on top of the clip instead of snapping, and the clip's pose is kept for the chain to
     // take over from when the idle comes back. `out`: the pose to write (false: the clip's own).
     bool Attack(const Pose& sampled, const W::Frame& grip, float dt, Pose& out) {
+        breakaway_left_ = 0.f;
         out = sampled;
         if (!Valid(sampled, grip, dt)) {
             Pause();
@@ -954,7 +1026,6 @@ public:
             have_track_ = false;
             lash_ = hang_w_ = 0.0f;
             out_ = playing_ = jab_ = latched_ = false;
-            jab_wait_ = -1.0f;
         } else if (dt > 0.0f) {
             fade_ = std::max(0.0f, fade_ - dt / FadeS);
         }
@@ -1363,6 +1434,8 @@ private:
     float ends_{0.0f}, middle_{1.0f};
     std::array<B::Vec3, 4> recall_{};
     float recall_lash_{0.0f}, droop_{0.0f};
+    std::array<B::QsTransform, 3> breakaway_from_{};
+    float breakaway_left_{};
     bool was_out_{false};
     float thrown_{0.0f}; // s since the throw
     float calm_{0.0f};   // s the hand has swung slower than HangMps
@@ -1373,10 +1446,10 @@ private:
     std::uint32_t sag_random_{0x9e3779b9u};
     bool out_{false};     // thrown (or hooked) and not yet reeled back in
     bool rearmed_{true};  // the hand slowed since the last throw
-    // The jab: the trigger last frame, s the hand has been still (under JabStillMps), s left before
-    // a press jabs (below 0: none), the middle links' stretch for JabM; out as a jab, or latched on.
-    bool trigger_{false}, jab_{false}, latched_{false};
-    float still_{0.0f}, jab_wait_{-1.0f}, jab_stretch_{1.0f};
+    // Press edge, active jab, attachment and the middle links' stretch for JabM.
+    unsigned stroke_{};
+    bool trigger_{true}, jab_{false}, latched_{false};
+    float jab_stretch_{1.0f};
     B::Vec3 way_{}; // the hand's way over AimS (grip space, across the arm; m/s)
     float peak_{0.0f}, fast_{0.0f}; // this swing's fastest (m/s) and time at FireMps or more (s)
     float stroke_s_{0.0f}, stroke_m_{0.0f}; // controller-equivalent travel of this stroke
@@ -1385,9 +1458,8 @@ private:
     float since_full_{-1.0f}, hard_calm_{0.0f}, open_{1.0f}, open_v_{0.0f}, work_open_{1.0f};
     float full_wait_{0.0f}; // s its rest shape has been at full reach
     float rest_oe_{0.0f};
-    // The hand's fastest over about SagPeakS (m/s) and its age; the stroke's highest controller
-    // line (its y).
-    float hand_peak_{0.0f}, hand_peak_age_{0.0f}, stroke_raise_{-1.0f};
+    SwingSpeedHistory hand_speeds_{};
+    float stroke_raise_{-1.0f}; // this stroke's highest controller line (its y)
     float coiled_{0.0f}; // s a refused wind-up still lets the stroke ahead throw at once
     // m: your hand's height in this stroke from where it started, and its highest in it.
     float stroke_hand_y_{0.0f}, stroke_hand_top_{0.0f};
@@ -1420,9 +1492,85 @@ private:
     bool have_neutral_{false}, running_{false}, tracked_{false}, have_last_{false};
 };
 
-// Keep the drawn tip on a physical hook point without stretching the model or
-// moving its handle. Coordinates are the weapon's model frame. Unreachable
-// targets stay at the chain's reach; the native pull moves the enemy toward it.
+// The triangle's endpoints and link lengths fix a circle of possible joint positions.
+// Choose the one closest to the animated joint, keeping its bend direction.
+inline B::Vec3 HookJoint(B::Vec3 start, B::Vec3 end, float length, float remaining,
+                         B::Vec3 preferred, B::Vec3 bend) {
+    const auto delta = end - start;
+    const float span = B::Length(delta);
+    if (span < 1e-6f)
+        return start + B::Normalize(preferred - start, {1, 0, 0}) * length;
+    const auto axis = delta * (1.f / span);
+    const float along = std::clamp((length * length + span * span - remaining * remaining) /
+                                       (2.f * span), -length, length);
+    auto side = B::Perp(preferred - start, axis);
+    if (B::LengthSq(side) < 1e-8f)
+        side = B::Perp(bend, axis);
+    if (B::LengthSq(side) < 1e-8f)
+        side = B::AnyPerpendicular(axis);
+    return start + axis * along +
+           B::Normalize(side) * std::sqrt(std::max(0.f, length * length - along * along));
+}
+
+// Under tension, the flexible arm starts at the far end of the club. Turning the
+// wrist away can move that joint out of ordinary reach while the grip stays close.
+inline void FitTautHook(Pose& pose, const Pose& model, B::Vec3 target) {
+    const auto root = model[1].t;
+    const auto shaft = model[0].t - root;
+    const float distance = B::Length(target - root);
+    const float inner = B::Length(pose[2].t), outer = B::Length(pose[3].t);
+    const float blade = B::Length(TipLocal);
+    if (!std::isfinite(distance) || std::min({inner, outer, distance}) < 1e-5f)
+        return;
+
+    const auto toward = (target - root) * (1.f / distance);
+    const auto back = B::Normalize(shaft);
+    // Allow up to 20% more flexible length than a full free cast. Reserve 6 cm
+    // for the bend around the shaft as the contact swings directly behind it.
+    const float max_flex = 1.20f * (ReachM - B::Length(shaft) - blade);
+    const float wrap = std::clamp((B::Dot(toward, back) - .87f) / .09f, 0.f, 1.f);
+    const float stretch = std::clamp((distance + .06f * wrap - blade) / (inner + outer),
+                                     1.f, std::max(1.f, max_flex / (inner + outer)));
+    pose[2].t = pose[2].t * stretch;
+    pose[3].t = pose[3].t * stretch;
+    const float first = inner * stretch, second = outer * stretch;
+    const auto end = root + (target - root) * (std::min(distance, first + second + blade) / distance);
+    const float span = B::Length(end - root);
+    const float shortest = std::max(std::abs(span - first), std::abs(second - blade));
+    const float longest = std::min(span + first, second + blade);
+    const float remaining = std::clamp(B::Length(model[2].t - end), std::min(shortest, longest), longest);
+    const auto bend = B::Rotate(model[1].q, {0, 1, 0});
+    auto elbow = HookJoint(root, end, first, remaining, model[2].t, bend);
+
+    // Keep the first segment at least ~26 degrees off the shaft on a reversal.
+    const auto direction = B::Normalize(elbow - root);
+    constexpr float shaft_cos = .90f;
+    if (B::Dot(direction, back) > shaft_cos) {
+        auto side = B::Perp(direction, back);
+        if (B::LengthSq(side) < 1e-12f)
+            side = B::Perp(B::Rotate(model[0].q, {0, 1, 0}), back);
+        if (B::LengthSq(side) < 1e-12f)
+            side = B::AnyPerpendicular(back);
+        elbow = root + (back * shaft_cos +
+                        B::Normalize(side) * std::sqrt(1.f - shaft_cos * shaft_cos)) * first;
+    }
+    const auto to_end = end - elbow;
+    const float tail_span = std::clamp(B::Length(to_end), std::abs(second - blade), second + blade);
+    const auto tip = elbow + B::Normalize(to_end, toward) * tail_span;
+    const auto wrist = HookJoint(elbow, tip, second, blade, model[3].t, bend);
+    const std::array points{root, elbow, wrist, tip};
+    auto parent = pose[0];
+    for (int joint = 1; joint <= 3; ++joint) {
+        const auto rotation = parent.q * pose[joint].q;
+        const auto local = joint == 3 ? TipLocal : pose[joint + 1].t;
+        const auto turn = B::FromTo(B::Rotate(rotation, local), points[joint] - points[joint - 1]);
+        pose[joint].q = B::Normalize(B::Conjugate(parent.q) * turn * rotation);
+        parent.q = parent.q * pose[joint].q;
+    }
+}
+
+// Aim at the latched contact in weapon model space. Keep the animated bend
+// wherever it already reaches and keep the rigid grip and blade at their lengths.
 inline bool AimTip(Pose& pose, B::Vec3 target) {
     if (!B::IsFinite(target))
         return false;
@@ -1436,9 +1584,10 @@ inline bool AimTip(Pose& pose, B::Vec3 target) {
             model[i] = B::Compose(model[i - 1], local[i]);
         return model;
     };
+    auto model = models(pose);
     for (int iteration = 0; iteration < 8; ++iteration) {
         for (int joint = 3; joint >= 1; --joint) {
-            const auto model = models(pose);
+
             const auto tip = model[3].t + B::Rotate(model[3].q, TipLocal);
             if (B::LengthSq(tip - target) < .000025f)
                 return true;
@@ -1448,13 +1597,25 @@ inline bool AimTip(Pose& pose, B::Vec3 target) {
             const auto turn = B::FromTo(a, b);
             auto q = B::Normalize(B::Conjugate(model[joint - 1].q) * turn * model[joint].q);
             const auto delta = B::Normalize(q * B::Conjugate(original[joint].q));
-            const float angle = B::AngleOf(delta);
-            const float limit = (joint == 1 ? 65.f : joint == 2 ? 90.f : 100.f) * B::Deg;
-            if (angle > limit)
-                q = B::Normalize(B::ScaleRotation(delta, limit / angle) * original[joint].q);
+            // For a unit quaternion, |w| is cos(angle / 2). Round the three
+            // cutoffs upward so borderline turns still take the exact limit check.
+            constexpr float within_limit[]{0.f, .844f, .708f, .644f}; // 65°, 90°, 100°
+            if (std::abs(delta.w) <= within_limit[joint]) {
+                const float angle = B::AngleOf(delta);
+                const float limit = (joint == 1 ? 65.f : joint == 2 ? 90.f : 100.f) * B::Deg;
+                if (angle > limit)
+                    q = B::Normalize(B::ScaleRotation(delta, limit / angle) * original[joint].q);
+            }
             pose[joint].q = q;
+            // Only the adjusted joint and its descendants moved.
+            for (int child = joint; child <= 3; ++child)
+                model[child] = B::Compose(model[child - 1], pose[child]);
         }
     }
+
+    const auto tip = model[3].t + B::Rotate(model[3].q, TipLocal);
+    if (B::LengthSq(tip - target) >= .000025f)
+        FitTautHook(pose, model, target);
     for (const auto& bone : pose) {
         if (!B::IsFinite(bone)) {
             pose = original;
@@ -1463,4 +1624,5 @@ inline bool AimTip(Pose& pose, B::Vec3 target) {
     }
     return true;
 }
+
 } // namespace VR::AmygdalanArm

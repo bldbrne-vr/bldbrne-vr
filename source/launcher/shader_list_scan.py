@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 BB-VR contributors
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LicenseRef-GPTL-1.0
 """Release check: a shader list holds none of the game's bytes.
 
 Every 32-byte run of the list, at every byte offset, is compared with every 4-byte-aligned

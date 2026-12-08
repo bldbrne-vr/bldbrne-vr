@@ -318,6 +318,10 @@ struct Pthread {
     int event_mask;
     std::string name;
     WakeSemaphore wake_sema{0};
+    // sceKernelWaitSema's wake for this thread, empty between waits (semaphore.cpp's
+    // WaitingThread). Lent to one wait at a time; only this thread reads or writes the mark.
+    SemaWake sema_wake{0};
+    bool sema_wake_lent{};
     SleepQueue* sleepqueue;
     void* wchan;
     PthreadMutex* mutex_obj;
@@ -333,7 +337,7 @@ struct Pthread {
     std::array<std::atomic<u32>, 128> pending_signal_counts{};
     std::array<std::atomic<u32>, 4> guest_sigmask{};
 
-    WakeSemaphore signal_sema{0};
+    SignalSemaphore signal_sema{0};
     std::atomic_bool in_sigwait{};
     // std::atomic_bool in_sigsuspend{};
     std::atomic_bool sigsuspend_interrupted{};
@@ -343,7 +347,7 @@ struct Pthread {
     bool IsSignalBlocked(s32 sig) const;
     void QueueSignal(s32 sig);
     bool ConsumeSignal(s32 sig);
-    s32 FindPendingSignal(const Sigset& set) const;
+    s32 TakePendingSignal(const Sigset& set);
     s32 FindPendingUnblockedSignal() const;
     bool HasPendingSignal() const;
     bool HasDeliverableSignal() const;

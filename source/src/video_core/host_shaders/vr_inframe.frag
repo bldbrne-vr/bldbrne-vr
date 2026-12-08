@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #version 450
 
@@ -1022,6 +1022,117 @@ float NativeBottleGlass(int profile) {
                  in_local.y > -0.110 && in_local.y < 0.033);
 }
 
+// The Great Cold One's inside radius at mesh height y (vr_goods_meshes.h ColdOneBottleMesh: the
+// body, the shoulder, the neck).
+float BeerRadius(float y) {
+    return y < 0.105 ? 0.0275 :
+           y < 0.129 ? mix(0.0275,0.0238,(y-0.105)/0.024) :
+           y < 0.144 ? mix(0.0238,0.0175,(y-0.129)/0.015) :
+           y < 0.161 ? mix(0.0175,0.0130,(y-0.144)/0.017) :
+                       mix(0.0130,0.0095,clamp((y-0.161)/0.052,0.0,1.0));
+}
+
+// The Great Cold One's bubbles at `q` (the bottle's axes, metres, y from its inside's middle),
+// 0 .. 1: no loop. Streams, as in a real glass (the user, 2026-11-30: "make the bubbles flow up a
+// bit more naturally not so mechanically"): `cols` places round the glass where bubbles are born,
+// each at its own height; `live` of them stream (a stream comes in small). A stream is a chain
+// with gaps (`gaps`: how much of it is there), its own spacing (`pitch` .. `pitch` + `pitch_more`)
+// and with that its own pace; its bubbles (`size` .. twice that) quicken toward the top (to 1.8
+// times), grow on the way, and sway from side to side. `phase` is their clock (core/vr/
+// cold_one.h BubbleClock: a turn moves every stream `turn_rows` of its rows, so the turn closes on
+// itself; it runs toward whichever end of the bottle is up). `px`: a pixel's size here (metres):
+// a bubble smaller than a pixel is drawn a pixel wide and that much fainter, so fine fizz far
+// away is a haze, not a sparkle.
+float BeerStreams(vec3 q, float half_h, float phase, float cols, float live, float pitch,
+                  float pitch_more, float turn_rows, float gaps, float size, float px) {
+    const float u = (atan(q.x,q.z)*(1.0/6.2831853)+0.5)*cols;
+    const float col = floor(u);
+    const vec3 ch = fract(sin(vec3(col*12.9898+cols,col*78.233,col*37.719+cols))*43758.5453);
+    const float on = smoothstep(ch.x-0.06,ch.x+0.06,live);
+    const float y = q.y+half_h; // above the bottle's floor
+    const float born = 0.085*ch.z;
+    if (on <= 0.0 || y <= born) return 0.0;
+    const float step_m = pitch+pitch_more*ch.y;
+    // (Rows by y - y*y: they stretch toward the top, so a bubble there moves faster.)
+    const float rows = (y-y*y)/step_m;
+    const float v = rows-phase*turn_rows+ch.y*turn_rows;
+    const float row = mod(floor(v),turn_rows);
+    const vec3 hh = fract(sin(vec3(col*12.9898+row*78.233,col*39.346+row*11.135,
+                                   col*73.156+row*52.235))*43758.5453);
+    if (hh.z > gaps) return 0.0; // the chain's gaps
+    // Its own height, in rows (the same for all of its pixels): what its sway goes by.
+    const float mine = rows-fract(v)+0.5;
+    const float sway = 0.5+0.17*sin(mine*2.3+hh.x*6.2831853)+0.22*(hh.x-0.5);
+    const float width = 6.2831853*length(q.xz)/cols; // its column's width at this height
+    const float true_r = min(size*(1.0+0.5*ch.y+0.5*hh.y)*
+                                 (0.55+0.45*smoothstep(born,born+0.035,y)+1.2*y)*
+                                 smoothstep(born,born+0.012,y)*on,
+                             0.20*width);
+    // (Never nothing: a pixel of no size and a bubble of no size would divide 0 by 0 below.)
+    const float r = max(max(true_r,0.7*px),1e-6);
+    const float off = length(vec2((fract(u)-sway)*width,
+                                  (fract(v)-0.5-0.5*(hh.y-0.5))*step_m/(1.0-2.0*y)));
+    const float faint = true_r/r;
+    return (1.0-smoothstep(0.6*r,r,off))*(0.45+0.55*smoothstep(0.3*r,0.9*r,off))*faint*faint;
+}
+// Beer is fizzy (the user, 2026-11-30: "add some more tiny bubbles ... less big bubbles (only a
+// few) and more small ones"): fine fizz, 56 thin streams of pinhead bubbles of which two in
+// three run even at rest and all of them once it is shaken (`fizz`, 0 .. 1), and with `large` a
+// few streams of large bubbles among them (one or two at rest, a third of them shaken hard).
+// Shaken, it fizzes like a real beer (the user, 2026-12-01: "It also needs to fizzy more when we
+// shake (more bubbles ... the ones you have are great, just needs more of them)"): the same
+// streams again between those, 83 fine ones and 23 large ones, none at rest and coming in with
+// the fizz: shaken hard, two and a half times the fine bubbles and three times the large ones.
+// (Their own clock's offset, so no two streams rise in step. Only asked for while it fizzes.)
+float BeerBubbles(vec3 q, float half_h, float phase, float fizz, float px, bool large) {
+    float bubbles = BeerStreams(q,half_h,phase,56.0,0.66+0.45*fizz,0.0030,0.0028,16.0,
+                                0.62+0.33*fizz,0.00020*(1.0+0.5*fizz),px);
+    if (fizz > 0.02) {
+        bubbles = max(bubbles,BeerStreams(q,half_h,phase+0.31,83.0,1.10*fizz,0.0026,0.0026,16.0,
+                                          0.50+0.42*fizz,0.00021*(1.0+0.5*fizz),px));
+    }
+    if (!large) return bubbles;
+    bubbles = max(bubbles,BeerStreams(q,half_h,phase,14.0,0.10+0.30*fizz,0.011,0.007,8.0,
+                                      0.45+0.35*fizz,0.00055*(1.0+0.4*fizz),px));
+    if (fizz > 0.02) {
+        bubbles = max(bubbles,BeerStreams(q,half_h,phase+0.57,23.0,0.50*fizz,0.009,0.007,8.0,
+                                          0.42+0.38*fizz,0.00050*(1.0+0.4*fizz),px));
+    }
+    return bubbles;
+}
+
+// Two numbers (0 .. 1, 12 bits each) from one float (core/vr/cold_one.h Pack12).
+vec2 Unpack12(float v) {
+    const float a = floor(v);
+    return vec2(a/4095.0,(v-a)*(4096.0/4095.0));
+}
+// `v` turned by the quaternion `q`.
+vec3 QuatTurn(vec4 q, vec3 v) {
+    return v+2.0*cross(q.xyz,cross(q.xyz,v)+q.w*v);
+}
+// The Great Cold One's eye: how far from its painting's middle (1: the painted ball's edge) a
+// point of the ball is looked up, by its height `z` over the ball's equator (1: the pole).
+// Between the painting's own foreshortening (the sine of the angle from the pole) and an even
+// spread by that angle: the painting as it was painted would smear to streaks on the ball's
+// sides, where the painter saw the ball edge on.
+float EyeSpread(float z) {
+    const float theta = acos(clamp(z,-1.0,1.0));
+    return 0.90*(0.4*sin(min(theta,1.5708))+0.6*theta/1.5708);
+}
+// The painting's iris is wide (it bulges toward the painter and reaches the painted ball's
+// edge): wrapped as it is, it would cover a third of the ball. It is drawn at a man's size:
+// every direction `d` (the eye's own axes) is turned about the iris' middle (core/vr/cold_one.h
+// EyeIris), so that 0.44 rad from it looks up what the painting has at 0.80, the white round it
+// drawn out to match.
+vec3 EyeNarrow(vec3 d) {
+    const vec3 iris = vec3(0.546,-0.409,0.731);
+    const float c = clamp(dot(d,iris),-1.0,1.0);
+    const float a = acos(c);
+    const float a2 = a < 0.44 ? a*(0.80/0.44) : 0.80+(a-0.44)*(2.34159265/2.70159265);
+    const vec3 off = d-c*iris;
+    return cos(a2)*iris+sin(a2)*off/max(length(off),1e-5);
+}
+
 vec4 ShadeSyringeFn(float exposure, int native_profile) {
     vec3 tint;
     const float e = HeldLight(tint) * exposure;
@@ -1033,10 +1144,17 @@ vec4 ShadeSyringeFn(float exposure, int native_profile) {
     const float facing = max(dot(n,v),0.0);
     const float diffuse = 0.34 + 0.76 * max(dot(n,l),0.0);
     const float spec = max(dot(n,h),0.0);
-    const float lo = dd.uv.x, hi = dd.uv.y;
-    const float radius = max(dd.uv.z,0.001);
+    // aux.x >= 3: the Great Cold One (core/vr/cold_one.h): a potion's bottle of brown glass, beer
+    // in it (the inside as wide as it is at this height), a head on the beer and bubbles; its
+    // emissive.z is the bubbles' phase (0 .. 1 over 4 s) plus a whole number, its fizz x 63 (0:
+    // at rest, 63: shaken hard). Its chamber is its own (8 .. 228 mm, on the bottle's axis): the
+    // slots other vessels give theirs in (uv.xy, emissive.xy) carry its eye, below.
+    const bool beer = native_profile == 0 && in_uv.x >= 2.5;
+    const float lo = beer ? 0.008 : dd.uv.x, hi = beer ? 0.228 : dd.uv.y;
+    const float radius = beer ? BeerRadius(in_local.y) : max(dd.uv.z,0.001);
     const float half_h = max((hi-lo)*0.5,0.001);
-    const vec3 p = in_local - vec3(dd.emissive.x,(lo+hi)*0.5,dd.emissive.y);
+    const vec3 p = in_local - vec3(beer ? 0.0 : dd.emissive.x,(lo+hi)*0.5,
+                                   beer ? 0.0 : dd.emissive.y);
     const float angle = atan(p.x,p.z);
     const float age = VialNoise(in_local*340.0);
     const float grain = VialNoise(in_local*1600.0);
@@ -1101,9 +1219,81 @@ vec4 ShadeSyringeFn(float exposure, int native_profile) {
     const float t0 = (-half_h-p.y)/safe_y, t1 = (half_h-p.y)/safe_y;
     enter = max(enter,min(t0,t1));
     leave = min(leave,max(t0,t1));
+    // The Great Cold One's eye (core/vr/cold_one.h Eye): an eyeball sunk in the beer, a sphere
+    // the ray may meet before the far wall; the beer in front of it then colours it as it does
+    // the room behind. Its place and its turn come packed two to a float (Unpack12) in uv.xy and
+    // emissive.xy; uv.x under 1: no eye. Its skin is a picture, this item's texture: the game's
+    // own painting of an eyeball (the Bloodshot Eyeball's menu icon, read from the player's
+    // files; nothing of it is shipped), wrapped on the ball: its front half the painting (spread
+    // a little, EyeSpread), its back half the painting's veined white. One ray-sphere test for the
+    // bottle's pixels; the two looks at the picture only where the eye shows.
+    // (The vial's ray bends as in solid glass, which would show the ball twice as wide: the eye
+    // is looked for along a ray bent as beer in thin glass bends it. Its edge is a pixel soft.)
+    bool eye_hit = false;
+    float eye_cover = 0.0;
+    vec3 eye_rgb = vec3(0.0);
+    // A pixel's size on the bottle (metres): the eye's soft edge, the fine bubbles' least size.
+    const float px = 0.7071*length(vec2(length(dFdx(in_local)),length(dFdy(in_local))));
+    if (beer && dd.uv.x >= 1.0) {
+        const vec2 ya = Unpack12(dd.uv.x), zb = Unpack12(dd.uv.y);
+        const vec2 cd = Unpack12(dd.emissive.x), ef = Unpack12(dd.emissive.y);
+        const vec3 oc = p-vec3(ya.y*0.06-0.03,ya.x*0.25-(lo+hi)*0.5,zb.x*0.06-0.03);
+        // (aux.x 4: its eye out of the smashed bottle, drawn in a ball of its own: no glass.)
+        const bool bare = in_uv.x >= 3.5;
+        const vec3 eray = bare ? ray0 : refract(ray0,local_n,1.0/1.15);
+        const float eb = dot(oc,eray);
+        const float ed = eb*eb-(dot(oc,oc)-0.0115*0.0115);
+        const float et = -eb-sqrt(max(ed,0.0));
+        if (ed > 0.0 && et > 0.0) {
+            eye_cover = clamp(ed/(0.023*max(px,1e-6)),0.0,1.0);
+            eye_hit = eye_cover > 0.5;
+            const vec3 en = (oc+eray*et)/0.0115; // off the ball, the bottle's axes
+            const vec4 turn = normalize(vec4(zb.y,cd.x,cd.y,ef.x)*2.0-1.0);
+            // (its own axes: +z its painting's front)
+            const vec3 d = EyeNarrow(QuatTurn(vec4(-turn.xyz,turn.w),en));
+            // The painting's ball in the picture: its middle and its radius (the picture is 400
+            // of the texture's 416 texels). The jar's frame crosses the painting's left edge:
+            // that edge is folded back onto the white beside it.
+            const vec2 ball = vec2(200.0,189.0)/416.0;
+            const float span = 51.0/416.0;
+            const vec2 dir = vec2(d.x,-d.y)/max(length(d.xy),1e-5);
+            vec2 f = dir*EyeSpread(d.z);
+            if (f.x < -0.62) f.x = -1.24-f.x;
+            const vec3 front = textureLod(tex,ball+span*f,0.0).rgb;
+            // Its back half: the painting's veined white, the half of the painting away from
+            // its iris (the iris lies down and to the right in it): what lies on the iris' side
+            // of the line between them is folded over that line.
+            const vec2 toward = vec2(0.80,0.60), across = vec2(-0.60,0.80);
+            const vec2 b0 = dir*EyeSpread(-d.z);
+            const vec2 st = vec2(-0.16-0.72*abs(dot(b0,toward)+0.16),dot(b0,across));
+            vec2 b = (st.x*toward+st.y*across)*min(1.0,0.93/max(length(st),1e-5));
+            if (b.x < -0.62) b.x = -1.24-b.x;
+            const vec3 back = textureLod(tex,ball+span*b,0.0).rgb;
+            const vec3 skin = mix(back,front,smoothstep(-0.25,0.25,d.z));
+            const vec3 ev = normalize(transpose(rows)*en);
+            // (Darker toward its edge, where one looks along it: it is round.)
+            eye_rgb = (skin*(0.65+1.20*max(dot(ev,l),0.0))*vec3(1.0,0.92,0.80)*
+                           (0.60+0.40*smoothstep(0.0,0.45,-dot(en,eray)))+
+                       vec3(pow(max(dot(ev,h),0.0),70.0)*0.50))*e*tint;
+            if (eye_hit) {
+                leave = min(leave,et);
+                enter = min(enter,et);
+            }
+        }
+        if (bare) {
+            if (eye_cover < 0.03) discard;
+            return vec4(eye_rgb,eye_cover);
+        }
+    }
     const vec3 liquid_n = normalize(dd.color.xyz);
     const float denom = dot(liquid_n,ray);
     const float below = dd.color.w-dot(liquid_n,p);
+    // The Great Cold One: where its surface meets the glass is no ruled line: a slow ripple round
+    // the bottle, as high as the beer is stirred (uv.z, metres: its slosh and its fizz; the
+    // beer's inside is BeerRadius, so the radius' slot carries it). `wall_below`: how far this
+    // point of the glass is under that line.
+    const float wall_below = beer ? below+dd.uv.z*sin(angle*3.0+fract(dd.emissive.z)*18.849556)
+                                  : below;
     float blood_enter = enter, blood_leave = leave;
     const float surface_t = below/(abs(denom)>1e-6 ? denom : 1e-6);
     if (abs(denom)<1e-6) {
@@ -1111,23 +1301,67 @@ vec4 ShadeSyringeFn(float exposure, int native_profile) {
     } else if (denom>0.0) blood_leave = min(blood_leave,surface_t);
     else blood_enter = max(blood_enter,surface_t);
     const float blood_len = disc>0.0 && dd.uv.w>0.0 ? max(blood_leave-blood_enter,0.0) : 0.0;
+    // The Great Cold One: how much of a full bottle's beer this ray passes (0: empty glass).
+    const float beer_lens = beer ? 1.0-exp(-blood_len*45.0) : 0.0;
     const vec3 absorption = native_profile == 1 ? vec3(105.0,48.0,12.0) :
                             native_profile == 2 ? vec3(95.0,88.0,80.0) :
                             native_profile == 3 ? vec3(60.0,260.0,220.0) :
+                            beer ? vec3(28.0,60.0,135.0) : // a dark amber-brown ale
                             potion ? vec3(16.0,38.0,160.0) : vec3(82.0,420.0,340.0);
     const vec3 trans = exp(-absorption*blood_len);
     // Background is the pre-item scene probe. A small refractive shift, bounded on screen;
     // opaque depth/coverage remains the original vial's for the existing DIBR hand occlusion.
     vec3 behind = vec3(0.11,0.125,0.115)*e;
+    float beer_peak = 0.0; // the Great Cold One: the brightest of what is behind it (the glare)
     if (dd.extra.w!=0.0) {
         const vec2 screen = gl_FragCoord.xy*vec2(abs(dd.extra.z),dd.extra.w);
-        behind = textureLod(probe,clamp(screen+n.xy*0.003,0.001,0.999),1.0).rgb;
+        vec2 shift = n.xy*0.003;
+        float soft = 1.0;
+        if (beer) {
+            // Beer in the bottle is a lens: what is behind it is seen flipped side to side,
+            // squeezed toward the bottle's middle and a little soft, the more beer the ray
+            // passes; the empty glass above it only nudges it, as the vial's does. In pixels by
+            // the bottle's own size on the screen (its 3 cm radius), so it is the same lens near
+            // and far. The same one sample as before.
+            const float metres = max(0.7071*length(vec2(length(dFdx(in_local)),
+                                                         length(dFdy(in_local)))),1e-6);
+            shift = n.xy*vec2(abs(dd.extra.z),dd.extra.w)*min(0.0305/metres,400.0)*
+                    mix(0.10,-1.25,beer_lens);
+            soft = 1.0+0.9*beer_lens;
+        }
+        behind = textureLod(probe,clamp(screen+shift,0.001,0.999),soft).rgb;
         if (dd.extra.z<0.0) behind = behind.bgr;
         behind = pow(behind,vec3(2.2));
+        if (beer) {
+            // (The same place unblurred, for the glare below: a lantern's glass is small, and
+            // the soft sample above averages it down to its surroundings.)
+            vec3 sharp = textureLod(probe,clamp(screen+shift,0.001,0.999),0.0).rgb;
+            if (dd.extra.z<0.0) sharp = sharp.bgr;
+            beer_peak = dot(pow(sharp,vec3(2.2)),vec3(0.2126,0.7152,0.0722));
+        }
     }
+    if (beer) {
+        // A light behind the bottle shines through it (the user, 2026-12-01: "let's make the
+        // bottle darker and have light pass through it, so if I put it in front of the moon or a
+        // light I can see through it more easily"). The probe holds nothing brighter than white,
+        // and a lamp or the moon is many times that: what is brightest in it is taken for as much
+        // brighter (from 0.78 up, to 7 times at 0.92), so through glass that lets a fifth
+        // through a light is still a glow and the room behind is dark.
+        // (Measured in Oedon Chapel, the mock runs, 2026-12-01: the lantern's glass reads 0.90
+        // there and nothing more; the floor in its light 0.4, its brightest hundredth 0.7, right
+        // under the lantern 0.8. With the glare from 0.30, and still from 0.66, the bottle held
+        // over that floor went pale: the opposite of what was asked.)
+        // (By the sharp sample too: the lantern's glass is a few pixels of 0.90 that the soft
+        // sample spreads to 0.7; the glow it then makes is as wide as the soft sample is.)
+        const float glare = smoothstep(0.78,0.92,max(beer_peak,
+                                                       dot(behind,vec3(0.2126,0.7152,0.0722))));
+        behind *= 1.0+6.0*glare;
+    }
+    behind = mix(behind,eye_rgb,eye_cover); // the eye before the room
     const vec3 liquid_tint = native_profile == 1 ? vec3(0.008,0.042,0.14) :
                             native_profile == 2 ? vec3(0.042,0.045,0.049) :
                             native_profile == 3 ? vec3(0.075,0.002,0.004) :
+                            beer ? vec3(0.034,0.014,0.0026) :
                             potion ? vec3(0.15,0.080,0.011) : vec3(0.042,0.0018,0.0031);
     vec3 blood = liquid_tint*diffuse*e*tint;
     // The empty syringe drawing blood (emissive.z < 0: its inflow, BloodDraw::Inflow): a jet of
@@ -1145,8 +1379,30 @@ vec4 ShadeSyringeFn(float exposure, int native_profile) {
         const float k = inflow*clamp(jet+0.45*curl*(1.0-off)*(1.0-rise), 0.0, 1.0);
         blood = mix(blood, vec3(0.15,0.009,0.011)*(0.55+0.65*curl)*diffuse*e*tint, k);
     }
-    vec3 glass = behind*trans*vec3(0.82,0.90,0.85) + blood*(1.0-trans);
-    if (potion && !native_bottle && blood_len > 0.0) {
+    vec3 glass = behind*trans*(beer ? vec3(0.50,0.27,0.075) : vec3(0.82,0.90,0.85)) +
+                 blood*(1.0-trans);
+    if (beer) {
+        // Beer in brown glass: what is behind it through both (the lens above), the beer's own
+        // dark amber the more of it the ray passes (not the vial's blood, whose colour comes up
+        // channel by channel), and the glass's own body. The beer takes the light in: it is
+        // brighter on the light's side, and across from the light it throws a streak of gathered
+        // light onto the wall (what a full bottle does and an empty one does not).
+        const vec3 light_l = inv_model*l; // the key light in the bottle's own axes
+        const vec2 light_side = light_l.xz/max(length(light_l.xz),1e-4);
+        const float toward = dot(p.xz/max(length(p.xz),1e-5),light_side); // 1 facing it .. -1
+        // (The eye is behind one wall of the glass, not two,
+        // and the beer before it hides it less than it would: it is to be seen.)
+        // (The glass darker, 2026-12-01: "the glass needs to feel a bit darker, now it's a bit
+        // too bright/transparent", then "let's make the bottle darker": two fifths less of what
+        // is behind it comes through, 0.33 / 0.165 / 0.043 until then, and its far wall's
+        // highlight below is a quarter less. A light behind it is the glare above.)
+        glass = behind*mix(trans,sqrt(trans),eye_cover)*
+                    mix(vec3(0.195,0.094,0.023),vec3(0.56,0.44,0.27),eye_cover) +
+                blood*(1.0-exp(-blood_len*30.0))*(0.55+0.45*toward) +
+                vec3(0.20,0.085,0.018)*pow(max(-toward,0.0),10.0)*beer_lens*e*tint +
+                vec3(0.015,0.0065,0.002)*diffuse*e*tint;
+    }
+    if (potion && !beer && !native_bottle && blood_len > 0.0) {
         // A few tiny bubbles rising through the blood: hashed columns, each looping once or
         // twice per phase, gone at the surface; a pale rim where the ray grazes one.
         float bubble = 0.0;
@@ -1163,26 +1419,188 @@ vec4 ShadeSyringeFn(float exposure, int native_profile) {
         }
         glass = mix(glass,vec3(0.32,0.25,0.13)*e*tint,bubble*0.6);
     }
+    if (beer) {
+        const float fizz = clamp(floor(dd.emissive.z)/63.0,0.0,1.0);
+        const float phase = fract(dd.emissive.z);
+        if (blood_len > 0.0) {
+            // Bubbles: a few at rest, a storm of them once it is shaken. Two looks at the grid
+            // (BeerBubbles), no loop: where the ray enters the beer (those at the near wall) and
+            // where it leaves it (those at the far wall, dimmed by the beer between).
+            // Never above the beer (the user, 2026-11-30: "The bubbles should not be able to
+            // move above the liqid line"): only on glass that has beer behind it at that very
+            // point, gone within 2.5 mm of the line (a look down through the air onto the beer's
+            // surface drew them on the empty glass above it).
+            // (Those at the far wall: the fine ones only; the beer between hides the rest.)
+            const float bubble = max(BeerBubbles(p+ray*blood_enter,half_h,phase,fizz,px,true),
+                                     0.7*trans.g*float(!eye_hit)*
+                                         BeerBubbles(p+ray*blood_leave,half_h,phase+0.37,fizz,px,
+                                                     false))*
+                                 smoothstep(0.0,0.0025,wall_below);
+            glass = mix(glass,vec3(0.26,0.14,0.05)*e*tint,bubble*0.8);
+        }
+        // Its head: froth standing on the beer once it is shaken (none at rest: a still beer
+        // has none), deeper the harder; between the beer's surface and `head` above it, inside
+        // the glass.
+        const float head = 0.045*fizz;
+        float f0 = enter, f1 = leave;
+        if (abs(denom) < 1e-6) {
+            if (below > 0.0 || -below > head) f1 = f0;
+        } else {
+            const float ta = below/denom, tb = (below+head)/denom;
+            f0 = max(f0,min(ta,tb));
+            f1 = min(f1,max(ta,tb));
+        }
+        const float froth_len = disc > 0.0 && dd.uv.w > 0.0 ? max(f1-f0,0.0) : 0.0;
+        if (froth_len > 0.0) {
+            const vec3 at = p+ray*f0;
+            const float cell = 0.6*VialNoise(at*1400.0)+0.4*VialNoise(at*480.0);
+            // (Thinner toward its top: large bubbles there, the glass showing between them.)
+            const float up = clamp((f0*denom-below)/max(head,1e-4),0.0,1.0);
+            const vec3 froth = vec3(0.23,0.145,0.056)*(0.50+0.85*cell)*diffuse*e*tint;
+            glass = mix(glass,froth,(1.0-exp(-froth_len*300.0))*smoothstep(0.0,0.06,fizz)*
+                                        (1.0-0.55*up*up));
+        }
+    }
     // A wet surface seen THROUGH the wall. The dark meniscus hugs the wall above the volume.
     const float at_surface = float(disc>0.0 && surface_t>enter && surface_t<leave && dd.uv.w>0.0);
     const vec3 surface_n = normalize(transpose(rows)*liquid_n);
     const float wet = pow(abs(dot(surface_n,h)),64.0)*0.035*at_surface;
     glass += vec3(wet)*e;
-    const float meniscus = exp(-abs(below)/max(0.00045,fw));
+    const float meniscus = exp(-abs(wall_below)/max(0.00045,fw));
     glass *= 1.0 - meniscus*0.35*float(dd.uv.w>0.0);
+    if (beer) {
+        // The beer's surface where it meets the glass catches the light: a bright line, the one
+        // that rocks as it sloshes. Seen from under it, the surface is a mirror (it throws the
+        // beer's own light back down); from above, one looks into the beer.
+        // (Its own line: 1.2 mm or a pixel and a half, whichever is more; the vial's hairline
+        // is lost on a bottle at arm's length.) And the surface itself, where the ray crosses it
+        // inside the bottle: from above one looks through it into the dark beer (a faint sheen
+        // only: a paler sheet there washed the whole of a tilted bottle out, the mock,
+        // 2026-11-30); from under it, the mirror.
+        // The line is a collar of fine froth (broken, not drawn with a pen). The glass just above
+        // it is wet from the beer: darker, the beer's colour, fading over a few mm (more when it
+        // is stirred). From above, one looks through the surface into the dark beer, the light's
+        // glint on its skin. And the glass is thick: darker toward its edges, where one looks
+        // along it.
+        const float line = exp(-abs(wall_below)/max(0.0012,1.5*fw))*float(dd.uv.w>0.0);
+        glass += vec3(0.17,0.10,0.038)*line*(0.45+1.1*grain)*e;
+        const float wet_film = float(dd.uv.w>0.0)*step(wall_below,0.0)*
+                               (1.0-smoothstep(0.0,0.004+3.0*dd.uv.z,-wall_below));
+        glass = mix(glass,glass*vec3(0.78,0.62,0.46),0.55*wet_film);
+        if (at_surface > 0.0) {
+            glass = mix(glass,(denom > 0.0 ? vec3(0.15,0.082,0.026) : vec3(0.040,0.017,0.005))*
+                                  diffuse*e*tint,denom > 0.0 ? 0.40 : 0.30);
+            glass += vec3(1.0,0.86,0.62)*pow(abs(dot(surface_n,h)),40.0)*0.28*e*float(denom < 0.0);
+        }
+        glass *= mix(1.0,0.58,pow(max(1.0-facing,0.0),2.2));
+    }
     // A sparse, uneven stain remains on emptied glass; no glow or cartoon bubbles.
     const float film = potion ? 0.0 : max(dd.emissive.z,0.0)*(0.07+0.19*pow(age,3.0))*(1.0-exp(-max(-below,0.0)*110.0));
     glass = mix(glass,vec3(0.038,0.006,0.004)*e,film);
-    const float fresnel = 0.04+0.65*pow(1.0-facing,5.0);
+    const float fresnel = 0.04+0.65*pow(max(1.0-facing,0.0),5.0);
     const vec2 side_n = n.xz / max(length(n.xz),1e-5);
     const float strip = pow(max(dot(side_n,normalize(vec2(-0.45,-0.9))),0.0),90.0);
-    const float reflection = pow(spec,110.0)*0.46 + pow(spec,22.0)*0.025 + strip*0.14;
+    // (The Great Cold One: old glass is not quite even: its highlights waver a little.)
+    const float spec_g = beer ? max(dot(normalize(n+0.09*vec3(coarse-0.5,0.0,age-0.5)),h),0.0) : spec;
+    const float reflection = pow(spec_g,110.0)*0.46 + pow(spec_g,22.0)*0.025 + strip*0.14;
     glass = glass*(1.0-fresnel) + (vec3(0.19,0.22,0.21)*fresnel+reflection)*e;
+    if (beer) {
+        // Empty glass shows its far wall too: a second, softer highlight across from the first
+        // and a brighter rim. Beer behind the glass takes both away (the glass meets beer there,
+        // not air): the full part of the bottle is the darker, calmer one.
+        const float far_wall = pow(max(dot(normalize(vec3(-n.x,n.y,n.z)),h),0.0),70.0)*0.15 +
+                               0.075*pow(max(1.0-facing,0.0),3.0);
+        glass += vec3(0.80,0.62,0.38)*far_wall*(1.0-beer_lens)*e;
+    }
     glass += vec3(0.018,0.020,0.017)*age*(1.0-facing)*e;
     if (native_bottle) {
         // Retain the native surface's patina, with the moving liquid visible underneath.
         glass = mix(glass, native_surface.rgb, 0.18);
         return vec4(mix(native_surface.rgb, glass, native_glass), native_surface.a);
+    }
+    if (beer) {
+        // A bottle that lay in an urn for years (the user, 2026-11-30: "The bottle needs to be a
+        // little dirty"): a thin film of old dust over all of it, patchy, that dulls it where it
+        // lies thicker; pale dust on what faces up (its shoulder) and round its foot; runs dried
+        // down it; the two rings a bottle wears pale where it rubs its neighbours (its heel and
+        // under its shoulder); grime in the grooves of its finish; flecks. And what the
+        // glassworks left: its heel's thick glass, the seam of its mould, the row of dots round
+        // its heel. All from the three noises above and the place on the bottle: no further
+        // samples.
+        const float y = in_local.y;
+        const vec3 lit = diffuse*e*tint;
+        const float patchy = smoothstep(0.30,0.70,coarse*0.65+age*0.35);
+        glass = mix(glass,vec3(0.060,0.050,0.036)*(0.7+0.6*grain)*lit,0.09+0.23*patchy);
+        const float dust = clamp(smoothstep(0.05,0.35,local_n.y)*(0.35+0.65*coarse)+
+                                 (1.0-smoothstep(0.004,0.040,y))*(0.30+0.70*coarse),0.0,1.0);
+        glass = mix(glass,vec3(0.095,0.084,0.064)*lit,dust*0.50);
+        const float run = (pow(0.5+0.5*sin(angle*5.0+1.3),12.0)*smoothstep(0.120,0.215,y)+
+                           pow(0.5+0.5*sin(angle*3.0-0.7+0.6*coarse),14.0)*
+                               (1.0-smoothstep(0.020,0.110,y)))*(0.30+0.70*age);
+        glass = mix(glass,vec3(0.022,0.012,0.005)*lit,clamp(run,0.0,1.0)*0.50);
+        const float under_shoulder = (y-0.1035)/0.0032, heel = (y-0.0105)/0.0030;
+        const float rubbed = exp(-under_shoulder*under_shoulder)+exp(-heel*heel);
+        glass = mix(glass,vec3(0.115,0.105,0.088)*lit,
+                    clamp(rubbed*(0.20+0.80*grain),0.0,1.0)*0.42);
+        glass *= 1.0-0.50*clamp(exp(-abs(y-0.2200)/0.0016)+exp(-abs(y-0.2140)/0.0012),0.0,1.0);
+        glass *= 1.0-0.24*smoothstep(0.86,0.93,age)-0.16*smoothstep(0.88,0.96,grain);
+        glass *= 1.0-0.30*(1.0-smoothstep(0.0015,0.0075,y)); // its heel: thick glass
+        glass *= 1.0-0.14*exp(-abs(sin(angle))/0.010);
+        const float dot_row = (y-0.0062)/0.0020;
+        glass *= 1.0+0.25*smoothstep(0.35,0.75,0.5+0.5*sin(angle*44.0))*exp(-dot_row*dot_row);
+        // Looked into through its open mouth (the user, 2026-12-01: "We just need to be able to
+        // look at the liquid when we look from the top of the bottle"). What is drawn there is
+        // the glass's inner shell (the mesh's inside: its wall and its floor), and the beer lies
+        // between the eye and it: the ray above starts at this very point and finds none, so
+        // the bottle looked empty from above. A point of the inner shell under the surface: the
+        // look came down through the surface to it. Where it crossed (`at`), the beer's skin:
+        // the shell seen through the beer over it (gone within a few cm: beer is dark), the
+        // beer's own amber, a collar of froth where it meets the glass, bubbles coming up and
+        // bursting (more of them shaken), the head all over it once it is shaken, and the
+        // light's glint on its skin. The surface is the one the side shows (it rocks and
+        // ripples with it). No further samples: two more looks at the noise.
+        // (The inner shell: within 1.4 mm of BeerRadius, which follows the mesh's inside that
+        // closely; the outside is 1.7 mm and more further out everywhere.)
+        if (dd.uv.w > 0.0 && y > 0.0052 && length(in_local.xz) <= BeerRadius(y)+0.0014 &&
+            wall_below > 0.0) {
+            const float depth = wall_below/max(-dot(liquid_n,ray0),0.10);
+            const vec3 at = p-ray0*depth;
+            const float out_to = length(at.xz)/BeerRadius(at.y+(lo+hi)*0.5); // 1: at the glass
+            const float fizz = clamp(floor(dd.emissive.z)/63.0,0.0,1.0);
+            const float cell = 0.6*VialNoise(at*1400.0)+0.4*VialNoise(at*480.0);
+            const float skin_lit = 0.45+0.75*max(dot(surface_n,l),0.0);
+            vec3 top = glass*exp(-absorption*depth);
+            top = mix(top,vec3(0.075,0.032,0.0070)*skin_lit*e*tint,1.0-exp(-depth*22.0));
+            // Bubbles reaching the surface: a cell each (1.7 mm), born, grown and burst over a
+            // quarter of the clock's turn, each at its own moment.
+            const vec2 g = at.xz/0.0017;
+            const vec2 id = floor(g);
+            const vec3 hh = fract(sin(vec3(dot(id,vec2(12.9898,78.233)),
+                                           dot(id,vec2(39.346,11.135)),
+                                           dot(id,vec2(73.156,52.235))))*43758.5453);
+            // (Its radius never 0 and smoothstep's edges always rising, as the side's bubbles
+            // have it (BeerStreams): GLSL leaves smoothstep undefined with edge0 >= edge1, which
+            // the falling form `smoothstep(br,0.6*br,off)` was at every pixel, and all the
+            // edges were 0 the moment a bubble is born. The same disc where a driver gave the
+            // falling form its plain reading: 1-smoothstep(a,b,x) is that smoothstep(b,a,x).)
+            const float br = max((0.16+0.20*hh.z)*
+                                     sin(3.14159265*fract(fract(dd.emissive.z)*4.0+hh.y)),1e-4);
+            const float off = length(fract(g)-0.5-0.25*(hh.yz-0.5));
+            const float burst = step(hh.x,0.12+0.75*fizz)*(1.0-smoothstep(0.6*br,br,off))*
+                                (0.45+0.55*smoothstep(0.3*br,0.9*br,off));
+            top = mix(top,vec3(0.26,0.14,0.05)*e*tint,burst*0.8);
+            const vec3 froth = vec3(0.23,0.145,0.056)*(0.50+0.85*cell)*skin_lit*e*tint;
+            // (The head comes in with the fizz as islands that close: just opened, 0.1, the
+            // beer still shows between them; all over it from 0.6. From 0.06, as the side's head
+            // is, the mouth showed nothing but froth: the mock run, 2026-12-01.)
+            top = mix(top,froth,max(0.75*smoothstep(0.80,0.98,out_to)*(0.35+0.65*cell),
+                                    smoothstep(0.62-0.75*fizz,0.74-0.75*fizz,cell)*
+                                        smoothstep(0.02,0.12,fizz)));
+            top += vec3(1.0,0.86,0.62)*e*0.40*
+                   pow(max(dot(normalize(surface_n+0.10*vec3(cell-0.5,0.0,0.5-cell)),h),0.0),50.0);
+            glass = mix(glass,top,smoothstep(0.0,0.0012,wall_below));
+        }
+        return vec4(glass,1.0);
     }
     // Fine etched graduations in one narrow sector, softened with the pixel footprint.
     const float ytick = (in_local.y-lo)/0.007;
@@ -2136,9 +2554,26 @@ void ShadeItem() {
         out_color=vec4(dd.color.rgb*a*mix(.35,1.,scene_level)*exposure,a);
         out_cover=vec4(0); return;
     }
+    if(shade==ShadeUnlit && dd.uv.x==-2035.0) {
+        // The weapons' sparks (vr_inframe.vert SparkVertex): the overlay's beam (vr_overlay.frag
+        // Beam: bright along the middle, fading to the tail) in the spark's heat (Sparks::Heat:
+        // white-yellow, orange, dull red, out over its last fifth). Light only: added.
+        const float h=clamp(in_local.z,0.,1.);
+        const vec3 c=vec3(1.,clamp(.25+.85*h,0.,1.),clamp(1.6*h-.8,0.,1.));
+        const float fade=clamp(h*5.,0.,1.)*(.55+.45*h);
+        const float fall=pow(1.-clamp(in_local.y,0.,1.),1.5);
+        const float core=clamp(1.-in_local.x*in_local.x,0.,1.);
+        const float a=.6*fall*(.3+.7*core);
+        const vec3 rgb=(c*a+c*1.5*core*fall)*fade*clamp(in_uv.x,0.,1.)*exposure;
+        if(max(rgb.r,rgb.g)<.002)discard;
+        out_color=vec4(rgb,0.);out_cover=vec4(0);return;
+    }
     if(shade==ShadeUnlit && dd.uv.x==-2000.0) {
         vec4 spray=AugurSprayShade(in_local,dd.uv.y,in_uv.x,in_uv.y);
         if(spray.a<.03)discard;
+        // The Amygdalan Arm's latch (uv.w 1): the same burst in its own dark, sickly green (red
+        // and green changed places, the glint kept).
+        if(dd.uv.w>.5)spray.rgb=spray.grb*vec3(.8,1.15,1.);
         // Still red in the dark; the roar's embers and sparks give their own light.
         const bool glows=in_uv.y>.5 && in_uv.x>.5;
         spray.rgb*=(glows?1.:mix(.45,1.,scene_level))*exposure;
@@ -2166,6 +2601,18 @@ void ShadeItem() {
     } else if (shade == ShadeIcon) {
         const vec4 t = Footprint(in_uv, true);
         alpha *= t.a;
+        if (dd.emissive.a > 0.5) {
+            // A picture that is paper on a thing in the hand (the Great Cold One's label): lit as
+            // the bottle under it is (the hand's light, the key from above), not a card that
+            // reads in the dark; a little of the paper's own tooth.
+            vec3 paper_tint;
+            const float paper_e = HeldLight(paper_tint) * exposure;
+            vec3 pn = normalize(in_normal);
+            if (dot(pn, normalize(-in_view)) < 0.0) pn = -pn;
+            const float paper_d = 0.34 + 0.76 * max(dot(pn, normalize(vec3(-0.30,0.80,-0.45))), 0.0);
+            rgb = t.rgb * dd.color.rgb * paper_tint * (paper_d * paper_e * 0.85) *
+                  (0.93 + 0.14 * fract(sin(dot(floor(in_uv * 900.0), vec2(12.9898,78.233))) * 43758.5453));
+        } else
         rgb = t.rgb * dd.color.rgb * mix(0.62, 1.0, scene_level) * exposure + dd.emissive.rgb;
     } else if (shade == ShadeText) {
         // The letters over a soft halo (emissive.rgb at opacity emissive.a): readable on any

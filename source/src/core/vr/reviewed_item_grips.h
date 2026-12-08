@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: 2026 BB-VR contributors
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 // Generated from the reviewed grips; angles below are radians.
 // Approved proposal SHA256: 465aadeb66710533a191a0a630ada980b1788ea6a2c5646c3e0cc13109d4e892
 #pragma once

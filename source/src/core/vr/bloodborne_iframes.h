@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #pragma once
 
@@ -53,6 +53,19 @@ void IframesAttackCut(const char* what, u32 serial);
 // animation) makes the hunter invulnerable for `ms` of game time at any frame rate, as a dodge's
 // F8 bit does (core/vr/iframe_extend.h LeanGrant). `what` names the lean in the log. False when
 // the hook is not installed. Any thread (one atomic, taken by the hook's thread).
-bool IframesLeanGrant(u32 ms, const char* what);
+bool IframesLeanGrant(u32 ms, const char* what, u64 blade_hit = 0, bool continuation = false,
+                      bool ordinary_full = false);
+bool IframesDuckGrant(u32 ms);
+// Request the long-lean bonus. Only the game hook can extend a still-active grant.
+void IframesExtendActiveLean(u32 ms, bool ordinary_extra = false);
+void IframesCancelBladeLean();
+// The alternative lean-to-quickstep mode asks for feedback when its Circle press is accepted.
+void IframesLeanStepPressed();
+void IframesResetLeanFeedback();
+// Positive only for a game-confirmed lean/duck update. The setting and the weapon are
+// presenter-owned (core/vr/dodge_glow.h). `earned`: that update is an earned blade lean's.
+float IframesLeanGlow(bool* earned = nullptr);
+s64 IframesLeanCueNs();
+s64 IframesDuckCueNs();
 
 } // namespace VR::Bloodborne

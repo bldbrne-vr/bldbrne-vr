@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 #pragma once
 #include <algorithm>
 #include <array>
@@ -48,6 +48,11 @@ constexpr Response ResponseForGoods(std::int32_t goods) {
     case 1120: return {225.0f, 22.0f}; // Blue Elixir: quick, light rebound
     case 2030: return {36.0f, 14.0f};  // Lead Elixir: slow, heavy, little ringing
     case 1260: return {81.0f, 17.0f};  // Blood Cocktail: syrupy, between the elixirs
+    // The Great Cold One (core/vr/cold_one.h): beer in a wide bottle: a slower swing than the
+    // vial's, and heavy: it leans, comes back once a little past level, and lies still (at
+    // {100, 5} it rocked four times; the user, 2026-11-30: "the water tension/surface less
+    // springy").
+    case 9001: return {72.0f, 10.0f};
     default: return {};
     }
 }
@@ -99,6 +104,7 @@ public:
             }
             V3 local{};
             for (int i = 0; i < 3; ++i) local[i] = Dot(acceleration, pose.axes[i]);
+            local_acceleration = local;
             const float axial = Dot(local, up);
             // A weak, stable wave direction in the surface plane. An axial shake excites a
             // rocking mode, not a changing fill level or an artificial floating liquid blob.
@@ -132,6 +138,23 @@ public:
         return Surface(up);
     }
 
+    // The world's up in the vessel's axes, and the vessel's own (smoothed) acceleration in them
+    // (m/s^2; 0 untracked), as of the last update: what a thing lying in the liquid goes by.
+    [[nodiscard]] V3 Up() const {
+        return last_up;
+    }
+    [[nodiscard]] V3 Acceleration() const {
+        return local_acceleration;
+    }
+    // How fast the wave moves (1/s, the vessel's axes): the surface's tilt offset's rate.
+    [[nodiscard]] V3 WaveSpeed() const {
+        return velocity;
+    }
+    // How far the surface is off level now (the wave's size: 0 at rest, about 0.3 at most).
+    [[nodiscard]] float Wave() const {
+        return std::sqrt(Dot(wave, wave));
+    }
+
 private:
     V3 Surface(V3 up) const {
         for (int i = 0; i < 3; ++i) up[i] += wave[i];
@@ -147,7 +170,7 @@ private:
         return up;
     }
     V3 wave{}, velocity{}, last_up{0, 1, 0};
-    V3 position{}, speed{}, acceleration{}, baseline_position{};
+    V3 position{}, speed{}, acceleration{}, baseline_position{}, local_acceleration{};
     std::int64_t last_ns{0}, baseline_ns{0};
     std::uint32_t space{};
     bool have_position{};

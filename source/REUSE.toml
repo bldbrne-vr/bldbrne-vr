@@ -145,9 +145,17 @@ path = [
     "src/resources/vr/shaman_blade.dds",
     "src/resources/vr/tool_empty.pcm",
     "src/resources/vr/chikage_scabbard.dds",
+]
+SPDX-FileCopyrightText = "2026 BB-VR contributors"
+SPDX-License-Identifier = "AGPL-3.0-or-later OR LicenseRef-GPTL-1.0"
+
+# The fork's own assets that belong to its own programs (NOTICE.md): the launcher's theme and the
+# weapon voice recordings.
+[[annotations]]
+path = [
     "launcher/assets/theme/*",
     "assets/voice/*.mp3",
     "assets/voice/dry/*.mp3",
 ]
 SPDX-FileCopyrightText = "2026 BB-VR contributors"
-SPDX-License-Identifier = "AGPL-3.0-or-later"
+SPDX-License-Identifier = "LicenseRef-GPTL-1.0"

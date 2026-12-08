@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 #pragma once
 #include <algorithm>
 #include <cmath>
@@ -18,12 +18,25 @@ namespace VR::Whip {
 // The Beast Cutter's chain, and the Amygdalan Arm's whip form (2026-11-07: "weaken the
 // amygdala arm whip form so that users don't just spam it non stop and just kill everything"):
 // its tip at 3.5 m deals 80%.
-inline float ContactDamageFactor(std::int32_t variation, bool physical_chain, float distance_m) {
-    if ((variation != 2400 && variation != 2500) || !physical_chain || !std::isfinite(distance_m) ||
-        distance_m < 0) {
+// A HEAVY of the Beast Cutter's or the Threaded Cane's whip (`heavy`: a heavy or charged attack;
+// the user, 2026-12-01: a whip's heavies come easily, "heavy being penalized more than 10% for
+// distance (maybe 20%?)" ... "same for the crane whip"): -20 points per metre beyond 1.5 m, floor
+// 40% (3.5 m: 60%; the Cutter's tip at 4.5 m: 40%). The Cane's lights keep their full damage at
+// any reach, the Arm its one rule.
+inline constexpr float WhipFullDamageM = 1.5f;
+inline float ContactDamageFactor(std::int32_t variation, bool physical_chain, float distance_m,
+                                 bool heavy = false) {
+    if (!physical_chain || !std::isfinite(distance_m) || distance_m < 0) {
         return 1.0f;
     }
-    return std::clamp(1.0f - 0.10f * std::max(0.0f, distance_m - 1.5f), 0.60f, 1.0f);
+    const float beyond = std::max(0.0f, distance_m - WhipFullDamageM);
+    if (heavy && (variation == 2400 || variation == 2200)) {
+        return std::clamp(1.0f - 0.20f * beyond, 0.40f, 1.0f);
+    }
+    if (variation != 2400 && variation != 2500) {
+        return 1.0f;
+    }
+    return std::clamp(1.0f - 0.10f * beyond, 0.60f, 1.0f);
 }
 
 // ---- The whip's damage pace (vr.ini whip_pace) --------------------------------------------------

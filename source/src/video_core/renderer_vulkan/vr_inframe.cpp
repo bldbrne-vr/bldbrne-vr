@@ -1,11 +1,11 @@
 #include "video_core/native_stereo/push_state_memo.h"
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #include <algorithm>
 #include <array>
@@ -313,6 +313,16 @@ O::MeshData BuildMesh(F::MeshId id) {
     case F::MeshId::ExecutionerGloves: return O::HunterRelic::Gloves();
     case F::MeshId::Cigarette: return O::CigaretteMesh(false);
     case F::MeshId::CigarettePacket: return O::CigaretteMesh(true);
+    case F::MeshId::ColdOneBottle: return O::ColdOneBottleMesh();
+    case F::MeshId::ColdOneLabelLeft: return O::ColdOneLabelMesh(false);
+    case F::MeshId::ColdOneLabelRight: return O::ColdOneLabelMesh(true);
+    case F::MeshId::ColdOneCap: return O::ColdOneCapMesh();
+    case F::MeshId::ColdOneNeck: return O::ColdOnePieceMesh(VR::ColdOne::Piece::Neck);
+    case F::MeshId::ColdOneHeel: return O::ColdOnePieceMesh(VR::ColdOne::Piece::Heel);
+    case F::MeshId::ColdOneShardA: return O::ColdOnePieceMesh(VR::ColdOne::Piece::ShardA);
+    case F::MeshId::ColdOneShardB: return O::ColdOnePieceMesh(VR::ColdOne::Piece::ShardB);
+    case F::MeshId::ColdOneShardC: return O::ColdOnePieceMesh(VR::ColdOne::Piece::ShardC);
+    case F::MeshId::ColdOneEyeBall: return O::ColdOneEyeBallMesh();
     case F::MeshId::BlackskyEye: return O::HunterRelic::BlackskyEye();
     case F::MeshId::BlackskyCornea: return O::HunterRelic::BlackskyCornea();
     case F::MeshId::TonitrusBridge: return O::HunterRelic::TonitrusBridge();
@@ -694,10 +704,12 @@ vk::Pipeline VrInFrame::TranslucentFor(vk::Format color_format, vk::Format depth
     for (const auto& p : pipelines) {
         if (p.color == color_format && p.depth == depth_fmt && !p.xray && p.depth_terms == depth &&
             p.translucent) {
+            F::translucent_state.store(1, std::memory_order_relaxed);
             return *p.pipeline;
         }
     }
     if (failed || translucent_failed) {
+        F::translucent_state.store(2, std::memory_order_relaxed);
         return {};
     }
     if (!pending_translucent) {
@@ -1912,7 +1924,16 @@ bool VrInFrame::RecordList(const RecorderProxy& cmdbuf, const Target& t, const C
         }
         if (item.tex == F::Tex::Icon) {
             p.view = IconView(cmdbuf, item.tex_key);
-            if (!p.view) {
+            if (!p.view && item.mesh == F::MeshId::ColdOneEyeBall) {
+                p.skip = true; // (its eye alone, out of the smashed bottle: no picture, no eye)
+                continue;
+            }
+            if (!p.view && item.shade == F::Shade::Syringe) {
+                // The Great Cold One's glass, whose texture is its eye's picture: not loaded
+                // (yet, or not in the game's files): the bottle without its eye, never no bottle.
+                p.view = *white_view;
+                p.push.uv[0] = 0.0f;
+            } else if (!p.view) {
                 p.skip = true;
                 continue;
             }

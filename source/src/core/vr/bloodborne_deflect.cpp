@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 #include <algorithm>
 #include <array>
@@ -57,11 +57,13 @@ constexpr u32 OffsetPMode = 0x2E0;
 constexpr u32 OffsetPBullet = 0x2F4;
 constexpr u32 OffsetPOwner = 0x2FC;
 constexpr u32 OffsetPFlags = 0x7F1; // bit 0: alive
+constexpr u8 FlagChildSpawned = 0x80; // end-of-flight check at 0x19FBEB0
 constexpr u32 OffsetPLife = 0x734;
 constexpr std::array<u32, 3> OffsetPModes = {0x7F8, 0x820, 0x848};
 constexpr u32 OffsetModeRow = 0x10;
 // BulletParam row: gravity in range (units / s^2, down), the speed limits the ballistic update
-// clamps to (0x19FA34D), the hit radius.
+// clamps to (0x19FA34D), the hit radius; the effect it flies as (a bottle: D::IsBottle).
+constexpr u32 RowFlyEffect = 0x04;
 constexpr u32 RowGravityIn = 0x1C;
 constexpr u32 RowMaxSpeed = 0x34;
 constexpr u32 RowHitRadius = 0x44;
@@ -129,6 +131,7 @@ struct Tracked {
     s64 ns{0};
     std::array<float, 3> from{}; // the muzzle at the launch (the shooter's line runs through it)
     float gun_h{-1.0f};          // ... its height over the shooter's feet (< 0: not found)
+    bool bottle{false};          // a thrown bottle (a Molotov): a swing catches it wider
     // Sent back at the shooter and steered at him on its way (Home); the bullet's owner is now
     // the hunter's, `owner` stays the shooter's.
     bool returning{false};
@@ -166,6 +169,17 @@ struct BladeState {
     bool have{false};
 };
 BladeState g_blade; // Game:Main (the body and the render tick)
+
+// The hunter's own movement (units / s; g_tracked_mutex), taken while anything flies, over 30 ms
+// at least (a game frame drawn twice moves nothing): a swat's aim is his arm's, not his run's or
+// his attack's lunge (D::AimsBack). None after a gap of 150 ms, a warp or a broken read.
+struct FeetState {
+    B::Vec3 at{};
+    B::Vec3 v{};
+    s64 ns{0};
+};
+FeetState g_feet;
+constexpr float FeetMaxMps = 12.0f;
 
 DeflectStrike g_strike{};
 bool g_strike_pending = false;
@@ -244,6 +258,36 @@ int PayGuard(u8* player, u32 hunter, const Tracked& t, s64 now) {
     return cost;
 }
 
+} // namespace
+
+int PayHunterStamina(u8* player, int cost) {
+    if (cost <= 0) {
+        return 0;
+    }
+    if (!g_guard_stamina || !g_guard_regen || !Plausible(player)) {
+        return -1;
+    }
+    u8* const modules = Read<u8*>(player + Layout::OffsetChrModules);
+    u8* const data = Plausible(modules) ? Read<u8*>(modules + Layout::OffsetDataModule) : nullptr;
+    if (!Plausible(data) || Read<s32>(data + OffsetHp) <= 0) {
+        return -1;
+    }
+    if ((Read<u8>(data + OffsetDataFlags) & 0x80) != 0) {
+        return 0; // game's infinite-stamina flag
+    }
+    int stamina = Read<s32>(data + OffsetStamina);
+    if (!D::SpendGuard(stamina, Read<s32>(data + OffsetMaxStamina), cost)) {
+        return -1;
+    }
+    std::memcpy(data + OffsetStamina, &stamina, sizeof(stamina));
+    g_regen_player.store(player, std::memory_order_relaxed);
+    g_regen_hunter.store(Read<u32>(player + OffsetHandle), std::memory_order_relaxed);
+    g_regen_until.store(B::SteadyNowNs() + D::GuardRegenNs, std::memory_order_release);
+    return cost;
+}
+
+namespace {
+
 // The character with this handle (null: none, or not a character's).
 const u8* ChrByHandle(u32 handle) {
     if (g_base == nullptr || (handle >> 28) != HandleKindChr) {
@@ -299,6 +343,13 @@ void Play(B::Vec3 at, s32 id) {
     u64 handle = 0;
     constexpr s32 type = 1;
     g_play_sound(&handle, p.data(), type, id);
+}
+
+void BladeImpact(B::Vec3 point, B::Vec3 normal) {
+    ++g_count;
+    g_strike = {point, normal, StrikeSpeedMps};
+    g_strike_pending = true;
+    Play(point, ClinkSound);
 }
 
 // 0 .. 1 (xorshift64*; g_tracked_mutex).
@@ -433,6 +484,7 @@ void InstallDeflect(VAddr base, u64 size) {
     std::scoped_lock lock{g_tracked_mutex};
     g_tracked = {};
     g_blade = {};
+    g_feet = {};
     g_guard = {};
     g_guard_player = nullptr;
     g_guard_hunter = 0;
@@ -510,16 +562,18 @@ void DeflectLaunch(u8* p) {
     const auto from = Read3(p + OffsetPPos);
     const B::Vec3 v = V(Read3(p + OffsetPVel));
     const s32 bullet = Read<s32>(p + OffsetPBullet);
+    const bool bottle = row != nullptr && D::IsBottle(Read<s32>(row + RowFlyEffect));
+    const bool followed =
+        D::Followed(radius, bottle, VR::Melee::GetMeleeSettings().deflect_max_radius_m);
     if (g_log >= 2) {
         LOG_INFO(Core,
                  "VR deflect: launch bullet {} mode {} owner {:#x} at ({:.2f},{:.2f},{:.2f}) "
-                 "{:.1f} u/s radius {:.2f}{}",
+                 "{:.1f} u/s radius {:.2f}{}{}",
                  bullet, Read<s32>(p + OffsetPMode), owner, from[0], from[1], from[2],
-                 B::Length(v), radius,
-                 radius > VR::Melee::GetMeleeSettings().deflect_max_radius_m ? " (too wide)" : "");
+                 B::Length(v), radius, bottle ? " (a bottle)" : "",
+                 followed || row == nullptr ? "" : " (too wide)");
     }
-    if (row == nullptr || !(radius >= 0.0f) ||
-        radius > VR::Melee::GetMeleeSettings().deflect_max_radius_m || B::Length(v) < 1.0f) {
+    if (row == nullptr || !followed || B::Length(v) < 1.0f) {
         return;
     }
     const s64 now = B::SteadyNowNs();
@@ -538,7 +592,19 @@ void DeflectLaunch(u8* p) {
     B::Vec3 feet{};
     const bool found = FeetOf(ChrByHandle(owner), feet);
     *slot = {p, Read<u32>(p + OffsetPHandle), owner, bullet, now, from,
-             found ? std::clamp(from[1] - feet.y, GunHeightMin, GunHeightMax) : -1.0f};
+             found ? std::clamp(from[1] - feet.y, GunHeightMin, GunHeightMax) : -1.0f, bottle};
+}
+
+void DeflectForget(const u8* p) {
+    if (!g_ready || p == nullptr) {
+        return;
+    }
+    std::scoped_lock lock{g_tracked_mutex};
+    for (Tracked& t : g_tracked) {
+        if (t.p == p) {
+            t = {};
+        }
+    }
 }
 
 void DeflectBlade(const D::Blade& blade, float scale, bool fresh, bool snap, s64 now) {
@@ -626,14 +692,33 @@ void DeflectTick(s64 now) {
     const auto& s = VR::Melee::GetMeleeSettings();
     const float dt = std::clamp(VR::GameFrameSeconds(), 1.0f / 120.0f, 1.0f / 15.0f);
     const float scale = blade ? b.scale : 1.0f;
+    if (B::Vec3 feet{}; FeetOf(player, feet)) {
+        const s64 gap = now - g_feet.ns;
+        if (g_feet.ns == 0 || gap <= 0 || gap >= 150'000'000) {
+            g_feet = {feet, {}, now};
+        } else if (gap >= 30'000'000) {
+            const B::Vec3 v = (feet - g_feet.at) * (1e9f / static_cast<float>(gap));
+            g_feet = {feet, B::Length(v) < FeetMaxMps * scale ? v : B::Vec3{}, now};
+        }
+    } else {
+        g_feet = {};
+    }
     // The same for every bullet: where the blade goes on over a bullet's next step, and the sphere
     // around its whole sweep that every bullet not at the blade misses.
     const float margin = s.deflect_margin_cm * 0.01f * scale;
-    D::Blade ahead{};
+    float start_s = 0.0f;
+    float end_s = dt;
+    D::Blade start{}, end{};
     D::Bound bound{};
     if (blade) {
-        ahead = D::Ahead(b.was, b.now, b.dt, dt);
-        bound = D::BoundOf(b.was, b.now, ahead);
+        const float age = static_cast<float>(now - b.ns) * 1e-9f;
+        if (b.dt > 1e-4f) {
+            start_s = std::max(-0.25f * dt, -b.dt - age);
+            end_s = std::min(1.25f * dt, 2.0f * b.dt - age);
+        }
+        start = D::PoseAt(b.was, b.now, b.dt, age + start_s);
+        end = D::PoseAt(b.was, b.now, b.dt, age + end_s);
+        bound = D::BoundOf(start, b.now, end);
     }
     bool swat_known = false;
     bool swat = false;
@@ -641,7 +726,8 @@ void DeflectTick(s64 now) {
     const auto read_swat = [&] {
         if (!swat_known) {
             Combat::MeleeWindow swing{};
-            swat = Combat::LatestMeleeWindow(swing) && D::Swatting(swing, now);
+            // XR can publish after this game tick starts. Check age after reading its snapshot.
+            swat = Combat::LatestMeleeWindow(swing) && D::Swatting(swing, B::SteadyNowNs());
             swing_serial = swat ? swing.serial : 0;
             swat_known = true;
         }
@@ -680,19 +766,27 @@ void DeflectTick(s64 now) {
         // Its next step (a quarter of one back: a step the last update just took past the blade).
         const B::Vec3 p0 = at - v * (0.25f * dt);
         const B::Vec3 p1 = at + v * (1.25f * dt);
-        const float rb = std::max(Read<float>(row + RowHitRadius), 0.0f);
+        const float own_r = Read<float>(row + RowHitRadius);
         D::Contact c{};
         bool wall = false;
-        if (blade && D::Near(bound, p0, p1, rb + margin + D::SwingAssistM * scale)) {
-            // Only nearby bullets read the swing channel, once per tick. The broad phase
-            // includes assisted hits; passive guards retain their exact old reach.
+        if (blade && D::Near(bound, p0, p1,
+                             D::CatchRadius(own_r, t.bottle, true, scale) + margin +
+                                 D::SwingAssistM * scale)) {
+            // One swing snapshot for every nearby projectile in this update.
             read_swat();
-            const float contact_margin = margin + (swat ? D::SwingAssistM * scale : 0.0f);
-            // Where the blade swept since the last update, and where it goes on its way over the
-            // bullet's next step.
-            if (swat || D::Near(bound, p0, p1, rb + contact_margin)) {
-                c = D::Earlier(D::Touch(p0, p1, rb, contact_margin, b.was, b.now, b.dt),
-                               D::Touch(p0, p1, rb, contact_margin, b.now, ahead, dt));
+            if (swat && end_s > start_s) {
+                const float rb = D::CatchRadius(own_r, t.bottle, true, scale);
+                const float reach = margin + D::SwingAssistM * scale;
+                const float span = end_s - start_s;
+                // A newly spawned projectile has no path before its launch.
+                const float launch_s = static_cast<float>(t.ns - now) * 1e-9f;
+                const float earliest = std::max(0.0f, (launch_s - start_s) / span);
+                c = D::Touch(at + v * start_s, at + v * end_s, rb, reach, start, end,
+                             span, earliest);
+            } else if (!swat && D::Stops(t.bottle, false)) {
+                const float core = std::min(own_r, D::GuardCoreRadiusM * scale);
+                const float padding = std::min(margin, D::GuardMarginM * scale);
+                c = D::Touch(at, at + v * dt, core, padding, b.now, b.now, 0.0f);
             }
         }
         if (!c.hit && g_test) {
@@ -722,32 +816,75 @@ void DeflectTick(s64 now) {
         }
         // Also covers the diagnostic wall without a blade; never reread mid-loop.
         read_swat();
-        const int spent = wall || swat ? 0 : PayGuard(player, hunter, t, now);
-        if (spent < 0) {
-            if (g_log >= 1) {
-                LOG_INFO(Core, "VR deflect: bullet {} passes (passive block cannot pay stamina)",
+        const bool as_swing = swat || (wall && g_test >= 2);
+        if (!as_swing) {
+            // Ballistic (mode 2) shots only; other native modes pass. Bottles require a swing.
+            if (t.bottle || Read<s32>(p + OffsetPMode) != 2) {
+                continue;
+            }
+            const int spent = wall ? 0 : PayGuard(player, hunter, t, now);
+            if (spent >= 0) {
+                // Glanced off the blade across its own line, any way round it (the user,
+                // 2026-12-07: "make it deflect at randomly flying up or down, left or right"),
+                // leaning a little off the blade's face: never back at its shooter, never on
+                // into the hunter, and his from here (it cannot hurt him). The game ends it as
+                // any shot that flies on. Not ended in place: with its life zeroed and its child
+                // marked spawned the game left it hanging where it was stopped, its sound still
+                // playing (the user, headset: "it stays frozen on the air and its sound still
+                // plays").
+                const B::Vec3 glance = D::BlockGlance(dir, c.normal, Random01());
+                Redirect(p, t, c.point, glance, speed, hunter, now);
+                BladeImpact(c.point - c.normal * c.gap, c.normal);
+                if (g_log >= 1 || g_count <= 3) {
+                    LOG_INFO(Core, "VR block #{}: stopped bullet {}, stamina {}", g_count,
+                             t.bullet, spent);
+                }
+            } else if (g_log >= 1) {
+                LOG_INFO(Core, "VR block: bullet {} passes (insufficient stamina or unavailable guard)",
                          t.bullet);
             }
-            t = {}; // no redirect, ownership change, sparks or later retry of this contact
+            t = {};
             continue;
         }
-        // The bounce in real metres per second of the blade (the swing turns the bullet).
-        B::Vec3 out = D::Bounce(dir, c.normal, c.blade_v * (1.0f / scale));
+        // The bounce in real metres per second of the blade (the swing turns the bullet). A
+        // bottle a swing caught wide is hit square and goes straight back (D::SwatFace, SwatTurn)
+        // when the swing moved its thrower's way (D::AimsBack, below).
+        const B::Vec3 face = D::SwatFace(dir, c.normal, t.bottle, swat);
+        B::Vec3 out =
+            D::Bounce(dir, face, D::SwatTurn(c.blade_v * (1.0f / scale), t.bottle, swat));
         const float gravity = std::max(Read<float>(row + RowGravityIn), 0.0f);
         const float max_speed = Read<float>(row + RowMaxSpeed);
         const float fly = max_speed > 1.0f ? std::min(speed, max_speed) : speed;
         B::Vec3 target = V(t.from);
         const bool live = ShooterAim(t, target);
         const B::Vec3 aim = AimAt(c.point, target, fly, gravity);
-        const B::Vec3 bounced = out;
-        const B::Vec3 at_him = B::Normalize(aim - c.point, bounced);
-        const float off_deg = B::Angle(bounced, at_him) * 57.2957795f;
+        const B::Vec3 at_him = B::Normalize(aim - c.point, out);
+        // A swatted bottle goes back only when the swing moved its way (D::AimsBack): the blade's
+        // own movement, the hunter's steps taken out (g_feet). One swung the wrong way goes the
+        // way the swing went, never at him.
+        const bool bottle_swat = t.bottle && swat;
+        const B::Vec3 swing_v = c.blade_v - g_feet.v;
+        const float swing_deg =
+            bottle_swat ? B::Angle(B::Normalize(swing_v, -at_him), at_him) * 57.2957795f : 0.0f;
+        const bool misaimed = bottle_swat && !D::AimsBack(swing_v, at_him);
+        if (misaimed) {
+            out = B::Normalize(swing_v, out);
+        }
+        // A square contact can aim a return even when the sideways stroke carries the
+        // physical bounce wide. Keep a stroke that actually steers the shot on target, too.
+        float alignment = B::Dot(out, at_him);
+        const float incidence = B::Dot(dir, face);
+        if (!t.bottle && incidence < 0.0f) {
+            const B::Vec3 mirror = dir - face * (2.0f * incidence);
+            alignment = std::max(alignment, B::Dot(mirror, at_him));
+        }
+        const float off_deg = std::acos(std::clamp(alignment, -1.0f, 1.0f)) * 57.2957795f;
         // Only a swing sends it back (a still blade is a shield): by its chance, the likelier the
         // closer its bounce heads at him, one roll for its whole blast in this swing.
-        const bool as_swing = swat || (wall && g_test >= 2);
         const float chance =
-            as_swing && live ? D::ReturnChance(off_deg, s.deflect_snap_deg, s.deflect_return_deg)
-                             : 0.0f;
+            live && !misaimed
+                ? D::ReturnChance(off_deg, s.deflect_snap_deg, s.deflect_return_deg)
+                : 0.0f;
         bool returned = false;
         bool shared = false;
         if (chance > 0.0f) {
@@ -759,8 +896,7 @@ void DeflectTick(s64 now) {
         }
         // Any other goes its own way, softer, and never at him.
         out = returned ? at_him
-                       : D::AwayFrom(D::Soften(out, dir, c.normal), at_him, s.deflect_snap_deg,
-                                     c.normal);
+                       : D::AwayFrom(D::Soften(out, dir, face), at_him, s.deflect_snap_deg, face);
         Redirect(p, t, c.point, out, speed, hunter, now);
         if (returned) {
             // Life for the whole way back; steered at him on its way (Home).
@@ -771,20 +907,17 @@ void DeflectTick(s64 now) {
             t.returning = true;
             t.back_ns = now;
         }
-        ++g_count;
-        g_strike = {c.point, c.normal, StrikeSpeedMps};
-        g_strike_pending = true;
-        Play(c.point, ClinkSound);
+        BladeImpact(t.bottle ? c.point - c.normal * c.gap : c.point, c.normal);
         if (g_log >= 1 || g_count <= 3) {
             LOG_INFO(
                 Core,
                 "VR deflect #{}: bullet {} (owner {:#x}) at ({:.2f},{:.2f},{:.2f}) {:.1f} u/s, "
-                "{:.0f} ms after its launch: off the {} (blade {:.1f} m/s), the bounce {:.0f} "
-                "deg from the shooter ({}) -> {} ({:.2f},{:.2f},{:.2f}), stamina {}{}",
+                "{:.0f} ms after its launch: off the {} (blade {:.1f} m/s), return aim {:.0f} "
+                "deg from the shooter ({}) -> {} ({:.2f},{:.2f},{:.2f}){}",
                 g_count, t.bullet, t.owner, c.point.x, c.point.y, c.point.z, speed,
                 static_cast<float>(now - t.ns) * 1e-6f, wall ? "test wall" : "blade",
                 B::Length(c.blade_v) / scale,
-                B::Angle(bounced, B::Normalize(aim - c.point, bounced)) * 57.2957795f,
+                off_deg,
                 live ? fmt::format("where he is, {:.1f} m up", t.gun_h) : "his muzzle",
                 returned
                     ? fmt::format("back at the shooter (its chance {:.0f}%{})", chance * 100.0f,
@@ -796,8 +929,12 @@ void DeflectTick(s64 now) {
                                                     shared ? ", its blast's roll" : "")
                                       : std::string{},
                                   B::Angle(out, at_him) * 57.2957795f),
-                out.x, out.y, out.z, spent,
-                std::string{swat ? " (swat)" : ""} + (t.returning ? ", steered at him" : ""));
+                out.x, out.y, out.z,
+                std::string{swat ? " (swat)" : ""} + (t.bottle ? " (a bottle)" : "") +
+                    (bottle_swat ? fmt::format(", the swing {:.0f} deg off him{}", swing_deg,
+                                               misaimed ? ": the wrong way, not sent back" : "")
+                                 : std::string{}) +
+                    (t.returning ? ", steered at him" : ""));
         }
         if (!t.returning) {
             t = {};

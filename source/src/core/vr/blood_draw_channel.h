@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: 2026 BB-VR contributors
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 #pragma once
 // The right hand's empty syringe (core/vr/blood_draw.h) across threads: the presenter's state to
 // the render-camera hook (the syringe drawn in the right fist) and the pose hook (the right weapon

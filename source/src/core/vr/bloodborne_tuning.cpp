@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #include <algorithm>
 #include <array>
@@ -19,13 +19,16 @@
 
 #include "common/logging/log.h"
 #include "core/vr/bloodborne_deflect.h"
+#include "core/vr/bloodborne_gun.h"
 #include "core/vr/bloodborne_melee.h"
 #include "core/vr/bloodborne_headshot.h"
+#include "core/vr/bloodborne_push.h"
 #include "core/vr/bloodborne_ragdoll.h"
 #include "core/vr/bloodborne_tuning.h"
 #include "core/vr/bloodborne_visceral_pull.h"
 #include "core/vr/visceral_pull.h"
 #include "core/vr/body_channel.h"
+#include "core/vr/dual_blade_lean.h"
 #include "core/vr/bow.h"
 #include "core/vr/health_bonus.h"
 #include "core/vr/outgoing_damage.h"
@@ -308,6 +311,10 @@ void PS4_SYSV_ABI OffhandDamageHook(u8* res, u8* saved_ymm, u8* attacker) {
     float* const damage = reinterpret_cast<float*>(saved_ymm + 32); // xmm1, low lane
     u8* const target = Read<u8*>(res + ResTarget);
     if (target == player && std::isfinite(*damage) && *damage > 0.0f) {
+        if (ArmBlocksIncomingHit(attacker, player)) {
+            *damage = 0.f;
+            return;
+        }
         // A hit on the hunter (an enemy's attack, a bullet, an explosion, his own Molotov): the
         // HP drop the player update sees next is a hit (the hit vignette), not a drain. Where it
         // came from first (directional hit feedback), so it is there when the hit is counted.
@@ -362,17 +369,23 @@ void PS4_SYSV_ABI OffhandDamageHook(u8* res, u8* saved_ymm, u8* attacker) {
         OutgoingDamage::live_percent.load(std::memory_order_relaxed),
         attacker == player, Plausible(target) && target != player);
     // The hunter's Bowblade arrows (bow_damage_pct).
+    bool spear_shot = false; // the Rifle Spear's shot into its pinned enemy's wound
     if (std::isfinite(*damage) && *damage > 0.0f) {
-        *damage *= VR::Bow::ArrowDamageScale(Read<s32>(res + ResBehaviorId),
-                                             Read<s32>(res + ResBullet) != -1, attacker == player,
-                                             Plausible(target) && target != player,
+        const s32 bid = Read<s32>(res + ResBehaviorId);
+        const bool bullet = Read<s32>(res + ResBullet) != -1;
+        const bool other_target = Plausible(target) && target != player;
+        *damage *= VR::Bow::ArrowDamageScale(bid, bullet, attacker == player, other_target,
                                              VR::Bow::GetBowSettings());
+        *damage *= GunBowOverDamage(bid, bullet, attacker == player, other_target, target);
+        if (bullet && other_target && bid >= 101000000 && bid < 101001000)
+            spear_shot = SpearShotDamage(target, bid, *damage);
     }
     const float raw = *damage;
-    const bool swing = MeleeDamage(res, target, damage);
+    DualBlades::LeanHit blade_hit{};
+    const bool swing = MeleeDamage(res, target, damage, blade_hit);
     // melee_kill_ragdoll (core/vr/bloodborne_ragdoll.h): a lethal right-hand weapon attack arms
     // its target's instant ragdoll.
-    *damage = RagdollOnPlayerHit(res, player, *damage);
+    *damage = RagdollOnPlayerHit(res, player, *damage, spear_shot);
     const float before = *damage;
     const s32 hand = Read<s32>(res + ResHand);
     const bool left = hand == HandLeft;
@@ -407,7 +420,15 @@ void PS4_SYSV_ABI OffhandDamageHook(u8* res, u8* saved_ymm, u8* attacker) {
     // cut by chance, the stronger the swing the surer (core/vr/bloodborne_sever.cpp; VR_SEVER=0:
     // never).
     if (other) {
+        // The native damage result truncates to whole HP. Corpses, scenery and zero-damage
+        // contacts cannot earn the reward; a lethal cut against a living target can.
+        if (blade_hit.swing_ns && std::isfinite(*damage) && *damage >= 1.0f && ChrHp(target) > 0) {
+            DualBlades::lean_charge.Hit(blade_hit, VR::Body::SteadyNowNs() / 1'000'000);
+        }
         SeverOnPlayerHit(res, player, *damage);
+        // A strong hit the enemy lives through drives it back (core/vr/bloodborne_push.h): the
+        // final damage decides whether it lives.
+        HitPush(res, player, target, *damage);
     }
     // A blast the blade sent back hitting its shooter (bloodborne_deflect.cpp): felt in the hand.
     if (other && Read<s32>(res + ResBullet) != -1 && std::isfinite(*damage) && *damage > 0.0f) {

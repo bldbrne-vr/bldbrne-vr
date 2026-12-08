@@ -17,7 +17,16 @@
 #include <set>
 #include <thread>
 #include <unordered_set>
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <cerrno>
+#include <csignal>
+#include <fcntl.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 #define XXH_INLINE_ALL
 #include <xxhash.h>
 #define STB_IMAGE_IMPLEMENTATION
@@ -31,7 +40,11 @@ namespace {
 namespace Sky = VR::SkyTextures;
 using Bytes = std::vector<std::uint8_t>;
 
+#ifdef _WIN32
 constexpr const wchar_t *ToolExe = L"realesrgan-ncnn-vulkan.exe";
+#else
+constexpr const char *ToolExe = "realesrgan-ncnn-vulkan";
+#endif
 constexpr const char *Model = "realesrgan-x4plus";
 // Columns copied from the other end on both sides of a panorama before upscaling, then cut off:
 // the upscaler sees the strip wrap around the horizon (without them its two ends no longer met:
@@ -381,6 +394,7 @@ std::string LastLine(const fs::path &log) {
 // job that ends it with the launcher. Progress: the outputs as they appear.
 void Upscale(const fs::path &tool, const fs::path &input, const fs::path &output,
              const fs::path &log, size_t count, Progress &progress, float from, float to) {
+#ifdef _WIN32
     SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
     HANDLE out = CreateFileW(log.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inherit, CREATE_ALWAYS,
                              FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -438,6 +452,38 @@ void Upscale(const fs::path &tool, const fs::path &input, const fs::path &output
     }
     GetExitCodeProcess(process.hProcess, &code);
     end();
+#else
+    const auto exe = fs::absolute(tool / ToolExe);
+    const auto models = fs::absolute(tool / "models");
+    const int fd = open(log.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600);
+    if (fd < 0) throw std::runtime_error("Cannot create upscaler log.");
+    const pid_t parent = getpid();
+    const pid_t child = fork();
+    if (child == 0) {
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || getppid() != parent ||
+            dup2(fd, STDOUT_FILENO) < 0 || dup2(fd, STDERR_FILENO) < 0)
+            _exit(126);
+        nice(5);
+        execl(exe.c_str(), exe.c_str(), "-i", input.c_str(), "-o", output.c_str(), "-n", Model,
+              "-s", "4", "-f", "png", "-m", models.c_str(), static_cast<char*>(nullptr));
+        _exit(127);
+    }
+    close(fd);
+    if (child < 0) throw std::runtime_error("Cannot start the Linux texture upscaler.");
+    int status{};
+    for (;;) {
+        const auto waited = waitpid(child, &status, WNOHANG);
+        if (waited == child) break;
+        if (waited < 0 && errno != EINTR) throw std::runtime_error("Cannot wait for the upscaler.");
+        if (progress.cancel) {
+            kill(child, SIGKILL);
+            while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+            throw Cancelled();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    }
+    const int code = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+#endif
     if (code != 0) {
         const auto line = LastLine(log);
         throw std::runtime_error("The upscaler stopped (code " + std::to_string(code) + ")" +
@@ -473,7 +519,11 @@ std::string Progress::Text() {
 }
 
 fs::path ToolFolder() {
+#ifdef _WIN32
     return ExecutableDirectory() / "realesrgan";
+#else
+    return fs::read_symlink("/proc/self/exe").parent_path() / "realesrgan";
+#endif
 }
 
 bool ToolIncluded(const fs::path &tool) {

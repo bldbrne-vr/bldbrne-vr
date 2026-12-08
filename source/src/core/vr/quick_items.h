@@ -1,15 +1,16 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #pragma once
 
 #include "core/vr/hand_lantern.h"
 #include "core/vr/cigarette.h"
+#include "core/vr/cold_one.h"
 #include "core/vr/shaman_blade.h"
 #include "core/vr/call_beyond.h"
 #include "core/vr/quick_use_audio.h"
@@ -277,9 +278,23 @@ inline constexpr std::uint8_t GripNeck = 1, GripHandle = 2, GripBall = 3, GripWi
 // The fist's channel in dummy 3 (FFX 173's offset: where the game's own vial sits).
 inline constexpr std::array<float, 3> GripCentre{0.0f, -0.02f, 0.025f};
 
+// Our own goods that are only held and played with (Kos Lights, the Great Cold One): never sent
+// to the game as a use, never spent, never selected.
+constexpr bool Cosmetic(std::int32_t goods) {
+    return goods == Cigarette::Goods || goods == ColdOne::Goods;
+}
+
 constexpr HeldLook HeldLookOf(std::int32_t goods) {
     if (goods == Cigarette::Goods)
         return {-1, GripCigarette, 1.0f, 0.0f, 0.0f, 0.0f, 72.0f, .067f, .079f, .008f};
+    // The Great Cold One: the fist round the bottle's body, the thumb up along the glass (the
+    // user, 2026-11-30: "I want the thumb to point upwards so it doesn't hide the label... and to
+    // fit a bit better on hand"): GripBottle's hold with its own finger shape (hand_grip.h
+    // ColdOneShape), seated as Iosefka's Blood Vial is (our other bottle: its axis in the fist's
+    // channel), 6 mm further from the palm for the wider glass. Its neck is out on the thumb's
+    // side.
+    if (goods == ColdOne::Goods)
+        return {-1, GripBottle, 1.0f, ColdOne::HoldM, 0.0f, 0.0f, 0.0f, .010f, .005f, .013f};
     if (const auto* p = ItemGrips::Find(goods)) {
         return {p->model, p->kind, p->scale, p->hold, p->pitch, p->yaw, p->roll,
                 p->lift, p->out, p->side, p->fit, p->pivot_x, p->pivot_z};
@@ -2483,8 +2498,8 @@ constexpr bool CannedAnimAgrees(std::int32_t goods, std::int32_t use_anim) {
 // Every goods of 1.09 a quick slot can hold and use (the goods dump: type 0, a use), for the
 // start's classification log and the tests (130, 131: the Vileblood Register and the League
 // Staff, the covenants' own: used at the pull).
-inline constexpr std::array<std::int32_t, 74> QuickUsableGoods{
-    Cigarette::Goods,
+inline constexpr std::array<std::int32_t, 75> QuickUsableGoods{
+    Cigarette::Goods, ColdOne::Goods,
     100,  111,  120,  130,  131,  200,  205,  225,  700,  701,  702,  703,  704,  705,  706,  1000,
     1100, 1101, 1110, 1120, 1200, 1201, 1210, 1220, 1230, 1240, 1250, 1251, 1260, 1270, 1300, 1310,
     1320, 1330, 1400, 1410, 1411, 1412, 1500, 1501, 1510, 1511, 1512, 1513, 1514, 1515, 1516, 1517,
@@ -3431,7 +3446,13 @@ struct Scene {
     float cigarette_near{-1.0f};
     std::uint32_t cigarette_frames{}, cigarette_ready{}, cigarette_puffs{};
     Cigarette::Toss cigarette_toss{}; // the last cigarette thrown away (held or not since)
+    ColdOne::Thrown cold_one_thrown{}; // the last Great Cold One thrown (it flies, it smashes)
     Cigarette::Puff cigarette_notice{}; // Kos Lights given: its card, where the eyes looked
+    std::int32_t notice_goods{Cigarette::Goods}; // ... or the Great Cold One taken: whose card
+    // The Great Cold One in the hand (core/vr/cold_one.h): how full (1 full .. 0 empty), how fizzy
+    // (0 at rest .. 1 shaken hard), and the swallows of this hold (a new value: one more).
+    float cold_one_level{1.0f}, cold_one_fizz{0.0f};
+    std::uint32_t cold_one_gulps{0};
     std::int64_t augur_charge_ns{}; // current squeeze or pending cast only
     std::int64_t roar_charge_ns{};  // Beast Roar: the clench (charge) or its pending roar only
     std::int64_t blade_active_ns{};
@@ -4373,6 +4394,21 @@ struct Input {
     bool corpse_grab{false}; // fresh bare-hand contact with a grabbable corpse, or holding one
     // Cigarette::gift_serial: a new value, Kos Lights just reached the inventory.
     std::uint32_t cigarette_gift{0};
+    // ColdOne::World().gift: a new value, the Great Cold One just reached the inventory.
+    std::uint32_t cold_one_gift{0};
+    // A new value: this (the left) hand's squeeze just took the Great Cold One off the floor
+    // (ColdOne::HandTake); and that squeeze as it is now (the grip above is masked meanwhile).
+    std::uint32_t cold_one_hand_take{0};
+    float cold_one_hand_grip{0.0f};
+    // The Great Cold One in the hand, as it is drawn (core/vr/bloodborne_quickitems.cpp
+    // ColdOneDrawn): its own mouth (LOCAL) and the up part of its neck's direction (1 standing,
+    // 0 lying flat); false: not drawn this frame, nothing is drunk.
+    bool cold_one_valid{false};
+    V3 cold_one_mouth{};
+    float cold_one_tip{1.0f};
+    // (Tests, the live tune file's held.cold_one_throw: over 0, the bottle in the hand is thrown
+    // ahead at that speed, m/s: the mock's hands cannot swing fast enough to throw.)
+    float cold_one_test_throw{0.0f};
     // quick_use_stab: the stab item in the hand went into a stab zone this frame (the presenter's
     // tracking of the Blood Vial's zones), and which ("wrist", "torso", "lap").
     bool stab{false};
@@ -4527,20 +4563,30 @@ public:
 
         out = {};
         steady_ns_ = static_cast<std::int64_t>(in.t * 1e9);
-        if (in.cigarette_gift != cigarette_gift_seen_) {
-            // Kos Lights given (the wheelchair ride, else the patch's first load): a thump on
-            // both hands and its card a little ahead of where you look, as the game's item popup.
-            cigarette_gift_seen_ = in.cigarette_gift;
+        // One of our own goods received: a thump on both hands and its card a little ahead of
+        // where you look, as the game's item popup.
+        const auto received = [&](std::int32_t goods, const char* said) {
             const V3 ahead = Normalize({in.head_forward.x, 0.0f, in.head_forward.z}, {0, 0, -1});
             const bool head_ok = in.head_valid && std::isfinite(in.head_p.x) &&
                                  std::isfinite(in.head_p.y) && std::isfinite(in.head_p.z);
             cigarette_notice_ = {};
+            notice_goods_ = goods;
             if (head_ok) {
                 cigarette_notice_ = {steady_ns_, {in.head_p.x, in.head_p.y, in.head_p.z},
                                      {ahead.x, ahead.y, ahead.z}, in.holster_space};
             }
             out.Haptics(Haptic::Ignite);
-            out.Log("Kos Lights received");
+            out.Log(said);
+        };
+        if (in.cigarette_gift != cigarette_gift_seen_) {
+            // Kos Lights given (the wheelchair ride, else the patch's first load).
+            cigarette_gift_seen_ = in.cigarette_gift;
+            received(Cigarette::Goods, "Kos Lights received");
+        }
+        if (in.cold_one_gift != cold_one_gift_seen_) {
+            // The Great Cold One taken from where its urn stood (core/vr/cold_one.h).
+            cold_one_gift_seen_ = in.cold_one_gift;
+            received(ColdOne::Goods, "Great Cold One received");
         }
         if (cigarette_notice_.ns > 0 && steady_ns_ - cigarette_notice_.ns < Cigarette::NoticeNs &&
             in.head_valid && std::isfinite(in.head_p.x) && std::isfinite(in.head_p.y) &&
@@ -5061,8 +5107,11 @@ public:
             // it); the trigger uses it, its letting go is the rest between uses.
             if (grip_held_) {
                 const bool throwable = Throwable(c);
-                // Kos Lights: the hand opening with a flick throws the cigarette away (UpdateHolding).
-                const bool toss = grip_release && held_goods_ == Cigarette::Goods;
+                // Kos Lights: the hand opening with a flick throws the cigarette away, and with a
+                // swing the Great Cold One (UpdateHolding judges the speed; slowly, both go back
+                // there). Without this the put-back below took the bottle on the frame the hand
+                // opened, before the throw was looked at: held by the grip it could never be thrown.
+                const bool toss = grip_release && Cosmetic(held_goods_);
                 // The Executioner's Gloves gathered to the full: the hand opening throws them as
                 // the trigger's letting go does (ChargeTick's drop: tossed or dropped, the spirits
                 // where they land); flying, letting go never puts them back (GloveFlung).
@@ -5098,6 +5147,28 @@ public:
         case Phase::SquareWait:
             UpdateSquare(c, in, out);
             break;
+        }
+
+        // The Great Cold One taken off the floor by this hand goes straight into it, held by the
+        // squeeze that took it (ColdOne::HandTake; as quick_grip_hold's take: letting go puts it
+        // back, a fling throws it). After the phases: it is in the hand from the next frame.
+        if (in.cold_one_hand_take != cold_one_hand_take_seen_) {
+            cold_one_hand_take_seen_ = in.cold_one_hand_take;
+            cold_one_hand_take_.Begin(in.t);
+        }
+        if (cold_one_hand_take_.Waiting()) {
+            std::int32_t slot = -1;
+            for (std::int32_t k = 0; in.snapshot_fresh && k < SlotCount && slot < 0; ++k) {
+                const Slot& s = in.snapshot.slot[static_cast<std::size_t>(k)];
+                if (!s.Empty() && s.goods == ColdOne::Goods) {
+                    slot = k;
+                }
+            }
+            if (cold_one_hand_take_.Step(in.t, in.cold_one_hand_grip > c.hold_release, slot,
+                                         phase_ == Phase::Idle && in.arm_weight >= c.arm_min)) {
+                grip_on_ = grip_was_ = true; // (that squeeze: no edge from it, no release)
+                Grab(c, in, out, slot, "taken off the floor by this hand", {}, true, true);
+            }
         }
 
         // The gun: no L2 while the arc is open (until a pull is the gun's: UpdateOpen closes it)
@@ -5543,6 +5614,9 @@ private:
         const Slot& s = in.snapshot.slot[static_cast<std::size_t>(slot)];
         grip_held_ = by_grip;
         cigarette_drag_.Reset();
+        // The Great Cold One: opened as it is taken, full each time, a little head on it.
+        cold_one_sip_.Refill();
+        cold_one_shake_.Open();
         cigarette_puff_ = {};
         cigarette_near_ = -1.0f;
         cigarette_frames_ = cigarette_ready_ = cigarette_puffs_ = 0;
@@ -5567,7 +5641,6 @@ private:
         // quick_use_wipe: a blade-wipe item waits in the hand for the blade.
         wipe_item_ = WipeItem(c, s.goods);
         wipe_use_ = false;
-        wipe_blade_ = false;
         wipe_cue_logged_ = false;
         wipe_moves_logged_ = 0;
         rub_touch_refused_ = rub_refused_logged_ = 0;
@@ -5621,10 +5694,10 @@ private:
         }
         if (s.goods == ShamanBlade::Goods)
             out.Log("SHAMAN: stab or slash into a target; no trigger, no canned animation");
-        if (s.qty == 1 && s.goods != Cigarette::Goods) {
+        if (s.qty == 1 && !Cosmetic(s.goods)) {
             out.Haptics(Haptic::LastOne);
         }
-        if (c.select && s.goods != Cigarette::Goods && in.snapshot.selected != slot) {
+        if (c.select && !Cosmetic(s.goods) && in.snapshot.selected != slot) {
             Send(out, slot, Action::None, in);
         }
         out.Log("GRAB k=" + std::to_string(slot) + " goods=" + std::to_string(s.goods) +
@@ -5839,7 +5912,23 @@ private:
                     return;
                 }
             }
-            if (grip_release && held_goods_ == Cigarette::Goods && grip_held_ && !grip_on_) {
+            if (grip_release && held_goods_ == ColdOne::Goods && arm && in.hand_valid && opened) {
+                // The Great Cold One let go of with a swing is thrown (only drawn and heard:
+                // ColdOne::Thrown; the game's side takes the one out of the inventory). Let go
+                // slowly, it goes back (below).
+                const V3 v_display = history_.Release(in.t);
+                const V3 v_fresh = UseFresh(c, in.t) ? fresh_.Release(in.t) : V3{};
+                const V3 v = Length(v_fresh) >= Length(v_display) ? v_fresh : v_display;
+                if (ColdOne::IsThrow(v.x, v.y, v.z, c.throw_min_speed)) {
+                    cold_one_thrown_ = {steady_ns_, {in.hand_p.x, in.hand_p.y, in.hand_p.z},
+                                        {v.x, v.y, v.z}, in.holster_space, cold_one_sip_.Level()};
+                    PutAway(out, "the Great Cold One thrown (" +
+                                     std::to_string(Length(v)).substr(0, 4) + " m/s)",
+                            true);
+                    return;
+                }
+            }
+            if (grip_release && Cosmetic(held_goods_) && grip_held_ && !grip_on_) {
                 // quick_grip_hold: let go slowly (or the game has the arm), it goes back.
                 PutAway(out, "the grip let go: put back", true);
                 return;
@@ -5900,6 +5989,45 @@ private:
                 }
                 return; // cosmetic only: never Send, consume, select or fire a gun
             }
+            if (held_goods_ == ColdOne::Goods && in.cold_one_test_throw > 0.0f && in.hand_valid &&
+                std::isfinite(in.cold_one_test_throw) && std::isfinite(in.head_forward.x) &&
+                std::isfinite(in.head_forward.y) && std::isfinite(in.head_forward.z)) {
+                // (Tests: thrown ahead and a little up.)
+                const V3 ahead = Normalize(in.head_forward, {0, 0, -1});
+                const float speed = std::min(in.cold_one_test_throw, 12.0f);
+                cold_one_thrown_ = {steady_ns_, {in.hand_p.x, in.hand_p.y, in.hand_p.z},
+                                    {ahead.x * speed, ahead.y * speed + 0.3f * speed, ahead.z * speed},
+                                    in.holster_space, cold_one_sip_.Level()};
+                PutAway(out, "the Great Cold One thrown (the test's throw)", true);
+                return;
+            }
+            if (held_goods_ == ColdOne::Goods) {
+                // Shaken it fizzes; its mouth at yours and tipped, it is drunk (cold_one.h).
+                cold_one_shake_.Update(in.dt, in.hand_valid, in.hand_v.x, in.hand_v.y, in.hand_v.z);
+                const bool ready = arm && in.hand_valid && in.mouth_valid && in.cold_one_valid &&
+                                   in.snapshot_fresh;
+                const float gap = Length(in.cold_one_mouth - in.mouth);
+                if (steady_ns_ - cold_one_said_ns_ >= 1'000'000'000) { // once a second, held
+                    cold_one_said_ns_ = steady_ns_;
+                    out.Log("COLD ONE: held" + std::string{ready ? "" : " (not ready)"} +
+                            ": its mouth " + std::to_string(100.0f * gap).substr(0, 5) +
+                            " cm from yours (drunk within " +
+                            std::to_string(100.0f * ColdOne::SipZoneM).substr(0, 3) +
+                            "), tipped " + std::to_string(in.cold_one_tip).substr(0, 5) +
+                            " (pours at " +
+                            std::to_string(ColdOne::PourTip(cold_one_sip_.Level())).substr(0, 5) +
+                            "), fizz " + std::to_string(cold_one_shake_.Fizz()).substr(0, 4) +
+                            ", " + std::to_string(cold_one_sip_.Gulps()) + " swallowed");
+                }
+                if (cold_one_sip_.Update(steady_ns_, ready, gap, in.cold_one_tip)) {
+                    out.Haptics(Haptic::Use);
+                    out.Log("COLD ONE: a swallow (" + std::to_string(cold_one_sip_.Gulps()) +
+                            " of " + std::to_string(ColdOne::BottleSips) + "), its mouth " +
+                            std::to_string(100.0f * gap).substr(0, 4) + " cm from yours, tipped " +
+                            std::to_string(in.cold_one_tip).substr(0, 5));
+                }
+                return; // cosmetic only, as Kos Lights
+            }
             if (tool_busy_) {
                 ToolBusyTick(c, in, out);
                 return;
@@ -5910,9 +6038,8 @@ private:
             if (mouth_item_ && AtMouth(c, in, out, arm)) {
                 return;
             }
-            // quick_use_wipe: applied by a stroke along the blade (left_scheme=1: the trigger's
-            // deliberate pull below still uses it, as an item to eat).
-            if (wipe_item_ && AtBlade(c, in, out, arm)) {
+            if (wipe_item_) {
+                AtBlade(c, in, out, arm);
                 return;
             }
             if (stab_item_) {
@@ -6129,12 +6256,8 @@ private:
         return true;
     }
 
-    // quick_use_wipe: a blade-wipe item (WipeOf) used through the game's own UseGoods (never one
-    // latched to the game's animation).
-    [[nodiscard]] bool WipeItem(const Config& c, std::int32_t goods) const {
-        const UseKind u = Classify(goods).use;
-        return c.wipe && c.instant && WipeOf(goods) &&
-               (u == UseKind::Instant || u == UseKind::Bullet) && !latched(goods);
+    static bool WipeItem(const Config& c, std::int32_t goods) {
+        return c.wipe && WipeOf(goods);
     }
 
     // The blade-wipe item against the right weapon's blade (WipeDetector on the newest contact
@@ -6142,20 +6265,8 @@ private:
     // the blade completes: the game's own use at once (no animation; its buff on the weapon), the
     // ignite thump when the game takes it. A stroke within the cooldown waits on the blade for it;
     // one the game says cannot be used now is refused (the deny tick; it stays in the hand, a new
-    // stroke tries again). The two-handed grip on the handle: nothing until it lets go. True:
-    // handled this frame.
-    bool AtBlade(const Config& c, const Input& in, Output& out, bool arm) {
-        // No blade to wipe it on (fists, a weapon whose hit capsule is not known, a whip's handle
-        // too short, no sample from the hunter's model): once WipeNoBladeS after the take passed
-        // without one, the paper is not left unusable in the hand (NoBlade).
-        if (in.wipe_fresh && in.wipe.goods == held_goods_ && in.wipe.valid &&
-            in.wipe.length >= c.wipe_cfg.min_length_m) {
-            wipe_blade_ = true;
-        }
-        if (!wipe_blade_ && in.t - wipe_.HeldSince() >= WipeNoBladeS) {
-            NoBlade(c, in, out);
-            return false;
-        }
+    // stroke tries again). The two-handed grip on the handle suspends the wipe.
+    void AtBlade(const Config& c, const Input& in, Output& out, bool arm) {
         const bool was = wipe_.Touching();
         bool done = false;
         // A hitch of the game (no rendered frame, no sample) up to WipeGapS mid-stroke keeps the
@@ -6230,7 +6341,7 @@ private:
         out.wipe_progress = wipe_.Progress();
         out.wipe_teeth = wipe_.TakeTeeth();
         if (!done || in.t - last_use_ < c.use_cooldown_s) {
-            return false;
+            return;
         }
         char detail[260];
         if (c.wipe_cfg.rub && wipe_.DoneKind() == 2) {
@@ -6259,9 +6370,13 @@ private:
         if (in.snapshot_fresh && !in.snapshot.slot[static_cast<std::size_t>(held_slot_)].usable) {
             Deny(out, std::string{"on the blade: the game says it cannot be used now ("} + detail +
                           ")");
-            return true;
+            return;
         }
         last_use_ = in.t;
+        if (!c.instant || latched(held_goods_)) {
+            StartSquare(c, in, out);
+            return;
+        }
         Request& r = Send(out, c.select && in.snapshot.selected != held_slot_ ? held_slot_ : -1,
                           Action::Use, in);
         r.wipe = 1;
@@ -6269,7 +6384,6 @@ private:
         Enter(Phase::Waiting);
         wait_t_ = in.t;
         out.Log("USE goods=" + std::to_string(held_goods_) + " wiped along the blade: " + detail);
-        return true;
     }
 
     // quick_use_wipe's rub (WipeConfig::rub): what the log says, so a session shows what failed
@@ -6373,37 +6487,6 @@ private:
                           100.0f * along, 100.0f * in.wipe.length, where);
             out.Log(text);
         }
-    }
-
-    // quick_use_wipe with no blade to wipe on (AtBlade): the paper is used as with quick_use_wipe=0
-    // instead: the hold ring (quick_hold_use; it starts filling now), else the trigger's
-    // deliberate pull (left_scheme=1; left_scheme=2 without the ring: let go, back).
-    void NoBlade(const Config& c, const Input& in, Output& out) {
-        const char* why = !in.wipe_fresh || in.wipe.goods != held_goods_ ? "no sample of it"
-                          : !in.wipe.valid                              ? "no blade known"
-                                                                        : "the blade too short";
-        wipe_item_ = false;
-        wipe_.End();
-        out.wipe_touch = false;
-        out.wipe_progress = 0.0f;
-        if (c.hold_use && HoldOf(held_goods_) != HoldKind::None) {
-            hold_item_ = true;
-            hold_use_ = hold_spent_ = false;
-            hold_from_ = hold_from_base_ = in.t;
-            hold_from_ns_ = hold_from_base_ns_ = steady_ns_;
-            hold_len_ = std::max(c.hold_use_s, 0.1f);
-            hold_lost_ = 0.0;
-            hold_lost_frames_ = 0;
-            char text[160];
-            std::snprintf(text, sizeof(text),
-                          "WIPE: nothing to wipe it on (%s): HOLD to use instead, the ring fills "
-                          "over %.2f s",
-                          why, hold_len_);
-            out.Log(text);
-            return;
-        }
-        out.Log(std::string{"WIPE: nothing to wipe it on ("} + why +
-                (c.left_scheme == 2 ? "): let go, back" : "): the trigger's pull uses it"));
     }
 
     // quick_hold_use: a misc item used by holding it (HoldOf), never one the mouth or the paper
@@ -7413,7 +7496,7 @@ private:
         // quick_tap_pick: taken with the grip still held (the squeeze that opened the fan, kept),
         // letting go of the grip puts it back; taken without, a new squeeze does.
         grip_take_held_ = c.tap_pick && grip_on_;
-        if (s.goods == Cigarette::Goods) {
+        if (Cosmetic(s.goods)) {
             if (in.arm_weight < c.arm_min) { out.Haptics(Haptic::Deny); return; }
             Grab(c, in, out, slot, via, detail);
             trigger_hold_ = true;
@@ -8645,6 +8728,7 @@ private:
         s.held_slot = static_cast<std::int8_t>(in_hand ? held_slot_ : -1);
         s.held_goods = in_hand ? held_goods_ : -1;
         s.cigarette_toss = cigarette_toss_;
+        s.cold_one_thrown = cold_one_thrown_;
         s.cigarette_puff = in_hand && held_goods_ == Cigarette::Goods
                               ? cigarette_puff_ : Cigarette::Puff{};
         const bool cigarette = in_hand && held_goods_ == Cigarette::Goods;
@@ -8653,6 +8737,11 @@ private:
         s.cigarette_ready = cigarette ? cigarette_ready_ : 0;
         s.cigarette_puffs = cigarette ? cigarette_puffs_ : 0;
         s.cigarette_notice = cigarette_notice_;
+        s.notice_goods = notice_goods_;
+        const bool beer = in_hand && held_goods_ == ColdOne::Goods;
+        s.cold_one_level = beer ? cold_one_sip_.Level() : 1.0f;
+        s.cold_one_fizz = beer ? cold_one_shake_.Fizz() : 0.0f;
+        s.cold_one_gulps = beer ? cold_one_sip_.Gulps() : 0;
         s.held_session_ns = in_hand ? hold_from_base_ns_ : 0;
         const bool eye = in_hand && held_goods_ == BlackskyEye::Goods &&
                          tool_gesture_ == ToolGesture::Eye;
@@ -8778,12 +8867,20 @@ private:
     std::int32_t regrab_slot_{-1};
     std::int32_t regrab_goods_{-1};
     Cigarette::Drag cigarette_drag_{};
+    ColdOne::Shake cold_one_shake_{}; // the Great Cold One in the hand
+    ColdOne::Sip cold_one_sip_{};
+    std::int64_t cold_one_said_ns_{0}; // its once-a-second log line
     float cigarette_near_{-1.0f}; // this hold: Scene::cigarette_near and its counts
     std::uint32_t cigarette_frames_{}, cigarette_ready_{}, cigarette_puffs_{};
     Cigarette::Puff cigarette_puff_{};
     Cigarette::Toss cigarette_toss_{};
+    ColdOne::Thrown cold_one_thrown_{};
     Cigarette::Puff cigarette_notice_{};
     std::uint32_t cigarette_gift_seen_{0};
+    std::uint32_t cold_one_gift_seen_{0};
+    std::uint32_t cold_one_hand_take_seen_{0};
+    ColdOne::HandTake cold_one_hand_take_{};
+    std::int32_t notice_goods_{Cigarette::Goods};
     double regrab_from_{0.0};
     double regrab_until_{0.0};
     std::int32_t hover_slot_{-1};
@@ -8877,7 +8974,6 @@ private:
     bool wipe_use_{false};
     WipeDetector wipe_{};
     std::uint32_t wipe_serial_{0};
-    bool wipe_blade_{false}; // a blade to wipe on was measured since the take
     bool wipe_cue_logged_{false}; // the find cue's start logged for this take
     int wipe_moves_logged_{0};    // WipeDetector::BladeMoves() last logged
     // The rub's log (RubLog): this touch's start and its refused strokes then, the refused strokes
@@ -8888,7 +8984,6 @@ private:
     double rub_refused_log_t_{-1.0};
     double rub_near_since_{-1.0};
     double rub_near_log_t_{-1.0};
-    static constexpr double WipeNoBladeS = 0.5;
     static constexpr double WipeGapS = 0.4; // a game hitch mid-stroke up to this keeps it
     // quick_hold_use: the item in the hand is used by holding it (hold_item_): its ring fills
     // from hold_from_ (hold_from_ns_) over hold_len_ s; hold_lost_: how long the game has held

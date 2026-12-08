@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 #pragma once
 
@@ -82,13 +82,20 @@ inline constexpr std::array<Forced, 1> FirstPersonForced{{{"first_person", "1"}}
 // the flat screen (doors, levers, lamps and arrivals, ladders, NPCs, the Doll, fog gates, throws)
 // and no ladder skip. Chests, doors, lamp lighting and pickups already play the hunter's animation
 // in third person (vr_interactions and pickup_instant are first person only). The game's own lamp
-// menu too (2026-11-09: our lamp page in gamepad first person only).
-inline constexpr std::array<Forced, 5> ThirdPersonForced{{
+// menu too (the user, 2026-11-09: our lamp page in gamepad first person only).
+// Always a smooth turn (the user, 2026-12-07: "Always smooth for gamepad + third person"): the
+// view turns in the frame of a snap, but the game's follow camera swings its position round the
+// hunter over about 0.3 s after it and stops 10 degrees short (measured in the mock: 30 degrees
+// apart at the snap, 11 after 0.3 s, 10 for good), and its collision can cut that swing short:
+// "a little jittery ... as if I see one old frame". Turned smoothly the two move together. The
+// speed is the player's own (smooth_turn_deg_per_s).
+inline constexpr std::array<Forced, 6> ThirdPersonForced{{
     {"first_person", "0"},
     {"cinematic", "0"},
     {"cinematic_lamps", "0"},
     {"cinematic_ladder_skip", "0"},
     {"lamp_travel", "0"},
+    {"snap_turn_deg", "0"},
 }};
 
 // Calls `f(key, value)` for each setting the style sets (none for Motion).

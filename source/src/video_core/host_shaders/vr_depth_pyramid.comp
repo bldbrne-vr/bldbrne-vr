@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 #version 450
 
 // VrDepthPyramid (vr_depth_pyramid.h): the AO pass's depth, both eyes, in blocks of 2 to 32 texels

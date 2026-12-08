@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 #include <array>
 #include <atomic>
 #include <charconv>
@@ -14,6 +14,7 @@
 #include "common/logging/log.h"
 #include "common/thread.h"
 #include "core/emulator_settings.h"
+#include "core/vr/bloodborne_enemy_bars.h"
 #include "core/vr/hook_util.h"
 #include "core/vr/soft_save.h"
 #include "core/vr/soft_save_backup.h"
@@ -64,6 +65,7 @@ constexpr std::array<u8, 75> ReturnSignature = {
 u8* base{};
 std::atomic<bool> enabled{};
 std::atomic<bool> death_pending{}, lantern_pending{};
+BossGuard boss_guard; // (the game's main thread: Tick)
 std::unique_ptr<Xbyak::CodeGenerator> tick_code, title_code;
 std::recursive_mutex io_mutex;
 struct Handle {
@@ -526,6 +528,7 @@ void ClearSnapshot() {
         }
     }
     if (lantern_pending.exchange(false, std::memory_order_acq_rel)) {
+        boss_guard.End(); // a lantern, or a slain boss (BossKilled)
         ClearSnapshot();
         return;
     }
@@ -601,6 +604,14 @@ void ClearSnapshot() {
             }
         }
         Publish();
+        // A boss fight (soft_save_policy.h BossGuard): its bar shown; over with the hunter's death
+        // or a load (blocked), and after a minute with no bar.
+        const auto now_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - epoch).count();
+        if (blocked)
+            boss_guard.End();
+        else if (Bloodborne::BossBarsShown() > 0)
+            boss_guard.Bar(now_ms);
         if (death_pending.exchange(false, std::memory_order_acq_rel) && has_snapshot && Offline())
             Mailbox().Death();
         if (test_delay && !test_save_sent && !blocked) {
@@ -632,6 +643,13 @@ void ClearSnapshot() {
                 Publish();
                 return;
             }
+            if (boss_guard.Fighting(now_ms)) {
+                message = BossFightMessage;
+                Publish();
+                LOG_INFO(Core, "VR soft save: refused: a boss fight is on (its bar {:.1f} s ago)",
+                         static_cast<double>(now_ms - boss_guard.seen_ms) * 1e-3);
+                return;
+            }
             std::scoped_lock lock(io_mutex);
             if (Read<s32>(game + 0x1554) != 0 || !handles.empty()) {
                 message = "The game is saving. Try Soft save again in a moment.";
@@ -658,6 +676,14 @@ void ClearSnapshot() {
     if (phase == Phase::Saving) {
         if (blocked) {
             Abort(std::string("Soft save cancelled: ") + blocked);
+            return;
+        }
+        // The boss's bar came up while the game was still writing (the request was a moment
+        // before it): no snapshot from inside the fight. The one before it is untouched.
+        if (Bloodborne::BossBarsShown() > 0) {
+            boss_guard.Bar(
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - epoch).count());
+            Abort(BossFightBeganMessage);
             return;
         }
         std::scoped_lock lock(io_mutex);

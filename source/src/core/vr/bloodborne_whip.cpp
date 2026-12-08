@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 
 #include <algorithm>
 #include <array>
@@ -41,6 +41,7 @@
 #include "core/vr/bow_channel.h"
 #include "core/vr/c0000_skeleton.h"
 #include "core/vr/combat_channel.h"
+#include "core/vr/bloodborne_quickitems.h"
 #include "core/vr/cutter_path.h"
 #include "core/vr/hook_util.h"
 #include "core/vr/kos_lash.h"
@@ -254,6 +255,10 @@ struct ArmOut {
     s64 fast_ns{0};
     bool lashing{false};
     B::Vec3 grip{};
+    bool sagging{};
+    bool casting{};
+    unsigned stroke{};
+    bool refused{};
 };
 SeqLock<ArmOut> g_arm_out;
 std::atomic<u64> g_hook_calls{0};
@@ -356,7 +361,8 @@ s32 Variation(const u8* chr) {
 constexpr float CarryTurnDeg = 12.0f;
 
 // The Kos Parasite's swing read off your controller (KosSwingFrame, below): its last place, held
-// a moment while the runtime loses it.
+// a moment while the runtime loses it. (The names say Kos: it had them first, 2026-11-09. The
+// Beast Cutter's chain uses KosSwingFrame, KosSwingHold and KosSnap as well since 2026-12-01.)
 struct KosSwingHold {
     B::Vec3 rel{};  // the controller from your head (tracking space, m)
     B::Vec3 line{}; // its line (grip -Z)
@@ -370,6 +376,8 @@ constexpr s64 KosSwingGraceNs = 250 * Ms;
 // behind and sprang back (a review, 2026-11-09). In the frame the hand jumps the tendrils go with
 // it rigidly, its last frame with it. The jump can reach the bones a frame or two after the
 // heading: a window of SnapWindow frames, the first jump of SnapJumpM in it carried.
+// The Beast Cutter's chain too (the hook, before its stroke's own readings): his body follows the
+// view at 8 degrees a frame, under CarryTurnDeg, so the hunter's-turn carry never took a snap turn.
 class KosSnap {
 public:
     static constexpr int SnapWindow = 3;
@@ -463,6 +471,7 @@ struct HookState {
     W::Kos::Return kos_return{};
     W::Kos::Pulse kos_pulse{};
     W::CutterLab kos_lab{}; // its dials this frame (the stroke's own return)
+    // The swing-path lash's source and snap turn (the Kos tendril's and the Beast Cutter's):
     bool kos_tracked{false}; // its path read off the controller (KosSwingFrame) last frame
     KosSwingHold kos_hold{};
     KosSnap kos_snap{};
@@ -961,11 +970,7 @@ bool KosSwingFrame(int xr_hand, s64 now, KosSwingHold& hold, W::PathFrame& pf) {
         hold.have = false;
         return false;
     }
-    pf.hand = pf.eye + B::TrackingToWorld(hold.rel, at.base_yaw, at.world_scale);
-    pf.weapon = B::TrackingToWorld(hold.line, at.base_yaw, 1.0f);
-    pf.feet = pf.eye;
-    pf.facing = B::TrackingToWorld({0.0f, 0.0f, -1.0f}, at.base_yaw, 1.0f);
-    pf.body_ok = true;
+    W::ReadFromView(pf, hold.rel, hold.line, at.base_yaw, at.world_scale);
     return true;
 }
 
@@ -1320,17 +1325,25 @@ void PS4_SYSV_ABI WhipHook(u8* node) {
     // The Arm's tentacle and bladed tip have fixed lengths. Reuse the checked
     // part-animation tail so skinning and native hit dummies see the same pose.
     static AmygdalanArm::Motion arm;
+    static bool pressed_before = true, suppress_press = false;
+    static s64 wag_start{};
+    static int wag_ticks{};
+    static bool straight_press{};
     static u8* arm_node = nullptr;
     static s64 arm_stamp = 0;
     static s32 arm_clip = -1;
     static std::array<B::QsTransform, 3> arm_bones{}; // the lash stretches links 2 and 3 too
     static bool arm_cached = false, arm_hunter = false;
+    static bool arm_was_pinned = false;
     static B::Vec3 arm_position{};
     static float arm_yaw{};
     static u8* arm_chr = nullptr;
     if (r.variation == 2500) {
         if (arm_node != node || arm_chr != r.chr) {
             arm.Clear(); // a new part or hunter: its neutral pose again
+            pressed_before = true;
+            suppress_press = false;
+            wag_start = 0;
             arm_node = node;
             arm_chr = r.chr;
             arm_stamp = 0;
@@ -1339,7 +1352,10 @@ void PS4_SYSV_ABI WhipHook(u8* node) {
         const bool closing = playing == AmygdalanArm::ClosingClip;
         if ((!r.drive && !(r.arm_release && closing)) || !pose_grip || count != 4) {
             // A gap: the chain starts again after it, the neutral pose kept (Motion::Pause).
-            if (arm_stamp != 0) arm.Pause();
+            if (arm_stamp != 0) {
+                arm.Pause();
+                g_arm_out.Store({});
+            }
             arm_stamp = 0;
             arm_cached = arm_hunter = false;
             return;
@@ -1361,7 +1377,22 @@ void PS4_SYSV_ABI WhipHook(u8* node) {
         // The right trigger held in form B (core/vr/amygdalan_hook.h OwnsTrigger): the tentacle
         // lashes out, taking the arm over from an attack's clip too (AmygdalanArm::Motion).
         const auto intent = W::LatestSwingInput(now, SpeedFreshNs);
-        const bool lash = !closing && intent.arm_lash;
+        const bool pressed_now = !closing && intent.arm_trigger == W::ArmTrigger::Held &&
+                          now - intent.ns <= AmygdalanHook::MaxAgeNs;
+        const bool cooling = now < AmygdalanHook::recovery_until.load(std::memory_order_relaxed);
+        if (pressed_now && !pressed_before)
+            straight_press = intent.arm_speed < AmygdalanArm::FireMps;
+        if (!pressed_now) suppress_press = false;
+        if (cooling && pressed_now) {
+            suppress_press = true;
+            if (!pressed_before) {
+                wag_start = intent.arm_speed < AmygdalanArm::FireMps && !arm.Out() ? now : 0;
+                wag_ticks = 0;
+                if (!wag_start) Combat::PushMeleeEvent({Combat::MeleeEventKind::ArmRefusal, 1, 1.f, 0.f, now});
+            }
+        }
+        pressed_before = pressed_now || intent.arm_trigger == W::ArmTrigger::Unavailable;
+        const bool lash = pressed_now && !suppress_press;
         // Ours while out (a strike, a jab, a hook or folding back), a clip started or not.
         // Opening must first reach idle: never capture a transform's pose as the permanent rest.
         const bool ours = !closing && (idle || arm.HasNeutralPose());
@@ -1387,7 +1418,7 @@ void PS4_SYSV_ABI WhipHook(u8* node) {
         bool on_enemy = false;
         if (AmygdalanHook::Enabled() && B::IsFinite(grip.q))
             AmygdalanHook::hand_turn.Store({now, reinterpret_cast<u64>(r.chr), grip.q});
-        if (AmygdalanHook::Enabled() && !closing) {
+        if (lash && AmygdalanHook::Enabled()) {
             const auto fresh = [&](s64 ns, u64 player) {
                 return ns > 0 && now >= ns && now - ns <= AmygdalanHook::MaxAgeNs &&
                        player == reinterpret_cast<u64>(r.chr);
@@ -1400,8 +1431,11 @@ void PS4_SYSV_ABI WhipHook(u8* node) {
             } else if (latch.attached && fresh(latch.ns, latch.player)) {
                 hooked = latch.point;
                 on_enemy = true;
+            } else if (latch.escaped && arm_cached && arm_was_pinned && fresh(latch.ns, latch.player)) {
+                arm.BeginBreakaway(arm_bones);
             }
         }
+        arm_was_pinned = on_enemy;
         std::array<B::QsTransform, 4> clip{}, out{};
         std::copy_n(loc.begin(), 4, clip.begin());
         // Once initialized at idle, controller motion owns form B, including native attack clips.
@@ -1421,6 +1455,7 @@ void PS4_SYSV_ABI WhipHook(u8* node) {
             if (HunterFrame(r.chr, feet, facing, side) && B::IsFinite(facing))
                 launch.heading = facing;
         }
+        const bool recoil_frame = arm.Recoiling() && !on_enemy && !closing;
         arm_cached = closing ? arm.Close(clip, grip, dt, out)
                      : ours
                          ? arm.Update(clip, grip, dt, out, lash, floor_y,
@@ -1430,7 +1465,30 @@ void PS4_SYSV_ABI WhipHook(u8* node) {
             LOG_INFO(Core, "VR Arm motion: {} (controller {:.2f} m/s, trigger {})",
                      arm.Out() ? "out" : "folded", intent.arm_speed, lash);
         if (arm_cached) {
+            if (intent.arm_trigger == W::ArmTrigger::Unavailable) arm.DisarmCast();
             if (on_enemy) AmygdalanArm::AimTip(out, W::ApplyInverse(grip, hooked));
+            if (closing || on_enemy || arm.Out() || intent.arm_speed >= AmygdalanArm::FireMps)
+                wag_start = 0;
+            if (wag_start) {
+                const float age = static_cast<float>(now - wag_start) * 1e-9f;
+                if (age >= .73f || age < 0.f) wag_start = 0;
+                else {
+                    const auto ease = [](float t) { t = std::clamp(t, 0.f, 1.f); return t*t*(3.f-2.f*t); };
+                    if (age >= (wag_ticks == 0 ? .23f : .46f) && wag_ticks < 2) {
+                        Combat::PushMeleeEvent({Combat::MeleeEventKind::ArmRefusal, 1, 0.f, 0.f, now});
+                        wag_ticks = age >= .46f ? 2 : 1;
+                    }
+                    const float lift = ease(age/.14f)*(1.f-ease((age-.55f)/.18f));
+                    constexpr float times[]{0.f,.13f,.23f,.35f,.46f,.58f,.73f};
+                    constexpr float degrees[]{0.f,0.f,-12.f,14.f,-10.f,9.f,0.f};
+                    int i = 1;
+                    while (i < 6 && age > times[i]) ++i;
+                    const float w = ease((age-times[i-1])/(times[i]-times[i-1]));
+                    const float angle = std::lerp(degrees[i-1],degrees[i],w)*B::Pi/180.f;
+                    out[2].q = B::Normalize(out[2].q * B::AxisAngle({1,0,0}, .085f*lift));
+                    out[3].q = B::Normalize(out[3].q * B::AxisAngle({0,1,0}, angle));
+                }
+            }
             arm_bones = {out[1], out[2], out[3]};
             B::ToHavok(out[1], local[1]);
             B::ToHavok(out[2], local[2]);
@@ -1441,18 +1499,25 @@ void PS4_SYSV_ABI WhipHook(u8* node) {
             static bool arm_have_tip = false;
             static s64 arm_fast_ns = 0;
             const B::Vec3 tip = W::Apply(grip, AmygdalanArm::TipOf(arm_cached ? out : clip));
-            if (arm_have_tip && dt > 0.0f && dt <= 0.1f &&
-                B::Length(tip - arm_tip) >= ArmHurtTipMps * dt)
+            const bool continuous = arm_have_tip && dt > 0.f && dt <= .1f && !recoil_frame &&
+                                    B::LengthSq(tip - arm_tip) <= 2.25f;
+            if (!continuous)
+                arm_fast_ns = 0; // tracking discontinuities and cosmetic snapback cannot hit
+            else if (B::LengthSq(tip - arm_tip) >= ArmHurtTipMps * ArmHurtTipMps * dt * dt)
                 arm_fast_ns = now;
             arm_tip = tip;
             arm_have_tip = B::IsFinite(tip);
-            g_arm_out.Store({now, arm.Out(), arm_fast_ns, arm.Out() && !on_enemy, grip.t});
+            g_arm_out.Store({now, arm.Out(), arm_fast_ns, arm.Out() && !on_enemy, grip.t,
+                             arm.Sagging() && !on_enemy && !recoil_frame,
+                             arm.Casting() && straight_press && !on_enemy && !closing,
+                             arm.Stroke(), suppress_press || cooling});
         }
         g_out.Store(HookOut{}); // never inherit the previous whip's damage-window hold
         return;
     }
     if (arm_node != nullptr) {
         arm.Clear();
+        g_arm_out.Store({});
         arm_node = nullptr;
         arm_stamp = 0;
         arm_chr = nullptr;
@@ -1624,6 +1689,25 @@ void PS4_SYSV_ABI WhipHook(u8* node) {
     }
     const float cap = MaxExtension(r, kind);
     const float light_cap = MaxExtension(r, 0);
+    // The Beast Cutter on a snap turn (KosSnap, as the Kos Parasite's tendrils below; the user,
+    // 2026-12-01: "it flies off the chain and wiggles uncontrollably, then does the rollback"):
+    // the hand jumps round the eye in one frame and the chain goes with it rigidly, its last
+    // frame with it. His own turn never carried it (he follows the view at 8 degrees a frame,
+    // under CarryTurnDeg). Before the stroke's own readings below: the jump is no stroke.
+    bool snapped = false;
+    if (r.variation == 2400 && h.have_prev && h.chain.Ready() && h.kos_snap.Step(h.prev, grip)) {
+        const B::Quat rq =
+            B::Normalize(B::Normalize(grip.q) * B::Conjugate(B::Normalize(h.prev.q)));
+        h.chain.Carry(rq, h.prev.t, grip.t);
+        h.prev = grip;
+        h.have_front = false;
+        snapped = true;
+        if (g_log >= 1) {
+            LOG_INFO(Core, "VR whip: Beast Cutter: a snap turn: the chain carried round with the "
+                           "hand (#{})",
+                     h.kos_snap.Carries());
+        }
+    }
     bool recall = false;
     float throw_share = 1.0f; // of the swing's speed that may start a payout
     bool turning = false;     // a stroke turning back: the chain comes in for the next
@@ -1743,8 +1827,10 @@ void PS4_SYSV_ABI WhipHook(u8* node) {
     float s_target = h.payout.Step(pay_speed, cap, dt, pc, forced_in);
     h.forced_in = forced_in;
     if (thrown && lab.on && lab.path_model) {
-        // The swing-path lash: its length from the swing's momentum (core/vr/cutter_path.h; the
-        // head and the hunter read as the trace records them, so a replay sees the same).
+        // The swing-path lash: its length from the swing's momentum (core/vr/cutter_path.h).
+        // Read off the controller in the view's frame (KosSwingFrame) while it is tracked; else
+        // the hand bone and the hunter's frame as the trace records them (what an offline replay
+        // of a trace reads: it has no controller, so a replay sees his walk and turns as before).
         W::PathFrame pf{};
         pf.dt = dt;
         pf.hand = grip.t;
@@ -1752,6 +1838,7 @@ void PS4_SYSV_ABI WhipHook(u8* node) {
         pf.forced_in = forced_in;
         pf.impact = h.chain.Impact();
         pf.cap = cap;
+        pf.hold_overhead = r.variation == 2400;
         B::Vec3 feet{}, fwd{}, left{};
         pf.body_ok = HunterFrame(r.chr, feet, fwd, left) && B::IsFinite(feet) && B::IsFinite(fwd);
         pf.feet = feet;
@@ -1766,12 +1853,12 @@ void PS4_SYSV_ABI WhipHook(u8* node) {
                                             at.base_yaw, 1.0f);
             pf.head_ok = true;
         }
-        if (kos) {
-            const bool tracked = KosSwingFrame(1, now, h.kos_hold, pf);
-            if (tracked != h.kos_tracked) {
-                h.path.Reset();
-                h.kos_tracked = tracked;
-            }
+        // (The Kos Parasite's tendril and, since 2026-12-01, the Beast Cutter's chain. A change
+        // of source restarts the path: one frame across two frames is no swing.)
+        const bool tracked = KosSwingFrame(1, now, h.kos_hold, pf);
+        if (tracked != h.kos_tracked) {
+            h.path.Reset();
+            h.kos_tracked = tracked;
         }
         s_target = h.path.Step(pf, lab);
         if (kos) {
@@ -1924,7 +2011,8 @@ void PS4_SYSV_ABI WhipHook(u8* node) {
         if (body && h.have_body && now - h.body_ns < 100 * Ms) {
             const float turn = std::atan2(h.body_fwd.z * fwd.x - h.body_fwd.x * fwd.z,
                                           B::Dot(h.body_fwd, fwd));
-            if (std::abs(turn) > CarryTurnDeg * B::Deg) {
+            // (Not on top of a snap turn's carry above: the chain already went with the hand.)
+            if (std::abs(turn) > CarryTurnDeg * B::Deg && !snapped) {
                 const B::Quat rq = B::AxisAngle({0.0f, 1.0f, 0.0f}, turn);
                 h.chain.Carry(rq, h.body_pos, feet);
                 h.have_front = false; // the carry is no swing of the chain
@@ -2025,7 +2113,10 @@ void PS4_SYSV_ABI WhipHook(u8* node) {
         const bool audible = r.variation == 2400 && r.drive && want;
         // The clink waits for the links to settle into the closed blade (the chain is at `grip`).
         const float shape = audible && ext <= 1.001f ? h.chain.ClosedDeviation(grip) : 0.0f;
-        const auto sound = h.recall_sound.Step(audible, s_target <= 1.001f, ext, shape, dt);
+        // (A slip of the chain comes back in silence; the trigger's reel-in always sounds.)
+        const float loud = 1.0f + ws.recall_sound_min_m / std::max(h.links, 0.05f);
+        const auto sound =
+            h.recall_sound.Step(audible, s_target <= 1.001f, ext, shape, dt, loud, compact);
         float pan = 0.0f;
         if (audible && B::LatestHands(hands) && hands.head_valid &&
             B::LatestAnchor(anchor) && anchor.valid && now >= hands.steady_ns &&
@@ -2130,6 +2221,22 @@ void PS4_SYSV_ABI WhipHook(u8* node) {
     // is back on its stick).
     const float tip_speed = h.chain.TipSpeed();
     const float reach = B::Length(p[r.n - 1]);
+    // A lash at an enemy's Molotov blows it up (the user, 2026-12-01: a whip's chain is no blade
+    // for the swat, "a whip lash should make it blow up instead"): while the chain moves fast
+    // enough to hurt and an enemy's bottle is in flight (one atomic load otherwise), the chain's
+    // points go to the quick items' render tick (bloodborne_quickitems.cpp LashBottles). The
+    // Threaded Cane's and the Beast Cutter's whip.
+    if ((r.variation == 2200 || r.variation == 2400) && tip_speed >= W::HurtTipSpeed &&
+        h.chain.Ready() && QuickItemsLashWanted()) {
+        static_assert(W::MaxPoints <= LashMaxPoints);
+        std::array<std::array<float, 3>, W::MaxPoints> points{};
+        const int count = std::min(r.n, W::MaxPoints);
+        for (int i = 0; i < count; ++i) {
+            const B::Vec3 at = h.chain.Point(i);
+            points[static_cast<size_t>(i)] = {at.x, at.y, at.z};
+        }
+        QuickItemsLash(points.data(), count);
+    }
     if (tip_speed >= W::HurtTipSpeed) {
         h.fast_ns = now; // the chain hurts (bloodborne_melee.cpp: WhipChainNow)
     }
@@ -2894,12 +3001,14 @@ bool IsWhipRow(const VR::Melee::MoveRow* row) {
 }
 
 bool WhipHoldsWindow(const Combat::MeleeWindow& w, s64 now_ns) {
-    if (!g_hooked || w.open || w.close_ns == 0) {
+    if (!g_hooked || w.open || w.close_ns == 0 || now_ns < w.close_ns) {
         return false;
     }
     // The Amygdalan Arm's lash: out and fast (its own state; the chain's is empty then).
     ArmOut a{};
     if (g_arm_out.Load(a) && now_ns >= a.ns && now_ns - a.ns <= 100 * Ms) {
+        if (a.sagging && now_ns - w.close_ns < 800 * Ms)
+            return true; // keep the native capsule active; damage still requires actual contact
         return a.out && now_ns - w.close_ns < ArmHoldAfterCloseNs &&
                now_ns - a.fast_ns <= FastRecentNs;
     }
@@ -2963,7 +3072,7 @@ ArmLashState ArmLashNow(s64 now_ns) {
         !B::IsFinite(a.grip)) {
         return {};
     }
-    return {true, a.lashing, a.grip};
+    return {true, a.lashing, a.grip, a.casting, a.stroke, a.refused};
 }
 
 WhipChainState WhipChainNow(s64 now_ns) {

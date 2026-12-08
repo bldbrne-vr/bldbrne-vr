@@ -1,9 +1,9 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
 // Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
-// Licensed under the GNU Affero General Public License v3.0 or later (LICENSES/AGPL-3.0-or-later.txt).
-// You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
-// keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
-// licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
 #include "core/vr/bloodborne_shoulder.h"
 #include "common/logging/log.h"
 #include "common/thread.h"
@@ -12,6 +12,7 @@
 #include "core/vr/shoulder_equipment.h"
 #include "core/vr/vr_session.h"
 #include <array>
+#include <atomic>
 #include <cstdlib>
 #include <memory>
 #include <mutex>
@@ -70,7 +71,14 @@ u8* current_player{};
 u8* current_data{};
 s64 last_tick{};
 std::array<E::Remembered, 2> remembered{};
-std::array<bool, 2> empty_selected{};
+// A hand the shoulder made bare: its remembered slot is selected and holds bare fists. Only
+// these two bits cross to the presenter's per-hand read (no lock there); every writer holds
+// `mutex`.
+std::atomic<unsigned> unarmed_mask{};
+// The equipment update's own word on each hand, for the input thread (RequestShoulderCycle): its
+// other slot holds a weapon. The input thread never follows the game's pointers itself (it read
+// the hunter's equipment while the game could be replacing it, until 2026-12-06).
+std::array<bool, 2> cycle_ready{};
 struct Request {
     bool pending{}, unarmed{}, cycle{};
     u8* player{};
@@ -218,13 +226,19 @@ void PS4_SYSV_ABI Refresh(u8* player, void*, u8* player_data) {
                        now - body.steady_ns < 250'000'000 && body.driven;
     std::lock_guard lock(mutex);
     if (player != current_player || player_data != current_data) {
+        // Another hunter object (a death, a lamp, a load): what the shoulder put away is
+        // forgotten. It was the game's own unequip: the weapon is in the inventory, and goes
+        // back into its slot from the equipment menu. Kept in memory only (the user,
+        // 2026-12-06: no file beside the save; "it's ok if it doesn't survive a save/load").
         remembered = {};
-        empty_selected = {};
+        unarmed_mask.store(0, std::memory_order_relaxed);
+        cycle_ready = {};
         requests = {};
     }
     current_player = player;
     current_data = player_data;
     last_tick = now;
+    unsigned unarmed = 0;
     for (unsigned side = 0; side < 2; ++side) {
         auto& item = remembered[side];
         if (item.slot >= 0 &&
@@ -246,10 +260,12 @@ void PS4_SYSV_ABI Refresh(u8* player, void*, u8* player_data) {
                                        : "restore remembered weapon",
                      changed ? "applied" : "refused");
         }
-        empty_selected[side] =
-            item.slot >= 0 && Read<s32>(equipment + E::Selected + 4 * side) == item.slot &&
-            Read<s32>(equipment + E::Ids + 4 * (2 * item.slot + side)) == E::BareFists;
+        if (item.slot >= 0 && Read<s32>(equipment + E::Selected + 4 * side) == item.slot &&
+            Read<s32>(equipment + E::Ids + 4 * (2 * item.slot + side)) == E::BareFists)
+            unarmed |= 1u << side;
+        cycle_ready[side] = OtherWeaponSlot(equipment, player_data, side) >= 0;
     }
+    unarmed_mask.store(unarmed, std::memory_order_relaxed);
 }
 } // namespace
 
@@ -275,11 +291,8 @@ bool RequestShoulderCycle(unsigned side) {
     const auto now = Body::SteadyNowNs();
     std::lock_guard lock(mutex);
     if (!installed || !current_player || !current_data || now < last_tick ||
-        now - last_tick >= 250'000'000 || requests[side].pending || empty_selected[side])
-        return false;
-    auto* equipment = Read<u8*>(current_player + 0x4B8);
-    if (!Plausible(equipment) || !E::Valid(equipment) ||
-        OtherWeaponSlot(equipment, current_data, side) < 0)
+        now - last_tick >= 250'000'000 || requests[side].pending || ShoulderUnarmed(side) ||
+        !cycle_ready[side])
         return false;
     requests[side] = {true, false, true, current_player, now + 250'000'000};
     return true;
@@ -291,13 +304,24 @@ void CancelShoulderEquipmentRequests() {
 }
 
 bool ShoulderUnarmed(unsigned side) {
-    std::lock_guard lock(mutex);
-    return side < 2 && empty_selected[side];
+    return side < 2 && (unarmed_mask.load(std::memory_order_relaxed) & (1u << side)) != 0;
 }
 
 int ShoulderRestoreSlot(unsigned side) {
     std::lock_guard lock(mutex);
-    return side < 2 && empty_selected[side] ? remembered[side].return_slot : -1;
+    return ShoulderUnarmed(side) ? remembered[side].return_slot : -1;
+}
+
+bool ForgetShoulderEquipment(unsigned side) {
+    std::lock_guard lock(mutex);
+    if (!ShoulderUnarmed(side)) {
+        return false;
+    }
+    remembered[side] = {};
+    unarmed_mask.store(unarmed_mask.load(std::memory_order_relaxed) & ~(1u << side),
+                       std::memory_order_relaxed);
+    requests[side] = {};
+    return true;
 }
 
 void InstallShoulderEquipment(VAddr address, u64 size) {

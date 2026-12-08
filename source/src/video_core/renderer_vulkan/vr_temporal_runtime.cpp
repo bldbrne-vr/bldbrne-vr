@@ -4,6 +4,7 @@
 // You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
 // keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
 // licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+#include "video_core/renderer_vulkan/vr_provider_module.h"
 #include "video_core/renderer_vulkan/vr_temporal_profile.h"
 #include "common/assert.h"
 #include "common/logging/log.h"
@@ -52,7 +53,7 @@ VrTemporalRuntime::Result VrTemporalRuntime::BeginPair(const VR::Graphics::Confi
             }
             if (!fsr) fsr = std::make_unique<VrFsr4Runtime>(accepted.upscaler);
             auto* session = fsr->Activate(accepted, instance);
-            if (session) fsr_assets = fsr->Assets().wstring();
+            if (session) fsr_assets = ProviderModule::WidePath(fsr->Assets());
             return {session, fsr_assets.c_str(), session && fsr->OptimizedPostInstalled(),
                     session && fsr->FencedSpdInstalled()};
         });

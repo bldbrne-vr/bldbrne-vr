@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 #pragma once
 
 #include <array>
@@ -27,7 +27,7 @@ public:
         std::uintptr_t lo{0}, hi{0}; // [lo, hi); empty: none
     };
     // The readable region holding `at` right now (committed, readable, not a guard page), or none.
-    // Not on Windows: all of it (the reads stay as Hook::Plausible allows).
+    // On hosts other than Windows and Linux: all of it (the reads stay as Hook::Plausible allows).
     static Region At(std::uintptr_t at);
 
 private:

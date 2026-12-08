@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 
 // The fog grid's side of the rasterizer (shader_recompiler/ir/passes/fog_grid.h; vr_fog_grid.h):
 // when it is built (before the frame's scene copy: VrFogGridBeforeDraw), with what
@@ -253,7 +253,11 @@ bool Rasterizer::VrFogGridParams(std::span<u32> out, bool past, bool atlas, bool
                                         patches, patch_slopes);
         }
     }
-    if (!misty && !glow && patch_count == 0) {
+    // The channels over the confirmed ground (air_light.h Mist::RibbonArea: 1 Hemwick's, 2 the
+    // Fishing Hamlet's), as vr_fog_grid.comp held.w.
+    const u32 ribbon_area = VR::GetSettings().ground_mist && VR::MistGround::On() ? Mist::RibbonArea(state.patch_map) : 0u;
+    const bool ribbons = ribbon_area != 0u;
+    if (!misty && !ribbons && !glow && patch_count == 0) {
         return false; // no air to light here: no grid, nothing dispatched
     }
     // The eyes' projections, as VrAirUpload gives them to the scene's copy: the flat camera's
@@ -462,7 +466,7 @@ bool Rasterizer::VrFogGridParams(std::span<u32> out, bool past, bool atlas, bool
     // The mist's ground from the map (core/vr/mist_ground.h): the lattice the game's loop grows
     // round the hunter, eased here (a lattice begun anew glides); a cell not known yet at the one
     // level plane's height (the mist's own: the eye's height less its height over the plane).
-    if (misty && VR::MistGround::On()) {
+    if ((misty || ribbons) && VR::MistGround::On()) {
         namespace MG = VR::MistGround;
         static_assert(MG::Cells == Grid::GroundCells);
         static MG::Shown shown; // (one rasterizer, one hunter)
@@ -472,7 +476,7 @@ bool Rasterizer::VrFogGridParams(std::span<u32> out, bool past, bool atlas, bool
         last = now;
         std::array<float, MG::Cells * MG::Cells> ground;
         float corner_x = 0.0f, corner_z = 0.0f;
-        if (MG::Show(shown, eye[1] - std::bit_cast<float>(mist[3]), dt, ground, corner_x, corner_z)) {
+        if (MG::Show(shown, eye[1] - std::bit_cast<float>(mist[3]), dt, ground, corner_x, corner_z, ribbons)) {
             put(Grid::GroundVec4, 0, corner_x);
             put(Grid::GroundVec4, 1, corner_z);
             put(Grid::GroundVec4, 2, 1.0f / MG::CellM);
@@ -494,6 +498,18 @@ bool Rasterizer::VrFogGridParams(std::span<u32> out, bool past, bool atlas, bool
             put(Grid::PatchVec4 + 2, c, tint[c] * lum);
         }
         put(Grid::PatchVec4 + 2, 3, tint[3]);
+    }
+    u32 bridge_pool_mask = 0;
+    if (state.patch_map == 0x1B00 && Shader::Optimization::AirLight::Mist::RollingFog()) {
+        const auto& pool = Patches::Table[0];
+        for (u32 i = 0; i < patch_count; ++i) {
+            auto* v = patches.data() + 4 * Grid::PatchVec4s * i;
+            if (v[12] > 0.f && v[0] == pool.x && v[1] == pool.y && v[2] == pool.z) {
+                v[11] = 0.f;
+                bridge_pool_mask = 1u << i;
+                break;
+            }
+        }
     }
     for (u32 d = 0; d < 4 * Grid::PatchVec4s * patch_count; ++d) {
         put(Grid::PatchVec4 + Grid::PatchHeadVec4s + d / 4, d % 4, patches[d]);
@@ -532,6 +548,7 @@ bool Rasterizer::VrFogGridParams(std::span<u32> out, bool past, bool atlas, bool
                 gain = c0 / (1.0f - std::exp(-c0));
             }
             put(Grid::SlopeVec4 + i, 2, gain);
+            put(Grid::SlopeVec4 + i, 3, Patches::GroundCrestHeight(v[10]));
         }
     }
     // The hunter's wake in the taken-over fog (fog_patches.h Wake): his feet (the mist's camera is
@@ -1008,7 +1025,9 @@ bool Rasterizer::VrFogGridParams(std::span<u32> out, bool past, bool atlas, bool
             }
         }
         out[4 * Grid::HeldVec4] = held;
-        out[4 * Grid::HeldVec4 + 1] = out[4 * Grid::HeldVec4 + 2] = out[4 * Grid::HeldVec4 + 3] = 0;
+        out[4 * Grid::HeldVec4 + 1] = bridge_pool_mask;
+        out[4 * Grid::HeldVec4 + 2] = u32(state.patch_map == 0x1B00); // Forbidden Woods
+        out[4 * Grid::HeldVec4 + 3] = ribbon_area;
     }
     if constexpr (Common::Log::Enabled) {
         // (Tests: where the camera is and where it looks, to place a patch by.)
