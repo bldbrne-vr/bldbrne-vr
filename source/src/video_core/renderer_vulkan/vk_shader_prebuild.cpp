@@ -96,7 +96,7 @@ bool Selectable(const Shader::RuntimeInfo& runtime_info, u64 hash, const Shader:
     if (runtime_info.native_stereo != NativeStereo::Enabled() ||
         runtime_info.billboard_face_eye !=
             Shader::Optimization::BillboardFaceEye::Enabled(
-                NativeStereo::Enabled(), VR::IsEnabled(), std::getenv("VR_BILLBOARD_FACE_EYE"))) {
+                NativeStereo::Enabled(), VR::GraphicsOn(), std::getenv("VR_BILLBOARD_FACE_EYE"))) {
         return false;
     }
     if (runtime_info.native_light_scissor && runtime_info.vr_light_shadows != VrLightShadowLevel()) {
@@ -106,7 +106,7 @@ bool Selectable(const Shader::RuntimeInfo& runtime_info, u64 hash, const Shader:
     // (ambient_occlusion.h MaskOnly) in a session that is not.
     if (const u8 ao = runtime_info.vr_ambient_occlusion; ao & Shader::RuntimeInfo::VrAmbientOcclusionBit) {
         const bool ours = Shader::Optimization::AmbientOcclusion::Enabled(
-            VR::IsEnabled(), VR::GetSettings().ambient_occlusion,
+            VR::GraphicsOn(), VR::GetSettings().ambient_occlusion,
             std::getenv("VR_AMBIENT_OCCLUSION"));
         const bool mask_only = Shader::Optimization::AmbientOcclusion::MaskOnly(
             ours, VrLampShadowsOn(), Shader::Optimization::LightShadow::SceneMaps::Mask());
@@ -123,7 +123,7 @@ bool Selectable(const Shader::RuntimeInfo& runtime_info, u64 hash, const Shader:
     // A permutation of the game's moon-shadow mask made with ours, in a session without it.
     if ((runtime_info.vr_ambient_occlusion & Shader::RuntimeInfo::VrMoonShadows) &&
         !Shader::Optimization::MoonShadow::Enabled(
-            VR::IsEnabled(), VR::GetSettings().moon_shadows,
+            VR::GraphicsOn(), VR::GetSettings().moon_shadows,
             std::getenv("VR_MOON_SHADOWS"))) {
         return false;
     }
@@ -133,7 +133,7 @@ bool Selectable(const Shader::RuntimeInfo& runtime_info, u64 hash, const Shader:
         (runtime_info.vr_ambient_occlusion & Shader::RuntimeInfo::VrSpecularOcclusion) &&
         !Shader::Optimization::AmbientOcclusion::SpecEnabled(
             Shader::Optimization::AmbientOcclusion::Enabled(
-                VR::IsEnabled(), VR::GetSettings().ambient_occlusion,
+                VR::GraphicsOn(), VR::GetSettings().ambient_occlusion,
                 std::getenv("VR_AMBIENT_OCCLUSION")),
             std::getenv("VR_SPEC_OCCLUSION"))) {
         return false;
@@ -149,7 +149,7 @@ bool Selectable(const Shader::RuntimeInfo& runtime_info, u64 hash, const Shader:
     if (!ao_program &&
         (runtime_info.vr_ambient_occlusion &
          (Shader::RuntimeInfo::VrReflections | Shader::RuntimeInfo::VrReflectionComposite)) &&
-        !Shader::Optimization::Reflections::Enabled(VR::IsEnabled(),
+        !Shader::Optimization::Reflections::Enabled(VR::GraphicsOn(),
                                                     VR::GetSettings().wet_streets,
                                                     std::getenv("VR_REFLECTIONS_TRACE"))) {
         return false;
@@ -159,7 +159,7 @@ bool Selectable(const Shader::RuntimeInfo& runtime_info, u64 hash, const Shader:
     if (const u8 ao = runtime_info.vr_ambient_occlusion;
         !ao_program && (ao & Shader::RuntimeInfo::VrReflectionComposite) &&
         ((ao & Shader::RuntimeInfo::VrBloodFloors) != 0) !=
-            Shader::Optimization::Reflections::BloodEnabled(VR::IsEnabled(),
+            Shader::Optimization::Reflections::BloodEnabled(VR::GraphicsOn(),
                                                             VR::GetSettings().wet_streets,
                                                             std::getenv("VR_BLOOD_REFLECTION"))) {
         return false;
@@ -171,28 +171,28 @@ bool Selectable(const Shader::RuntimeInfo& runtime_info, u64 hash, const Shader:
         Shader::Optimization::BounceLight::IsCompositeProgram(hash) &&
         ((composite & Shader::RuntimeInfo::VrCompositeBounce) &&
          !Shader::Optimization::BounceLight::Enabled(
-             VR::IsEnabled(), VR::GetSettings().bounce_light,
+             VR::GraphicsOn(), VR::GetSettings().bounce_light,
              std::getenv("VR_BOUNCE_LIGHT"))) ||
         ((composite & Shader::RuntimeInfo::VrCompositeFog) &&
          !Shader::Optimization::FogLight::Enabled(
-             VR::IsEnabled(), VR::GetSettings().fog_light,
+             VR::GraphicsOn(), VR::GetSettings().fog_light,
              std::getenv("VR_FOG_LIGHT"))) ||
         ((composite & Shader::RuntimeInfo::VrCompositeShafts) &&
          !Shader::Optimization::MoonShafts::Enabled(
-             VR::IsEnabled(), VR::MoonGlowOn(),
+             VR::GraphicsOn(), VR::MoonGlowOn(),
              std::getenv("VR_MOON_SHAFTS")))) {
         return false;
     }
     // A light program or the ambient composite with our widened gloss, in a session without it.
     if ((runtime_info.vr_ambient_occlusion & Shader::RuntimeInfo::VrSpecularAa) &&
-        !Shader::Optimization::SpecularAa::Enabled(VR::IsEnabled(),
+        !Shader::Optimization::SpecularAa::Enabled(VR::GraphicsOn(),
                                                   VR::GetSettings().ambient_occlusion,
                                                   std::getenv("VR_SPEC_AA"))) {
         return false;
     }
     // A G-buffer program with our raised brickwork, in a session without it.
     if ((runtime_info.vr_composite_light & Shader::RuntimeInfo::VrBumpGaps) &&
-        !Shader::Optimization::BumpGaps::Enabled(VR::IsEnabled(),
+        !Shader::Optimization::BumpGaps::Enabled(VR::GraphicsOn(),
                                                  VR::GetSettings().raised_bricks,
                                                  std::getenv("VR_BUMP_GAPS"))) {
         return false;
@@ -201,14 +201,14 @@ bool Selectable(const Shader::RuntimeInfo& runtime_info, u64 hash, const Shader:
     // program's only: bit 64 is VrFogGrid on the air pass's programs.)
     if (Shader::Optimization::Parallax::IsParallaxProgram(hash) &&
         (runtime_info.vr_composite_light & Shader::RuntimeInfo::VrParallax) &&
-        !Shader::Optimization::Parallax::Enabled(VR::IsEnabled(),
+        !Shader::Optimization::Parallax::Enabled(VR::GraphicsOn(),
                                                  VR::GetSettings().ambient_occlusion,
                                                  std::getenv("VR_PARALLAX"))) {
         return false;
     }
     // The tone map with our eye adaptation, in a session without it.
     if ((runtime_info.vr_ambient_occlusion & Shader::RuntimeInfo::VrEyeAdaptation) &&
-        !Shader::Optimization::CinematicLook::AdaptEnabled(VR::IsEnabled(),
+        !Shader::Optimization::CinematicLook::AdaptEnabled(VR::GraphicsOn(),
                                                            VR::GetSettings().eye_adaptation,
                                                            std::getenv("VR_EYE_ADAPT"))) {
         return false;
@@ -216,13 +216,13 @@ bool Selectable(const Shader::RuntimeInfo& runtime_info, u64 hash, const Shader:
     // A soft particle program with our lit smoke, in a session without it.
     if ((runtime_info.vr_composite_light & Shader::RuntimeInfo::VrParticleAir) &&
         !Shader::Optimization::ParticleAir::Enabled(
-            VR::IsEnabled(), VR::GetSettings().fog_light,
+            VR::GraphicsOn(), VR::GetSettings().fog_light,
             std::getenv("VR_PARTICLE_AIR"))) {
         return false;
     }
     // A _Bloody_ G-buffer program with our wet blood, in a session without it.
     if ((runtime_info.vr_composite_light & Shader::RuntimeInfo::VrWetBlood) &&
-        !Shader::Optimization::WetBlood::Enabled(VR::IsEnabled(),
+        !Shader::Optimization::WetBlood::Enabled(VR::GraphicsOn(),
                                                 VR::GetSettings().ambient_occlusion,
                                                 std::getenv("VR_WET_BLOOD"))) {
         return false;
@@ -262,7 +262,7 @@ u64 Retarget(Shader::RuntimeInfo& ri, u64 hash, u32 stage, const Shader::Profile
     const u64 before = RetargetBits(ri);
     static const char* const billboard_override = std::getenv("VR_BILLBOARD_FACE_EYE");
     ri.billboard_face_eye = Shader::Optimization::BillboardFaceEye::Enabled(
-        ri.native_stereo, VR::IsEnabled(), billboard_override);
+        ri.native_stereo, VR::GraphicsOn(), billboard_override);
     const auto hw = Shader::Stage(stage);
     if (ri.native_multiview && profile.SupportsVrPushData() &&
         (hw == Shader::Stage::Vertex || hw == Shader::Stage::Geometry) &&

@@ -52,7 +52,7 @@ bool Wanted() {
     if (const char* env = std::getenv("VR_SHADOW_OVERLAP")) {
         return env[0] != '0';
     }
-    return VR::IsEnabled() && VR::GetSettings().moon_shadows;
+    return VR::GraphicsOn() && VR::GetSettings().moon_shadows;
 }
 
 } // namespace

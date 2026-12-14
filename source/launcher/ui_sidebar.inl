@@ -34,8 +34,9 @@
         ImGui::SetCursorPosY(S(146+brand_shift));
         // Controls is page 3 (Play 0, VR settings 1, Updates 2 keep their numbers), listed after
         // VR settings.
-        const char *pages[]{"Play", !edited ? "VR settings" : "VR settings *",
-                            available ? "Updates (NEW)" : "Updates", "Controls", "Mods"};
+        const char *pages[]{"Play", !edited ? "Settings" : "Settings *",
+                            available ? "Updates (NEW)" : "Updates", "Controls",
+                            ModPreviewActive() ? "Mods *" : "Mods"};
         ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign,{0.f,.5f});
         const float padding_y = ImGui::GetStyle().FramePadding.y;
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{S(21),padding_y});

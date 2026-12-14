@@ -36,7 +36,7 @@
 // sounds, its effects), the blood echoes, drops, flags, the lock-on release, the enemy staying dead.
 // Deaths by bullets, fire, bolt paper, thrown items, the left hand, falls, viscerals and backstabs,
 // deaths that end animated, bosses, dissolves and NPC hunters stay as they are. A kill that would go
-// limp rolls once (melee_ragdoll_vanilla_pct, 18% by default): on it, it keeps the game's own death
+// limp rolls once (melee_ragdoll_vanilla_pct, 13% by default): on it, it keeps the game's own death
 // too (nothing written, no push).
 //
 // Every site is signature-checked at install; a mismatch leaves every death vanilla and is logged.
@@ -81,6 +81,26 @@ bool BeginArmHook(u8* target, const ArmHookInput& input, Body::Vec3 contact, flo
                   AmygdalanHook::YankBudget budget = {});
 // The final damage callback, after the enemy is known to survive a physical hammer swing.
 // Weigh only the struck actor, then ask its physics owner to play a living knockdown.
+// Co-op: another player's game threw `target` into its living ragdoll: the same here (a free
+// throw from where it was struck, `offset` from its root, with `velocity`). False: not played
+// (no ragdoll module on this copy, the one living ragdoll is taken, this enemy has none).
+bool CoopRemoteThrow(u8* target, Body::Vec3 offset, Body::Vec3 velocity);
+// With VR off: the ragdoll hooks for the other players' living ragdolls alone.
+void InstallRagdollForFlatCoop(VAddr base, u64 size);
+// Co-op, the game thread: another player's Arm has this enemy limp on its tether. The first one
+// held starts our own ragdoll of it from his hand; the next ones move the hand; one not held lets
+// it go. False: not played here (no ragdoll on this copy, the one slot is busy, not this enemy).
+struct CoopTether;
+bool CoopRemoteTether(u8* target, const CoopTether& tether);
+// Once a game update: his hand stays fresh between his packets; when they stop, it lets go.
+void CoopRemoteTetherTick();
+// Co-op, the game thread: another player's blow killed this enemy and threw it limp on his game:
+// the same here once it has died here too (it waits two seconds for that).
+struct CoopKill;
+bool CoopRemoteKill(u8* target, const CoopKill& kill);
+// Co-op, the game thread: where this enemy stands on the game that ran its ragdoll. Ours is moved
+// there (a slide of a quarter second), unless our own ragdoll of it still runs.
+bool CoopRemotePlace(u8* target, Body::Vec3 place);
 bool TryHammerKnockdown(u8* player, u8* target, Body::Vec3 contact, Body::Vec3 drive,
                         float max_chance, float roll);
 void UpdateArmHook(const ArmHookInput& input);

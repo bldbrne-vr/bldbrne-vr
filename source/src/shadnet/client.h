@@ -275,6 +275,15 @@ public:
 
     void Start(const std::string& host, u16 port, const std::string& npid,
                const std::string& password, const std::string& token = {});
+    // (BB-VR friends co-op) No server: signed in at once as `npid`, matching on; every request
+    // goes to `local` (core/libraries/np/friends/friends_coop.h), which answers it through
+    // onAsyncReply and raises room events through onRoomEvent, as a server would.
+    using LocalHandler = std::function<void(ShadNetClient& self, CommandType cmd, u64 pkt_id,
+                                            const std::vector<u8>& payload)>;
+    void StartLocal(const std::string& npid, u64 account_id, LocalHandler local);
+    bool IsLocal() const {
+        return m_local != nullptr;
+    }
     void Stop();
 
     ShadNetState WaitForConnection();
@@ -396,6 +405,7 @@ private:
     std::vector<FriendEntry> m_friends;
 
     std::atomic<u64> m_pkt_counter{1};
+    LocalHandler m_local;
 };
 
 } // namespace ShadNet

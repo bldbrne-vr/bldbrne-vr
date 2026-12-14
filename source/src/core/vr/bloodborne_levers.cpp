@@ -18,6 +18,7 @@
 
 #include "common/logging/log.h"
 #include "core/vr/bloodborne_levers.h"
+#include "core/vr/bloodborne_coop.h"
 #include "core/vr/bloodborne_evasion.h"
 #include "core/vr/bloodborne_melee.h"
 #include "core/vr/body_channel.h"
@@ -2719,6 +2720,7 @@ void PS4_SYSV_ABI Event(u64 block, u64 record, u32 remote) noexcept {
 
 void InstallLeverProbe(VAddr base, u64 size) {
     InstallSummonBell(base,size);
+    InstallCoop(base, size);
     const char *enabled = std::getenv("VR_LEVER_PROBE");
     const char *physical = std::getenv("VR_LEVER_PHYSICAL_TEST");
     const char *motion = std::getenv("VR_LEVER_MOTION_TEST");

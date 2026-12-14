@@ -68,6 +68,21 @@ Bloodborne VR builds on the work of many people. Licences and notices are in
   fade where the hit is) follows the ideas of their `ssr.frag`. Reimplemented here in the shader
   recompiler, no code copied.
 
+## Co-op
+
+- **shadp2p** by Wozzardman ([github.com/Wozzardman/shadp2p](https://github.com/Wozzardman/shadp2p),
+  GPL-2.0-or-later): the player-to-player socket the game's co-op traffic runs on (one UDP socket
+  with the PS4's virtual-port header in front of each packet,
+  `src/core/libraries/network/p2p_sockets.cpp`) and the routing of the game's summon requests
+  (`http.cpp`), from its commit `37e7f9f`.
+
+- **BBSC (Bloodborne Seamless Co-op)** by CLSAMG22 ([github.com/CLSAMG22/BBSC](https://github.com/CLSAMG22/BBSC),
+  GPL-2.0-or-later): how a boss kill keeps a co-op session (`src/core/vr/bloodborne_seamless.cpp`):
+  which of the game's boss-clear steps end it, which a guest skips, and the locks to undo after;
+  and the game's bell and summon checks that block bells where an area's boss is dead, lifted
+  while our rejoin bells ring. Written here again for our hooks; the sites were checked against
+  the game file.
+
 ## VR body, hands and items: ideas and tuning
 
 These projects were inspiration only: the ideas and tuning below were studied and implemented

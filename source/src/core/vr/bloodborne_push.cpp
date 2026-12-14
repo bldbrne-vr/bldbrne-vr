@@ -505,6 +505,10 @@ void HitPush(u8* res, u8* player, u8* target, float damage) {
         target == player) {
         return;
     }
+    // Co-op: never another hunter (the same class as our own: a partner standing in a swing).
+    if (Read<u8*>(target) == Read<u8*>(player)) {
+        return;
+    }
     // A hit that kills (any of the hunter's: a swing, a shot) ends a push still running on its
     // target: a kill is the ragdoll's. Nothing read while no push runs.
     if (g_active.load(std::memory_order_acquire) != 0 && std::isfinite(damage) && damage > 0.0f) {

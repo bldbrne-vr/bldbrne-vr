@@ -557,6 +557,12 @@ void DeflectLaunch(u8* p) {
         owner == Read<u32>(player + OffsetHandle) || (owner >> 28) == HandleKindBullet) {
         return; // the hunter's own, or a child of a bullet (its fire, its burst)
     }
+    // Co-op: never another hunter's shot or throw (the same class as our own hunter): a partner's
+    // bullet is not swatted out of the air and made ours.
+    if (const u8* const shooter = ChrByHandle(owner);
+        shooter != nullptr && Read<u8*>(shooter) == Read<u8*>(player)) {
+        return;
+    }
     const u8* const row = RowOf(p);
     const float radius = row != nullptr ? Read<float>(row + RowHitRadius) : -1.0f;
     const auto from = Read3(p + OffsetPPos);

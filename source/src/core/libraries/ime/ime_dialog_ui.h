@@ -4,6 +4,7 @@
 #pragma once
 
 #include <mutex>
+#include <string>
 #include <vector>
 #include <imgui.h>
 #include "common/cstring.h"
@@ -174,6 +175,10 @@ public:
     ImeDialogUi& operator=(ImeDialogUi&& other);
 
     void Draw() override;
+
+    // VR: the headset keyboard's answer (core/vr/keyboard_channel.h), on the game's thread: the
+    // text as if typed, then OK; or Cancel. Nothing when the box is no longer open.
+    void FinishFromHeadset(bool ok, const std::string& text);
 
 private:
     void FinishDialog(OrbisImeDialogEndStatus endstatus, bool restore_original, const char* reason);

@@ -466,6 +466,29 @@ int main() {
             }
             for (const auto &version : {"01.00", "01.09"}) {
                 const auto xml = PatchForVersion(patch_template, version);
+                {
+                    Check(PatchFlatScreen(xml, false) == xml, "Flat screen off leaves the patch as it is");
+                    pugi::xml_document flat;
+                    flat.load_string(PatchFlatScreen(xml, true).c_str());
+                    size_t sizes = 0, grids = 0, others_on = 0;
+                    for (const auto entry : flat.child("Patch").children("Metadata")) {
+                        const std::string_view name = entry.attribute("Name").value();
+                        const bool on = std::string_view(entry.attribute("isEnabled").value()) == "true";
+                        const bool size = name.starts_with("Resolution Patch ") && name.ends_with(" VR");
+                        const bool grid = name.starts_with("VR Light Grid ");
+                        if (size || grid) {
+                            Check(!on, "Flat screen switches the headset's render size and light grid off");
+                            sizes += size;
+                            grids += grid;
+                        } else {
+                            others_on += on;
+                        }
+                    }
+                    Check(sizes >= 1 && grids >= 1 && others_on >= 3,
+                          "Flat screen touches only the headset's size patches");
+                    Throws([&] { PatchFlatScreen("<Patch><Metadata Name='Other' isEnabled='true'/></Patch>", true); },
+                           "Flat screen needs the headset resolution patch to switch off");
+                }
                 const auto on = PatchNonAggro(xml, true);
                 pugi::xml_document document;
                 document.load_string(on.c_str());
@@ -1242,6 +1265,22 @@ int main() {
                   "Free camera brings non-aggro only while it is on");
             Check(PatchNonAggro(Read(paths.User() / "patches" / "bbvr_patch.xml"), false) == Read(paths.User() / "patches" / "bbvr_patch.xml"),
                   "A free camera launch leaves the non-aggro patch to the player's own setting");
+            {
+                auto flat = profile;
+                flat.flat_screen = true;
+                const auto flat_plan = Prepare(flat, paths);
+                int n{};
+                auto args = CommandLineToArgvW(flat_plan.command.c_str(), &n);
+                Check(n == 8 && std::wstring(args[1]) == L"--flat-graphics" &&
+                          std::wstring(args[2]) == L"--fullscreen" && std::wstring(args[3]) == L"true" &&
+                          flat_plan.command.find(L"--openxr") == std::wstring::npos,
+                      "A flat screen launch starts no headset session and asks for our graphics");
+                LocalFree(args);
+                const auto written = Read(paths.User() / "patches" / "bbvr_patch.xml");
+                Check(PatchFlatScreen(written, true) != written && written.find("Resolution Patch") != std::string::npos,
+                      "A flat screen launch leaves the headset's render size patch to the game (it retargets it)");
+                Prepare(profile, paths); // the headset's patch again for what follows
+            }
             SetEnvironmentVariableW(L"VR_FREE_CAMERA", nullptr);
             // Soft save for every player: a launch with a save names this launch's backup of it;
             // an inherited one never reaches the game.
@@ -1462,6 +1501,12 @@ int main() {
         profile.non_aggro = true;
         profile.Save(paths);
         Check(Profile::Load(paths).non_aggro, "Non-aggro mode persists");
+        Check(!Profile::Load(paths).flat_screen, "Flat screen defaults off");
+        profile.flat_screen = true;
+        profile.Save(paths);
+        Check(Profile::Load(paths).flat_screen, "Flat screen persists");
+        profile.flat_screen = false;
+        profile.Save(paths);
         profile.non_aggro = false;
         profile.Save(paths);
         profile.intel_sfx_workaround = true;
@@ -1572,7 +1617,7 @@ int main() {
             std::vector<std::string> page_tabs;
             for (const auto &tab : VR::Page::Tabs()) {
                 const std::string_view name = tab.name;
-                if (name == "Upscaling" || name == "Save")
+                if (name == "Upscaling" || name == "Save" || name == "Co-op")
                     continue;
                 page_tabs.emplace_back(name);
                 size_t next = 0; // the launcher's rows of this tab, in order
@@ -1617,6 +1662,7 @@ int main() {
             std::vector<std::string> launcher_tabs(Categories().begin(), Categories().end());
             page_tabs.push_back("Graphics");
             page_tabs.push_back("Extras");
+            page_tabs.push_back("Online");
             Check(launcher_tabs == page_tabs, "the launcher's tabs are the page's, then its own");
         }
         // Every plain vr.ini value the page or its tuning rows set (2026-10-31: Damage dealt,
@@ -1732,6 +1778,19 @@ int main() {
                   CodeDefault("height_base") == "hunter" &&
                   SameValue(*CodeDefault("ui_hud_scale_deg"), "0.042"),
               "the game's own defaults, in vr.ini's words");
+        // Co-op with friends (2026-12-10; four words from 2026-12-12): a made password reads out
+        // as four words and four digits, differs each time, and the name box keeps what the game
+        // takes.
+        {
+            const auto a = FriendsPassword(), b = FriendsPassword(), c = FriendsPassword();
+            const bool shaped = std::count(a.begin(), a.end(), ' ') == 4 && a.size() >= 16 &&
+                                std::isdigit(static_cast<unsigned char>(a.back()));
+            Check(shaped && !(a == b && b == c), "a made friends password is words and digits, new each time");
+            Check(FriendsName("Hunter One!") == "HunterOne" &&
+                      FriendsName("a_very-long-name-12345") == "a_very-long-name" && FriendsName("") == "" &&
+                      FriendsName("Ébrietas") == "brietas",
+                  "the friends name keeps letters, digits, - and _ up to 16");
+        }
         // Use the actual option labels the launcher offers, including both keys of paired rows.
         const uint64_t tier_bytes[] = {8ull << 30, 10ull << 30, 14'817'637'171ull, 14'817'637'172ull};
         for (const auto &[key, labels] : std::initializer_list<
@@ -2238,7 +2297,11 @@ int main() {
                       list.front().label[13] == ':',
                   "backup label is a readable time");
             std::ofstream(save, std::ios::binary) << "current";
+            const auto pending = root / "soft_save_backup home" / "restore_pending";
+            fs::create_directories(pending.parent_path());
+            std::ofstream(pending) << "before_load_1_1\n0";
             RestoreSaves(data, home, list.back().folder);
+            Check(fs::exists(pending), "an unrelated title cannot cancel pending recovery");
             Check(Read(save) == "save 2", "restore brings the backup back");
             Check(Read(other) == "another game", "restore leaves other games' saves alone");
             Check(Read(SaveBackups(data).front().folder / "1000" / "savedata" / "CUSA03173" /
@@ -2247,6 +2310,48 @@ int main() {
             Check(!fs::exists(save.parent_path().parent_path().parent_path().native() + L".restoring") &&
                       !fs::exists(save.parent_path().parent_path().parent_path().native() + L".replaced"),
                   "restore leaves no staging folders");
+            const auto live = home / "1000" / "savedata" / "CUSA00207" / "SPRJ0005";
+            fs::create_directories(live);
+            std::ofstream(live / "userdata0000", std::ios::binary) << std::string(0x140000, 'a');
+            std::ofstream(live / "userdata0010", std::ios::binary) << std::string(0x40000, 's');
+            const auto manual = BackupSaves(data, home);
+            std::ofstream(live / "userdata0000", std::ios::binary) << "interrupted";
+            const auto region = pending.parent_path() / "1000_CUSA00900" / "restore_pending";
+            fs::create_directories(region.parent_path());
+            std::ofstream(region) << "before_load_2_2\n0\n1000_CUSA00900";
+            RestoreSaves(data, home, manual);
+            Check(fs::exists(region), "an absent region retains its own recovery journal");
+            Check(!fs::exists(pending) && fs::file_size(live / "userdata0000") == 0x140000,
+                  "manual restoration of this save supersedes the pending rollback");
+            const auto other_live = home / "1000" / "savedata" / "CUSA00900" / "SPRJ0005";
+            fs::create_directories(other_live.parent_path());
+            fs::copy(live, other_live, fs::copy_options::recursive);
+            const auto both = BackupSaves(data, home);
+            std::ofstream(pending) << "before_load_1_1\n0";
+            RestoreSaves(data, home, both);
+            Check(!fs::exists(region) && !fs::exists(pending),
+                  "restoring both regions clears both journals");
+            // 12-14 review: all or nothing. One title that cannot be replaced (a file open in it)
+            // leaves both saves as they were and both pending recoveries in place.
+            std::ofstream(pending) << "before_load_1_1\n0";
+            std::ofstream(region) << "before_load_2_2\n0\n1000_CUSA00900";
+            std::ofstream(live / "userdata0000", std::ios::binary) << std::string(0x140000, 'x');
+            std::ofstream(other_live / "userdata0000", std::ios::binary) << std::string(0x140000, 'y');
+            {
+                std::ifstream held(other_live / "userdata0000", std::ios::binary);
+                bool threw = false;
+                try {
+                    RestoreSaves(data, home, both);
+                } catch (const std::exception &) {
+                    threw = true;
+                }
+                Check(threw, "a save in use stops the restore");
+            }
+            Check(fs::exists(pending) && fs::exists(region),
+                  "a failed restore keeps every pending recovery");
+            Check(Read(live / "userdata0000").front() == 'x' &&
+                      Read(other_live / "userdata0000").front() == 'y',
+                  "a failed restore keeps every current save");
         }
         {
             // Sharper skies: the texture reader the runtime shares, and the image steps.

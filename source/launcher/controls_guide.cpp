@@ -771,8 +771,9 @@ std::vector<Section> Interactions(Platform platform, const Lookup &value, std::s
          "down the handle as you pull. A lever too high to reach keeps its button prompt.",
          "lever pull elevator lift gate shortcut handle", "physical_levers");
     line("Lamps",
-         "Use a lit lamp to open the lamp menu: rest, travel to another lit lamp, or go to the "
-         "Hunter's Dream. Offline only.",
+         "When playing alone, online or offline, use a lit lamp to rest, travel to another "
+         "lit lamp or visit the Hunter's Dream. In seamless co-op with friends, the host can "
+         "travel with the party. Rest is disabled.",
          "lamp rest travel fast travel dream teleport", "lamp_travel");
     line("Summon an NPC",
          "At an NPC's summon sign, press {B} to take out the bell, then shake it to summon them. "

@@ -540,6 +540,8 @@ void TonitrusTick(u8* chr, s64 now, const HeldGate& gate) {
     }
 }
 
+std::atomic<s64> g_vial_in_hand_ns{0};
+
 void Tick(u8* chr, const HeldGate& gate, const char* site) {
     auto& s = g_side;
     const s64 now = SteadyNs();
@@ -602,6 +604,9 @@ void Tick(u8* chr, const HeldGate& gate, const char* site) {
     }
     g_proxy_chr.store(d.show && !g_dry_run && !s.failed && !s.arm_failed ? chr : nullptr,
                       std::memory_order_relaxed);
+    if (d.show && !item && !g_dry_run) {
+        g_vial_in_hand_ns.store(now, std::memory_order_relaxed); // co-op: the others draw it too
+    }
     if (s.gun_check != 0 && !d.show && --s.gun_check % GunCheckUpdates == 0) {
         LOG_INFO(Core, "VR held: {} updates after the hide | {}", GunCheckUpdates,
                  OverrideText(chr)); // the left part is back
@@ -1548,6 +1553,49 @@ void HeldRenderTick(u64 record_id, const float* rows, const float* position) {
 bool HeldLeftHidden() {
     return g_left_hidden.load(std::memory_order_relaxed) ||
            g_lever_left_hidden.load(std::memory_order_relaxed);
+}
+
+bool HeldVialInHand(s64 now_ns) {
+    const s64 at = g_vial_in_hand_ns.load(std::memory_order_relaxed);
+    return at != 0 && now_ns - at < 150'000'000;
+}
+
+void HeldRemoteVial(u8* chr, int who) {
+    if (g_sfx_slot == nullptr || chr == nullptr || g_base == nullptr ||
+        Read<u8*>(chr + OffsetSfxCtl) != g_base + SfxCtlVtableRva) {
+        return; // not the effect controller we know: nothing asked
+    }
+    const s32 dummy = VialDummy;
+    // Past our own vial slots and the lantern's (30030): one per other player.
+    g_sfx_slot(chr + 0x2A0, 30040 + std::clamp(who, 0, 3), VialFfx, &dummy, 0);
+}
+
+void HeldRemoteEffect(u8* chr, int who, s32 ffx) {
+    if (g_sfx_slot == nullptr || chr == nullptr || g_base == nullptr || ffx < 0 ||
+        Read<u8*>(chr + OffsetSfxCtl) != g_base + SfxCtlVtableRva) {
+        return;
+    }
+    const s32 dummy = VialDummy;
+    g_sfx_slot(chr + 0x2A0, 30044 + std::clamp(who, 0, 3), ffx, &dummy, 0);
+}
+
+void InstallHeldForFlatCoop(VAddr base, u64 size) {
+    auto* const module = reinterpret_cast<u8*>(base);
+    if (g_sfx_slot != nullptr || module == nullptr || size < SfxCtlVtableRva + sizeof(u64)) {
+        return;
+    }
+    const bool ok =
+        std::memcmp(module + SfxSlotRequestRva, SfxSlotRequestSig.data(), SfxSlotRequestSig.size()) == 0 &&
+        std::memcmp(module + CtlCtorRva, CtlCtorSig.data(), CtlCtorSig.size()) == 0 &&
+        std::memcmp(module + NodeCtorRva, NodeCtorSig.data(), NodeCtorSig.size()) == 0 &&
+        std::memcmp(module + NodeUpdateRva, NodeUpdateSig.data(), NodeUpdateSig.size()) == 0;
+    if (!ok) {
+        LOG_WARNING(Core, "VR coop: VR is off: the effect sites do not match: nothing shown in the other players' hands");
+        return;
+    }
+    g_base = module;
+    g_sfx_slot = reinterpret_cast<SfxSlotRequestFn>(module + SfxSlotRequestRva);
+    LOG_INFO(Core, "VR coop: VR is off: what another player holds is shown in his hand with the game's own effect");
 }
 
 bool HeldVialOurs(s64 now_ns, u64& drain_word) {

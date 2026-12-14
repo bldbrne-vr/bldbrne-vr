@@ -46,6 +46,14 @@ namespace VR::Bloodborne {
 // OnEbootLoaded (VR enabled): checks the sites, installs the weapon-animation detour. Logs one
 // line.
 void InstallTransform(VAddr base, u64 size);
+// The right hand's weapon (EquipParamWeapon id), -1 unreadable (any mode: reads the equipment only).
+s32 HunterRightWeapon(const u8* chr);
+// Co-op (TRIAL): the weapon parts' clip (a transform, the saw's and the wheel's spin) to and from
+// the other players; the flat copy's install of the detour alone.
+void InstallTransformForFlatCoop(VAddr base, u64 size);
+void TransformCoopSend(s64 now_ns);
+bool TransformCoopPacket(u32 addr, u16 port, const u8* data, size_t size);
+void TransformCoopRemoteTick(u8* chr, u32 addr, u16 port);
 
 // The pose-copy wrapper (main player, every update; physical melee's tick calls it first with the
 // same right-arm state): starts, runs and ends a transform, publishes the status.

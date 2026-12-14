@@ -65,6 +65,10 @@ bool EyeInverseProjections(const float* cascades336, const VR::CameraRecord&,
 // depth -> its view) as LightingBuffer last remapped a light pass's camera (the lamp shaders' own
 // matrix, light_shadow.h SceneMaps::EdgePass), outside a mirror's pass. False before the first.
 bool LightInverseProjections(std::array<std::array<float, 16>, 2>& out);
+// The flat screen with our graphics (one view, LightingBuffer never runs): a light pass's own
+// camera (the guest's constants, unremapped) published for the edge pass the same way, the one
+// view as both eyes, once a record (the user, 2026-12-14: flat lamp shadows "too dotted").
+void PublishFlatLightInverse(const float* source, u32 size, u64 record_id);
 // The scene projection for one eye. A held Monocular narrows only its optical eye;
 // the headset submission continues to use CameraRecord::eye_fov unchanged.
 VR::Fov SceneEyeFov(const VR::CameraRecord&, u32 eye);

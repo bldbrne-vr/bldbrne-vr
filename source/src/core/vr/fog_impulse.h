@@ -257,6 +257,35 @@ inline Lane GunLane(const Puff& p) {
 // or more, by its speed against his body's; once a SwingBlastGapNs a hand).
 inline constexpr float SweepBlastRadiusM = 1.6f;
 inline constexpr float SwingBlastRadiusM = 1.3f;
+// A big weapon splits the fog further ahead and wider (the user, 2026-12-14): by its family
+// (EquipParamWeapon id / 100000, bb_weapons.h), the blast's radius and its lead ahead of the hand
+// times this. 1: everything else.
+inline constexpr float SwingLeadM = 0.4f;
+inline float SwingSizeOf(std::int32_t weapon_id) {
+    switch (weapon_id >= 0 ? weapon_id / 100000 : -1) {
+    case 80:  // Kirkhammer
+    case 81:  // Ludwig's Holy Blade
+    case 120: // Logarius' Wheel
+    case 240: // Beast Cutter
+    case 250: // Amygdalan Arm
+    case 260: // Holy Moonlight Sword
+    case 280: // Boom Hammer
+    case 290: // Bloodletter
+    case 310: // Whirligig Saw
+        return 1.6f;
+    case 50:  // Hunter Axe
+    case 51:  // Burial Blade
+    case 71:  // Saw Spear
+    case 100: // Rifle Spear
+    case 130: // Tonitrus
+    case 220: // Threaded Cane
+    case 300: // Church Pick
+    case 320: // Simon's Bowblade
+        return 1.3f;
+    default:
+        return 1.0f;
+    }
+}
 inline constexpr float SwingBlastFrom = 0.45f;
 inline constexpr float SwingBlastStrength = 0.75f;
 inline constexpr s64 SwingBlastGapNs = 450'000'000;

@@ -4,8 +4,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <unordered_set>
 #include "common/assert.h"
+#include "common/render_diagnostic.h"
 #include "common/string_util.h"
 #include "core/file_sys/backends/host_fs.h"
 #include "core/file_sys/backends/zarchive_fs.h"
@@ -20,6 +22,8 @@ namespace Core::FileSys {
 #ifdef _WIN32
 // The launcher checks this export before starting a runtime with managed mod layers enabled.
 extern "C" __declspec(dllexport) void BldbrneVRManagedModsV1() {}
+extern "C" __declspec(dllexport) void BldbrneVRManagedModsV2() {}
+extern "C" __declspec(dllexport) void BldbrneVRManagedModsV3() {}
 #endif
 
 // Iterates a pre-collected entry list produced by merging the backend stack.
@@ -132,7 +136,14 @@ void MntPoints::Mount(const std::filesystem::path& host_folder, const std::strin
     // check for mods , updates,patch
     size_t first_game_backend = 0;
     if (eligible_for_overlays) {
-        for (const auto& package : GameMods::Active(host_folder)) {
+        const char* skip = std::getenv("VR_SKIP_MANAGED_MODS");
+        const bool bypass = skip && std::string_view(skip) == "1";
+        GameMods::Plan plan;
+        const auto managed = GameMods::Active(host_folder, bypass, &plan);
+        if (guest_folder_sanitized == "/app0" && (bypass || !managed.empty())) {
+            RENDER_DIAGNOSTIC_ONCE("{}", GameMods::Summary(plan, managed, bypass));
+        }
+        for (const auto& package : managed) {
             stack.push_back(std::make_shared<HostFsBackend>(package / "content", true));
         }
         if (auto mods = probe_overlay(host_folder, "-mods")) {

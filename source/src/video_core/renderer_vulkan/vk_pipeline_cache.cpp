@@ -106,7 +106,7 @@ bool LatchLampShadows() {
     static const char* const enabled_override = std::getenv("VR_LIGHT_SHADOWS");
     const auto request = VR::GetLampShadowRequest();
     const u32 tier = tier_override ? Shadows::TierOf(tier_override) : request.tier;
-    const bool enabled = Shadows::Enabled(VR::IsEnabled(), request.enabled, enabled_override);
+    const bool enabled = Shadows::Enabled(VR::GraphicsOn(), request.enabled, enabled_override);
     const u8 level = Shadows::Level(enabled, tier);
     namespace Scene = Shader::Optimization::LightShadow::SceneMaps;
     const u32 old_tier = Scene::g_edge_tier.exchange(tier, std::memory_order_relaxed);
@@ -182,7 +182,7 @@ void VrFragmentBits(Shader::RuntimeInfo& info, u64 lighting_hash, const AmdGpu::
             VR::Graphics::Accepted().upscaler != VR::Graphics::Upscaler::Off;
         const bool ao_program = Shader::Optimization::AmbientOcclusion::IsAoProgram(ps_hash);
         const bool ao_ours = ao_program && Shader::Optimization::AmbientOcclusion::Enabled(
-                                               VR::IsEnabled(), VR::GetSettings().ambient_occlusion,
+                                               VR::GraphicsOn(), VR::GetSettings().ambient_occlusion,
                                                ao_override);
         // ... or, our AO off, the lamp shadows' mask alone (the game's AO kept).
         const bool ao_mask_only =
@@ -204,7 +204,7 @@ void VrFragmentBits(Shader::RuntimeInfo& info, u64 lighting_hash, const AmdGpu::
                       : 0) |
             (Shader::Optimization::MoonShadow::IsShadowMaskProgram(ps_hash) &&
                      Shader::Optimization::MoonShadow::Enabled(
-                         VR::IsEnabled(), VR::GetSettings().moon_shadows,
+                         VR::GraphicsOn(), VR::GetSettings().moon_shadows,
                          moon_override)
                  ? Shader::RuntimeInfo::VrMoonShadows
                  : 0));
@@ -213,7 +213,7 @@ void VrFragmentBits(Shader::RuntimeInfo& info, u64 lighting_hash, const AmdGpu::
         // made at the start; without it the game's trace never runs).
         static const char* const reflections_override = std::getenv("VR_REFLECTIONS_TRACE");
         if (Shader::Optimization::Reflections::Enabled(
-                VR::IsEnabled(), VR::GetSettings().wet_streets, reflections_override)) {
+                VR::GraphicsOn(), VR::GetSettings().wet_streets, reflections_override)) {
             if (Shader::Optimization::Reflections::IsTraceProgram(ps_hash)) {
                 info.vr_ambient_occlusion |=
                     Shader::RuntimeInfo::VrReflections |
@@ -224,7 +224,7 @@ void VrFragmentBits(Shader::RuntimeInfo& info, u64 lighting_hash, const AmdGpu::
                 info.vr_ambient_occlusion |=
                     Shader::RuntimeInfo::VrReflectionComposite |
                     (Shader::Optimization::Reflections::BloodEnabled(
-                         VR::IsEnabled(), VR::GetSettings().wet_streets, blood_override)
+                         VR::GraphicsOn(), VR::GetSettings().wet_streets, blood_override)
                          ? Shader::RuntimeInfo::VrBloodFloors
                          : 0);
             }
@@ -235,7 +235,7 @@ void VrFragmentBits(Shader::RuntimeInfo& info, u64 lighting_hash, const AmdGpu::
         if (Shader::Optimization::Reflections::IsCompositeProgram(ps_hash) &&
             Shader::Optimization::AmbientOcclusion::SpecEnabled(
                 Shader::Optimization::AmbientOcclusion::Enabled(
-                    VR::IsEnabled(), VR::GetSettings().ambient_occlusion,
+                    VR::GraphicsOn(), VR::GetSettings().ambient_occlusion,
                     ao_override),
                 spec_override)) {
             info.vr_ambient_occlusion |= Shader::RuntimeInfo::VrSpecularOcclusion;
@@ -246,17 +246,17 @@ void VrFragmentBits(Shader::RuntimeInfo& info, u64 lighting_hash, const AmdGpu::
         const bool composite = Shader::Optimization::BounceLight::IsCompositeProgram(ps_hash);
         info.vr_composite_light = u8(
             (composite && Shader::Optimization::BounceLight::Enabled(
-                              VR::IsEnabled(), VR::GetSettings().bounce_light,
+                              VR::GraphicsOn(), VR::GetSettings().bounce_light,
                               bounce_override)
                  ? Shader::RuntimeInfo::VrCompositeBounce
                  : 0) |
             (composite && Shader::Optimization::FogLight::Enabled(
-                              VR::IsEnabled(), VR::GetSettings().fog_light,
+                              VR::GraphicsOn(), VR::GetSettings().fog_light,
                               fog_override)
                  ? Shader::RuntimeInfo::VrCompositeFog
                  : 0) |
             (composite && Shader::Optimization::MoonShafts::Enabled(
-                              VR::IsEnabled(), VR::MoonGlowOn(),
+                              VR::GraphicsOn(), VR::MoonGlowOn(),
                               shafts_override)
                  ? Shader::RuntimeInfo::VrCompositeShafts
                  : 0));
@@ -274,9 +274,9 @@ void VrFragmentBits(Shader::RuntimeInfo& info, u64 lighting_hash, const AmdGpu::
         static const char* const air_shafts = std::getenv("VR_MOON_SHAFTS");
         static const char* const air_fog = std::getenv("VR_FOG_LIGHT");
         const bool shafts = Shader::Optimization::MoonShafts::Enabled(
-            VR::IsEnabled(), VR::MoonGlowOn(), air_shafts);
+            VR::GraphicsOn(), VR::MoonGlowOn(), air_shafts);
         const bool fog = Shader::Optimization::FogLight::Enabled(
-            VR::IsEnabled(), VR::GetSettings().fog_light, air_fog);
+            VR::GraphicsOn(), VR::GetSettings().fog_light, air_fog);
         if (Shader::Optimization::AirLight::Pass() &&
             (Shader::Optimization::AirLight::IsApplyProgram(lighting_hash) ? shafts || fog : shafts)) {
             info.vr_composite_light |= Shader::RuntimeInfo::VrAirPass;
@@ -291,11 +291,11 @@ void VrFragmentBits(Shader::RuntimeInfo& info, u64 lighting_hash, const AmdGpu::
         static const char* const wet_blood_override = std::getenv("VR_WET_BLOOD");
         if (Shader::Optimization::SpecularAa::IsLightingProgram(lighting_hash) &&
             Shader::Optimization::SpecularAa::Enabled(
-                VR::IsEnabled(), VR::GetSettings().ambient_occlusion, spec_aa_override)) {
+                VR::GraphicsOn(), VR::GetSettings().ambient_occlusion, spec_aa_override)) {
             info.vr_ambient_occlusion |= Shader::RuntimeInfo::VrSpecularAa;
         } else if (Shader::Optimization::WetBlood::IsBloodProgram(lighting_hash) &&
                    Shader::Optimization::WetBlood::Enabled(
-                       VR::IsEnabled(), VR::GetSettings().ambient_occlusion,
+                       VR::GraphicsOn(), VR::GetSettings().ambient_occlusion,
                        wet_blood_override)) {
             info.vr_composite_light |= Shader::RuntimeInfo::VrWetBlood;
         }
@@ -303,7 +303,7 @@ void VrFragmentBits(Shader::RuntimeInfo& info, u64 lighting_hash, const AmdGpu::
         if (Shader::Optimization::Parallax::IsParallaxProgram(lighting_hash)) {
             static const char* const parallax_override = std::getenv("VR_PARALLAX");
             if (Shader::Optimization::Parallax::Enabled(
-                    VR::IsEnabled(), VR::GetSettings().ambient_occlusion, parallax_override)) {
+                    VR::GraphicsOn(), VR::GetSettings().ambient_occlusion, parallax_override)) {
                 info.vr_composite_light |= Shader::RuntimeInfo::VrParallax;
             }
         } else {
@@ -313,7 +313,7 @@ void VrFragmentBits(Shader::RuntimeInfo& info, u64 lighting_hash, const AmdGpu::
             static const char* const gaps_override = std::getenv("VR_BUMP_GAPS");
             if (Shader::Optimization::BumpGaps::IsMapProgram(lighting_hash) &&
                 Shader::Optimization::BumpGaps::Enabled(
-                    VR::IsEnabled(), VR::GetSettings().raised_bricks, gaps_override)) {
+                    VR::GraphicsOn(), VR::GetSettings().raised_bricks, gaps_override)) {
                 u32 targets = 0;
                 for (u32 cb = 0; regs && cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
                     targets += regs->color_buffers[cb] && regs->color_target_mask.GetMask(cb);
@@ -340,7 +340,7 @@ void VrFragmentBits(Shader::RuntimeInfo& info, u64 lighting_hash, const AmdGpu::
             }
             if (blended &&
                 Shader::Optimization::ParticleAir::Enabled(
-                    VR::IsEnabled(), VR::GetSettings().fog_light,
+                    VR::GraphicsOn(), VR::GetSettings().fog_light,
                     air_override)) {
                 info.vr_composite_light |=
                     Shader::RuntimeInfo::VrParticleAir |
@@ -353,7 +353,7 @@ void VrFragmentBits(Shader::RuntimeInfo& info, u64 lighting_hash, const AmdGpu::
         Shader::Optimization::CinematicLook::IsToneMapProgram(lighting_hash)) {
         static const char* const adapt_override = std::getenv("VR_EYE_ADAPT");
         if (Shader::Optimization::CinematicLook::AdaptEnabled(
-                VR::IsEnabled(), VR::GetSettings().eye_adaptation, adapt_override)) {
+                VR::GraphicsOn(), VR::GetSettings().eye_adaptation, adapt_override)) {
             info.vr_ambient_occlusion |= Shader::RuntimeInfo::VrEyeAdaptation;
         }
     }
@@ -430,7 +430,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
     // do not repeat it for every shader selection on the draw workers.
     static const char* const billboard_override = std::getenv("VR_BILLBOARD_FACE_EYE");
     info.billboard_face_eye = Shader::Optimization::BillboardFaceEye::Enabled(
-        info.native_stereo, VR::IsEnabled(), billboard_override);
+        info.native_stereo, VR::GraphicsOn(), billboard_override);
     if (stage == Stage::Vertex || stage == Stage::Fragment) info.vr_motion = selection.vr_motion;
     info.native_multiview = info.native_stereo && stage != Stage::Compute && view_mask == 3;
     // VrPushData: each draw pushes its projection, light tiles and cut radii
@@ -465,7 +465,22 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
                 ? *selection.prepared_vertex_hash : AmdGpu::GetParams(*vs).hash);
         if (!info.native_light_scissor) info.native_light_bounds={};
         info.vr_light_shadows = info.native_light_scissor ? VrLightShadowLevel() : u8{0};
-    } else info.native_light_bounds={};
+    } else {
+        info.native_light_bounds={};
+        // The flat screen (--flat-graphics: one view, no eye tiles): the game's light rectangles take
+        // the lamp shadows too, with no per-eye scissor (the user, 2026-12-13: "make the new
+        // shadows/ao/bounce/fog etc work in flat properly (without perf hit anywhere else)"; their
+        // lamps are chosen by the flat flip's VrEndFrame, vk_presenter.cpp). The headset never
+        // reaches this: its light rectangles are multiview, the rule above.
+        if (stage == Stage::Fragment && !info.native_multiview && VR::GraphicsOn() && !VR::IsEnabled()) {
+            const auto* vs = regs.ProgramForStage(u32(Stage::Vertex));
+            if (vs && vs->Address<u32*>() &&
+                NativeProjection::LightRectangleShader(selection.prepared_vertex_hash
+                    ? *selection.prepared_vertex_hash : AmdGpu::GetParams(*vs).hash)) {
+                info.vr_light_shadows = VrLightShadowLevel();
+            }
+        }
+    }
     switch (stage) {
     case Stage::Local: {
         BuildCommon(regs.ls_program);

@@ -1,15 +1,19 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+// SPDX-FileCopyrightText: 2026 Wozzardman (shadp2p)
+// SPDX-FileCopyrightText: 2026 BB-VR contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
 
 #ifdef _WIN32
 #define _WINSOCK_DEPRECATED_NO_WARNINGS
-#include <Ws2tcpip.h>
+// clang-format off
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <afunix.h>
 #include <iphlpapi.h>
 #include <mstcpip.h>
-#include <winsock2.h>
+// clang-format on
 typedef SOCKET net_socket;
 typedef int socklen_t;
 #ifndef LPFN_WSASENDMSG
@@ -42,10 +46,15 @@ static const GUID WSAID_WSARECVMSG = {
 #include <unistd.h>
 typedef int net_socket;
 #endif
+#include <condition_variable>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string_view>
+#include <vector>
 #include "net.h"
+#include "p2p_receive_budget.h"
 
 namespace Libraries::Kernel {
 struct OrbisKernelStat;
@@ -125,10 +134,18 @@ struct PosixSocket : public Socket {
     }
 };
 
+struct P2PDatagram {
+    u32 source_addr{};
+    u16 source_port{};
+    u16 source_vport{};
+    std::vector<u8> payload;
+};
+
 struct P2PSocket : public Socket {
-    explicit P2PSocket(int domain, int type, int protocol) : Socket(domain, type, protocol) {}
+    explicit P2PSocket(int domain, int type, int protocol);
+    ~P2PSocket() override;
     bool IsValid() const override {
-        return true;
+        return valid;
     }
     int Close() override;
     int SetSocketOptions(int level, int optname, const void* optval, u32 optlen) override;
@@ -146,8 +163,45 @@ struct P2PSocket : public Socket {
     int GetPeerName(OrbisNetSockaddr* addr, u32* namelen) override;
     int fstat(Libraries::Kernel::OrbisKernelStat* stat) override;
     std::optional<net_socket> Native() override {
+#ifdef _WIN32
+        if (readiness_fd != INVALID_SOCKET) {
+            return readiness_fd;
+        }
+#elif defined(__linux__)
+        if (readiness_fd >= 0) {
+            return readiness_fd;
+        }
+#endif
         return {};
     }
+
+    // Called by the shared UDP transport after it demultiplexes a virtual port.
+    void EnqueuePacket(u32 addr, u16 port, u16 vport, const u8* payload, size_t size);
+
+private:
+    bool valid{true};
+    bool bound{false};
+    bool connected{false};
+    OrbisNetSockaddrIn local_addr{};
+    OrbisNetSockaddrIn peer_addr{};
+
+    int sockopt_so_nbio{0};
+    int sockopt_so_usecrypto{0};
+    int sockopt_so_usesignature{0};
+    std::map<int, int> integer_socket_options;
+
+    std::condition_variable receive_cv;
+    std::deque<P2PDatagram> receive_queue;
+    P2PReceiveBudget receive_budget;
+
+#ifdef _WIN32
+    // wepoll requires a Winsock handle. A private loopback pair carries readiness bytes only.
+    net_socket readiness_fd{INVALID_SOCKET};
+    net_socket readiness_signal_fd{INVALID_SOCKET};
+#elif defined(__linux__)
+    // eventfd carries readiness only; network data stays on the shared UDP transport.
+    int readiness_fd{-1};
+#endif
 };
 
 struct UnixSocket : public Socket {
@@ -183,6 +237,31 @@ u16 GetP2PConfiguredPort();
 u32 GetP2PAdvertisedAddr();
 bool EnsureP2PTransport();
 bool P2PTransportIsReady();
+// (BB-VR co-op) The side channel beside the game's own P2P traffic: small frames on a vport of
+// our own to every peer the game is sending to. `handler` runs on the receive thread.
+using P2PSideHandler = void (*)(u32 addr_nbo, u16 port_nbo, s64 peer_since, const u8* data, size_t size);
+void P2PSetSideHandler(P2PSideHandler handler);
+int P2PSideSend(const void* data, u32 len);
+// (BB-VR friends co-op) STUN on the game's own UDP port, so the address a STUN server sees is the
+// one the other player must reach: a datagram sent as it is (no vport header), and every STUN
+// message that arrives handed to `handler` (receive thread) instead of the game's sockets.
+using P2PStunHandler = void (*)(u32 addr_nbo, u16 port_nbo, const u8* data, size_t size);
+void P2PSetStunHandler(P2PStunHandler handler);
+int P2PSendRaw(const void* data, u32 len, u32 addr_nbo, u16 port_nbo);
+// TEST (BBVR_PACKET_LOG=<file>; the user, 2026-12-13: "log all packets sent" to compare with
+// tests between two networks): every UDP datagram of the game's P2P port, out and in, with its
+// bytes, and the lines others add (the friends code's relay messages, in clear). Off without it.
+bool PacketLogOn();
+void PacketLogLine(std::string_view tag, std::string_view text);
+// The game's UDP socket is bound to 127.0.0.1 only (SHADPS4_P2P_LOCAL=1, tests on one PC).
+bool P2PIsLoopbackOnly();
+// The peers the game itself is sending to now: where, and since when (steady ns).
+struct P2PSidePeerInfo {
+    u32 addr_nbo;
+    u16 port_nbo;
+    s64 first_ns;
+};
+int P2PSidePeerList(P2PSidePeerInfo* out, int max);
 int P2PSignalingSendTo(const void* data, u32 len, u32 dest_addr, u16 dest_port);
 int P2PSignalingRecvFrom(void* buf, u32 len, u32* from_addr, u16* from_port);
 int P2PControlSendTo(const void* data, u32 len, u32 dest_addr, u16 dest_port);

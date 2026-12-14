@@ -19,6 +19,7 @@
 #include "core/vr/bloodborne_heal.h"
 #include "core/vr/bloodborne_layout.h"
 #include "core/vr/bloodborne_pose.h"
+#include "core/vr/cold_one.h"
 #include "core/vr/hook_util.h"
 #include "core/vr/live_tune.h"
 #include "core/vr/pose_channel.h"
@@ -117,6 +118,10 @@ struct SiteState {
     s32 watch_id{-1};
     s64 watch_from_ns{0};
     s64 watch_seen_ns{0}; // first seen active (0: not yet)
+    // The Great Cold One: the count of emptied bottles last seen, and until when the newest one
+    // still waits for the Doll (0: none waits).
+    u32 emptied_seen{0};
+    s64 cheer_until_ns{0};
 };
 SiteState g_site{};
 
@@ -509,6 +514,17 @@ void PoseSiteA(u8* player) {
     auto& s = g_site;
     const s64 now = NowNs();
     WatchMarker(player, now);
+    // A bottle of the Great Cold One drunk to its last swallow: the Doll claps if she is watching
+    // (below). Looked at now, not at the next poll.
+    if (const u32 emptied = ColdOne::World().emptied.load(std::memory_order_relaxed);
+        emptied != s.emptied_seen) {
+        s.emptied_seen = emptied;
+        s.cheer_until_ns = now + static_cast<s64>(P::CheerWaitS * 1e9f);
+        s.next_poll_ns = 0;
+    } else if (s.cheer_until_ns != 0 && now > s.cheer_until_ns) {
+        s.cheer_until_ns = 0;
+        LOG_INFO(Core, "VR pose: the emptied Great Cold One: the Doll was not watching");
+    }
     // Outside a zone: one look a second (two flags and the position).
     if (s.zone == P::Zone::None && now < s.next_poll_ns) {
         return;
@@ -582,6 +598,26 @@ void PoseSiteA(u8* player) {
         }
         s.block = block;
         s.block_logged = true;
+    }
+    if (s.cheer_until_ns != 0) {
+        // (The tune key is for tests: only one of the Doll's three markers is ever applied.)
+        const s32 tuned = static_cast<s32>(VR::Tune::Get("pose.cheer_marker", P::MarkerCheer));
+        const s32 want = tuned >= P::MarkerRally && tuned <= P::MarkerBow ? tuned : P::MarkerCheer;
+        const s32 marker = s.trigger.Cheer(live, block, static_cast<double>(now) * 1e-9, want);
+        if (marker >= 0) {
+            s.cheer_until_ns = 0;
+            const bool added = ApplyMarker(player, marker);
+            if (g_disabled) {
+                return;
+            }
+            if (added) {
+                s.watch_id = marker;
+                s.watch_from_ns = now;
+                s.watch_seen_ns = 0;
+            }
+            LOG_INFO(Core, "VR pose: the Great Cold One drunk before the Doll: marker {} {}",
+                     marker, added ? "added" : "NOT added");
+        }
     }
     // The presenter's pose (fresh: written within the last 0.3 s).
     P::PoseState ps{};

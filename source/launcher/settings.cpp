@@ -6,6 +6,7 @@
 // changes under the same licence, and release any model trained on this file as it requires.
 #include "core.h"
 #include "common/addon_content.h"
+#include "core/libraries/np/friends/friends_password.h"
 #include "core/vr/game_reflections.h"
 #include "core/vr/aa_mode.h"
 #include "core/vr/blade_sounds.h"
@@ -23,6 +24,7 @@
 #include <charconv>
 #include <cmath>
 #include <cctype>
+#include <random>
 #include <sstream>
 
 namespace Launcher {
@@ -186,10 +188,10 @@ std::string SaveDataFolder(const fs::path &param_sfo) {
                                  "TITLE_ID) cannot be read. Select the complete game folder.");
     return *id;
 }
-// The in-game tabs the launcher leaves to the game: Upscaling (its Graphics tab has it all) and
-// Save (the soft save's buttons).
+// The in-game tabs the launcher leaves to the game: Upscaling (its Graphics tab has it all),
+// Save (the soft save's buttons) and Co-op (the launcher has its own Online tab).
 static bool GameOnlyTab(std::string_view name) {
-    return name == "Upscaling" || name == "Save";
+    return name == "Upscaling" || name == "Save" || name == "Co-op";
 }
 const std::vector<const char *> &Categories() {
     static const std::vector<const char *> all = [] {
@@ -199,6 +201,7 @@ const std::vector<const char *> &Categories() {
                 out.push_back(tab.name);
         out.push_back("Graphics");
         out.push_back("Extras");
+        out.push_back("Online");
         return out;
     }();
     return all;
@@ -292,6 +295,12 @@ std::optional<std::string> CodeDefault(const std::string &key) {
             {"seated", flag(s.seated)},
             // Difficulty
             {"player_hp_bonus_pct", std::to_string(s.player_hp_bonus_pct)},
+            // Online, Flat Screen
+            {"coop_boss_hp_pct", std::to_string(s.coop_boss_hp_pct)},
+            {"coop_enemy_hp_pct", std::to_string(s.coop_enemy_hp_pct)},
+            {"coop_seamless", flag(s.coop_seamless)},
+            {"coop_allow_joins", flag(s.coop_allow_joins)},
+            {"flat_fps", std::to_string(s.flat_fps)},
             {"melee_stamina_pct", std::to_string(VR::Melee::MeleeSettings{}.stamina_pct)},
             {"dodge_iframes_extra", std::to_string(s.dodge_iframes_extra)},
             // Extras
@@ -405,6 +414,16 @@ std::optional<std::string> ResetValue(const std::string &key) {
     if (key == "weighted_weapons")
         return "1";
     return std::nullopt;
+}
+std::string FriendsPassword() {
+    return Libraries::Np::Friends::MakePassword(); // (shared with the in-game keyboard)
+}
+std::string FriendsName(std::string_view typed) {
+    std::string out;
+    for (const char c : typed)
+        if (out.size() < 16 && (std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_'))
+            out += c;
+    return out;
 }
 std::string NumberValue(const Setting &row, int shown) {
     const double value = shown * row.scale;
@@ -610,8 +629,9 @@ const RowNote Notes[]{
      "On: grip a lever with either hand and pull it. Off: the game's original interaction.",
      "lever pull elevator gate"},
     {"lamp_travel",
-     "On: rest, refill and travel between lit lamps from the lamp itself. Offline only, and "
-     "experimental.",
+     "When playing alone, online or offline, rest and refill at a lit lamp or travel to another. "
+     "In seamless co-op with friends, the host can travel with the party. Rest is disabled. "
+     "Experimental.",
      "lamp lantern rest travel teleport fast travel"},
     {"physical_summon_bell",
      "On (the default): in first person, B draws the summon bell into your hand; shake it to "
@@ -690,16 +710,14 @@ const RowNote Notes[]{
      "Raises the hunter's maximum health (+10 % by default). Your save file is not changed.",
      "easy health hp difficulty"},
     {"empty_vial_refill",
-     "When you die or rest at a lamp with no Blood Vials on you and none in storage, the game "
-     "gives you this many (3 by default), so you never have to farm vials to keep going. If you "
-     "have any left, on you or stored, you get none. Offline only.",
+     "When playing alone, online or offline, you get this many Blood Vials (3 by default) "
+     "after death, rest or lamp travel if you have none on you and none in storage.",
      "blood vials free refill death respawn heal empty farm difficulty",
      VR::Lamps::DefaultVialsWhenOut},
     {"low_bullet_refill",
-     "When you die or rest at a lamp, your Quicksilver Bullets are refilled from storage first, "
-     "as in the game. If that still leaves you with fewer than this many (5 by default), you get "
-     "the difference for free, so you never start with an empty gun. With this many or more on "
-     "you, you get none. 0: only what is in storage. Offline only.",
+     "After death, rest or lamp travel, Quicksilver Bullets refill from storage first. When "
+     "playing alone, online or offline, you get enough free bullets to reach this minimum "
+     "(5 by default) if storage runs out. Set to 0 to disable free bullets.",
      "quicksilver bullets ammo free refill death respawn lamp rest empty farm difficulty off",
      VR::Lamps::DefaultBulletsWhenLow},
     {"iframes",

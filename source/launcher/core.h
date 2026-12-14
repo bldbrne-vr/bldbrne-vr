@@ -138,6 +138,9 @@ struct Profile {
     bool follow_headset=false; // Preserve existing fixed-rate profiles until explicitly selected.
     bool intel_sfx_workaround = true;
     bool non_aggro = false;
+    // Play on the flat screen (no headset): the game's own third-person view at 16:9 with the VR
+    // build's lighting, shadows and fog (--flat-graphics), e.g. to join a VR player in co-op.
+    bool flat_screen = false;
     bool free_camera = false; // launcher-only; implies non-aggro for this launch // Non-aggro mode (PatchNonAggro); never in a PERF SCAN
     // The headset the player picked from core/vr/headset_panels.h (its id); empty: the one the
     // runtime's name says, if it says.
@@ -265,6 +268,12 @@ bool SameValue(const std::string &a, const std::string &b);
 // page's SettingsStore::Remove does it: weighted_weapons is written On, because an absent key lets
 // a private weapon_weight= above 0 take over (vr_session.h WeaponWeightStrength).
 std::optional<std::string> ResetValue(const std::string &key);
+// Co-op with friends (the Online tab; the game reads the keys in
+// core/libraries/np/friends/friends_coop.cpp): a fresh password of three words and four digits,
+// easy to read out to a friend; and the name partners see, as the game takes it (letters, digits,
+// - and _, at most 16).
+std::string FriendsPassword();
+std::string FriendsName(std::string_view typed);
 // Save backups: <data>/save_backups/<local time>/<user>/savedata for every numbered user under the
 // save home. A backup identical to the newest one is not repeated; the newest MaxSaveBackups stay.
 constexpr size_t MaxSaveBackups = 10;
@@ -420,7 +429,7 @@ struct LaunchPlan {
 };
 void ValidateSetup(const Profile &profile);
 LaunchPlan Prepare(const Profile &profile, const Paths &paths);
-LaunchPlan Prepare(const Profile &profile, const Paths &paths, StereoPreset preset);
+LaunchPlan Prepare(const Profile &profile, const Paths &paths, StereoPreset preset, bool bypass_mods = false);
 bool RuntimeRunning();
 #ifdef _WIN32
 HANDLE Launch(const LaunchPlan &plan);

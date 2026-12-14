@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <memory>
 #include <string_view>
 #include <vector>
@@ -40,9 +41,10 @@ enum class MmCommand : u16 {
 void SetMmShadNetClient(std::shared_ptr<ShadNet::ShadNetClient> client,
                         std::string_view server_host, u16 tcp_port);
 void ClearMmShadNetClient();
+void RetryRoomOwnerLookups(std::chrono::steady_clock::time_point now);
 bool IsMmClientRunning();
 
-void OnMatchingReply(ShadNet::CommandType cmd, u64 pkt_id, ShadNet::ErrorType error,
+void OnMatchingReply(ShadNet::ShadNetClient* source, ShadNet::CommandType cmd, u64 pkt_id, ShadNet::ErrorType error,
                      const std::vector<u8>& body);
 
 void MmContextStart(OrbisNpMatching2ContextId ctx_id);

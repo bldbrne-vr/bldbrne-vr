@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <string_view>
+
 #include <core/libraries/system/userservice.h>
 #include "common/cstring.h"
 #include "common/types.h"
@@ -14,6 +16,8 @@ class SymbolsResolver;
 class PSF;
 
 namespace Libraries::SaveData {
+
+std::string_view DefaultSaveTitle();
 
 constexpr size_t OrbisSaveDataTitleMaxsize = 128;    // Maximum title name size
 constexpr size_t OrbisSaveDataSubtitleMaxsize = 128; // Maximum subtitle name size

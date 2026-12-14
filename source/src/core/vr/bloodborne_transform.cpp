@@ -26,6 +26,8 @@
 #include "core/vr/chikage.h"
 #include "core/vr/body_channel.h"
 #include "core/vr/combat_channel.h"
+#include "core/vr/coop_pose.h"
+#include "core/libraries/network/sockets.h"
 #include "core/vr/hook_util.h"
 #include "core/vr/seqlock.h"
 #include "core/vr/transform.h"
@@ -437,7 +439,74 @@ HookObserve g_observe{};
 std::atomic<s32> g_seen_id{-1};
 std::atomic<float> g_seen_t{0.0f};
 
+// ---- Co-op (TRIAL): the weapon parts' clip on the other players' screens -----------------------
+// What the detour hands our own weapon parts (a transform, the saw's loop, the wheel's step) goes
+// to the other players on the side channel; their detour hands it to their copy of our hunter's
+// parts, the time run on between packets.
+struct CoopClipOwn {
+    s64 ns{0};
+    s32 clip{-1};
+    float time{0.0f};
+};
+SeqLock<CoopClipOwn> g_coop_clip_own;
+struct CoopClipSlot {
+    u32 addr{0};
+    u16 port{0};
+    bool have{false};
+    u8 seq{0};
+    s32 clip{-1};
+    float time{0.0f};
+    float rate{1.0f}; // clip seconds a second, from his last two packets (the saw's speed)
+    s64 at_ns{0};
+    const u8* chr{nullptr};
+    bool logged{false};
+};
+std::mutex g_coop_clip_mutex;
+std::array<CoopClipSlot, 4> g_coop_clip_slots{};
+std::atomic<s64> g_coop_clip_newest_ns{0}; // the last packet from anyone (the detour's only look)
+constexpr s64 CoopClipStaleNs = 200 * Ms;
+
+void CoopClipPublish(s32 clip, float time) {
+    CoopClipOwn own{};
+    own.ns = NowNs();
+    own.clip = clip;
+    own.time = time;
+    g_coop_clip_own.Store(own);
+}
+
+// Another player's weapon parts (the detour): his clip and its time now; -1: the game's own.
+s64 CoopClipFor(const u8* chr, u8* frame) {
+    const s64 now = NowNs();
+    if (now - g_coop_clip_newest_ns.load(std::memory_order_relaxed) > CoopClipStaleNs) {
+        return -1;
+    }
+    std::lock_guard lock(g_coop_clip_mutex);
+    for (CoopClipSlot& c : g_coop_clip_slots) {
+        if (!c.have || c.chr != chr || now - c.at_ns > CoopClipStaleNs || c.clip < 0) {
+            continue;
+        }
+        // Run on between his packets at his own rate, never far past the last one (a clip that
+        // ended must not play on here); the saw's loop wraps as his does.
+        const float ahead = std::min(static_cast<float>(now - c.at_ns) * 1e-9f, 0.07f);
+        float t = c.time + c.rate * ahead;
+        if (c.clip == VR::Tricks::SawLoopClip) {
+            t = std::fmod(t, VR::Tricks::SawLoopS);
+        }
+        std::memcpy(frame + FrameClipTime, &t, sizeof(t));
+        if (!c.logged) {
+            c.logged = true;
+            LOG_INFO(Core, "VR coop: another player's weapon parts play his clip {} (t {:.2f} s; his weapon's form here: style {})",
+                     c.clip, t, WeaponStyle(const_cast<u8*>(chr)));
+        }
+        return c.clip;
+    }
+    return -1;
+}
+
 s64 PS4_SYSV_ABI WeaponAnimOverride(u8* chr, u8* frame, s32 game_id) {
+    if (chr != nullptr && g_coop_clip_newest_ns.load(std::memory_order_relaxed) != 0 && chr != MainPlayer()) {
+        return CoopClipFor(chr, frame);
+    }
     if (g_log >= 2 && chr != nullptr && chr == MainPlayer()) {
         // What the game hands the weapon parts (vanilla L1: a000_19xxx with its clip time).
         const s64 now = NowNs();
@@ -466,6 +535,7 @@ s64 PS4_SYSV_ABI WeaponAnimOverride(u8* chr, u8* frame, s32 game_id) {
             WeaponStyle(chr) == T::StyleFormBTwoHanded &&
             B::Weapons::FamilyOf(RightWeapon(chr)) == WheelFamily) {
             std::memcpy(frame + FrameClipTime, &spin.time, sizeof(spin.time));
+            CoopClipPublish(spin.clip, spin.time);
             return spin.clip;
         }
         SawWeaponPose saw{};
@@ -482,6 +552,7 @@ s64 PS4_SYSV_ABI WeaponAnimOverride(u8* chr, u8* frame, s32 game_id) {
         if (g_ffx && Read<u8*>(ctl) == g_base + SfxCtlVtableRva) {
             g_sfx_slot(ctl, SawSpinSlot, SawSpinFfx, &SawSpinDummy, 0);
         }
+        CoopClipPublish(VR::Tricks::SawLoopClip, saw.time);
         return VR::Tricks::SawLoopClip;
     }
     HookRun r{};
@@ -500,6 +571,7 @@ s64 PS4_SYSV_ABI WeaponAnimOverride(u8* chr, u8* frame, s32 game_id) {
     const float t = T::ClockTime(r.clock, elapsed, c);
     std::memcpy(frame + FrameClipTime, &t, sizeof(t));
     g_hook_frames.fetch_add(1, std::memory_order_relaxed);
+    CoopClipPublish(r.clip, t);
     return r.clip;
 }
 
@@ -1828,6 +1900,157 @@ void TransformMakeFlick(u32 id, u32 window) {
         return;
     }
     MakeFlick(const_cast<u8*>(t.chr), t, window, NowNs());
+}
+
+// ---- Co-op: the weapon parts' clip (see CoopClipOwn) --------------------------------------------
+void TransformCoopSend(s64) {
+    CoopClipOwn own{};
+    const s64 now = NowNs();
+    if (!g_coop_clip_own.Load(own) || now - own.ns > 40 * Ms || own.clip < 0) {
+        return;
+    }
+    static u8 seq = 0;
+    VR::Coop::WeaponClip c{};
+    c.seq = ++seq;
+    c.clip = own.clip;
+    c.time = own.time; // (as written: the receiver runs it on at the rate it sees)
+    std::array<u8, VR::Coop::WeaponClipWire> wire{};
+    if (VR::Coop::EncodeWeaponClip(c, wire.data(), wire.size()) == 0) {
+        return;
+    }
+    const int reached = Libraries::Net::P2PSideSend(wire.data(), static_cast<u32>(wire.size()));
+    static s32 told = -1;
+    if (reached > 0 && told != c.clip) {
+        told = c.clip;
+        LOG_INFO(Core, "VR coop: sending our weapon parts' clip {} to the other player(s)", c.clip);
+    }
+}
+
+bool TransformCoopPacket(u32 addr, u16 port, const u8* data, size_t size) {
+    if (size < 2 || data[0] != 'B' || data[1] != 'C') {
+        return false;
+    }
+    VR::Coop::WeaponClip c{};
+    if (!VR::Coop::DecodeWeaponClip(data, size, c)) {
+        return true;
+    }
+    // Only a clip this build itself plays on weapon parts (never an id off the wire as it is).
+    bool known = c.clip == VR::Tricks::SawLoopClip;
+    for (const T::Clip& k : T::Clips) {
+        known = known || k.clip == c.clip;
+    }
+    for (int step = 1; step <= 5 && !known; ++step) {
+        known = W::ClipOf(step).clip == c.clip;
+    }
+    if (!known || !(c.time >= 0.0f && c.time < 120.0f)) {
+        return true;
+    }
+    const s64 now = NowNs();
+    std::lock_guard lock(g_coop_clip_mutex);
+    CoopClipSlot* slot = nullptr;
+    for (auto& s : g_coop_clip_slots) {
+        if (s.have && s.addr == addr && s.port == port) {
+            slot = &s;
+            break;
+        }
+    }
+    if (slot == nullptr) {
+        slot = &g_coop_clip_slots[0];
+        for (auto& s : g_coop_clip_slots) {
+            if (!s.have || s.at_ns < slot->at_ns) {
+                slot = &s;
+            }
+        }
+        *slot = {};
+        slot->addr = addr;
+        slot->port = port;
+        slot->have = true;
+        LOG_INFO(Core, "VR coop: the first weapon parts' clip from another player ({})", c.clip);
+    } else if (!VR::Coop::Newer(c.seq, slot->seq) && now - slot->at_ns < 1'000 * Ms) {
+        return true;
+    }
+    if (slot->clip != c.clip) {
+        slot->logged = false;
+        slot->rate = c.clip == VR::Tricks::SawLoopClip ? 0.0f : 1.0f;
+    } else if (const float dt = static_cast<float>(now - slot->at_ns) * 1e-9f; dt > 0.005f && dt < 0.25f) {
+        float moved = c.time - slot->time;
+        if (c.clip == VR::Tricks::SawLoopClip && moved < -0.5f * VR::Tricks::SawLoopS) {
+            moved += VR::Tricks::SawLoopS; // (his loop wrapped)
+        }
+        const float seen = std::clamp(moved / dt, 0.0f, 2.0f);
+        slot->rate += (seen - slot->rate) * 0.5f;
+    }
+    slot->seq = c.seq;
+    slot->clip = c.clip;
+    slot->time = c.time;
+    slot->at_ns = now;
+    g_coop_clip_newest_ns.store(now, std::memory_order_relaxed);
+    return true;
+}
+
+void TransformCoopRemoteTick(u8* chr, u32 addr, u16 port) {
+    // (Tests, VR_COOP_LOG: his weapon and its form as this game has them, on a change.)
+    static const bool coop_log = std::getenv("VR_COOP_LOG") != nullptr;
+    if (coop_log && g_base != nullptr) {
+        static s32 told_style = -99, told_weapon = -99;
+        const s32 style = WeaponStyle(chr), weapon = RightWeapon(chr);
+        if (style != told_style || weapon != told_weapon) {
+            told_style = style;
+            told_weapon = weapon;
+            LOG_INFO(Core, "VR coop: the other player's right weapon here is {} in style {}", weapon, style);
+        }
+    }
+    if (g_coop_clip_newest_ns.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+    std::lock_guard lock(g_coop_clip_mutex);
+    for (auto& s : g_coop_clip_slots) {
+        if (s.have && s.addr == addr && s.port == port) {
+            s.chr = chr;
+        } else if (s.chr == chr) {
+            s.chr = nullptr;
+        }
+    }
+}
+
+// A flat copy (InstallTransform is the VR build's): the weapon-animation detour alone, for the
+// other players' clips.
+void InstallTransformForFlatCoop(VAddr base, u64 size) {
+    if (g_base != nullptr || size <= WorldChrManRva + 8) {
+        return;
+    }
+    auto* const module = reinterpret_cast<u8*>(base);
+    bool ok = std::memcmp(module + IsMainPlayerRva, IsMainPlayerSig.data(), IsMainPlayerSig.size()) == 0 &&
+              std::memcmp(module + WeaponAnimSiteRva, WeaponAnimSig.data(), WeaponAnimSig.size()) == 0 &&
+              std::memcmp(module + WeaponAnimCtxRva, WeaponAnimCtxSig.data(), WeaponAnimCtxSig.size()) == 0 &&
+              std::memcmp(module + WeaponAnimNextRva, WeaponAnimNextSig.data(), WeaponAnimNextSig.size()) == 0 &&
+              std::memcmp(module + Loop3Rva, Loop3Sig.data(), Loop3Sig.size()) == 0;
+    if (ok) {
+        s32 disp{};
+        std::memcpy(&disp, module + IsMainPlayerRva + 13, sizeof(disp));
+        ok = IsMainPlayerRva + 17 + static_cast<s64>(disp) == WorldChrManRva;
+    }
+    if (!ok) {
+        LOG_WARNING(Core, "VR coop: the weapon-animation site is not as expected: the other players' transforms stay the game's");
+        return;
+    }
+    g_base = module;
+    try {
+        g_code = std::make_unique<Xbyak::CodeGenerator>(1024);
+        g_hooked = InstallHook(module);
+    } catch (const Xbyak::Error& error) {
+        LOG_ERROR(Core, "VR coop: weapon clip hook not installed ({})", error.what());
+        g_hooked = false;
+    }
+    if (!g_hooked) {
+        g_base = nullptr;
+        return;
+    }
+    LOG_INFO(Core, "VR coop: VR is off: the other players' weapon transforms still play from their clips");
+}
+
+s32 HunterRightWeapon(const u8* chr) {
+    return chr != nullptr ? RightWeapon(chr) : -1;
 }
 
 } // namespace VR::Bloodborne

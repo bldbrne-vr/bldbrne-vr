@@ -104,10 +104,12 @@ View MakeView(Model& model, const Glyphs& glyphs) {
     View v;
     const State& s = model.GetState();
     const Tab& tab = model.CurrentTab();
-    for (const Tab& t : Tabs()) {
-        v.tabs.emplace_back(t.name);
+    for (int i = 0; i < static_cast<int>(Tabs().size()); ++i) {
+        if (TabShown(i)) { // (the Co-op tab while the game plays offline is not)
+            v.tabs.emplace_back(Tabs()[static_cast<size_t>(i)].name);
+        }
     }
-    v.tab = s.tab;
+    v.tab = ShownPosition(s.tab);
     v.glyphs = glyphs;
     v.hover = s.hover;
     v.confirm = s.confirm;
@@ -253,7 +255,7 @@ std::vector<HitBox> HitBoxes(const View& view, const GameText::GameFont* font) {
                              y + 12.0f, x + PageArt::SliderArrowRight[0].x1 + 10.0f, y + 54.0f});
             boxes.push_back({{Target::SliderBar, slot}, bar[0] - 6.0f, y + 14.0f, bar[1] + 6.0f,
                              y + 52.0f});
-        } else {
+        } else if (r.widget != Widget::Text) {
             boxes.push_back({{Target::RowLeft, slot}, x + PageArt::ComboArrowLeft[0].x0 - 12.0f,
                              y + 10.0f, x + PageArt::ComboArrowLeft[0].x1 + 8.0f, y + 52.0f});
             boxes.push_back({{Target::RowRight, slot}, x + PageArt::ComboArrowRight[0].x0 - 8.0f,
@@ -473,8 +475,11 @@ bool Render(const Assets& assets, const View& v, Image& page_out, Image& glow_ou
                      value_size);
             if (r.selected && r.enabled) {
                 DrawPieces(glow, assets, PageArt::ComboGlow, ox, oy);
-                DrawPieces(glow, assets, PageArt::ComboArrowLeft, ox, oy);
-                DrawPieces(glow, assets, PageArt::ComboArrowRight, ox, oy);
+                // (A text row has no values to step through: A opens the keyboard.)
+                if (r.widget != Widget::Text) {
+                    DrawPieces(glow, assets, PageArt::ComboArrowLeft, ox, oy);
+                    DrawPieces(glow, assets, PageArt::ComboArrowRight, ox, oy);
+                }
             }
         }
         if (r.selected && r.enabled) {

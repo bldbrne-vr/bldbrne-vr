@@ -321,6 +321,10 @@ private:
     // Start the health-monitor worker thread if not already running (idempotent).
     void StartWorker();
 
+    // Sign every logged-in user in, then start the worker (Initialize; co-op with friends runs it
+    // on m_friends_signin so the emulator's start does not wait for the friends' name).
+    void ConnectLoggedInUsers();
+
     // Disconnect and remove one user's client.
     void DisconnectUser(s32 user_id);
     // Fail every pending score/TUS request submitted by this user so pollers
@@ -343,7 +347,7 @@ private:
 
     // General async reply dispatch. Routes a reply to the owning subsystem by
     // command. Called from the per-user ShadNetClient on the reader thread.
-    void OnAsyncReply(s32 user_id, ShadNet::CommandType cmd, u64 pkt_id, ShadNet::ErrorType error,
+    void OnAsyncReply(ShadNet::ShadNetClient* source, s32 user_id, ShadNet::CommandType cmd, u64 pkt_id, ShadNet::ErrorType error,
                       const std::vector<u8>& body);
 
     void OnScoreReply(s32 user_id, ShadNet::CommandType cmd, u64 pkt_id, ShadNet::ErrorType error,
@@ -415,6 +419,8 @@ private:
     std::atomic<bool> m_initialized{false};
     std::atomic<bool> m_worker_running{false};
     std::thread m_worker_thread;
+    // Co-op with friends: the start's sign-in (ConnectLoggedInUsers), joined by Shutdown.
+    std::thread m_friends_signin;
 
     // Users dropped by a network error and awaiting transparent reconnect
     struct ReconnectState {

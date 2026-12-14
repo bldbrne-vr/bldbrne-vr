@@ -7,6 +7,7 @@
 #include "common/render_diagnostic.h"
 #include "common/path_util.h"
 #include "common/scm_rev.h"
+#include <chrono>
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
@@ -79,6 +80,55 @@ void SetGame(std::string line) noexcept {
 std::string Game() {
     std::scoped_lock lock{game_mutex};
     return game_line.empty() ? std::string{"Game: unknown"} : game_line;
+}
+void WriteCoop(std::string_view message) noexcept {
+    try {
+        static std::mutex mutex;
+        static unsigned records = 0;
+        static bool started = false;
+        std::scoped_lock lock{mutex};
+        if (records >= 3000) return;
+        const auto dir = Common::FS::GetUserPath(Common::FS::PathType::LogDir);
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        const auto path = dir / "coop.txt";
+        if (!started) {
+            started = true;
+            const auto previous = dir / "coop.previous.txt";
+            std::filesystem::remove(previous, ec);
+            ec.clear();
+            std::filesystem::rename(path, previous, ec);
+        }
+        using namespace std::chrono;
+        const auto now = system_clock::now();
+        const auto secs = system_clock::to_time_t(now);
+        const auto ms = duration_cast<milliseconds>(now.time_since_epoch()).count() % 1000;
+        std::tm utc{};
+#ifdef _WIN32
+        gmtime_s(&utc, &secs);
+#else
+        gmtime_r(&secs, &utc);
+#endif
+        char stamp[32]{};
+        std::strftime(stamp, sizeof(stamp), "%H:%M:%S", &utc);
+        std::string line;
+        if (records == 0) {
+            line = fmt::format("Bldbrne-VR co-op notes (times UTC), release {} build {}\n",
+                               g_scm_desc[0] ? g_scm_desc : "unknown", g_version);
+        }
+        ++records;
+        line += fmt::format("{}.{:03} {}\n", stamp, ms, message.substr(0, 1024));
+        if (records == 3000) line += "(no more notes this launch)\n";
+#ifdef _WIN32
+        FILE* file = _wfopen(path.c_str(), L"ab");
+#else
+        FILE* file = std::fopen(path.c_str(), "ab");
+#endif
+        if (file) {
+            std::fwrite(line.data(), 1, line.size(), file);
+            std::fclose(file);
+        }
+    } catch (...) { /* Diagnostics must never break the game. */ }
 }
 void WriteHeadset(std::string_view system, unsigned width0, unsigned height0, unsigned width1,
                   unsigned height1, unsigned max_width, unsigned max_height) noexcept {

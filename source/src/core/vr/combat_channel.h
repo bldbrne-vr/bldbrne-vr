@@ -146,6 +146,7 @@ struct MeleeWindow {
     float heavy_speed{0.0f};      // m/s, the hand speed its weapon's heavy takes (0: no rule;
                                   // core/vr/melee_window.h HitIsLight)
     float force_peak{0.0f};       // m/s, the hand's peak in its stroke so far (what that asks)
+    bool hand_tracking_lost{false};
     bool armed{false};            // the right trigger chose its kind (its early hits: not asked)
     bool stroke_interrupted{false}; // interrupted or joined a transform, even after commit
     float arc_peak{0.0f};         // rad, the widest its stroke swept (a Beast Claw cut's "wide")
@@ -168,6 +169,8 @@ struct MeleeWindow {
     std::uint8_t budget_left{0};
     std::uint8_t budget_cap{0};
     float budget_refill_s{0.0f};
+    float budget_chain_scale{1.0f}; // its swing chain's (melee_budget_chain_pct), in the refill
+    std::uint8_t budget_chain_step{0}; // which swing of its chain (0: the first)
     bool budget_late{false};
     bool budget_downgraded{false}; // wound up with one charge left: a light swing
     // A two-handed swing (core/vr/two_hand_grip.h SwingMark: the left grip held the handle and

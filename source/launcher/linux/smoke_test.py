@@ -70,6 +70,7 @@ else:
         + struct.pack("<HHIII", 0, 0x204, 6, 6, 0) + struct.pack("<HHIII", 8, 0x204, 10, 10, 6)
         + keys + values)
     info = helper("inspect", user=str(profile / "user"), config="")
+    assert info["enabled_mods"] == 0
     assert info["title"] == "CUSA03173" and not info["dlc_found"] and not info["addon_root"]
     # The runtime resolves relative addon_install_dir entries from the data directory.
     meta_dir = profile / "external-content" / "sce_sys"
@@ -117,9 +118,53 @@ else:
     report = helper("review", package=item["path"])
     item, = helper("toggle", package=item["path"], **report)
     assert item["enabled"]
+    assert helper("inspect", user=str(profile / "user"), config="")["enabled_mods"] == 1
+    cli("--without-imported-mods")
+    assert json.loads((profile / "observed.json").read_text())[1]["VR_SKIP_MANAGED_MODS"] == "1"
     cli()
+    assert "VR_SKIP_MANAGED_MODS" not in json.loads((profile / "observed.json").read_text())[1]
+    assert helper("list") == [item]
+    other = root / "other.zip"
+    with zipfile.ZipFile(other, "w") as modzip:
+        modzip.writestr("chr/c0000.chrbnd.dcx", "replacement")
+    first, second = helper("import", zip=str(other))
+    assert first["enabled"] and not second["enabled"]
+    strict = helper("review", package=second["path"], mode="strict")
+    assert strict["conflicts"] and strict["priority_changed"]
+    proposed = helper("review", package=second["path"], mode="smart", position=0)
+    assert proposed["warnings"] and proposed["position"] == 0 and proposed["priority_changed"]
+    first, second = helper("toggle", package=second["path"], **proposed)
+    assert Path(first["path"]).stem == "other"
+    assert not helper("review", package=first["path"])["priority_changed"]
+    reordered = helper("review", package=second["path"], mode="priority", position=0)
+    first, second = helper("apply-order", package=second["path"], **reordered)
+    assert first == item
+    first, second = helper("toggle", package=second["path"], **reordered)
+    helper("remove", package=second["path"])
     item, = helper("toggle", package=item["path"], **report)
     assert not helper("remove", package=item["path"])
+    mixed = root / "mixed.zip"
+    with zipfile.ZipFile(mixed, "w") as modzip:
+        modzip.writestr("Main/dvdroot_ps4/chr/c0000.anibnd.dcx", "main")
+        modzip.writestr("Main/plugins/weather.dll", "unsupported")
+        modzip.writestr("Main/patches/weather.toml", "unsupported")
+        modzip.writestr("Gems/dvdroot_ps4/chr/c0000.anibnd.dcx", "option")
+        modzip.writestr("_data/chr/c0000.anibnd.dcx", "patcher data")
+        modzip.writestr("setup.exe", "unsupported")
+    preview = helper("import", zip=str(mixed), details=True)
+    assert len(preview["folders"]) == 2 and preview["skipped"] == 4
+    assert preview["bbhost_folders"] == [0]
+    assert not helper("list")
+    main_mod = helper("select-zip", zip=str(mixed), token=preview["token"], folder=0, details=True)
+    assert main_mod["review"]["bbhost_extras"] and main_mod["review"]["files"] == 1
+    assert helper("review", package=main_mod["selected"])["bbhost_extras"]
+    assert not helper("remove", package=main_mod["selected"])
+    chosen = helper("select-zip", zip=str(mixed), token=preview["token"], folder=1, details=True)
+    assert chosen["review"]["cautions"] and not chosen["review"]["bbhost_extras"]
+    content = Path(chosen["selected"]) / "content"
+    assert (content / "dvdroot_ps4/chr/c0000.anibnd.dcx").read_text() == "option"
+    assert sum(file.is_file() for file in content.rglob("*")) == 1
+    assert not helper("remove", package=chosen["selected"])
     rows = helper("settings", ini="dynamic_resolution=0\n")
     assert {"Combat", "Controls", "Picture", "Graphics", "Items & world"} <= {r["category"] for r in rows}
     assert any(row["keys"] == ["dynamic_resolution"] and row["current"] == ["0"] for row in rows)
@@ -196,6 +241,72 @@ else:
     assert slot.read_bytes() == b"before"
     assert any((p / slot.relative_to(home)).read_bytes() == b"after"
                for p in saved.history(profile / "save_backups"))
+    # Restoring by hand during interrupted soft-save recovery.
+    with tempfile.TemporaryDirectory() as temp:
+        base = Path(temp).resolve()
+        for name in ("home", "custom home"):
+            target = base / name
+            backups = base / ("backups-" + name)
+            marker = base / ("soft_save" if name == "home" else "soft_save_" + name) / "restore_pending"
+            marker.parent.mkdir()
+            marker.write_bytes(b"before_load_1_1\n0")
+            unrelated = target / "1000/savedata/CUSA03173/other"
+            unrelated.parent.mkdir(parents=True)
+            unrelated.write_bytes(b"other")
+            saved.restore(target, backups, saved.backup(target, backups))
+            assert marker.exists()
+            hunter = target / "1000/savedata/CUSA00207/SPRJ0005/userdata0002"
+            hunter.parent.mkdir(parents=True)
+            hunter.write_bytes(b"a" * 0x140000)
+            incomplete = saved.backup(target, backups)
+            try:
+                saved.restore(target, backups, incomplete)
+                raise AssertionError("incomplete save superseded recovery")
+            except ValueError:
+                assert marker.exists()
+            hunter.with_name("userdata0010").write_bytes(b"s" * 0x40000)
+            manual = saved.backup(target, backups)
+            hunter.write_bytes(b"current")
+            rename = Path.rename
+            def locked(path, dest):
+                if path == marker:
+                    raise PermissionError
+                return rename(path, dest)
+            with patch.object(Path, "rename", locked):
+                try:
+                    saved.restore(target, backups, manual)
+                    raise AssertionError("expected a locked journal")
+                except PermissionError:
+                    assert marker.exists() and hunter.read_bytes() == b"current"
+            saved.restore(target, backups, manual)
+            assert not marker.exists() and hunter.read_bytes() == b"a" * 0x140000
+
+            regional = target / "1000/savedata/CUSA00900/SPRJ0005/userdata0000"
+            regional.parent.mkdir(parents=True)
+            regional.write_bytes(b"r" * 0x140000)
+            regional.with_name("userdata0010").write_bytes(b"s" * 0x40000)
+            second = marker.parent / "1000_CUSA00900" / "restore_pending"
+            second.parent.mkdir()
+            second.write_bytes(b"before_load_2_2\n0\n1000_CUSA00900")
+            saved.restore(target, backups, manual)
+            assert second.exists()
+            both = saved.backup(target, backups)
+            marker.write_bytes(b"before_load_1_1\n0")
+            regional.write_bytes(b"interrupted")
+            def locked_second(path, dest):
+                if path == second:
+                    raise PermissionError
+                return rename(path, dest)
+            with patch.object(Path, "rename", locked_second):
+                try:
+                    saved.restore(target, backups, both)
+                    raise AssertionError("expected a locked second journal")
+                except PermissionError:
+                    assert marker.exists() and second.exists()
+                    assert regional.read_bytes() == b"interrupted"
+            saved.restore(target, backups, both)
+            assert not marker.exists() and not second.exists()
+            assert regional.read_bytes() == b"r" * 0x140000
     for controller in range(6):
         assert len(helper("controls", ini="", controller=controller)) > 100
         assert helper("guide", ini="", controller=controller)[0]["rows"]

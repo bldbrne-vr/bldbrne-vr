@@ -24,6 +24,7 @@
 #include "common/logging/log.h"
 #include "common/thread.h"
 #include "core/file_sys/file_override.h"
+#include "core/vr/game_area.h"
 #include "core/vr/bloodborne_body.h"
 #include "core/vr/bloodborne_camera.h"
 #include "core/vr/bloodborne_deflect.h"
@@ -937,6 +938,58 @@ void PS4_SYSV_ABI RenderFinalHook(u8* render, u8*) {
     view.camera = nullptr;
 }
 
+// The flat screen with our graphics (--flat-graphics, no headset): the frame's camera record, made
+// at the same once-a-frame step as the headset's (RenderHookRva), READ ONLY: the render camera's
+// own place, FOV, aspect and planes, and the hunter's place (game_area.h, his pose hook). The new
+// graphics key their per-frame work on its id and draw the fog from its place (the user,
+// 2026-12-14: in flat "the fog reacts to the camera ... when I walk it feels as if it is moving":
+// with no camera place the fog was drawn from his head, not from the camera behind him).
+std::unique_ptr<Xbyak::CodeGenerator> g_flat_code;
+void PS4_SYSV_ABI FlatRenderCameraHook(u8* /*field_camera*/, u8* /*saved_ymm*/, u8* render) {
+    if (render == nullptr) {
+        return;
+    }
+    float p[3];
+    float proj[4];
+    std::memcpy(p, render + OffsetPosition, sizeof(p));
+    std::memcpy(&proj[0], render + OffsetFov, sizeof(float));
+    std::memcpy(&proj[1], render + OffsetAspect, sizeof(float));
+    std::memcpy(&proj[2], render + OffsetNear, sizeof(float));
+    std::memcpy(&proj[3], render + OffsetFar, sizeof(float));
+    const u64 record = VR::OnGameCamera(proj[0], proj[1]);
+    if (std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2])) {
+        VR::SetRecordRenderPosition(record, VR::Vec3{p[0], p[1], p[2]});
+    }
+    VR::SetRecordProjection(record, proj[0], proj[1], proj[2], proj[3]);
+    // His place blended between the game's updates (VR::FlatPoseNow), else as last published.
+    if (VR::Vec3 blended{}; VR::FlatPoseNow(blended, nullptr, nullptr)) {
+        VR::SetRecordPlayerPosition(record, blended);
+    } else if (std::array<float, 3> hunter{}; VR::GameArea::Hunter(hunter, 500)) {
+        VR::SetRecordPlayerPosition(record, VR::Vec3{hunter[0], hunter[1], hunter[2]});
+    }
+}
+
+void InstallFlatRenderCamera(u64 base, u64 size) {
+    auto* const module = reinterpret_cast<u8*>(base);
+    u8* const render = module + RenderHookRva;
+    if (size <= RenderHookRva + 0x100 ||
+        std::memcmp(render, RenderHookSig.data(), RenderHookSig.size()) != 0 ||
+        !MakeWritable(render, RenderHookSig.size())) {
+        LOG_WARNING(Core, "VR flat graphics: the render camera step is not as expected: no camera "
+                          "record (the fog and lamp shadows stay off)");
+        return;
+    }
+    g_flat_code = std::make_unique<Xbyak::CodeGenerator>(1024);
+    using Xbyak::util::r13;
+    using Xbyak::util::r15;
+    void* stub = EmitHostCallStub(*g_flat_code, reinterpret_cast<void*>(&FlatRenderCameraHook),
+                                  RenderHookSig.data(), RenderHookSig.size(),
+                                  reinterpret_cast<u64>(render + RenderHookSig.size()), r13, &r15);
+    WriteJump(render, RenderHookSig.size(), stub);
+    LOG_INFO(Core, "VR flat graphics: the render camera's place and projection recorded each frame "
+                   "(read only)");
+}
+
 void PS4_SYSV_ABI RenderCameraHook(u8* field_camera, u8* /*saved_ymm*/, u8* render) {
     FreeCameraStealth(VR::IsFreeCamera()); // every rendered frame, before any early return
     final_visceral_view = {};
@@ -1700,6 +1753,17 @@ void OnEbootLoaded(VAddr base, u64 size) {
         PrepareHeldEffects(base, size); // VR: the effect sites, before the params (the Tonitrus)
         KosLightsEbootLoaded(); // the Kos Lights item in the game's data, VR or not (saves own it)
         EbrietasEffectEbootLoaded(); // data-only trail fix; never changes the effects/VR clocks
+    }
+    // The flat screen with our graphics (--flat-graphics): what of them is game data or guest code
+    // and reads nothing of a headset (the 2026-12-09 audit).
+    static bool flat_graphics_installed = false;
+    if (!VR::IsEnabled() && VR::GraphicsOn() && !flat_graphics_installed) {
+        flat_graphics_installed = true;
+        WoodsShadowsEbootLoaded();              // the Woods' moon shadows, hanging lanterns, fog emitters
+        ReflectionsEbootLoaded(base, size);     // wet_streets: the game's reflections at full size
+        InstallShadowCascadeOverlap(base, size); // moon_shadows: the cascades overlap
+        InstallFlatRenderCamera(base, size);     // the frame's camera record (read only)
+        InstallFlatGunFog(base, size);           // gunshots part the fog (read only)
     }
     if (!VR::IsEnabled() || g_installed) {
         return;

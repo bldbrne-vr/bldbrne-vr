@@ -124,6 +124,14 @@ struct DamageConfig {
     // hand_fast <= hand_normal: no gate (a two-handed swing's lever, a whip's chain).
     float hand_normal{0.0f};
     float hand_fast{0.0f};
+    // The weak arm (melee_weak_arm_speed; the user, 2026-12-13: "I want to penalize flicking
+    // wrist... to make the game feel more fair"): a one-handed swing whose hand peaked under
+    // hand_weak m/s (a flick: the blade's tip fast, the arm barely moving) loses damage too, down
+    // to `floor` at hand_weakest ("up the bottom ... to 2.2"), whatever its tip and whatever the
+    // attack ("if we don't swing a lot, then we get penalized simple as that"); a light hit also
+    // never staggers (WeakArm; bloodborne_melee.cpp takes its hit reaction off). 0: no weak arm.
+    float hand_weak{0.0f};
+    float hand_weakest{0.0f};
     float min{0.5f}; // the total factor's bounds (the cadence's floor)
     float max{1.08f};
     float max_heavy{1.08f};
@@ -159,7 +167,12 @@ constexpr float OneHandTipFast = 40.0f;
 // forehands peak about 2.6-3, solid strikes 4-8: no bonus at 3 m/s or less, all of it from 7.
 constexpr float OneHandArmNormal = 3.0f;
 constexpr float OneHandArmFast = 7.0f;
-inline DamageConfig SwingDamageConfig(bool whip, bool two_hand) {
+// ... and a weak arm (DamageConfig::hand_weak): under melee_weak_arm_speed (3.0 m/s, where the
+// bonus starts) the damage eases down to the 0.90 floor, all of it at 2.2 m/s and below (a swing
+// opens at 2). The user's 38 hits of the 2026-12-01 headset session peaked at 3.5 m/s or more.
+constexpr float OneHandArmWeak = 3.0f;
+constexpr float OneHandArmWeakest = 2.2f;
+inline DamageConfig SwingDamageConfig(bool whip, bool two_hand, float weak_arm = 0.0f) {
     DamageConfig c{};
     if (whip) {
         c.tip_normal = -1.0f;
@@ -174,24 +187,49 @@ inline DamageConfig SwingDamageConfig(bool whip, bool two_hand) {
         c.tip_fast = OneHandTipFast;
         c.hand_normal = OneHandArmNormal;
         c.hand_fast = OneHandArmFast;
+        if (weak_arm > 0.0f) {
+            c.hand_weak = weak_arm;
+            c.hand_weakest = std::min(OneHandArmWeakest, weak_arm);
+        }
     }
     return c;
 }
 
+// A weak arm's hit (DamageConfig::hand_weak): the hand's peak known (> 0: a swing opens at 2 m/s,
+// so 0 or less is unknown) and under the line.
+inline bool WeakArm(float hand_peak, const DamageConfig& c) {
+    return c.hand_weak > 0.0f && hand_peak > 0.0f && hand_peak < c.hand_weak;
+}
+
+// ... its damage: the floor at hand_weakest and below, easing to none at hand_weak.
+inline float WeakArmFactor(float hand_peak, const DamageConfig& c) {
+    if (!WeakArm(hand_peak, c)) {
+        return 1.0f;
+    }
+    if (!(c.hand_weak > c.hand_weakest)) {
+        return c.floor;
+    }
+    return c.floor + (1.0f - c.floor) * Smoothstep(c.hand_weakest, c.hand_weak, hand_peak);
+}
+
 // The penalty eases in below an ordinary swing, the bonus above it (its share the lower of the
 // blade's and the arm's, `hand_peak` < 0: unknown, the blade's); one ramp without an ordinary swing.
+// A weak arm (WeakArmFactor) has the lower of that and its own penalty.
 inline float SpeedFactor(float tip_speed, const DamageConfig& c, float hand_peak = -1.0f) {
     if (!(c.tip_normal > c.tip_slow && c.tip_normal < c.tip_fast)) {
         return c.floor + (c.full - c.floor) * Smoothstep(c.tip_slow, c.tip_fast, tip_speed);
     }
+    float f = 1.0f;
     if (tip_speed <= c.tip_normal) {
-        return c.floor + (1.0f - c.floor) * Smoothstep(c.tip_slow, c.tip_normal, tip_speed);
+        f = c.floor + (1.0f - c.floor) * Smoothstep(c.tip_slow, c.tip_normal, tip_speed);
+    } else {
+        float share = Smoothstep(c.tip_normal, c.tip_fast, tip_speed);
+        if (c.hand_fast > c.hand_normal && hand_peak >= 0.0f) {
+            share = std::min(share, Smoothstep(c.hand_normal, c.hand_fast, hand_peak));
+        }
+        f = 1.0f + (c.full - 1.0f) * share;
     }
-    float share = Smoothstep(c.tip_normal, c.tip_fast, tip_speed);
-    if (c.hand_fast > c.hand_normal && hand_peak >= 0.0f) {
-        share = std::min(share, Smoothstep(c.hand_normal, c.hand_fast, hand_peak));
-    }
-    return 1.0f + (c.full - 1.0f) * share;
+    return WeakArm(hand_peak, c) ? std::min(f, WeakArmFactor(hand_peak, c)) : f;
 }
 
 // `since_s`: from the previous window that counted (it committed or hit) to this one's opening.
@@ -285,6 +323,9 @@ struct BudgetConfig {
     int charges{2};          // melee_budget_charges (1 .. BudgetMaxCharges)
     float scale{1.0f};       // melee_budget_scale: x the game's recovery
     float offset_s{-0.080f}; // melee_budget_offset_ms: + this (s)
+    // ... + this too (s): the weapon's own extra wait (BudgetExtraMs: melee_budget_extra_ms, a
+    // large weapon's melee_budget_extra_large_ms; the presenter sets it per weapon and form).
+    float extra_s{0.0f};
     float min_s{0.05f};      // a block never comes back sooner
     // The charges a heavy swing uses (BudgetCost). The whip forms: 1 (2026-10-17, the tester: a
     // lash is nearly always heavy, and at 2 every lash emptied the budget for its whole refill,
@@ -305,7 +346,21 @@ struct BudgetConfig {
     // charged recovery (2026-11-13, the user: "shorten it a tiny bit ... not by too much"). The
     // Saw Cleaver's 0.853 s -> 0.725 s, the Boom Hammer's 1.587 -> 1.349.
     float charged_scale{0.85f};
+    // A chain of swings (ComboBudget::SetChain; the user, 2026-12-13: "exponentially extends it
+    // if the hunter keeps attacking in between or right once it ends", "+15% and 1s reset"): each
+    // swing of a chain has its charges come back chain_pct % slower than the one before it,
+    // compounding (x1, x1.12, x1.25, x1.40 ... at most BudgetChainMaxScale; 12% since the same
+    // day, the settings' default). After chain_rest_s since the last counted swing, the
+    // next swing starts at x1. Refunded swings are removed from the chain. 0: off.
+    float chain_pct{0.0f};
+    float chain_rest_s{1.0f};
+    // ... its first this many swings at x1 (the user, 2026-12-13: "make the chain start after the
+    // 3rd swing"): x1, x1, x1, x1.12, x1.25 ...
+    int chain_free{0};
 };
+
+// A chain's refills never grow past this many times their own (x1.12 to the 10th: 3.11).
+inline constexpr float BudgetChainMaxScale = 3.0f;
 
 // A swing's enemy hit can be reported after its window closed: the game keeps a window closed up
 // to 150 ms before it opens (bloodborne_melee.cpp StaleCloseNs) and takes its hits 120 ms past its
@@ -350,7 +405,7 @@ inline float PaceRecover(const WeaponPace* pace, bool form_b, MoveKind kind) {
 
 // How long a move's charges take to come back (s).
 inline float BudgetRefill(float recover_s, const BudgetConfig& c) {
-    return std::max(recover_s * c.scale + c.offset_s, c.min_s);
+    return std::max(recover_s * c.scale + c.offset_s + c.extra_s, c.min_s);
 }
 
 class ComboBudget {
@@ -364,23 +419,37 @@ public:
         n = std::clamp(n, 1, BudgetMaxCharges);
         if (n != cap) {
             cap = n;
-            count = 0;
+            Clear();
         }
     }
     void Clear() {
         count = 0;
+        prior_used = -1e9;
+        prior_ready = 0.0;
+        prior_step = 0;
+    }
+    // The chain (BudgetConfig::chain_pct / chain_rest_s / chain_free): from the next Spend on.
+    void SetChain(float pct, float rest_s, int free = 0) {
+        chain_pct = std::max(pct, 0.0f);
+        chain_rest_s = std::max(rest_s, 0.0f);
+        chain_free = std::clamp(free, 0, 32);
+    }
+    // The refill scale of the last Spend, and which swing of its chain it was (0: the first).
+    float LastScale() const {
+        return count ? blocks[count - 1].scale : 1.0f;
+    }
+    int LastStep() const {
+        return count ? blocks[count - 1].step : 0;
     }
     // The charges free at `now` (s, the caller's clock).
     int Available(double now) const {
         int used = 0;
-        for (int i = 0; i < count; ++i) {
-            if (blocks[i].ready > now) {
-                used += blocks[i].charges;
-            }
+        for (int i = count - 1; i >= 0 && blocks[i].ready > now; --i) {
+            used += blocks[i].charges;
         }
         return std::max(cap - used, 0);
     }
-    // Seconds since the last swing that used charges still out (large: none out).
+    // Seconds since the last counted swing (large when there is no history).
     double SinceLastUse(double now) const {
         return count > 0 ? now - blocks[count - 1].used : 1e9;
     }
@@ -403,91 +472,119 @@ public:
         return 0;
     }
     // Window `serial` uses `charges`; they come back `refill_s` after now or after the previous
-    // block, whichever is later. False (nothing used) when fewer are free, unless `force` (a hit
-    // reported after its window was given back as a miss: it pays even if the next swing took the
-    // charges, which then come back that much later).
-    bool Spend(std::uint32_t serial, int charges, float refill_s, double now, bool force = false) {
-        Prune(now);
-        if (charges <= 0 || count >= BudgetMaxCharges || (!force && Available(now) < charges)) {
-            return false;
-        }
-        Block& b = blocks[count];
-        b.serial = serial;
-        b.charges = charges;
-        b.refill = std::max(refill_s, 0.0f);
-        b.used = now;
-        b.start = count > 0 ? std::max(now, blocks[count - 1].ready) : now;
-        b.ready = b.start + b.refill;
-        ++count;
-        return true;
+    // block, whichever is later. A late hit restores its original place in the chain even
+    // if a newer swing has already spent the refunded charge.
+    bool Spend(std::uint32_t serial, int charges, float refill_s, double now) {
+        return Available(now) >= charges && Record(serial, charges, refill_s, now, now);
     }
+    bool Restore(std::uint32_t serial, int charges, float refill_s, double used, double now) {
+        return Record(serial, charges, refill_s, used, now);
+    }
+
     // Window `serial`'s charges come back now, as if it never used them: the blocks after it move
     // up (the time a returning block had already waited goes to the next one). False when it held
     // none.
-    bool Refund(std::uint32_t serial, double now) {
-        Prune(now);
+    bool Refund(std::uint32_t serial, double now, double* original_use = nullptr) {
         for (int i = 0; i < count; ++i) {
             if (blocks[i].serial != serial) {
                 continue;
             }
-            const double anchor = i > 0 ? blocks[i - 1].ready : blocks[i].start;
+            if (original_use) {
+                *original_use = blocks[i].used;
+            }
+            const bool held = blocks[i].ready > now;
             for (int j = i; j + 1 < count; ++j) {
                 blocks[j] = blocks[j + 1];
             }
             --count;
-            Chain(i, anchor);
-            return true;
+            Rechain(i);
+            return held; // An expired reservation can affect the chain, but returns no charge.
         }
         return false;
     }
     // Window `serial` uses `charges` with `refill_s` instead, from when it was used (a heavy the
     // classifier judged light). False when it held none.
     bool Rebill(std::uint32_t serial, int charges, float refill_s, double now) {
-        Prune(now);
         for (int i = 0; i < count; ++i) {
-            if (blocks[i].serial != serial) {
+            if (blocks[i].serial != serial || blocks[i].ready <= now) {
                 continue;
             }
             blocks[i].charges = std::max(charges, 1);
             blocks[i].refill = std::max(refill_s, 0.0f);
-            Chain(i, i > 0 ? blocks[i - 1].ready : blocks[i].start);
+            Rechain(i);
             return true;
         }
         return false;
     }
 
 private:
+    bool Record(std::uint32_t serial, int charges, float refill_s, double used, double now) {
+        if (charges <= 0 || used < prior_used) {
+            return false;
+        }
+        // Keep recent returned charges available for a late abort or off-hand refund.
+        // Only fold a settled entry into the history when its slot is needed.
+        if (count == static_cast<int>(blocks.size())) {
+            if (blocks[0].ready > now || used < blocks[0].used) {
+                return false;
+            }
+            prior_step = blocks[0].step;
+            prior_used = blocks[0].used;
+            prior_ready = blocks[0].ready;
+            std::move(blocks.begin() + 1, blocks.end(), blocks.begin());
+            --count;
+        }
+        int index = count;
+        while (index > 0 && blocks[index - 1].used > used) {
+            blocks[index] = blocks[index - 1];
+            --index;
+        }
+        Block& b = blocks[index];
+        b.serial = serial;
+        b.charges = charges;
+        b.refill = std::max(refill_s, 0.0f);
+        b.used = used;
+        ++count;
+        Rechain(index);
+        return true;
+    }
+
     struct Block {
         std::uint32_t serial{0};
         int charges{0};
-        float refill{0.0f};
+        float refill{0.0f}; // base duration before the chain multiplier
+        float scale{1.0f}; // multiplier applied to the base refill duration
         double used{0.0};  // when the swing used them
-        double start{0.0}; // when they started coming back
+        int step{0};       // zero-based position among counted swings
         double ready{0.0}; // ... and are back
     };
-    // Blocks back already leave the queue (they are always its head: `ready` only grows).
-    void Prune(double now) {
-        int k = 0;
-        while (k < count && blocks[k].ready <= now) {
-            ++k;
-        }
-        if (k > 0) {
-            for (int j = k; j < count; ++j) {
-                blocks[j - k] = blocks[j];
-            }
-            count -= k;
-        }
-    }
-    void Chain(int from, double anchor) {
-        for (int j = from; j < count; ++j) {
-            blocks[j].start = std::max(blocks[j].used, anchor);
-            blocks[j].ready = blocks[j].start + blocks[j].refill;
-            anchor = blocks[j].ready;
+    // Reprice only the affected tail. Rest is measured between swing times. Actual
+    // charge recovery still queues behind the preceding swing's outstanding debt.
+    void Rechain(int from) {
+        for (int i = from; i < count; ++i) {
+            Block& b = blocks[i];
+            const double last_use = i ? blocks[i - 1].used : prior_used;
+            const int last_step = i ? blocks[i - 1].step : prior_step;
+            b.step = b.used - last_use >= chain_rest_s ? 0 : std::min(last_step + 1, 64);
+            const int exponent = b.step - std::max(chain_free - 1, 0);
+            b.scale = chain_pct > 0 && exponent > 0
+                          ? std::min(static_cast<float>(std::pow(1.0 + chain_pct * .01, exponent)),
+                                     BudgetChainMaxScale)
+                          : 1.0f;
+            const double previous_ready = i ? blocks[i - 1].ready : prior_ready;
+            b.ready = std::max(b.used, previous_ready) + b.refill * b.scale;
         }
     }
-    std::array<Block, BudgetMaxCharges> blocks{};
+    // A full pool can still owe both hands' recently reported hits.
+    std::array<Block, BudgetMaxCharges + 2 * MissPending> blocks{};
     int count{0};
     int cap{2};
+    double prior_used{-1e9};
+    double prior_ready{};
+    int prior_step{};
+    float chain_pct{0.0f};
+    float chain_rest_s{1.0f};
+    int chain_free{0};
 };
 
 // ---- The presenter's window ---------------------------------------------------------------------
@@ -586,6 +683,8 @@ struct TrackerInput {
     // hand's tracking was lost in it (the benefit of the doubt, as the classifier's own).
     float stroke_hand_peak{0.0f};
     bool stroke_hand_lost{false};
+    bool result_hand_lost{false}; // classifier result for kind_stroke, possibly an earlier stroke
+    bool hand_tracked{true};
     float fired_hand_peak{0.0f}; // ... and the committed stroke's own peak (with `fired`)
     // m/s: the hand speed a swing armed by the trigger as a heavy still takes (0: none, as it
     // was; core/vr/windup_weapon.h TriggerHeavySpeed).
@@ -655,6 +754,7 @@ struct Window {
     float tip_speed{0.0f};      // now
     float tip_peak{0.0f};       // the window's peak so far
     float hand_peak{0.0f};      // m/s: the weapon hand's peak (head-relative) so far
+    bool hand_tracking_lost{false}; // incomplete evidence for the weak-arm penalty
     float force_peak{0.0f};     // m/s: ... of its whole stroke so far, for its heavy (HitIsLight)
     // m/s: armed by the trigger as a heavy, the hand speed it still takes (TrackerInput::
     // armed_speed; 0: none). Its verdict is open until the hand has had that speed (then a
@@ -688,6 +788,8 @@ struct Window {
     std::uint8_t left{0};     // free after it was paid (or when it could not be)
     std::uint8_t capacity{0}; // melee_budget_charges (0: no budget)
     float refill_s{0.0f};     // its charges come back this long after they are used
+    float chain_scale{1.0f};  // ... times this, its swing chain's (BudgetConfig::chain_pct)
+    std::uint8_t chain_step{0}; // which swing of its chain it was (0: the first)
     float next_s{0.0f};       // not paid: the next charge back in this long (s)
     // Its attack lands long after it closes (KeepCharges: a plunge, at the landing): a miss never
     // gives its charges back.
@@ -982,7 +1084,7 @@ public:
                 // The swing given back as a miss hit after all (reported after it ended): its
                 // charges are used again, even if the next swing took them (they come back that
                 // much later): a hit is never free.
-                if (Pool().Spend(Key(m.serial), m.charges, m.refill_s, Clock(), true) &&
+                if (Pool().Restore(Key(m.serial), m.charges, m.refill_s, m.used, Clock()) &&
                     w.serial == m.serial) {
                     w.charges = m.charges;
                     w.left = static_cast<std::uint8_t>(Pool().Available(Clock()));
@@ -1011,12 +1113,14 @@ public:
             !w.hit && !w.heavy_hit && !w.armed && !w.verdict_known && !w.contact_hold &&
             cfg.commit_tip <= 0.0f) {
             w.stroke = in.fired_stroke;
+            w.hand_tracking_lost = false;
             onset_stroke = w.stroke; // already represented by this window
             w.own_recovery = false;
         }
         if (w.open) {
             w.tip_speed = in.tip_speed;
             w.tip_peak = std::max(w.tip_peak, in.tip_speed);
+            w.hand_tracking_lost |= HandTrackingLost(in, w.stroke);
             w.hand_peak = std::max(w.hand_peak, in.hand_speed);
             w.force_peak = std::max(
                 w.force_peak, ForcePeak(in, w.stroke, w.contact_hold, w.lash_stroke));
@@ -1335,6 +1439,7 @@ private:
         w.tip_speed = in.tip_speed;
         w.tip_peak = in.tip_speed;
         w.hand_peak = in.hand_speed;
+        w.hand_tracking_lost = HandTrackingLost(in, stroke);
         w.force_peak = ForcePeak(in, stroke, w.contact_hold);
         w.arc_peak = in.stroke_arc;
         w.since_counted = std::min(since, 10.0f);
@@ -1474,7 +1579,10 @@ private:
         w_refill_mult = past_two ? std::max(b.quick_last_scale, 1.0f) : 1.0f;
         w.refill_s = BudgetRefill(w_recover[static_cast<std::size_t>(kind)], b) *
                      (kind == MoveKind::Charged ? b.charged_scale : 1.0f) * w_refill_mult;
+        pay.SetChain(b.chain_pct, b.chain_rest_s, b.chain_free);
         pay.Spend(Key(w.serial), need, w.refill_s, now);
+        w.chain_scale = pay.LastScale();
+        w.chain_step = static_cast<std::uint8_t>(std::min(pay.LastStep(), 255));
         w.charges = static_cast<std::uint8_t>(need);
         w.left = static_cast<std::uint8_t>(free - need);
         w.next_s = 0.0f;
@@ -1520,6 +1628,13 @@ private:
             last_heavy_t = heavy_prev_t;
             heavy_serial = 0;
         }
+    }
+
+    static bool HandTrackingLost(const TrackerInput& in, unsigned stroke) {
+        if (!stroke) return !in.hand_tracked;
+        return (in.stroke == stroke && (!in.hand_tracked || in.stroke_hand_lost)) ||
+               (!in.stroke && !in.hand_tracked) ||
+               (in.kind_stroke == stroke && in.result_hand_lost);
     }
 
     // The hand's peak for a heavy's force: its own stroke's alone. While the classifier is in
@@ -1570,7 +1685,9 @@ private:
             // A swing that hit nothing (BudgetConfig::miss_refund): its charges come back, so the
             // next swing registers. Kept a moment for a late hit report (Step).
             const std::uint8_t held = w.charges;
-            if (Pool().Refund(Key(w.serial), Clock())) {
+            double used = -1.0;
+            const bool returned = Pool().Refund(Key(w.serial), Clock(), &used);
+            if (used >= 0.0) {
                 // A free slot, else the oldest.
                 MissRefund* slot = &misses[0];
                 for (MissRefund& m : misses) {
@@ -1582,11 +1699,11 @@ private:
                         slot = &m;
                     }
                 }
-                *slot = {w.serial, held, w.refill_s, t};
+                *slot = {w.serial, held, w.refill_s, t, used};
                 w.charges = 0;
                 w.left = static_cast<std::uint8_t>(Pool().Available(Clock()));
-                out.refunded = true;
-                out.miss_refunded = true;
+                out.refunded = returned;
+                out.miss_refunded = returned;
             }
         }
         if ((w.aborted || w.unpaid) && !w.hit && charge_used == Charge::None &&
@@ -1633,6 +1750,7 @@ private:
         std::uint8_t charges{0};
         float refill_s{0.0f};
         float t{0.0f}; // when it ended (tracker clock)
+        double used{}; // when it was billed (shared budget clock)
     };
     std::array<MissRefund, MissPending> misses{};
     // Window `serial`, given back as a miss, was judged light after: a late hit pays a light's.
@@ -2056,6 +2174,136 @@ constexpr SwingStamina AttackStaminaOf(MoveKind kind, int light_pct, bool regen_
 
 // (A bool would be 0 or 1 percent: the old melee_stamina=1 is 100, see MeleeSettings::stamina_pct.)
 SwingStamina SwingStaminaOf(bool, bool) = delete;
+
+// How long the stamina regen stays paused after a swing that the game made (s). A swing at the
+// game's full cost: the move's own recovery `recover_s` (`rule.regen_pause`). A light swing that
+// pays a share of the cost (1 .. 99%): a short pause `light_s` (melee_light_regen_pause_s, never
+// longer than the recovery), so that light swings one after the other run the gauge down as the
+// game's do (the user, 2026-12-08: players said "attacking uses almost no stamina": at about 42
+// stamina a second coming back, a 16 point light every half second never emptied the gauge).
+// Nothing for a free swing (0%), or with melee_regen_pause off (`pause_on`).
+constexpr float RegenPauseSeconds(const SwingStamina& rule, bool pause_on, MoveKind kind,
+                                  float recover_s, float light_s) {
+    if (rule.regen_pause) {
+        return recover_s;
+    }
+    if (!pause_on || !rule.charge || rule.pct >= 100 || kind != MoveKind::Light ||
+        !(light_s > 0.0f)) {
+        return 0.0f;
+    }
+    return light_s < recover_s ? light_s : recover_s;
+}
+
+// One hand's swing pause of the regen. A swing that the game opened and that then never
+// committed (aborted: the hand only moved the weapon) gives its stamina back and part of its
+// pause: it pauses the regen for AbortedSwingPauseShare of its own time from when it opened (the
+// user, 2026-12-12: "only pause for half 50% the time of the regen? so it isn't fully
+// trivialized"; 2026-12-14: "can we make that 45%?"; it gave all of it back before, a code
+// review 2026-12-08), and the pause of a swing before it runs on.
+inline constexpr float AbortedSwingPauseShare = 0.45f;
+struct SwingRegenPause {
+    float left{0.0f};     // s
+    float prev{0.0f};     // what was left before the last swing opened, run down with it
+    float own{0.0f};      // what is left of the last swing's own pause, run down with it
+    float own_full{0.0f}; // the last swing's own pause, whole
+
+    constexpr void Open(float seconds, bool replace = false) {
+        prev = left;
+        own = own_full = seconds > 0.0f ? seconds : 0.0f;
+        left = replace || seconds > left ? seconds : left;
+    }
+    constexpr void Abort() {
+        // (Half its time from its opening: what of that is still to come, or what ran before.)
+        const float kept = own - own_full * (1.0f - AbortedSwingPauseShare);
+        left = kept > prev ? kept : prev;
+        own = own_full = 0.0f;
+    }
+    // Final verdict only. Count the light pause from the original opening, preserving any
+    // earlier recovery. A late verdict must never restart or lengthen this swing's pause.
+    constexpr void FinishDowngrade(MoveKind kind, bool confirmed_light, bool strong_contact,
+                                   float light_s) {
+        if (kind != MoveKind::Heavy || !confirmed_light || strong_contact || own_full <= 0.0f) {
+            return;
+        }
+        const float excess = std::max(own_full - light_s, 0.0f);
+        left = std::max(prev, own - excess);
+        own = own_full = 0.0f;
+    }
+    constexpr void Tick(float dt) {
+        left = left > dt ? left - dt : 0.0f;
+        prev = prev > dt ? prev - dt : 0.0f;
+        own = own > dt ? own - dt : 0.0f;
+    }
+    constexpr bool On() const {
+        return left > 0.0f;
+    }
+};
+
+// The short pause by the weapon's size (the user, 2026-12-08: "340ms for small weapons, 430ms for
+// medium weapons, 680ms for large weapons"), read from the game's own light of the weapon in its
+// form (its WeaponPace). Small: it recovers in under 0.6 s (the Saw Cleaver and Saw Spear folded,
+// the Blade of Mercy, the Threaded Cane, the Beast Claw). Medium: 0.6 to 0.9 s (the Chikage, the
+// short Hunter Axe, the Kirkhammer's sword, the saws unfolded, the Church Pick). Large: 0.9 s or
+// more (the Kirkhammer's hammer 1.13 s, Ludwig's greatsword 1.0, the long Hunter Axe 0.97,
+// Logarius' Wheel, the Amygdalan Arm, the Boom Hammer, the Bloodletter's flail, the Whirligig's
+// saw, the Moonlight Sword's sword form).
+inline constexpr float MediumLightRecoverS = 0.60f;
+inline constexpr float LargeLightRecoverS = 0.90f;
+constexpr float LightRegenPauseFor(float light_recover_s, float small_s, float medium_s,
+                                   float large_s) {
+    return light_recover_s >= LargeLightRecoverS    ? large_s
+           : light_recover_s >= MediumLightRecoverS ? medium_s
+                                                    : small_s;
+}
+// The weapons that are small in both forms whatever their recovery (the user, 2026-12-08:
+// "Reiterpallasch = small, always. rakuyo/blade of mercy = small always -- (even transformed)").
+constexpr bool AlwaysSmallWeapon(std::int32_t variation) {
+    return variation == 400 || variation == 1010 || variation == 2700;
+}
+constexpr float LightRegenPauseOf(std::int32_t variation, float light_recover_s, float small_s,
+                                  float medium_s, float large_s) {
+    return AlwaysSmallWeapon(variation)
+               ? small_s
+               : LightRegenPauseFor(light_recover_s, small_s, medium_s, large_s);
+}
+
+// The whips' stamina pause after a light is a little shorter (the user, 2026-12-14: "lessen the
+// stamina pause regen for whips (slightly)... so they are a bit more fun to use? just a tiny
+// bit"): the Beast Cutter in both forms and the Threaded Cane's whip form, WhipLightPauseShare of
+// what their size gives them.
+inline constexpr float WhipLightPauseShare = 0.85f;
+constexpr bool WhipLightPause(std::int32_t variation, bool form_b) {
+    return variation == 2400 || (variation == 2200 && form_b);
+}
+
+// The right hand's light recovery, both for an actual light and a provisional heavy.
+// Full-cost lights and physical chain lashes keep their native pause rules (a whip's a little
+// shorter, WhipLightPause).
+inline float RightLightPause(const MeleeSettings& ms, const SwingStamina& rule,
+                             std::int32_t variation, bool form_b, float lash_s) {
+    if (!ms.regen_pause || !rule.charge) {
+        return 0.0f;
+    }
+    const float whip = WhipLightPause(variation, form_b) ? WhipLightPauseShare : 1.0f;
+    if (rule.regen_pause) {
+        return whip * (lash_s > 0.0f ? lash_s : RecoverSeconds(MoveKind::Light));
+    }
+    const float own = PaceRecover(FindPace(variation), form_b, MoveKind::Light);
+    return whip * RegenPauseSeconds(rule, true, MoveKind::Light, own,
+                                    LightRegenPauseOf(variation, own, ms.light_regen_pause_s,
+                                                      ms.light_regen_pause_medium_s,
+                                                      ms.light_regen_pause_large_s));
+}
+
+// The extra wait of a swing's charges (BudgetConfig::extra_s; the user, 2026-12-13: "add 20ms
+// delay for the swing budget for all weapons? (and 30ms for the big ones) ... (to make it a tiny
+// bit harder)"): `extra_ms` for every weapon, `large_ms` for a large one, sized as the stamina
+// pause's (its light swing recovers in LargeLightRecoverS or more in that form; never the
+// AlwaysSmallWeapon ones).
+constexpr float BudgetExtraMs(std::int32_t variation, float light_recover_s, float extra_ms,
+                              float large_ms) {
+    return LightRegenPauseOf(variation, light_recover_s, extra_ms, extra_ms, large_ms);
+}
 
 // The game's floor of the stamina (InvokeAttack's cost block clamps it to -50 .. max).
 inline constexpr std::int32_t StaminaFloor = -50;

@@ -20,14 +20,26 @@
              : game_folder_needed ? "Check the Game folder panel above."
                                   : setup_issue.c_str());
         ImGui::TableNextColumn();
-        if (xr_runtime.empty()) {
-            ImGui::TextColored(muted, "HEADSET SETUP");
-            Hint(xr_help);
+        if (profile.flat_screen) {
+            ImGui::TextColored(gold, "FLAT SCREEN");
+            Hint("Gamepad only. No headset required.");
         } else {
-            ImGui::PushTextWrapPos(0.f);
-            ImGui::TextColored(gold, "HEADSET  /  %s", xr_runtime.c_str());
-            ImGui::PopTextWrapPos();
-            Hint("Connect your headset. The game waits for it.");
+            const auto* scan = ScannedHeadset();
+            const auto* last = scan ? nullptr : KnownHeadset();
+            if (scan && *scan) {
+                ImGui::TextColored(gold, "PERF SCAN HEADSET");
+                ImGui::TextWrapped("%s", scan);
+            } else if (last && !last->system.empty()) {
+                ImGui::TextColored(gold, "LAST HEADSET");
+                ImGui::TextWrapped("%s", last->system.c_str());
+            } else {
+                ImGui::TextColored(muted, "HEADSET SETUP");
+            }
+#ifdef _WIN32
+            if (!xr_runtime.empty())
+                ImGui::TextWrapped("OpenXR  /  %s", xr_runtime.c_str());
+#endif
+            Hint(xr_runtime.empty() ? xr_help : "Connect before launch. PERF SCAN can check again.");
         }
         ImGui::TableNextColumn();
         ImGui::TextColored(system.notes.empty() ? gold : muted, "GRAPHICS CARD");
@@ -46,8 +58,6 @@
         }
         for (const auto &note : system.notes)
             card += "\n" + note;
-        if (profile.SelectedStereo(system) == StereoPreset::Dibr)
-            card += "\nRuns in Simplified Rendering (the Play page's option).";
         Hint(card.c_str());
         ImGui::EndTable();
     }

@@ -44,6 +44,8 @@ enum class Widget : unsigned char {
     Choice, // ◄ value ►, one of `options`
     Slider, // the game's slider and number box, min..max
     Number, // ◄ value ►, min..max in `step`s; 0 = `zero_text` (World size) when it has one
+    Text,   // a typed value (the co-op password): A opens the headset keyboard (keyboard_view.h);
+            // empty shows `zero_text`
 };
 
 // One choice of a Choice row: what the row shows and the vr.ini value of each of its keys.
@@ -201,7 +203,7 @@ inline const std::vector<Row>& Rows() {
                      1.0f / 7.0f});
         r.push_back({"lamp_travel",
                      "Lamp rest & travel",
-                     "Rest, refill and travel between lit lamps. Offline only. Experimental.",
+                     "Rest and travel solo. Seamless co-op hosts can travel with friends.",
                      Widget::Choice,
                      {"lamp_travel", nullptr},
                      {{"Off", {"0", nullptr}}, {"On", {"1", nullptr}}}});
@@ -224,7 +226,25 @@ inline const std::vector<Row>& Rows() {
                      "Lamps and knocks after a restart.",
                      Widget::Choice, {"vr_interactions", nullptr},
                      {{"Immersive", {"1", nullptr}}, {"Flat", {"0", nullptr}}}});
-        // The Doll's respec (core/vr/doll_respec.h; the tester, 2026-11-06).
+        // Co-op with friends (core/libraries/np/friends/friends_coop.h; the user, 2026-12-10: "We
+        // can use it for changing the password coop if that can happen in game"). Read at the
+        // start; a new password also moves a co-op run to its room at once. The launcher has its
+        // own Online tab, so this tab is the game's only (launcher/settings.cpp GameOnlyTab).
+        r.push_back({"friends_coop", "Co-op with friends",
+                     "Play with friends who type the same password. No server, no account.",
+                     Widget::Choice, {"friends_coop", nullptr},
+                     {{"On", {"1", nullptr}}, {"Off", {"0", nullptr}}},
+                     0, 10, 1, nullptr, "", 0, 1.0f, true});
+        r.push_back({"friends_password", "Password",
+                     "Friends who type the same password find each other. Select it to type.",
+                     Widget::Text, {"friends_password", nullptr}, {}, 0, 10, 1, "Not set"});
+        // core/vr/bloodborne_seamless.cpp AllowJoinsTick (the user, 2026-12-13: "a checkbox that
+        // says 'allow connections' and then ON any player using their bell + password can join").
+        r.push_back({"coop_allow_joins", "Allow connections",
+                     "Friends ringing a Small Resonant Bell join you. Bell-Ringing Women appear.",
+                     Widget::Choice, {"coop_allow_joins", nullptr},
+                     {{"Off", {"0", nullptr}}, {"On", {"1", nullptr}}}});
+        // The Doll's respec (core/vr/doll_respec.h; the user, 2026-11-06).
         r.push_back({"doll_respec", "Doll respec",
                      "Redistribute at the same level. Minimums: 7/8/9/9/5/6. Origin unchanged.",
                      Widget::Choice, {"doll_respec", nullptr},
@@ -356,8 +376,7 @@ inline const std::vector<Row>& Rows() {
         // 3 the default): the game's own refill at a death or a lamp adds this many when it
         // leaves none carried and none stored. Read at each refill.
         r.push_back({"empty_vial_refill", "Free vials when out",
-                     "Blood Vials you get when you die or rest at a lamp with none carried or "
-                     "stored.",
+                     "Solo only. Free vials when your bag and storage are both empty.",
                      Widget::Number, {"empty_vial_refill", nullptr}, {},
                      Lamps::MinVialsWhenOut, Lamps::MaxVialsWhenOut, 1});
         // Free bullets when low (core/vr/vial_refill.h; 5 by default): a
@@ -365,8 +384,7 @@ inline const std::vector<Row>& Rows() {
         // it leaves fewer carried and none stored. On no tab (Difficulty's five slots are taken):
         // vr.ini and the launcher. Read at each refill.
         r.push_back({"low_bullet_refill", "Free bullets when low",
-                     "Quicksilver Bullets you are topped up to when you die or rest at a lamp "
-                     "with fewer carried and none stored.",
+                     "Solo only. Top up to this many if storage runs out. Set 0 for off.",
                      Widget::Number, {"low_bullet_refill", nullptr}, {},
                      Lamps::MinBulletsWhenLow, Lamps::MaxBulletsWhenLow, 1});
         r.push_back({"iframes", "Longer dodge invincibility",
@@ -381,7 +399,7 @@ inline const std::vector<Row>& Rows() {
         // Blade kills (core/vr/bloodborne_ragdoll.h, 2026-10-08): the instant ragdoll on a
         // right-hand melee kill and its push, live: the damage detour reads melee_kill_ragdoll at
         // every hit and the push reads melee_ragdoll_impulse when it is applied. On, a kill still
-        // keeps the game's own death with vr.ini melee_ragdoll_vanilla_pct's chance (18%; no row).
+        // keeps the game's own death with vr.ini melee_ragdoll_vanilla_pct's chance (13%; no row).
         r.push_back({"kill_ragdoll", "Instant ragdoll",
                      // 70 characters (69 measured 844 of the line's 900 stage px).
                      "An enemy your blade kills goes limp at once. Off: its death animation.",
@@ -1010,12 +1028,43 @@ inline const std::vector<Tab>& Tabs() {
                       RowIndex("attack_stamina"), RowIndex("outgoing_damage")},
                      {},
                      defaults});
+        // (Allow connections, coop_allow_joins: hidden and off for now, the user, 2026-12-13: "let's
+        // hide that and deactivate it for now". Its row stays defined for a later build.)
+        t.push_back({"Co-op",
+                     {"Friends", nullptr},
+                     {RowIndex("friends_coop"), RowIndex("friends_password"), -1, -1, -1},
+                     {},
+                     defaults});
         t.push_back({"Save", {"Soft save", nullptr}, {-1, -1, -1, -1, -1},
-                     {"Soft save", "Save this moment, replacing your previous soft save. Using a lantern clears it.", ButtonAction::SoftSave},
+                     {"Soft save", "Solo only. Replace your soft save. Using a lantern clears it.", ButtonAction::SoftSave},
                      {"Clear soft save", "Forget this soft save. Your next death returns to the lantern.", ButtonAction::ClearSoftSave}});
         return t;
     }();
     return tabs;
+}
+
+// Tabs shown on the page now (the user, 2026-12-13: the Co-op tab, when the game plays offline,
+// "should not be there at all"). The emulator's page sets the rule; the launcher shows them all.
+inline bool (*g_tab_shown)(const Tab&) = nullptr;
+inline bool TabShown(int tab) {
+    return tab >= 0 && tab < static_cast<int>(Tabs().size()) &&
+           (g_tab_shown == nullptr || g_tab_shown(Tabs()[static_cast<size_t>(tab)]));
+}
+// A tab's place among the shown ones (the strip's index), and back.
+inline int ShownPosition(int tab) {
+    int position = 0;
+    for (int i = 0; i < tab; ++i) {
+        position += TabShown(i) ? 1 : 0;
+    }
+    return position;
+}
+inline int TabAtShown(int position) {
+    for (int i = 0, p = 0; i < static_cast<int>(Tabs().size()); ++i) {
+        if (TabShown(i) && p++ == position) {
+            return i;
+        }
+    }
+    return -1;
 }
 
 // ---- Values -------------------------------------------------------------------------------------
@@ -1514,6 +1563,10 @@ inline std::string ValueText(const Row& row, Store& store) {
         return {};
     case Widget::ReadOnly:
         return store.Get(row.keys[0]);
+    case Widget::Text: {
+        const std::string v = store.Get(row.keys[0]);
+        return v.empty() ? std::string{row.zero_text != nullptr ? row.zero_text : ""} : v;
+    }
     case Widget::Choice: {
         const int o = CurrentOption(row, store);
         if (o < 0) {
@@ -1571,6 +1624,7 @@ inline Change Step(const Row& row, Store& store, int delta) {
     switch (row.widget) {
     case Widget::Action:
     case Widget::ReadOnly:
+    case Widget::Text:
         break;
     case Widget::Choice: {
         std::vector<int> offered;
@@ -1777,7 +1831,8 @@ struct Hover {
 };
 
 // What the page asks of its owner.
-enum class Action : unsigned char { None, Close, ShowControls, RestartGraphics, SoftSave, ClearSoftSave, FreeCamera };
+// EditText: A (or the pointer) on a text row: the owner opens the keyboard for it (TextRow()).
+enum class Action : unsigned char { None, Close, ShowControls, RestartGraphics, SoftSave, ClearSoftSave, FreeCamera, EditText };
 
 struct State {
     int tab{0};
@@ -2002,7 +2057,26 @@ public:
                 return Action::None;
             }
         }
-        return Action::None; // A on a row: nothing (its value changes with left / right)
+        // A on a text row: its keyboard. On any other row: nothing (left / right change it).
+        if (const Row* row = RowAt(state.focus);
+            row != nullptr && row->widget == Widget::Text && Enabled(*row, store)) {
+            return Action::EditText;
+        }
+        return Action::None;
+    }
+
+    // The text row the keyboard is for (the selected one), or nullptr.
+    const Row* TextRow() const {
+        const Row* row = RowAt(state.focus);
+        return row != nullptr && row->widget == Widget::Text ? row : nullptr;
+    }
+    // The keyboard's Done on a text row: its new value, applied and saved through the store.
+    void SetText(const Row& row, const std::string& value) {
+        Change c{row.id, {}, {}, {}, row.restart, row.placeholder, row.next_load};
+        store.Set(row.keys[0], value);
+        c.set.emplace_back(row.keys[0], value);
+        c.text = ValueText(row, store);
+        Apply(std::move(c));
     }
 
     // B: closes the Defaults question, else the page.
@@ -2041,11 +2115,18 @@ public:
 
     void TabStep(int delta) {
         const int count = static_cast<int>(Tabs().size());
-        SetTab(((state.tab + delta) % count + count) % count);
+        int tab = state.tab;
+        for (int k = 0; k < count; ++k) { // (past the tabs not shown now)
+            tab = ((tab + delta) % count + count) % count;
+            if (TabShown(tab)) {
+                break;
+            }
+        }
+        SetTab(tab);
     }
     void SetTab(int tab) {
         if (tab == state.tab || tab < 0 ||
-            tab >= static_cast<int>(Tabs().size())) {
+            tab >= static_cast<int>(Tabs().size()) || !TabShown(tab)) {
             return;
         }
         state.tab = tab;
@@ -2088,7 +2169,7 @@ public:
         }
         switch (h.target) {
         case Target::Tab:
-            SetTab(h.index);
+            SetTab(TabAtShown(h.index)); // (the strip has the shown tabs only)
             return Action::None;
         case Target::TabPrev:
             TabStep(-1);
@@ -2117,6 +2198,8 @@ public:
                 state.focus = h.index;
                 if (row->widget == Widget::Choice) {
                     Apply(Step(*row, store, 1));
+                } else if (row->widget == Widget::Text) {
+                    return Action::EditText;
                 }
             }
             return Action::None;

@@ -20,8 +20,8 @@
              "save saves backup backups restore savedata", -1},
             {"Controls", "Every control for Quest, PSVR and Frame, and how to play.",
              "controls buttons bindings quest psvr ps vr2 frame how to play gestures", 3},
-            {"Mod library", "Import a ZIP, review conflicts or switch installed mods.",
-             "mods mod library install import zip conflict enable disable remove", 4},
+            {"Mod library", "Import a ZIP or 7z, resolve conflicts or change mod priority.",
+             "mods mod library install import zip 7z 7zip conflict priority order smart strict enable disable remove", 4},
             {"Updates", "New versions of Bldbrne-VR.", "updates update version download release",
              2}};
         pending_tab = nullptr;

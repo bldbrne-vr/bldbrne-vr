@@ -315,11 +315,14 @@ static std::string g_game_serial;
 static u32 g_fw_ver;
 static std::array<std::optional<SaveInstance>, 16> g_mount_slots;
 
+std::string_view DefaultSaveTitle() {
+    return Common::Singleton<PSF>::Instance()->GetString("INSTALL_DIR_SAVEDATA")
+        .value_or(ElfInfo::Instance().GameSerial());
+}
+
 static void initialize() {
     g_initialized = true;
-    g_game_serial = Common::Singleton<PSF>::Instance()
-                        ->GetString("INSTALL_DIR_SAVEDATA")
-                        .value_or(ElfInfo::Instance().GameSerial());
+    g_game_serial = DefaultSaveTitle();
     g_fw_ver = ElfInfo::Instance().FirmwareVer();
     Backup::StartThread();
 }

@@ -50,7 +50,10 @@ public:
         busy = working;
         snapshot = saved;
         status = message;
-        when = saved ? saved_at : std::string{};
+        if (saved)
+            when = saved_at;
+        else
+            when.clear();
         if (!usable || !saved || working)
             offer = 0;
         // A queued click must not survive losing its originating game context.

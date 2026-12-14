@@ -24,12 +24,20 @@
 // Logs: VR_HP_LOG=1 (max HP checks and hits taken), VR_HP_AUTOTEST=1 (in-run A/B of the bonus),
 // VR_OFFHAND_LOG=1|2 (each player hit; 2 = hits taken too), VR_OFFHAND_DRYRUN=1 (computes, never
 // writes).
+namespace VR::Coop { struct HpPolicy; }
+
 namespace VR::Bloodborne {
 
 // OnEbootLoaded (VR enabled; before guest threads exist): checks every site and installs.
 void InstallTuning(VAddr base, u64 size);
 
 void TuningUpdate(u8* player);
+
+// The matching room owner specifies both percentages. A null policy restores native HP.
+void InstallCoopEnemyHp(VAddr base, u64 size);
+bool CanApplyCoopHp();
+Coop::HpPolicy LocalCoopHpPolicy();
+void CoopEnemyHpTick(const Coop::HpPolicy* policy);
 
 [[nodiscard]] bool IsHpBonusInstalled();
 [[nodiscard]] bool IsOffhandDamageInstalled();

@@ -984,6 +984,12 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         vr_warp->BeginFrame(0);
         vr_ui_layer->EndFrame();
         rasterizer->VrEndFrame(used_layer_scene);
+    } else if (VR::GraphicsOn() && !VR::IsEnabled()) {
+        // The flat screen with our graphics (--flat-graphics): the same once-a-frame upkeep the
+        // headset's flip does (the lamps chosen for the lamp shadows, the lamps' and the moon's
+        // light in the air, the raised brickwork's depth, ...). Without it those stayed at their
+        // first frame (the user, 2026-12-13: "I don't see the shadows" in flat).
+        rasterizer->VrEndFrame();
     }
 
     // No allocations/formatting on unchanged frames; settings are sampled every
@@ -1099,6 +1105,8 @@ Frame* Presenter::PrepareBlankFrame(bool present_thread) {
         vr_warp->BeginFrame(0);
         vr_ui_layer->EndFrame();
         rasterizer->VrEndFrame();
+    } else if (!present_thread && VR::GraphicsOn() && !VR::IsEnabled()) {
+        rasterizer->VrEndFrame(); // (the flat screen: as above)
     }
 
     auto& scheduler = present_thread ? present_scheduler : draw_scheduler;
@@ -1416,8 +1424,8 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
         // the eyes carry the UI themselves, so the frame's UI layers are left out (never twice).
         bool ui_free_eyes = frame->vr_scene_image;
         if (vr_copy && frame->vr_stereo) {
-            // DIBR: both eyes of this one game frame.
             OpenXRPresenter::StereoEyes eyes{};
+            eyes.native = NativeStereo::Enabled();
             for (u32 i = 0; i < 2; ++i) {
                 eyes.image[i] = frame->vr_eye_image[i];
                 eyes.extent[i] = frame->vr_eye_extent[i];
@@ -1426,7 +1434,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
             eyes.eye_offset_m = frame->vr_eye_offset_m;
             if (openxr_presenter->CopyStereoFrame(
                     cmdbuf, eyes, frame->vr_scene_image ? frame->vr_scene_image : frame->image,
-                    {frame->width, frame->height}, frame->vr_tag)) {
+                    {frame->width, frame->height}, frame->vr_tag, *scheduler.GetMasterSemaphore())) {
                 ui_free_eyes = true;
             }
         } else if (vr_copy) {

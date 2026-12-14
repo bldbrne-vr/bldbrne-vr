@@ -240,7 +240,9 @@ class NativePages:
                 if data["edits"]: updated=self.host.prepare(dict(action="edit",ini=updated,values=data["edits"]))
                 self.host.save(self.ini,updated)
             self.lib.bbui_discard(self.handle); self.refresh()
-            if data.get("launch"): self.actions["launch"]()
+            if data.get("launch"): self.actions["launch"](bypass_mods=data.get("bypass_mods", False))
+        elif action=="play-without-mods":
+            self.actions["launch"](bypass_mods=True)
         elif action in ("import-ini","reset-ini"):
             if action=="import-ini":
                 if data: raise ValueError("Save or reload your edits before importing.")
@@ -261,10 +263,17 @@ class NativePages:
                 self.host.save(self.ini,incoming)
             self.lib.bbui_discard(self.handle); self.refresh()
         elif action=="reload":
-            if not data or messagebox.askyesno("Discard changes?","Reload the saved graphics settings?",parent=self.root):
+            if not data or messagebox.askyesno("Discard changes?",
+                    "Discard all unsaved VR settings and reload from disk?", parent=self.root):
                 self.lib.bbui_discard(self.handle); self.refresh()
         elif action=="open-report":
             self.actions["open_folder"](self.files[self.state["report_index"]])
+        elif action=="redraw-after":
+            # An already queued frame will also clear the expired confirmation.
+            def redraw_once():
+                if self.handle and not self.closing and self.pending is None:
+                    self.draw()
+            self.root.after(data, redraw_once)
         elif action=="refresh": self.refresh()
         elif action=="report": self.report(data); self.sync()
         elif action=="cancel": self.cancel.set()
@@ -281,7 +290,7 @@ class NativePages:
         action=request["action"]
         game=self.values()["game"]
         if action=="import":
-            path=filedialog.askopenfilename(parent=self.root,filetypes=[("Mod ZIP","*.zip")])
+            path=filedialog.askopenfilename(parent=self.root,filetypes=[("Mod archives",("*.zip","*.7z","*.ZIP","*.7Z"))])
             if not path:
                 return
             request=dict(request,zip=path)
@@ -289,12 +298,15 @@ class NativePages:
             with (nullcontext() if action in ("list","review") else stopped(self.host.DATA)):
                 return self.host.prepare(dict(request, game=str(Path(game).expanduser().resolve()), details=True))
         def done(result):
+            if "packages" in result and game == self.values()["game"]:
+                self.state["enabled_mods"] = sum(bool(p["enabled"]) for p in result["packages"])
             self.state["mod_result"]=dict(result, game=game)
-            self.state["mod_note"]={"import":"Imported and disabled. Review the files before enabling.",
-                "remove":"Removed the imported copy. Your ZIP was kept.",
-                "toggle":"Mod library updated."}.get(action,"")
+            self.state["mod_note"]="" if "zip" in result else {"import":"Imported and disabled. Review the files before enabling.",
+                "select-zip":"Imported and disabled. Review the files before enabling.",
+                "remove":"Removed the imported copy. Your archive was kept.",
+                "apply-order":"Mod priorities saved for the next launch.", "toggle":"Mod library updated."}.get(action,"")
         self.state["mod_note"]={"list":"Reading the mod library…","review":"Checking files…",
-            "import":"Importing ZIP…","toggle":"Checking and updating files…","remove":"Removing the imported copy…"}[action]
+            "apply-order":"Applying mod priorities…","import":"Checking archive…","select-zip":"Importing game files…","toggle":"Checking and updating files…","remove":"Removing the imported copy…"}[action]
         self.async_job("modding",work,done)
 
     def async_job(self,flag,work,done):

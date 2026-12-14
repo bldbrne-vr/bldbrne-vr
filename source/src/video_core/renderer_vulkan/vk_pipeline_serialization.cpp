@@ -114,6 +114,12 @@ static u32 ShaderBinaryVersionOf(const Shader::RuntimeInfo& runtime_info) {
                fog_composite, unrolled_ao, moon_shadow,
                fragment && (runtime_info.vr_composite_light & Shader::RuntimeInfo::VrCompositeBounce)) ^
            (eye_spec ? 0x8000'0000u : 0u) ^ (edges_in_shader ? 0x2000'0000u : 0u) ^
+           // (The flat screen's mask writers: another march, light_shadow.h FlatMask. Never set
+           // with a headset: its words are unchanged.)
+           (adaptive_lamp && Shader::Optimization::LightShadow::SceneMaps::FlatMask() &&
+                    (runtime_info.vr_ambient_occlusion & lamp_mask) == lamp_mask
+                ? 0x1000'0000u
+                : 0u) ^
            Shader::EyeSpec::ExperimentWord();
 }
 
@@ -683,7 +689,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
     // would be this session's.
     if (spec.runtime_info.native_stereo != NativeStereo::Enabled() ||
         spec.runtime_info.billboard_face_eye != Shader::Optimization::BillboardFaceEye::Enabled(
-            NativeStereo::Enabled(), VR::IsEnabled(), std::getenv("VR_BILLBOARD_FACE_EYE"))) {
+            NativeStereo::Enabled(), VR::GraphicsOn(), std::getenv("VR_BILLBOARD_FACE_EYE"))) {
         load_other_mode = true;
     }
     // A light rectangle made with the other light-shadow rule (vr.ini light_shadows, and
@@ -696,7 +702,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
     // (ambient_occlusion.h MaskOnly) in a session that is not.
     if (const u8 ao = spec.runtime_info.vr_ambient_occlusion; ao & Shader::RuntimeInfo::VrAmbientOcclusionBit) {
         const bool ours = Shader::Optimization::AmbientOcclusion::Enabled(
-            VR::IsEnabled(), VR::GetSettings().ambient_occlusion,
+            VR::GraphicsOn(), VR::GetSettings().ambient_occlusion,
             std::getenv("VR_AMBIENT_OCCLUSION"));
         const bool mask_only = Shader::Optimization::AmbientOcclusion::MaskOnly(
             ours, VrLampShadowsOn(), Shader::Optimization::LightShadow::SceneMaps::Mask());
@@ -713,7 +719,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
     // A permutation of the game's moon-shadow mask made with ours, in a session without it.
     if ((spec.runtime_info.vr_ambient_occlusion & Shader::RuntimeInfo::VrMoonShadows) &&
         !Shader::Optimization::MoonShadow::Enabled(
-            VR::IsEnabled(), VR::GetSettings().moon_shadows,
+            VR::GraphicsOn(), VR::GetSettings().moon_shadows,
             std::getenv("VR_MOON_SHADOWS"))) {
         load_other_mode = true;
     }
@@ -723,7 +729,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
         (spec.runtime_info.vr_ambient_occlusion & Shader::RuntimeInfo::VrSpecularOcclusion) &&
         !Shader::Optimization::AmbientOcclusion::SpecEnabled(
             Shader::Optimization::AmbientOcclusion::Enabled(
-                VR::IsEnabled(), VR::GetSettings().ambient_occlusion,
+                VR::GraphicsOn(), VR::GetSettings().ambient_occlusion,
                 std::getenv("VR_AMBIENT_OCCLUSION")),
             std::getenv("VR_SPEC_OCCLUSION"))) {
         load_other_mode = true;
@@ -740,7 +746,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
     if (!ao_program &&
         (spec.runtime_info.vr_ambient_occlusion &
          (Shader::RuntimeInfo::VrReflections | Shader::RuntimeInfo::VrReflectionComposite)) &&
-        !Shader::Optimization::Reflections::Enabled(VR::IsEnabled(),
+        !Shader::Optimization::Reflections::Enabled(VR::GraphicsOn(),
                                                     VR::GetSettings().wet_streets,
                                                     std::getenv("VR_REFLECTIONS_TRACE"))) {
         load_other_mode = true;
@@ -750,7 +756,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
     if (const u8 ao = spec.runtime_info.vr_ambient_occlusion;
         !ao_program && (ao & Shader::RuntimeInfo::VrReflectionComposite) &&
         ((ao & Shader::RuntimeInfo::VrBloodFloors) != 0) !=
-            Shader::Optimization::Reflections::BloodEnabled(VR::IsEnabled(),
+            Shader::Optimization::Reflections::BloodEnabled(VR::GraphicsOn(),
                                                             VR::GetSettings().wet_streets,
                                                             std::getenv("VR_BLOOD_REFLECTION"))) {
         load_other_mode = true;
@@ -763,21 +769,21 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
         Shader::Optimization::BounceLight::IsCompositeProgram(program->info.pgm_hash) &&
         ((composite & Shader::RuntimeInfo::VrCompositeBounce) &&
          !Shader::Optimization::BounceLight::Enabled(
-             VR::IsEnabled(), VR::GetSettings().bounce_light,
+             VR::GraphicsOn(), VR::GetSettings().bounce_light,
              std::getenv("VR_BOUNCE_LIGHT"))) ||
         ((composite & Shader::RuntimeInfo::VrCompositeFog) &&
          !Shader::Optimization::FogLight::Enabled(
-             VR::IsEnabled(), VR::GetSettings().fog_light,
+             VR::GraphicsOn(), VR::GetSettings().fog_light,
              std::getenv("VR_FOG_LIGHT"))) ||
         ((composite & Shader::RuntimeInfo::VrCompositeShafts) &&
          !Shader::Optimization::MoonShafts::Enabled(
-             VR::IsEnabled(), VR::MoonGlowOn(),
+             VR::GraphicsOn(), VR::MoonGlowOn(),
              std::getenv("VR_MOON_SHAFTS")))) {
         load_other_mode = true;
     }
     // A light program or the ambient composite with our widened gloss, in a session without it.
     if ((spec.runtime_info.vr_ambient_occlusion & Shader::RuntimeInfo::VrSpecularAa) &&
-        !Shader::Optimization::SpecularAa::Enabled(VR::IsEnabled(),
+        !Shader::Optimization::SpecularAa::Enabled(VR::GraphicsOn(),
                                                   VR::GetSettings().ambient_occlusion,
                                                   std::getenv("VR_SPEC_AA"))) {
         load_other_mode = true;
@@ -786,7 +792,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
     // parallax.h BumpGaps::MapPrograms).
     if ((spec.runtime_info.vr_composite_light & Shader::RuntimeInfo::VrBumpGaps) &&
         (!Shader::Optimization::BumpGaps::IsMapProgram(program->info.pgm_hash) ||
-         !Shader::Optimization::BumpGaps::Enabled(VR::IsEnabled(),
+         !Shader::Optimization::BumpGaps::Enabled(VR::GraphicsOn(),
                                                   VR::GetSettings().raised_bricks,
                                                   std::getenv("VR_BUMP_GAPS")))) {
         load_other_mode = true;
@@ -796,14 +802,14 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
     // until 2026-11-17 with the deeper stones off.)
     if (Shader::Optimization::Parallax::IsParallaxProgram(program->info.pgm_hash) &&
         (spec.runtime_info.vr_composite_light & Shader::RuntimeInfo::VrParallax) &&
-        !Shader::Optimization::Parallax::Enabled(VR::IsEnabled(),
+        !Shader::Optimization::Parallax::Enabled(VR::GraphicsOn(),
                                                  VR::GetSettings().ambient_occlusion,
                                                  std::getenv("VR_PARALLAX"))) {
         load_other_mode = true;
     }
     // The tone map with our eye adaptation, in a session without it.
     if ((spec.runtime_info.vr_ambient_occlusion & Shader::RuntimeInfo::VrEyeAdaptation) &&
-        !Shader::Optimization::CinematicLook::AdaptEnabled(VR::IsEnabled(),
+        !Shader::Optimization::CinematicLook::AdaptEnabled(VR::GraphicsOn(),
                                                            VR::GetSettings().eye_adaptation,
                                                            std::getenv("VR_EYE_ADAPT"))) {
         load_other_mode = true;
@@ -819,13 +825,13 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
     // A soft particle program with our lit smoke, in a session without it.
     if ((spec.runtime_info.vr_composite_light & Shader::RuntimeInfo::VrParticleAir) &&
         !Shader::Optimization::ParticleAir::Enabled(
-            VR::IsEnabled(), VR::GetSettings().fog_light,
+            VR::GraphicsOn(), VR::GetSettings().fog_light,
             std::getenv("VR_PARTICLE_AIR"))) {
         load_other_mode = true;
     }
     // A _Bloody_ G-buffer program with our wet blood, in a session without it.
     if ((spec.runtime_info.vr_composite_light & Shader::RuntimeInfo::VrWetBlood) &&
-        !Shader::Optimization::WetBlood::Enabled(VR::IsEnabled(),
+        !Shader::Optimization::WetBlood::Enabled(VR::GraphicsOn(),
                                                 VR::GetSettings().ambient_occlusion,
                                                 std::getenv("VR_WET_BLOOD"))) {
         load_other_mode = true;

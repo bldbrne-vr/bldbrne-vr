@@ -5,6 +5,7 @@
 // LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR, offer your
 // changes under the same licence, and release any model trained on this file as it requires.
 #include "mods.h"
+#include "mod_7z.h"
 #ifdef _WIN32
 #include "core.h"
 #else
@@ -39,6 +40,9 @@ static void Write(const std::filesystem::path& path, const std::string& text) {
 }
 #endif
 #include "core/file_sys/mod_layers.h"
+#include "mod_params.h"
+#define XXH_INLINE_ALL
+#include <xxhash.h>
 #include <miniz.h>
 #include <algorithm>
 #include <charconv>
@@ -50,11 +54,12 @@ static void Write(const std::filesystem::path& path, const std::string& text) {
 namespace Launcher::Mods {
 namespace {
 using File = std::unique_ptr<FILE, decltype(&fclose)>;
-constexpr unsigned ZipDosReparsePoint = 0x0400; // Windows file attribute stored in ZIP metadata
+constexpr unsigned DosReparsePoint = 0x0400; // Windows file attribute stored in archive metadata
 constexpr unsigned MaxEntries = 20000;
 constexpr uint64_t MaxBytes = 8ull << 30;
 constexpr char ImportMetadata[] = "bbvr-import-v1";
 constexpr char FileList[] = "files.txt";
+constexpr char BbhostMarker[] = "skipped-bbhost";
 
 std::string Lower(std::string s) {
     for (auto& c : s) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
@@ -91,10 +96,36 @@ bool AssetDir(const std::string& s) {
         "obj","other","param","paramdef","parts","remo","script","sfx","shader","sound"};
     return dirs.contains(s);
 }
-// Accept loose game data. Unknown installers or archives needing a merge cannot be partly installed.
-bool AssetFile(const std::string& s) {
+bool CollisionArchive(std::string_view path) {
+    return path.starts_with("dvdroot_ps4/map/") &&
+           (path.ends_with(".hkxbhd") || path.ends_with(".hkxbdt"));
+}
+// The other half of an archive whose index addresses its exact data file (empty: not one): a
+// map's collision (.hkxbhd / .hkxbdt) and a texture bundle (.tpfbhd / .tpfbdt, the .patch forms
+// too: a header's offsets point into its own data file, sky_textures.h). Both halves always come
+// from one provider (2026-12-13 review: a recolour's data with another mod's header broke the
+// area's textures).
+std::string PairPartner(std::string_view path) {
+    if (CollisionArchive(path))
+        return std::string(path.substr(0, path.size() - 7)) +
+               (path.ends_with(".hkxbhd") ? ".hkxbdt" : ".hkxbhd");
+    static constexpr std::pair<std::string_view, std::string_view> textures[] = {
+        {".tpfbhd", ".tpfbdt"}, {".tpfbdt", ".tpfbhd"},
+        {".tpfbhd.patch", ".tpfbdt.patch"}, {".tpfbdt.patch", ".tpfbhd.patch"}};
+    for (const auto& [from, to] : textures)
+        if (path.ends_with(from))
+            return std::string(path.substr(0, path.size() - from.size())) + std::string(to);
+    return {};
+}
+bool PairedArchive(std::string_view path) {
+    return !PairPartner(path).empty();
+}
+// Use the same normalized game-relative path for import, review and generated layers.
+bool AssetFile(std::string_view s) {
     static const std::set<std::string> types{".dcx",".fev",".fsb",".tpf",".tpfbhd",".tpfbdt",
         ".gfx",".gnf",".hkx",".dds",".emevd",".msb",".arealoadlist",".bnk",".wem"};
+    if (CollisionArchive(s) ||
+        (s.starts_with("dvdroot_ps4/param/drawparam/") && s.ends_with(".gparam"))) return true;
     if (s.ends_with(".tpfbhd.patch") || s.ends_with(".tpfbdt.patch")) return true;
     return types.contains(fs::path(s).extension().string());
 }
@@ -107,9 +138,18 @@ FILE* OpenFile(const fs::path& path, bool create) {
 #endif
 }
 struct Archive {
-    File file;
+    File file{nullptr, fclose};
+    std::unique_ptr<SevenZip> seven;
     mz_zip_archive zip{};
-    explicit Archive(const fs::path& path) : file(OpenFile(path, false), fclose) {
+    explicit Archive(const fs::path& path) {
+        const auto ext = Lower(PathText(path.extension()));
+        Check(ext == ".zip" || ext == ".7z", "Choose a ZIP or 7z file.");
+        Check(fs::file_size(path) <= MaxBytes, "Mod archives cannot exceed 8 GiB.");
+        if (ext == ".7z") {
+            seven = std::make_unique<SevenZip>(path);
+            return;
+        }
+        file.reset(OpenFile(path, false));
         // miniz reads the ZIP directory before exposing its entry count. Bound its allocations
         // even for a malformed ZIP64 header. File contents themselves are streamed to disk.
         // (static: the captureless allocators below may use it; clang-cl rejects a local one.)
@@ -123,59 +163,163 @@ struct Archive {
             return bounded(count, size) ? std::realloc(p, count * size) : nullptr;
         };
         zip.m_pFree = [](void*, void* p) { std::free(p); };
-        Check(file && fs::file_size(path) <= MaxBytes && mz_zip_reader_init_cfile(&zip, file.get(), 0, 0),
-              "Cannot open this ZIP (maximum 8 GiB).");
+        Check(file && mz_zip_reader_init_cfile(&zip, file.get(), 0, 0),
+              "Cannot open this ZIP.");
     }
-    ~Archive() { mz_zip_reader_end(&zip); }
+    ~Archive() { if (!seven) mz_zip_reader_end(&zip); }
+    unsigned Count() { return seven ? seven->Count() : mz_zip_reader_get_num_files(&zip); }
+    ArchiveMember Member(unsigned i) {
+        if (seven) return seven->Member(i);
+        mz_zip_archive_file_stat st{};
+        const auto len = mz_zip_reader_get_filename(&zip, i, nullptr, 0);
+        Check(len > 1 && len <= 240 && mz_zip_reader_file_stat(&zip, i, &st), "Invalid ZIP entry.");
+        std::string name(len, '\0');
+        mz_zip_reader_get_filename(&zip, i, name.data(), len);
+        name.pop_back();
+        return {std::move(name), st.m_uncomp_size, st.m_crc32, st.m_external_attr,
+                st.m_is_directory != 0, st.m_is_supported && !st.m_is_encrypted &&
+                (st.m_method != 0 || st.m_comp_size == st.m_uncomp_size)};
+    }
+    bool Extract(unsigned index, FILE* out) {
+        return seven ? seven->Extract(index, out) : mz_zip_reader_extract_to_cfile(&zip, index, out, 0);
+    }
 };
-struct Entry { unsigned index; fs::path dest; uint64_t size; };
-std::vector<Entry> Entries(Archive& a) {
-    const auto count = mz_zip_reader_get_num_files(&a.zip);
-    Check(count <= MaxEntries, "This ZIP exceeds the limit of 20,000 entries. Choose a smaller mod package.");
-    std::vector<Entry> result;
-    std::set<std::string> seen;
-    std::optional<std::string> wrapper;
+struct Digest {
+    XXH3_state_t state{};
+    Digest() {
+        XXH3_128bits_reset(&state);
+    }
+    void Add(std::string_view value) {
+        const uint64_t n = value.size();
+        XXH3_128bits_update(&state, &n, sizeof(n));
+        XXH3_128bits_update(&state, value.data(), value.size());
+    }
+    std::string Finish() const {
+        const auto h = XXH3_128bits_digest(&state);
+        return std::to_string(h.high64) + "-" + std::to_string(h.low64);
+    }
+};
+
+struct Entry { unsigned index; std::string dest; uint64_t size; unsigned crc; };
+struct Group {
+    std::string prefix;
+    bool explicit_root;
+    std::vector<Entry> entries;
+    std::string option{};
+};
+struct Contents {
+    ZipPreview preview;
+    std::vector<Group> groups;
+};
+Contents Entries(Archive& a, const fs::path& zip) {
+    const auto count = a.Count();
+    Check(count <= MaxEntries, "This archive exceeds the limit of 20,000 entries. Choose a smaller mod package.");
+    Contents result;
+    result.preview.zip = zip;
+    std::map<std::string, size_t> folders;
+    std::set<std::pair<std::string, std::string>> seen;
+    std::set<std::string> plugins, patches;
+    Digest token;
+    bool rooted = false;
     uint64_t total = 0;
     for (unsigned i = 0; i < count; ++i) {
-        mz_zip_archive_file_stat st{};
-        const auto len = mz_zip_reader_get_filename(&a.zip, i, nullptr, 0);
-        Check(len > 1 && len <= 240 && mz_zip_reader_file_stat(&a.zip, i, &st), "Invalid ZIP entry.");
-        std::string name(len, '\0');
-        mz_zip_reader_get_filename(&a.zip, i, name.data(), len);
-        name.pop_back();
+        auto member = a.Member(i);
+        auto& name = member.name;
         std::replace(name.begin(), name.end(), '\\', '/');
-        const unsigned kind = (st.m_external_attr >> 16) & 0170000;
+        const unsigned kind = (member.attributes >> 16) & 0170000;
         Check((kind == 0 || kind == 0100000 || kind == 0040000) &&
-              !(st.m_external_attr & ZipDosReparsePoint), "Links in a mod ZIP are unsupported.");
+              !(member.attributes & DosReparsePoint), "Links in a mod archive are unsupported.");
         if (name.ends_with('/')) name.pop_back();
         std::vector<std::string> parts;
         for (size_t start = 0;;) {
             auto end = name.find('/', start);
             auto part = Lower(name.substr(start, end - start));
-            Check(SafePart(part), "Unsafe or unsupported ZIP path: " + name);
+            Check(SafePart(part), "Unsafe or unsupported archive path: " + name);
             parts.push_back(std::move(part));
             if (end == name.npos) break;
             start = end + 1;
         }
-        if (st.m_is_directory) continue;
+        if (member.directory) continue;
+        Check(member.supported &&
+              member.size <= (2ull << 30) && member.size <= MaxBytes - total,
+              "Unsupported or oversized archive member: " + name);
+        total += member.size;
+        token.Add(name);
+        token.Add(std::to_string(member.crc));
+        token.Add(std::to_string(member.size));
         const auto& leaf = parts.back();
         if (leaf.ends_with(".txt") || leaf.ends_with(".md")) continue;
-        size_t first = 0;
-        while (first + 1 < parts.size() && !AssetDir(parts[first])) ++first;
-        Check(first + 1 < parts.size() && AssetFile(leaf), "Unsupported mod layout or file: " + name);
+        // Recognize sibling runtime components by layout, even if the archive was renamed.
+        // They are never extracted. Keep warnings local to the matching game folder.
+        if (parts.size() >= 2) {
+            const auto& parent = parts[parts.size() - 2];
+            const bool plugin = parent == "plugins" && leaf.ends_with(".dll");
+            if (plugin || (parent == "patches" && leaf.ends_with(".toml"))) {
+                std::string prefix;
+                for (size_t n = 0; n + 2 < parts.size(); ++n) prefix += parts[n] + "/";
+                (plugin ? plugins : patches).insert(prefix);
+                ++result.preview.skipped;
+                continue;
+            }
+        }
+        // Prefer an explicit dvdroot_ps4 tree over incidental asset-like paths
+        // inside a patcher's source, staging data or examples.
+        const auto root = std::find(parts.begin(), parts.end(), "dvdroot_ps4");
+        const bool explicit_root = root != parts.end();
+        size_t first = explicit_root ? size_t(root - parts.begin()) + 1 : 0;
+        if (!explicit_root)
+            while (first + 1 < parts.size() && !AssetDir(parts[first])) ++first;
+        if (first + 1 >= parts.size() || !AssetDir(parts[first])) {
+            ++result.preview.skipped;
+            continue;
+        }
         std::string prefix, rel = "dvdroot_ps4";
         for (size_t n = 0; n < first; ++n) prefix += parts[n] + "/";
-        Check(!wrapper || *wrapper == prefix, "This ZIP contains more than one version or game folder. Import a ZIP containing only the version you want.");
-        wrapper = prefix;
         for (size_t n = first; n < parts.size(); ++n) rel += "/" + parts[n];
-        Check(seen.insert(rel).second, "Duplicate ZIP destination: " + rel);
-        Check(st.m_is_supported && !st.m_is_encrypted && (st.m_method != 0 || st.m_comp_size == st.m_uncomp_size) &&
-              st.m_uncomp_size <= (2ull << 30) &&
-              st.m_uncomp_size <= MaxBytes - total, "Unsupported or oversized ZIP member: " + name);
-        total += st.m_uncomp_size;
-        result.push_back({i, fs::path(rel), st.m_uncomp_size});
+        if (!AssetFile(rel)) {
+            ++result.preview.skipped;
+            continue;
+        }
+        rooted |= explicit_root;
+        Check(seen.emplace(prefix, rel).second, "Duplicate archive destination: " + rel);
+        const auto [where, added] = folders.emplace(prefix, result.groups.size());
+        if (added) result.groups.push_back({prefix, explicit_root, {}});
+        result.groups[where->second].entries.push_back({i, std::move(rel), member.size, member.crc});
     }
-    Check(!result.empty(), "No Bloodborne game files were found. Choose a loose-file mod ZIP containing folders such as chr, map, event or param.");
+    if (rooted) {
+        std::erase_if(result.groups, [&](const Group& group) {
+            if (group.explicit_root) return false;
+            result.preview.skipped += group.entries.size();
+            return true;
+        });
+    }
+    // A collision or texture index addresses its exact data file (PairPartner). Do not supply
+    // half a pair from another option, another mod, or the original game.
+    for (auto& group : result.groups) {
+        result.preview.skipped += std::erase_if(group.entries, [&](const Entry& entry) {
+            const auto partner = PairPartner(entry.dest);
+            return !partner.empty() && !seen.contains({group.prefix, partner});
+        });
+    }
+    std::erase_if(result.groups, [](const Group& group) { return group.entries.empty(); });
+    Check(!result.groups.empty(), "No supported loose Bloodborne files found. Choose an archive with game assets.");
+    Check(result.groups.size() <= 128, "Too many game folders. Choose a smaller archive.");
+    std::stable_sort(result.groups.begin(), result.groups.end(), [](const auto& a, const auto& b) {
+        return a.entries.size() > b.entries.size();
+    });
+    for (auto& group : result.groups) {
+        auto title = group.prefix;
+        if (group.explicit_root) title.resize(title.size() - std::string_view("dvdroot_ps4/").size());
+        if (plugins.contains(title) && patches.contains(title))
+            result.preview.bbhost_folders.push_back(result.preview.folders.size());
+        if (!title.empty()) title.pop_back();
+        if (title.empty()) title = "Game files";
+        group.option = title.substr(title.find_last_of('/') + 1);
+        const auto count = group.entries.size();
+        result.preview.folders.push_back(title + " (" + std::to_string(count) +
+                                         (count == 1 ? " file)" : " files)"));
+    }
+    result.preview.token = token.Finish();
     return result;
 }
 
@@ -186,13 +330,13 @@ std::optional<FileSizes> ReadFileList(const fs::path& package) {
     const auto status = fs::symlink_status(metadata);
     if (!fs::exists(status)) return std::nullopt; // older packages have no versioned metadata folder
     const auto damaged = "The imported file list for " + PathText(package.stem()) +
-                         " is damaged. Disable the mod if enabled, remove the imported copy, then import its ZIP again.";
+                         " is damaged. Disable the mod if enabled, remove the imported copy, then import its archive again.";
     Check(fs::is_directory(status) && !Reparse(metadata), damaged);
     const auto path = metadata / FileList;
     Check(fs::is_regular_file(fs::symlink_status(path)) && !Reparse(path), damaged);
     std::ifstream in(path, std::ios::binary);
     FileSizes files;
-    // ZIP names are at most 239 bytes plus our dvdroot_ps4 prefix, size and separator.
+    // Archive names are at most 239 bytes plus our dvdroot_ps4 prefix, size and separator.
     char line[280];
     while (in.getline(line, sizeof(line))) {
         if (in.eof()) break; // every record, including the terminator, ends in a newline
@@ -259,20 +403,47 @@ std::vector<Package> List(const fs::path& game) {
             if (!GameMods::Owned(p) && !EmptyStage(item)) continue;
             out.push_back(item);
         }
-        std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.path < b.path; });
+        GameMods::ReadPlan(lib).Sort(out, [](const Package& p) -> const fs::path& { return p.path; });
     }
     return out;
 }
 
-Package Import(const fs::path& game, const fs::path& zip) {
-    Check(Lower(PathText(zip.extension())) == ".zip", "Choose a ZIP file.");
+// For Play only. Listing the library reads package metadata, never the assets.
+// A damaged library must not make a valid game folder appear invalid.
+int EnabledCount(const fs::path& game) {
+    try {
+        const auto packages = List(game);
+        return static_cast<int>(std::count_if(packages.begin(), packages.end(),
+                                              [](const auto& p) { return p.enabled; }));
+    } catch (const std::exception&) {
+        return -1;
+    }
+}
+
+ZipPreview PreviewZip(const fs::path& zip) {
     Archive archive(zip);
-    const auto entries = Entries(archive);
+    return Entries(archive, zip).preview;
+}
+
+Package Import(const fs::path& game, const fs::path& zip, const std::string& token, size_t folder) {
+    Archive archive(zip);
+    const auto contents = Entries(archive, zip);
+    Check(!contents.preview.NeedsChoice() || !token.empty(),
+          "Review the game folder and skipped files before importing this archive.");
+    Check(folder < contents.groups.size() && (token.empty() || token == contents.preview.token),
+          "The archive changed. Review it again before importing.");
+    const auto& entries = contents.groups[folder].entries;
     const auto root = GameMods::Library(game);
     PlainLibrary(root);
     fs::create_directories(root);
     auto label = zip.stem();
-    Check(!label.empty() && label.native().size() <= 160, "Please shorten the mod ZIP name.");
+    if (contents.groups.size() > 1) {
+        label += " - " + std::to_string(folder + 1);
+        const auto& option = contents.groups[folder].option;
+        if (option.size() <= 48 && label.native().size() + 1 + option.size() <= 160)
+            label += " " + option;
+    }
+    Check(!label.empty() && label.native().size() <= 160, "Please shorten the mod archive name.");
     auto dest = root / label; dest += ".off";
     auto active = root / label; active += ".on";
     auto stage = dest; stage.replace_extension(".importing");
@@ -281,15 +452,15 @@ Package Import(const fs::path& game, const fs::path& zip) {
         if (!Present(path)) continue;
         Package unfinished{path};
         Check(fs::is_directory(path) && !Reparse(path) && (GameMods::Owned(path) || EmptyStage(unfinished)),
-              "This ZIP name is already used by an unrecognized file or folder. Rename your ZIP or move this location aside: " + PathText(path));
+              "This archive name is already used by an unrecognized file or folder. Rename your archive or move this location aside: " + PathText(path));
         throw std::runtime_error("An earlier operation on this mod was interrupted. On Mods, select Rescan, review the unfinished entry and remove it before importing again.");
     }
     for (const auto& existing : {dest, active}) {
         if (!Present(existing)) continue;
-        Check(GameMods::Owned(existing), "A folder already uses this mod name, but the launcher cannot identify its owner. Rename your ZIP or move this folder aside: " + PathText(existing));
-        throw std::runtime_error("A mod with this ZIP name is already installed. To replace it, disable and remove its imported copy first.");
+        Check(GameMods::Owned(existing), "A folder already uses this mod name, but the launcher cannot identify its owner. Rename your archive or move this folder aside: " + PathText(existing));
+        throw std::runtime_error("A mod with this archive name is already installed. To replace it, disable and remove its imported copy first.");
     }
-    Check(fs::create_directory(stage), "This ZIP is already being imported. Wait for it to finish.");
+    Check(fs::create_directory(stage), "This archive is already being imported. Wait for it to finish.");
     try {
         // Write the ownership marker before extracting the first asset so an interrupted import is recoverable.
         File marker(OpenFile(stage / "bbvr-package", true), fclose);
@@ -298,21 +469,27 @@ Package Import(const fs::path& game, const fs::path& zip) {
               fclose(marker.release()) == 0, "Cannot start the import. Check the free space and write access beside the game folder.");
         const auto metadata = stage / ImportMetadata;
         fs::create_directory(metadata);
+        if (contents.preview.HasBbhostExtras(folder)) Write(metadata / BbhostMarker, "1");
         std::ofstream file_list(metadata / FileList, std::ios::binary);
         Check(file_list.is_open(), "Could not create the imported file list. Check free space and write access, then try again.");
+        Digest content;
         for (const auto& e : entries) {
+            content.Add(e.dest);
+            content.Add(std::to_string(e.size));
+            content.Add(std::to_string(e.crc));
             const auto path = stage / "content" / e.dest;
             std::error_code ec;
             fs::create_directories(path.parent_path(), ec);
-            Check(!ec, "Could not create the folder for " + PathText(e.dest) +
-                  ". Check free space, write access, and whether the ZIP uses the same path for a file and a folder.");
+            Check(!ec, "Could not create the folder for " + e.dest +
+                  ". Check free space, write access, and whether the archive uses the same path for a file and a folder.");
             File file(OpenFile(path, true), fclose);
-            Check(file && mz_zip_reader_extract_to_cfile(&archive.zip, e.index, file.get(), 0) &&
-                  fclose(file.release()) == 0, "Could not extract " + PathText(e.dest) + ". Check free disk space and try a fresh copy of the ZIP.");
-            file_list << e.size << '\t' << e.dest.generic_string() << '\n';
+            Check(file && archive.Extract(e.index, file.get()) &&
+                  fclose(file.release()) == 0, "Could not extract " + e.dest + ". Check free disk space and try a fresh copy of the archive.");
+            file_list << e.size << '\t' << e.dest << '\n';
         }
         file_list << "end\t" << entries.size() << '\n';
         file_list.close();
+        Write(metadata / "content.id", content.Finish());
         Check(file_list.good(), "Could not save the imported file list. Check free disk space and try again.");
         std::error_code ec;
         fs::rename(stage, dest, ec);
@@ -334,92 +511,139 @@ static void RequireListed(const std::vector<Package>& packages, const Package& p
         return p.path == pkg.path && p.enabled == pkg.enabled;
     }), "The installed mods changed. Select Rescan, then review the mod again.");
 }
-Report Scan(const fs::path& game, const Package& pkg) {
+namespace {
+struct Asset {
+    fs::path path;
+    std::string mod;
+    std::string hash;
+};
+using Index = std::map<std::string, std::vector<Asset>>;
+Report Inspect(const Package& pkg, const fs::path& legacy, Index& files, bool preview) {
+    bool animations{}, events{}, menus{}, params{};
     Report report;
-    const auto packages = List(game);
-    RequireListed(packages, pkg);
-    if (pkg.Interrupted()) return report;
-    struct Layer { fs::path root; std::string mod_name; };
-    std::vector<Layer> layers;
-    for (const auto& p : packages) {
-        if (p.enabled && p.path != pkg.path) layers.push_back({p.path / "content", PathText(p.path.stem())});
-    }
-    // Match the runtime's directory-first lookup. This overlay is only a source for conflict checks.
-    auto legacy = Legacy(game);
-    if (fs::is_directory(legacy)) layers.push_back({legacy, {}});
-    else if (fs::is_regular_file(legacy += L".zar"))
-        report.conflicts.push_back("Your existing shadPS4 files are in a .zar archive. The launcher cannot check their contents for conflicts, so this mod cannot be enabled with this setup.");
     const auto content = pkg.path / "content";
     Check(fs::is_directory(content) && !Reparse(content) && fs::is_directory(content / "dvdroot_ps4") &&
           !Reparse(content / "dvdroot_ps4"), "The game files for " + PathText(pkg.path.stem()) +
-          " are missing or linked elsewhere. Disable the mod if enabled, remove the imported copy, then import its ZIP again.");
+          " are missing or linked elsewhere. Disable the mod if enabled, remove the imported copy, then import its archive again.");
     auto expected = ReadFileList(pkg.path);
     report.has_file_list = expected.has_value();
-    const auto repair = " in " + PathText(pkg.path.stem()) +
-                        ". Disable the mod if enabled, remove its imported copy, then import its ZIP again.";
-    for (const auto& entry : fs::recursive_directory_iterator(content / "dvdroot_ps4")) {
+    if (preview && expected)
+        report.bbhost_extras = Present(pkg.path / ImportMetadata / BbhostMarker);
+    const auto label = GameMods::Label(pkg.path);
+    const auto repair = " in " + label +
+                        ". Disable the mod if enabled, remove its imported copy, then import its archive again.";
+    // The runtime mounts all of content. Validate that exact tree, including its root,
+    // so a file added alongside dvdroot_ps4 cannot silently become a game override.
+    for (fs::recursive_directory_iterator it(content), end; it != end; ++it) {
+        const auto& entry = *it;
         Check(!Reparse(entry.path()), "Package contains a link: " + PathText(entry.path()));
-        if (!entry.is_regular_file()) continue;
-        ++report.files;
+        if (it.depth() == 0) {
+            Check(entry.path().filename() == "dvdroot_ps4" && entry.is_directory(),
+                  "Unexpected entry " + PathText(entry.path().filename()) + repair);
+            continue;
+        }
+        if (entry.is_directory()) {
+            files[entry.path().lexically_relative(content).generic_string()].push_back({});
+            continue;
+        }
+        Check(entry.is_regular_file(), "Unsupported entry in mod: " + PathText(entry.path()));
+        Check(++report.files <= MaxEntries, "Too many files" + repair);
         const auto rel = entry.path().lexically_relative(content);
         const auto bytes = rel.generic_u8string();
         const std::string text(bytes.begin(), bytes.end());
+        Check(text == Lower(text) && AssetFile(text), "Unexpected file in mod: " + text);
         if (expected) {
-            const auto found = expected->find(Lower(text));
-            if (found != expected->end()) {
-                if (entry.file_size() != found->second)
-                    throw std::runtime_error("Wrong size for " + text + repair);
-                expected->erase(found);
-            }
+            const auto found = expected->find(text);
+            if (found == expected->end())
+                throw std::runtime_error("Unlisted file " + text + repair);
+            if (entry.file_size() != found->second)
+                throw std::runtime_error("Wrong size for " + text + repair);
+            expected->erase(found);
         }
         if (text.ends_with("gameparam.parambnd.dcx") || text.ends_with("item.msgbnd.dcx"))
             report.shared.push_back(text);
-        for (const auto& [root, mod_name] : layers) {
-            auto parent = (root / rel).parent_path();
-            while (parent != root && !Present(parent)) parent = parent.parent_path();
-            if (!fs::is_directory(parent) || fs::is_directory(root / rel)) {
-                report.conflicts.push_back(text + (mod_name.empty()
-                    ? " is a file in one installation and a folder in the other. This mod is incompatible with the existing shadPS4 files."
-                    : " is a file in one mod and a folder in another. Disable the other mod first (" + mod_name + ")."));
-            } else if (Present(root / rel)) {
-                if (mod_name.empty()) report.overrides.push_back(text);
-                else report.conflicts.push_back(text + " is also supplied by " + mod_name + ". Only one of these mods can be enabled.");
-            }
+        if (preview) {
+            animations |= text.ends_with(".anibnd.dcx") || text.ends_with(".hkx");
+            events |= text.starts_with("dvdroot_ps4/event/") || text.starts_with("dvdroot_ps4/script/");
+            menus |= text.starts_with("dvdroot_ps4/menu/") || text.starts_with("dvdroot_ps4/msg/");
+            params |= text.ends_with("gameparam.parambnd.dcx");
+        }
+        files[text].push_back({entry.path(), label, {}});
+        if (!legacy.empty()) {
+            auto parent = (legacy / rel).parent_path();
+            while (parent != legacy && !Present(parent)) parent = parent.parent_path();
+            if (!fs::is_directory(parent) || fs::is_directory(legacy / rel))
+                report.conflicts.push_back(text + " is a file in one installation and a folder in the other.");
+            else if (Present(legacy / rel)) report.overrides.push_back(text);
         }
     }
     if (expected && !expected->empty())
         throw std::runtime_error("Missing " + expected->begin()->first + repair);
+    if (animations) report.cautions.emplace_back("Animations may affect tracked hands and attack timing.");
+    if (events) report.cautions.emplace_back("Event or script changes may affect progression. Back up your save first.");
+    if (menus) report.cautions.emplace_back("Menus and text may affect VR prompts and readability.");
+    if (params) report.cautions.emplace_back("Gameplay parameters can change balance and item behavior. Check the mod's requirements.");
     std::sort(report.overrides.begin(), report.overrides.end());
-    Check(report.files != 0, PathText(pkg.path.stem()) + " contains no game files. Disable it if enabled, remove the imported copy, then import its ZIP again.");
+    Check(report.files != 0, PathText(pkg.path.stem()) + " contains no game files. Disable it if enabled, remove the imported copy, then import its archive again.");
     return report;
 }
-Package Toggle(const fs::path& game, const Package& p, const Report& reviewed) {
-    Check(!p.Interrupted(), "Remove the unfinished copy before importing the ZIP again.");
-    RequireListed(List(game), p);
-    Report current;
-    if (!p.enabled) {
-        current = Scan(game, p);
-        if (!current.conflicts.empty()) throw std::runtime_error(current.conflicts.front());
-        Check(!reviewed.has_file_list || current.has_file_list,
-              "The original file list disappeared after review. Remove the imported copy and import the ZIP again.");
-        Check(current.overrides == reviewed.overrides, "The files this mod would replace have changed. Select Rescan and review the new list before enabling.");
+void CheckExternal(const Package& active, const Report& r) {
+    if (r.overrides.empty()) return;
+    const auto ack_path = active.path / "overrides.json";
+    const auto review = "The saved file choices for " + PathText(active.path.stem()) + " need another review. In Mods, disable it, review the listed files, then enable it again.";
+    std::error_code ec;
+    Check(fs::is_regular_file(fs::symlink_status(ack_path, ec)) && fs::file_size(ack_path, ec) <= 4 * 1024 * 1024, review);
+    const auto ack = Json::parse(Read(ack_path), nullptr, false);
+    // Overlaps are saved sorted. Walk both lists once, even when thousands of files overlap.
+    Check(ack.is_array() && std::all_of(ack.begin(), ack.end(), [](const Json& item) { return item.is_string(); }), review);
+    auto accepted = ack.begin();
+    for (const auto& file : r.overrides) {
+        while (accepted != ack.end() && accepted->get_ref<const std::string&>() < file) ++accepted;
+        Check(accepted != ack.end() && accepted->get_ref<const std::string&>() == file, review);
+        ++accepted;
     }
+}
+
+#include "mod_resolution.inl"
+} // namespace
+
+Report Scan(const fs::path& game, const Package& pkg, const Options& options) {
+    return Analyze(game, &pkg, options, Phase::Preview).report;
+}
+
+void Apply(const fs::path& game, const Package& pkg, const Report& reviewed) {
+    Check(pkg.enabled, "Enable this mod before applying its order.");
+    Publish(game, pkg, reviewed);
+}
+
+Package Toggle(const fs::path& game, const Package& p, const Report& reviewed) {
+    Check(!p.Interrupted(), "Remove the unfinished copy before importing the archive again.");
+    RequireListed(List(game), p);
     auto dest = p.path;
     dest.replace_extension(p.enabled ? ".off" : ".on");
     Check(!Present(dest), "Another file or folder already uses the destination. Check this location and select Rescan: " + PathText(dest));
     if (!p.enabled) {
-        // Remember the exact external filenames the user saw. A later external mod must be reviewed.
-        const auto ack = p.path / "overrides.json";
-        const auto choices = Json(current.overrides).dump();
-        Check(choices.size() <= 4 * 1024 * 1024, "Too many files overlap your existing shadPS4 installation to save these choices. Leave this mod disabled or import a smaller compatible package.");
-        if (Present(ack))
-            Check(fs::is_regular_file(ack) && !Reparse(ack) && fs::file_size(ack) <= 4 * 1024 * 1024,
-                  "This mod's saved choices are damaged. Remove its disabled copy and import the ZIP again.");
-        Write(ack, choices);
+        Publish(game, p, reviewed);
+        return {dest, true};
     }
     std::error_code ec;
     fs::rename(p.path, dest, ec);
     Check(!ec, "Could not switch " + PathText(p.path.filename()) + ". Close any program using its files, check that the game folder is writable and try again.");
+    // The mods still on: their plan again, in the saved mode and order, so Play is not refused
+    // until another mod is applied (2026-12-13 review). A conflict only a choice can settle
+    // (Strict mode) leaves it to the review, as before.
+    try {
+        for (const auto& next : List(game)) {
+            if (!next.enabled || next.Interrupted())
+                continue;
+            const auto review = Scan(game, next, {});
+            if (review.conflicts.empty())
+                Publish(game, next, review);
+            break;
+        }
+    } catch (const std::exception&) {
+        // (Left for the review: Play says which mod to apply again.)
+    }
     return {dest, !p.enabled};
 }
 void Remove(const fs::path& game, const Package& p) {
@@ -460,38 +684,30 @@ void Remove(const fs::path& game, const Package& p) {
         throw std::runtime_error("Removal is unfinished. Close programs using the mod's files, then select Review and Retry removal.");
     }
 }
-void CheckForLaunch(const fs::path& game, const fs::path& runtime) {
-    if (!Present(GameMods::Library(game))) return;
-    auto packages = List(game);
-    std::erase_if(packages, [](const auto& pkg) { return !pkg.enabled; });
-    if (packages.empty()) return;
+void CheckForLaunch(const fs::path& game, const fs::path& runtime, bool bypass) {
+    if (!bypass) {
+        if (!Present(GameMods::Library(game))) return;
+        const auto packages = List(game);
+        if (std::none_of(packages.begin(), packages.end(), [](const auto& p) { return p.enabled; })) return;
+    }
     // Inspect the executable's export table without starting it or invoking any code in it.
 #ifdef _WIN32
     const auto image = LoadLibraryExW(runtime.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
     const bool supported = image && GetProcAddress(image, "BldbrneVRManagedModsV1");
+    const bool layered = image && GetProcAddress(image, "BldbrneVRManagedModsV2");
+    const bool can_bypass = image && GetProcAddress(image, "BldbrneVRManagedModsV3");
     if (image) FreeLibrary(image);
+    Check(!bypass || can_bypass, "Play without imported mods needs the updated Bldbrne-VR runtime.");
     Check(supported, "This emulator does not support launcher-managed mods. Select the updated Bldbrne-VR runtime or disable imported mods.");
 #else
     // The native launcher ships with and starts only its sibling runtime.
     (void)runtime;
 #endif
-    for (const auto& active : packages) {
-        auto r = Scan(game, active);
-        if (!r.conflicts.empty()) throw std::runtime_error(PathText(active.path.stem()) + ": " + r.conflicts.front());
-        if (r.overrides.empty()) continue;
-        const auto ack_path = active.path / "overrides.json";
-        const auto review = "The saved file choices for " + PathText(active.path.stem()) + " need another review. In Mods, disable it, review the listed files, then enable it again.";
-        std::error_code ec;
-        Check(fs::is_regular_file(fs::symlink_status(ack_path, ec)) && fs::file_size(ack_path, ec) <= 4 * 1024 * 1024, review);
-        const auto ack = Json::parse(Read(ack_path), nullptr, false);
-        // Overlaps are saved sorted. Walk both lists once, even when thousands of files overlap.
-        Check(ack.is_array() && std::all_of(ack.begin(), ack.end(), [](const Json& item) { return item.is_string(); }), review);
-        auto accepted = ack.begin();
-        for (const auto& file : r.overrides) {
-            while (accepted != ack.end() && accepted->get_ref<const std::string&>() < file) ++accepted;
-            Check(accepted != ack.end() && accepted->get_ref<const std::string&>() == file, review);
-            ++accepted;
-        }
-    }
+    if (bypass) return;
+    const auto checked = Analyze(game, nullptr, {}, Phase::Launch);
+#ifdef _WIN32
+    Check(layered || checked.plan.inputs.empty(),
+          "This mod combination needs the updated Bldbrne-VR runtime. Select the included runtime.");
+#endif
 }
 } // namespace Launcher::Mods

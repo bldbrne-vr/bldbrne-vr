@@ -40,6 +40,8 @@ namespace VR::Bloodborne {
 
 // OnEbootLoaded (VR enabled): checks the sites, installs the aim detour. Logs one line each.
 void InstallGun(VAddr base, u64 size);
+// With VR off and our graphics on: a read-only emitter hook so the hunter's gunshots part the fog.
+void InstallFlatGunFog(VAddr base, u64 size);
 
 // What the body knows about the left arm this update (core/vr/bloodborne_body.cpp).
 struct GunBody {
@@ -82,6 +84,9 @@ void BladeShotTick(u8* chr, const BladeBody& body);
 
 // bow_direct (core/vr/bow.h): the fire hook is ready and arrow rows were not missing.
 [[nodiscard]] bool GunBowDirectOk();
+// The next arrow launched is the over-drawn one (it goes through): asked at its launch, before
+// the launch tail takes it (co-op: the other games' copies are told).
+[[nodiscard]] bool GunBowPierceArmed();
 // The damage hook, any thread: the scale of a hit on `target` by the hunter's Bowblade arrow while
 // an over-drawn arrow flies (each enemy after its first takes less) or its volley falls
 // (core/vr/bow_volley.h). 1 at any other time: two loads.

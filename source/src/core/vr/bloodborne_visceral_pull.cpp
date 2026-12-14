@@ -17,6 +17,7 @@
 #include "core/vr/body_channel.h"
 #include "core/vr/bloodborne_layout.h"
 #include "core/vr/bloodborne_tuning.h"
+#include "core/vr/bloodborne_coop.h"
 #include "core/vr/bloodborne_visceral_pull.h"
 #include "core/vr/hook_util.h"
 #include "core/vr/bloodborne_visceral_stage.h"
@@ -422,7 +423,10 @@ float VisceralPullPartnerRate(const u8* chr) {
     if (chr == g_partner.load(std::memory_order_acquire)) {
         return g_partner_rate.load(std::memory_order_relaxed);
     }
-    return g_world.load(std::memory_order_acquire) != 0
+    // The rest of the world: slowed with the visceral when playing alone. With another player in
+    // the game it keeps its own time (the user, 2026-12-09: "the enemy is frozen that's fine while
+    // our visceral plays - camera effects etc are all good, but the whole game is not frozen").
+    return g_world.load(std::memory_order_acquire) != 0 && !CoopInSession()
                ? g_world_rate.load(std::memory_order_relaxed)
                : 1.0f;
 }

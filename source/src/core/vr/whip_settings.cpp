@@ -145,6 +145,8 @@ bool ParseWhipSetting(const std::string& key, const std::string& value) {
         s.cutter_unroll_28_seen = value == "1" || value == "true" || value == "on";
     } else if (key == "cutter_unroll_305_seen") {
         s.cutter_unroll_305_seen = value == "1" || value == "true" || value == "on";
+    } else if (key == "cutter_unroll_301_seen") {
+        s.cutter_unroll_301_seen = value == "1" || value == "true" || value == "on";
     } else if (key == "whip_cutter_reel_s") {
         const float v = std::stof(value);
         s.cutter_reel_s = v <= 0.0f ? 0.0f : std::clamp(v, 0.08f, 1.0f);
@@ -233,6 +235,7 @@ void WriteWhipDefaults(std::ostream& out) {
         << "whip_cutter_unroll_speed=" << d.cutter_lab.pstart << "\n"
         << "cutter_unroll_28_seen=1\n"
         << "cutter_unroll_305_seen=1\n"
+        << "cutter_unroll_301_seen=1\n"
         << "# s: the reel-in once it starts (0 = 0.40)\n"
         << "whip_cutter_reel_s=" << d.cutter_reel_s << "\n";
 }

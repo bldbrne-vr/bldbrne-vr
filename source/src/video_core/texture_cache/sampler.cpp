@@ -47,7 +47,7 @@ bool IsTilingMipmapped(const AmdGpu::Sampler& sampler) {
 
 VrFiltering VrFilteringFor(const AmdGpu::Sampler& sampler) {
     VrFiltering out{};
-    if (!VR::IsEnabled() || !IsFilteredTexture(sampler)) {
+    if (!VR::GraphicsOn() || !IsFilteredTexture(sampler)) {
         return out;
     }
     const auto& s = VR::GetSettings();
@@ -84,7 +84,7 @@ Sampler::Sampler(const Vulkan::Instance& instance, const AmdGpu::Sampler& sample
     const float wanted = std::max(game_aniso ? sampler.MaxAniso() : 1.0f, vr.aniso);
     const float max_anisotropy =
         anisotropy_enable ? std::clamp(wanted, 1.0f, instance.MaxSamplerAnisotropy()) : 1.0f;
-    if (VR::IsEnabled()) {
+    if (VR::GraphicsOn()) {
         const u32 n = made_count.fetch_add(1) + 1;
         filtered_count += IsFilteredTexture(sampler) ? 1 : 0;
         game_aniso_count += game_aniso ? 1 : 0;

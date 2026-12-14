@@ -18,6 +18,8 @@ VK_DEFINE_HANDLE(VmaAllocation)
 
 namespace Vulkan {
 
+class MasterSemaphore;
+
 // Canted displays (core/vr/eye_cant.h; a Pimax user's report, 2026-11-01): each finished parallel
 // eye image turned into its eye's own view (vr_eye_cant.comp: a pure turn about the eye's centre,
 // exact for every depth), to be submitted with the eye's own orientation and located FOV.
@@ -61,6 +63,13 @@ public:
                   vk::Extent2D src_extent, const XrFovf& src_fov, vk::Image dst,
                   vk::Extent2D dst_extent, const XrFovf& dst_fov, const XrQuaternionf& cant);
 
+    // Prepare both fallback eyes before acquiring the pair. Recording then cannot fail midway.
+    bool PrepareCopy(u32 eye, bool has_src_view, vk::Extent2D src, vk::Extent2D dst,
+                     MasterSemaphore* timeline = nullptr);
+    void RecordPreparedCopy(vk::CommandBuffer cmd, u32 eye, vk::Image src, vk::ImageView src_view,
+                            vk::Extent2D src_extent, const XrFovf& src_fov, vk::Image dst,
+                            vk::Extent2D dst_extent, const XrFovf& dst_fov, const XrQuaternionf& cant);
+
     // The turned eye's image size: its located FOV `eye` at the density of its parallel image
     // (`cover_px` pixels over `cover`; core/vr/eye_cant.h Extent).
     [[nodiscard]] static vk::Extent2D Extent(const XrFovf& eye, const XrFovf& cover,
@@ -79,9 +88,9 @@ private:
     };
     bool EnsureImage(Image& image, vk::Extent2D extent);
     void Destroy(Image& image);
-    // A resized working image may still be read by the GPU: destroyed RetireCalls TurnCopy calls
-    // later (a few game frames), or at Shutdown.
-    void Collect(bool all);
+    // The present thread retires resized images by its GPU timeline. The draw instance uses
+    // its existing RetireCalls delay. Each instance belongs to one queue.
+    void Collect(bool all, MasterSemaphore* timeline = nullptr);
     static constexpr u64 RetireCalls = 16;
 
     vk::Device device;
@@ -91,7 +100,7 @@ private:
     vk::Pipeline pipeline;
     std::array<std::array<Image, 2>, 2> work{}; // per eye: the parallel eye's bytes, the turned eye
     std::vector<Retired> retired;
-    u64 calls{0};
+    u64 retirement_tick{0};
 };
 
 } // namespace Vulkan

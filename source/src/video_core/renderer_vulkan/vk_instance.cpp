@@ -638,16 +638,19 @@ bool Instance::CreateDevice() {
     }
     derivatives.pNext = nullptr;
 
+    // (DLSS in the headset only, as in vk_platform.cpp: a flat screen run died at boot.)
     VrDlssRuntime::Get().PrepareDevice(
         *instance, physical_device, enabled_extensions,
-        VR::Graphics::Accepted().upscaler == VR::Graphics::Upscaler::Dlss);
+        VR::IsEnabled() && VR::Graphics::Accepted().upscaler == VR::Graphics::Upscaler::Dlss);
 
     // FSR 4.1 (AMD's FSR SDK 2.4.0 upscaler, the fsr41 bridge): what AMD's Vulkan backend and its
     // FP8 / INT8 models use (the extensions its upscaler DLL names), enabled for an FSR 4.1
     // session only and only where the card has them, so no other session's device changes.
     // AMD's backend picks AMD device-coherent memory types and loads the KHR-named
     // memory-requirements command whenever the card offers them, so those are enabled too.
-    const bool fsr41 = VR::Graphics::Accepted().upscaler == VR::Graphics::Upscaler::Fsr41;
+    // (In the headset only, as DLSS above: the flat screen has no upscaler.)
+    const bool fsr41 =
+        VR::IsEnabled() && VR::Graphics::Accepted().upscaler == VR::Graphics::Upscaler::Fsr41;
     const auto available = [&](std::string_view extension) {
         return std::ranges::find(available_extensions, extension) != available_extensions.end();
     };

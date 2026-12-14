@@ -233,7 +233,9 @@ bool ShieldBashHitOf(const u8* res, ShieldBashHit& out);
 // shaft, head and pommel: AtkParam hit0..hit2) makes one attack per part, and a hit by another
 // part than the first carries that one's handle. Matched here by its row to the newest swing still
 // live (or within its grace). For the hit push (core/vr/bloodborne_push.h) and a hammer row's
-// kill (the kill ragdoll's Arm: its swing's charge and speed); MeleeDamage keeps the exact match.
+// kill (the kill ragdoll's Arm: its swing's charge and speed). MeleeDamage and MeleeHitInfoOf take
+// the row too for the hammer's own rows (push_policy.h HammerAttackRow) since 2026-12-13; any
+// other row keeps the exact match.
 bool MeleeHitInfoByRowOf(u8* res, MeleeHitInfo& out);
 
 // The final-damage detour: a hit by the right weapon's own left part (melee_left: the transformed

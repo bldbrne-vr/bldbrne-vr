@@ -155,12 +155,12 @@ public:
     // a larger eye down to it (FitEye) instead of sending the centre image to both eyes.
     [[nodiscard]] vk::Extent2D NativeEyeLimit() const;
     // Present thread: copies both eyes into the headset swapchains; ReleaseFrame publishes them
-    // together, so both eyes always show the same game frame. Falls back to CopyFrame with
-    // source_image (the centre image to both eyes) when the eyes do not fit the swapchains.
+    // together. Native eyes are fitted individually. DIBR falls back to the centre image if its
+    // crops do not fit the swapchains.
     // Returns true when both eyes were copied (false: the fallback, or nothing).
     bool CopyStereoFrame(vk::CommandBuffer command_buffer, const StereoEyes& eyes,
                          vk::Image source_image, vk::Extent2D source_extent,
-                         const VR::FrameTag& tag);
+                         const VR::FrameTag& tag, MasterSemaphore& present_gpu);
 
     // ---- DIBR eyes handed over in the draw stream (the default) ----
     // GPU thread (PrepareFrame, right after the warp): copies both eyes into the pair of DIBR

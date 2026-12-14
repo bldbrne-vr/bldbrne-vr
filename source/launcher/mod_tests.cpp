@@ -16,6 +16,8 @@
 
 using namespace Launcher;
 extern "C" __declspec(dllexport) void BldbrneVRManagedModsV1() {}
+extern "C" __declspec(dllexport) void BldbrneVRManagedModsV2() {}
+extern "C" __declspec(dllexport) void BldbrneVRManagedModsV3() {}
 static void Expect(bool v, const char* what) {
     if (!v) throw std::runtime_error(what);
 }
@@ -119,7 +121,9 @@ int wmain(int argc, wchar_t** argv) {
         auto other = root / "Other.zip";
         MakeZip(other, {"param/gameparam/gameparam.parambnd.dcx"});
         auto second = Mods::Import(game, other);
-        auto clash = Mods::Scan(game, second);
+        const auto same = Mods::Scan(game, second);
+        Expect(same.resolved.size() == 1 && same.conflicts.empty(), "identical copies");
+        auto clash = Mods::Scan(game, second, {"strict"});
         Expect(clash.conflicts.size() == 1, "managed conflict");
         Reject([&] { Mods::Toggle(game, second, clash); });
         auto disabled = Mods::Toggle(game, enabled, {});
@@ -164,6 +168,7 @@ int wmain(int argc, wchar_t** argv) {
         Reject([&] { Mods::Scan(game, pkg); }, "file list for Test is damaged");
         // Older imported packages had only the ownership marker and their payload.
         fs::remove(list_path);
+        fs::remove(list_path.parent_path() / "content.id");
         fs::remove(list_path.parent_path());
         Reject([&] { Mods::Toggle(game, pkg, intact); }, "file list disappeared");
         auto old_report = Mods::Scan(game, pkg);
@@ -187,7 +192,7 @@ int wmain(int argc, wchar_t** argv) {
         fs::create_directory(stage);
         std::ofstream(stage / "unrelated.txt") << "leave alone";
         Expect(!hasPackage(stage), "unowned folder listed for removal");
-        Reject([&] { Mods::Import(game, zip); }, "Rename your ZIP");
+        Reject([&] { Mods::Import(game, zip); }, "Rename your archive");
         Reject([&] { Mods::Remove(game, {stage}); }, "ownership");
         Expect(Read(stage / "unrelated.txt") == "leave alone", "unowned file was changed");
         fs::rename(stage, root / "unrelated-folder");

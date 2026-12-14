@@ -15,6 +15,7 @@
 #include "core/libraries/kernel/kernel.h"
 #include "core/libraries/kernel/process.h"
 #include "core/libraries/libs.h"
+#include "core/vr/keyboard_channel.h"
 #include "core/vr/vr_session.h"
 #include "ime_dialog.h"
 #include "ime_dialog_ui.h"
@@ -40,6 +41,34 @@ static Libraries::UserService::OrbisUserServiceUserId g_ime_dlg_ext_keyboard_fil
 static bool g_ime_dlg_ext_keyboard_filter_registered = false;
 static bool g_ime_dlg_ext_keyboard_filter_active = false;
 static u32 g_ime_dlg_resource_id = 0;
+// VR: the headset keyboard showing this box (core/vr/keyboard_channel.h); 0: none.
+static u64 g_ime_dlg_headset = 0;
+
+// The headset keyboard goes away with its box (finished on the desktop, aborted, closed).
+static void EndHeadsetKeyboard(const char* why) {
+    if (g_ime_dlg_headset != 0) {
+        VR::Keyboard::Mailbox().Cancel(g_ime_dlg_headset);
+        LOG_INFO(Lib_ImeDialog, "VR: headset keyboard closed ({})", why);
+        g_ime_dlg_headset = 0;
+    }
+}
+
+// The headset keyboard's answer, when it has one (the game's thread, as it asks for the status).
+static void SyncHeadsetKeyboard() {
+    if (g_ime_dlg_headset == 0) {
+        return;
+    }
+    if (g_ime_dlg_status != OrbisImeDialogStatus::Running) {
+        EndHeadsetKeyboard("the box finished");
+        return;
+    }
+    if (auto answer = VR::Keyboard::Mailbox().TakeAnswer(g_ime_dlg_headset)) {
+        g_ime_dlg_headset = 0;
+        LOG_INFO(Lib_ImeDialog, "VR: the headset keyboard answered {} (\"{}\")",
+                 answer->ok ? "Done" : "Cancel", answer->ok ? answer->text : std::string{});
+        g_ime_dlg_ui.FinishFromHeadset(answer->ok, answer->text);
+    }
+}
 
 static Error ValidateImeDialogParam(const OrbisImeDialogParam* param,
                                     const OrbisImeParamExtended* extended, bool internal);
@@ -566,6 +595,7 @@ Error PS4_SYSV_ABI sceImeDialogAbort() {
 
     g_ime_dlg_status = OrbisImeDialogStatus::Finished;
     g_ime_dlg_result.endstatus = OrbisImeDialogEndStatus::Aborted;
+    EndHeadsetKeyboard("aborted");
     CommitDialogResultIfNeeded();
     if (g_ime_dlg_client) {
         g_ime_dlg_client->dialog_state = 5;
@@ -583,6 +613,7 @@ Error PS4_SYSV_ABI sceImeDialogForceClose() {
     }
 
     const Error disconnect_ret = ImeDialogClientDisconnect(g_ime_dlg_client);
+    EndHeadsetKeyboard("force closed");
 
     if (g_ime_dlg_ext_keyboard_filter_active) {
         NotifyExtKeyboardFilterState(false);
@@ -965,6 +996,7 @@ OrbisImeDialogStatus PS4_SYSV_ABI sceImeDialogGetStatus() {
     if (g_ime_dlg_client->dialog_state == 5) {
         g_ime_dlg_status = OrbisImeDialogStatus::Finished;
     }
+    SyncHeadsetKeyboard();
 
     if (g_ime_dlg_status == OrbisImeDialogStatus::Running) {
         g_ime_dlg_state.CallTextFilter();
@@ -1005,6 +1037,13 @@ constexpr std::array<std::string_view, 40> AutoNames = {
 static bool AutoNameBox(const OrbisImeDialogParam& p) {
     return VR::IsEnabled() && VR::GetSettings().auto_name && p.type != OrbisImeType::Number &&
            p.max_text_length > 8 && p.input_text_buffer != nullptr;
+}
+
+// A Chalice Glyph box in VR (text of at most 8 characters, a buffer to answer in): the headset
+// keyboard. Never the name box (longer; auto_name answers it).
+static bool HeadsetKeyboardBox(const OrbisImeDialogParam& p) {
+    return VR::IsEnabled() && p.type != OrbisImeType::Number && p.max_text_length <= 8 &&
+           p.input_text_buffer != nullptr;
 }
 
 static Error SetupDialogState(OrbisImeDialogParam* param, OrbisImeParamExtended* extended,
@@ -1100,6 +1139,23 @@ static Error SetupDialogState(OrbisImeDialogParam* param, OrbisImeParamExtended*
         LOG_INFO(Lib_ImeDialog, "VR: the name box answered with \"{}\" (auto_name)", name);
     }
     g_ime_dlg_ui = ImeDialogUi(&g_ime_dlg_state, &g_ime_dlg_status, &g_ime_dlg_result);
+
+    // VR: a Chalice Glyph box (text, at most 8 characters) is typed on the headset keyboard
+    // (core/vr/keyboard_view.h; the user, 2026-12-10: the game's keyboard is drawn only on the
+    // desktop window). The desktop's keyboard stays usable too; whichever finishes first counts.
+    EndHeadsetKeyboard("a new box");
+    if (HeadsetKeyboardBox(local_param) && !auto_name) {
+        std::string text;
+        for (u32 i = 0; i < local_param.max_text_length && local_param.input_text_buffer[i]; ++i) {
+            const char16_t c = local_param.input_text_buffer[i];
+            if (c < 0x80) {
+                text += static_cast<char>(c);
+            }
+        }
+        g_ime_dlg_headset = VR::Keyboard::Mailbox().Publish(
+            VR::Keyboard::Purpose::Glyph, text, static_cast<int>(local_param.max_text_length));
+        LOG_INFO(Lib_ImeDialog, "VR: the glyph box opens the headset keyboard");
+    }
 
     LOG_INFO(Lib_ImeDialog, "sceImeDialogInit: successful, status now=Running");
     return Error::OK;
@@ -1398,6 +1454,7 @@ Error PS4_SYSV_ABI sceImeDialogTerm() {
     LOG_DEBUG(Lib_ImeDialog, "Term: status={}, endstatus={}", static_cast<u32>(g_ime_dlg_status),
               static_cast<u32>(g_ime_dlg_result.endstatus));
     CommitDialogResultIfNeeded();
+    EndHeadsetKeyboard("terminated");
     (void)ImeDialogClientDisconnect(g_ime_dlg_client);
     if (g_ime_dlg_ext_keyboard_filter_active) {
         NotifyExtKeyboardFilterState(false);

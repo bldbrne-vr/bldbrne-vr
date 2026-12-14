@@ -6,12 +6,16 @@
 // https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
 // and meet the conditions of the licence you choose.
 
+#include "core/libraries/network/sockets.h"
+#include "core/vr/bloodborne_coop.h"
+#include "core/vr/coop_pose.h"
 #include "core/vr/messenger_gift.h"
 #include "core/vr/blacksky_eye.h"
 #include "core/vr/stored_item_fits.h"
 #include "core/vr/blacksky_mark.h"
 #include "core/vr/blood_draw_channel.h"
 #include "core/vr/bloodborne_evasion.h"
+#include "core/vr/bloodborne_enemy_bars.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -1535,8 +1539,216 @@ void FogBurstLaunch(u8* p) {
     }
 }
 
+// ---- Co-op: a VR player's throw on the other players' games (TRIAL) -------------------------------
+// Mock, 2026-12-08: the other game makes the thrower's projectile again (the same bullet, the same
+// start), but with the game's flight (20 m/s along his facing), not the throw's own velocity and
+// arc. So each throw goes out as a 36-byte packet (three times: UDP may lose one) and is put on
+// the other game's copy: at its launch when the packet is first, else on the flying copy.
+struct CoopLaunch {
+    s32 bullet{0};
+    std::array<float, 3> pos{};
+    std::array<float, 3> vel{};
+    float gravity{0.0f}; // 0: the game's own flight
+    bool pierce{false};  // it goes through characters (the over-drawn arrow)
+    s64 ns{0};
+    u8 seq{0};
+    bool used{true};
+    Coop::PeerRoute sender{};
+};
+struct CoopFlying {
+    u8* p{nullptr};
+    u32 owner{};
+    u32 handle{0};
+    s32 bullet{0};
+    std::array<float, 3> pos{};
+    s64 ns{0};
+};
+std::mutex g_coop_launch_mutex;
+std::array<CoopLaunch, 32> g_coop_launches{}; // (a volley's twelve and its own arrow at once)
+std::array<CoopFlying, 32> g_coop_flying{}; // game thread only
+std::atomic<int> g_coop_launch_new{0};
+
+void CoopSendLaunch(s32 bullet, const std::array<float, 3>& pos, Q::V3 v, float gravity, bool pierce = false) {
+    if (!CoopInSession()) {
+        return;
+    }
+    static u8 seq = 0;
+    // A spray (a Flamesprayer, a Rosmarinus) launches dozens a second: its lines are sent once
+    // each from a budget of 12 that refills 20 a second (a blunderbuss's pellets all go; a long
+    // spray thins out). A throw always goes, three times.
+    static s64 last_ns = 0;
+    static float budget = 12.0f;
+    const s64 now = NowNs();
+    budget = std::min(12.0f, budget + static_cast<float>(now - last_ns) * 20e-9f);
+    last_ns = now;
+    if (gravity <= 0.0f) {
+        if (budget < 1.0f) {
+            return;
+        }
+        budget -= 1.0f;
+    }
+    std::array<u8, VR::Coop::LaunchWire> w{};
+    VR::Coop::Launch l{};
+    l.seq = ++seq;
+    l.bullet = bullet;
+    l.pos = {pos[0], pos[1], pos[2]};
+    l.vel = {v.x, v.y, v.z};
+    l.gravity = gravity;
+    l.pierce = pierce;
+    if (!VR::Coop::EncodeLaunch(l, w.data())) {
+        return;
+    }
+    // (A throw three times, a shot's line twice: a lost one left that arrow on the game's own line.)
+    for (int i = 0; i < (gravity > 0.0f ? 3 : 2); ++i) {
+        Libraries::Net::P2PSideSend(w.data(), static_cast<u32>(w.size()));
+    }
+}
+
+// The thrown velocity (and its gravity) on another player's projectile. Game thread.
+void CoopApplyLaunch(u8* p, const CoopLaunch& e) {
+    // Launched from somewhere else than this game made it (the Bowblade's volley: from the sky; the
+    // game makes every copy at his hand): put where he launched it.
+    const std::array<float, 3> made{Read<float>(p + OffsetPPos), Read<float>(p + OffsetPPos + 4),
+                                    Read<float>(p + OffsetPPos + 8)};
+    const float mx = e.pos[0] - made[0], my = e.pos[1] - made[1], mz = e.pos[2] - made[2];
+    if (const float moved2 = mx * mx + my * my + mz * mz; moved2 > 0.25f * 0.25f) {
+        std::memcpy(p + OffsetPPos, e.pos.data(), sizeof(float) * 3);
+        static int told_place = 0;
+        if (told_place < 30) {
+            ++told_place;
+            LOG_INFO(Core, "VR coop: another player's projectile (bullet {}) starts where he launched it: ({:.2f},{:.2f},{:.2f}), "
+                           "{:.1f} m from where this game made it", e.bullet, e.pos[0], e.pos[1], e.pos[2], std::sqrt(moved2));
+        }
+    }
+    const Q::V3 v0{Read<float>(p + OffsetPVel), Read<float>(p + OffsetPVel + 4),
+                   Read<float>(p + OffsetPVel + 8)};
+    const Q::V3 v{e.vel[0], e.vel[1], e.vel[2]};
+    u8* const mode = p + OffsetPMode2;
+    u8* const row = Read<u8*>(mode + OffsetModeRow);
+    if (e.gravity > 0.0f && Read<s32>(p + OffsetPMode) == 2 && Plausible(row, 4) &&
+        Read<s32>(mode + OffsetModeId) == e.bullet) {
+        u8* const copy = g_rows[g_row_next.fetch_add(1) % g_rows.size()].data();
+        std::memcpy(copy, row, BulletRowSize);
+        const auto put = [copy](u32 offset, float value) {
+            std::memcpy(copy + offset, &value, sizeof(value));
+        };
+        put(RowGravityIn, e.gravity);
+        put(RowGravityOut, e.gravity);
+        put(RowAccelIn, 0.0f);
+        put(RowAccelOut, 0.0f);
+        put(RowAccelTime, 0.0f);
+        put(RowMinSpeed, 0.3f);
+        put(RowMaxSpeed, std::max(Read<float>(row + RowMaxSpeed), 60.0f));
+        u8* const copy_ptr = copy;
+        std::memcpy(mode + OffsetModeRow, &copy_ptr, sizeof(copy_ptr));
+    }
+    if (e.pierce && e.gravity <= 0.0f && Read<s32>(p + OffsetPMode) == 2 && Plausible(row, 4) &&
+        Read<s32>(mode + OffsetModeId) == e.bullet) {
+        // (The over-drawn arrow: its row's "goes through characters", as on his game.)
+        u8* const copy = g_rows[g_row_next.fetch_add(1) % g_rows.size()].data();
+        std::memcpy(copy, row, BulletRowSize);
+        copy[0x92] = 1; // (BulletParam isPenetrate: core/vr/bow_volley.h RowPenetrate)
+        u8* const copy_ptr = copy;
+        std::memcpy(mode + OffsetModeRow, &copy_ptr, sizeof(copy_ptr));
+        LOG_INFO(Core, "VR coop: another player's over-drawn arrow (bullet {}) goes through here too", e.bullet);
+    }
+    const Q::V3 d0 = Q::Normalize(v0, {0.0f, 0.0f, 1.0f});
+    const Q::V3 d1 = Q::Normalize(v, d0);
+    const Qf q0{Read<float>(p + OffsetPQuat), Read<float>(p + OffsetPQuat + 4),
+                Read<float>(p + OffsetPQuat + 8), Read<float>(p + OffsetPQuat + 12)};
+    const Qf q1 = QMul(ShortestArc(d0, d1), q0);
+    const std::array<float, 4> vel{v.x, v.y, v.z, 0.0f};
+    std::memcpy(p + OffsetPVel, vel.data(), sizeof(vel));
+    std::memcpy(p + OffsetPPrevVel, vel.data(), sizeof(vel));
+    std::memcpy(p + OffsetPQuat, &q1, sizeof(q1));
+    static int told = 0;
+    if (told < 20) {
+        ++told;
+        LOG_INFO(Core,
+                 "VR coop: another player's projectile (bullet {}) flies as he sent it: ({:.2f},{:.2f},"
+                 "{:.2f}) m/s, gravity {:.2f} (the game had ({:.2f},{:.2f},{:.2f}))",
+                 e.bullet, v.x, v.y, v.z, e.gravity, v0.x, v0.y, v0.z);
+    }
+}
+
+bool CoopNear(const std::array<float, 3>& a, const std::array<float, 3>& b) {
+    const float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
+    return dx * dx + dy * dy + dz * dz < 4.0f; // 2 m: his hunter as the two games have him
+}
+
+// At another player's projectile's launch: a waiting packet goes on it now, else it is kept a
+// moment for a late one.
+void CoopRemoteLaunch(u8* p) {
+    const u32 owner = Read<u32>(p + OffsetPOwner);
+    if (owner == 0 || owner == g_player_handle.load(std::memory_order_relaxed) || owner >> 28 != 1) {
+        return; // ours, or no player's
+    }
+    if (!CoopInSession()) {
+        return;
+    }
+    const s64 now = NowNs();
+    const s32 bullet = Read<s32>(p + OffsetPBullet);
+    const std::array<float, 3> pos{Read<float>(p + OffsetPPos), Read<float>(p + OffsetPPos + 4),
+                                   Read<float>(p + OffsetPPos + 8)};
+    const auto sender = CoopHunterRoutes(now).Find(owner);
+    std::lock_guard lock(g_coop_launch_mutex);
+    CoopLaunch* match = nullptr;
+    bool matched_close = false;
+    for (auto& e : g_coop_launches) {
+        if (e.used || !VR::Coop::LaunchMatches(sender, e.sender, bullet, e.bullet, now - e.ns)) {
+            continue;
+        }
+        const bool close = CoopNear(e.pos, pos);
+        if (!match || (close && !matched_close) || (close == matched_close && e.ns < match->ns)) {
+            match = &e;
+            matched_close = close;
+        }
+    }
+    if (match) {
+        match->used = true;
+        CoopApplyLaunch(p, *match);
+        return;
+    }
+    static size_t next = 0;
+    g_coop_flying[next++ % g_coop_flying.size()] = {p, owner, Read<u32>(p + OffsetPHandle), bullet, pos, now};
+}
+
 void PS4_SYSV_ABI LaunchHook(u8* p, u8* saved_ymm) {
     NarrowBladeContact(p);
+    if (p != nullptr && CoopInSession()) {
+        CoopRemoteLaunch(p);
+        // Every projectile of our own hunter that is not a hand throw (a gun's shot and its
+        // followers, an arrow, a blade's wave): the line our hand gave it at the emitter, which
+        // the other games would replace with the game's own aim. (A throw sends its own below,
+        // once its velocity is the thrown one.)
+        const u32 hunter = g_player_handle.load(std::memory_order_relaxed);
+        if (hunter != 0 && Read<u32>(p + OffsetPOwner) == hunter &&
+            g_armed_serial.load(std::memory_order_acquire) ==
+                g_consumed_serial.load(std::memory_order_relaxed)) {
+            const s32 launched = Read<s32>(p + OffsetPBullet);
+            CoopSendLaunch(launched, Read3(p + OffsetPPos),
+                           {Read<float>(p + OffsetPVel), Read<float>(p + OffsetPVel + 4),
+                            Read<float>(p + OffsetPVel + 8)},
+                           0.0f, VR::Bow::IsArrowProjectile(launched) && GunBowPierceArmed());
+        }
+    }
+    // VR_COOP_LOG=1 (co-op trial): every projectile as the game has it at its launch's end, before
+    // any change of ours, so two players' logs can be compared (does a throw arrive as thrown?).
+    static const bool coop_log = [] {
+        const char* v = std::getenv("VR_COOP_LOG");
+        return v != nullptr && v[0] == '1';
+    }();
+    static int coop_logged = 0;
+    if (coop_log && p != nullptr && coop_logged < 400) {
+        ++coop_logged;
+        LOG_INFO(Core,
+                 "VR coop: LAUNCH bullet {} owner {:#x} (we are {:#x}) at ({:.2f},{:.2f},{:.2f}) "
+                 "v ({:.2f},{:.2f},{:.2f}) mode {}",
+                 Read<s32>(p + OffsetPBullet), Read<u32>(p + OffsetPOwner),
+                 g_player_handle.load(std::memory_order_relaxed), Read<float>(p + 0x10),
+                 Read<float>(p + 0x14), Read<float>(p + 0x18), Read<float>(p + 0x40),
+                 Read<float>(p + 0x44), Read<float>(p + 0x48), Read<s32>(p + OffsetPMode));
+    }
     FogBurstLaunch(p);
     GunLaunchTail(p, saved_ymm);
     DeflectLaunch(p); // melee_deflect: an enemy's bullet (core/vr/bloodborne_deflect.h)
@@ -1704,6 +1916,12 @@ void PS4_SYSV_ABI LaunchHook(u8* p, u8* saved_ymm) {
     float turn_deg = 0.0f;
     float off_deg = 0.0f;
     std::string knife_text; // the knife's or the unlocked assist's log text
+    // A boss fight (the game shows a boss bar): every strength throw_assist_boss more.
+    const float boss_add =
+        s.throw_assist_boss > 0.0f && BossBarsShown() > 0 ? s.throw_assist_boss : 0.0f;
+    const float knife_strength = Q::BossAssist(s.knife_assist, boss_add);
+    const float locked_strength = Q::BossAssist(s.throw_assist, boss_add);
+    const float unlocked_strength = Q::BossAssist(s.throw_assist_unlocked, boss_add);
     if (cls == Q::ThrowClass::Knife && s.knife_assist > 0.0f) {
         std::array<Q::V3, 9> points{};
         int count = 0;
@@ -1723,7 +1941,7 @@ void PS4_SYSV_ABI LaunchHook(u8* p, u8* saved_ymm) {
         const Q::V3 from{position[0], position[1], position[2]};
         const Q::V3 before = v;
         Q::KnifeOut k{};
-        v = Q::KnifeAssist(v, from, points.data(), count, lock, g, s.knife_assist,
+        v = Q::KnifeAssist(v, from, points.data(), count, lock, g, knife_strength,
                            s.knife_assist_deg, 40.0f * a.scale, k);
         knife_text =
             k.target < 0
@@ -1744,7 +1962,7 @@ void PS4_SYSV_ABI LaunchHook(u8* p, u8* saved_ymm) {
             cls == Q::ThrowClass::Knife ? s.throw_assist_knife_deg : s.throw_assist_deg;
         const Q::V3 to{a.target_p[0] - position[0], a.target_p[1] - position[1],
                        a.target_p[2] - position[2]};
-        v = Q::YawAssist(v, to, s.throw_assist, cone, turn_deg, off_deg);
+        v = Q::YawAssist(v, to, locked_strength, cone, turn_deg, off_deg);
     } else if (cls != Q::ThrowClass::Knife && s.throw_assist_unlocked > 0.0f) {
         // Not locked on (every throw but the knives): the same yaw-only turn toward the lock-on
         // candidate whose heading is nearest the throw's (throw_assist_unlocked).
@@ -1760,7 +1978,7 @@ void PS4_SYSV_ABI LaunchHook(u8* p, u8* saved_ymm) {
                                           40.0f * a.scale, yaw_off);
         if (pick >= 0) {
             const Q::V3 to = points[static_cast<size_t>(pick)] - from;
-            v = Q::YawAssist(v, to, s.throw_assist_unlocked, s.throw_assist_deg, turn_deg, off_deg);
+            v = Q::YawAssist(v, to, unlocked_strength, s.throw_assist_deg, turn_deg, off_deg);
         }
         knife_text =
             pick < 0 ? fmt::format("no lock-on; unlocked assist: no candidate within {:.0f} deg "
@@ -1770,7 +1988,16 @@ void PS4_SYSV_ABI LaunchHook(u8* p, u8* saved_ymm) {
                                    "{:.1f} deg off -> turned {:+.2f} deg ({:.2f}; {} "
                                    "candidate(s))",
                                    Q::Length(points[static_cast<size_t>(pick)] - from) / a.scale,
-                                   off_deg, turn_deg, s.throw_assist_unlocked, a.candidates);
+                                   off_deg, turn_deg, unlocked_strength, a.candidates);
+    }
+    if (boss_add > 0.0f) {
+        knife_text = fmt::format("{}, boss fight: assist +{:.2f}",
+                                 !knife_text.empty() ? knife_text
+                                 : a.target ? fmt::format("lock-on: {:.1f} deg off -> turned "
+                                                          "{:+.2f} deg",
+                                                          off_deg, turn_deg)
+                                            : std::string{"no lock-on"},
+                                 boss_add);
     }
     const float game_speed = Q::Length(v0);
     const Q::V3 d0 = Q::Normalize(v0, {0.0f, 0.0f, 1.0f});
@@ -1792,6 +2019,7 @@ void PS4_SYSV_ABI LaunchHook(u8* p, u8* saved_ymm) {
     launch.game_speed = game_speed;
     launch.issue_to_launch_ms = static_cast<float>(now - a.issue_ns) * 1e-6f;
     Q::PublishLaunch(launch);
+    CoopSendLaunch(a.bullet, position, v, copied ? s.throw_gravity * a.scale : 0.0f);
     if (s.throw_sound && g_play_sound != nullptr && cls != Q::ThrowClass::Coin &&
         cls != Q::ThrowClass::None) {
         g_whoosh.Store({g_whoosh_serial.fetch_add(1) + 1, now, position});
@@ -2426,7 +2654,10 @@ void Act(u8* player, const Pointers& p, const Q::Request& r) {
             return Answer(r,Q::Outcome::Denied,"target left the blade");
     }
 
-    if (!crank && !tool && !blade &&
+    // quick_bell_direct: an online bell rung by the hand is used through UseGoods like an instant
+    // item (its ringing clip, a00 100110, is skipped: no animation).
+    const bool bell = !throwing && Q::IsOnlineBell(r.goods) && VR::Quick::GetQuickSettings().bell_direct;
+    if (!crank && !tool && !blade && !bell &&
         (throwing ? cls.use != Q::UseKind::Throw
                   : (cls.use != Q::UseKind::Instant && cls.use != Q::UseKind::Bullet))) {
         return Answer(r, Q::Outcome::Denied, "not that kind of item");
@@ -4671,6 +4902,73 @@ VR::Body::Vec3 HeldGloveOffset(s32 armor, bool eye) {
     case 382000: return eye ? V{0.008f, 0.0055f, 0} : V{-0.005f, -0.001f, 0.007f}; // Constable's Gloves
     case 392000: return eye ? V{0.004f, 0.001f, 0.0075f} : V{-0.0085f, 0.003f, 0.0015f}; // Bloodied Arm Bands
     default: return {};
+    }
+}
+
+// Co-op: the quick item another player holds, in his hunter's fist (CoopRemoteHeld): the game's
+// own model of it, or ours, placed as BuildHeld places it in your own hand, with none of the hand's
+// own state (no ring, no liquid's slosh, no use effects) and not carried with your hand.
+void BuildRemoteHeld(F::List& list, const Mapping& map, const std::array<float, 12>& m, s32 goods) {
+    const Q::HeldLook look = TunedLook(goods);
+    const float k = look.scale * Q::GetQuickSettings().held_scale;
+    const VR::Body::Vec3 dx = VR::Body::Normalize(VR::Body::Vec3{m[0], m[4], m[8]});
+    const VR::Body::Vec3 dy = VR::Body::Normalize(VR::Body::Vec3{m[1], m[5], m[9]});
+    const VR::Body::Vec3 dz = VR::Body::Normalize(VR::Body::Vec3{m[2], m[6], m[10]});
+    const VR::Body::Vec3 origin{m[3], m[7], m[11]};
+    if (!VR::Body::IsFinite(origin) || !VR::Body::IsFinite(dx) || !VR::Body::IsFinite(dy) ||
+        !VR::Body::IsFinite(dz) || !(k > 0.0f) || !(k < 20.0f)) {
+        return;
+    }
+    const VR::Body::Vec3 centre_d{Q::GripCentre[0] + look.side_m, Q::GripCentre[1] + look.lift_m,
+                                  Q::GripCentre[2] + look.out_m};
+    const auto to_world_dir = [&](VR::Body::Vec3 d) { return dx * d.x + dy * d.y + dz * d.z; };
+    const float deg = 3.14159265f / 180.0f;
+    const VR::Body::Quat turn = VR::Body::AxisAngle({1.0f, 0.0f, 0.0f}, look.pitch_deg * deg) *
+                                VR::Body::AxisAngle({0.0f, 0.0f, 1.0f}, look.roll_deg * deg) *
+                                VR::Body::AxisAngle({0.0f, 1.0f, 0.0f}, look.yaw_deg * deg);
+    const VR::Body::Vec3 hold_d =
+        VR::Body::Rotate(turn, {look.hold_x * k, look.hold_y * k, look.hold_z * k});
+    const VR::Body::Vec3 at = origin + to_world_dir(centre_d - hold_d);
+    const Q::V3 c = map.WorldToView(at);
+    std::array<Q::V3, 3> cols{};
+    for (int a = 0; a < 3; ++a) {
+        const VR::Body::Vec3 axis = VR::Body::Rotate(
+            turn, {a == 0 ? 1.0f : 0.0f, a == 1 ? 1.0f : 0.0f, a == 2 ? 1.0f : 0.0f});
+        cols[static_cast<size_t>(a)] = map.DirToView(to_world_dir(axis)) * k;
+    }
+    F::Item item{};
+    item.mv = {cols[0].x, cols[1].x, cols[2].x, c.x,       cols[0].y, cols[1].y,
+               cols[2].y, c.y,       cols[0].z, cols[1].z, cols[2].z, c.z};
+    static s32 told = -1;
+    const bool have_model = look.model > 0 && VR::Assets::GetModel(look.model) != nullptr;
+    const GoodsLook goods_look = GoodsLookOf(goods);
+    if (have_model) {
+        item.mesh = F::MeshId::Model;
+        item.tex = F::Tex::Model;
+        item.tex_key = static_cast<u32>(look.model);
+        item.shade = F::Shade::Model;
+        item.color = {1.0f, 1.0f, 1.0f, 1.0f};
+        list.Add(item);
+    } else {
+        for (int i = 0; i < goods_look.count; ++i) {
+            const GoodsPart& part = goods_look.parts[static_cast<size_t>(i)];
+            item.mesh = part.mesh;
+            item.tex = F::Tex::None;
+            if (part.icon != 0) {
+                ShadeAsPicture(item, part);
+            } else {
+                item.shade = F::Shade::Goods;
+                item.color = {part.tint[0], part.tint[1], part.tint[2], 1.0f};
+                item.uv = {0.0f, 0.0f, 1.0f, 1.0f};
+                item.emissive = {};
+            }
+            list.Add(item);
+        }
+    }
+    if (told != goods) {
+        told = goods;
+        LOG_INFO(Core, "VR coop: another player's quick item {} is drawn in his hand ({})", goods,
+                 have_model ? "the game's model" : goods_look.count > 0 ? "our model" : "no model of it: nothing");
     }
 }
 
@@ -7235,6 +7533,157 @@ void AddBladeShine(F::List& list, const Mapping& map, u8* chr, const VR::DualBla
     MarkHand(list, first);
 }
 
+void PS4_SYSV_ABI CoopFlatLaunch(u8* p, u8*) {
+    if (p != nullptr) {
+        CoopRemoteLaunch(p);
+        // The flat screen with our graphics: an explosion parts the fog as in VR (three loads a
+        // launch while the fog is not listening). This hook is never installed in VR.
+        if (VR::GraphicsOn()) {
+            FogBurstLaunch(p);
+        }
+    }
+}
+
+void CoopSetOurHandle(u32 handle) {
+    g_player_handle.store(handle, std::memory_order_relaxed);
+}
+u32 CoopOurHandle() {
+    return g_player_handle.load(std::memory_order_relaxed);
+}
+
+s32 CoopHeldFfx(s32 goods) {
+    static s32 last_goods = -1, last_ffx = -1;
+    if (goods == last_goods) {
+        return last_ffx;
+    }
+    s32 ffx = -1;
+    if (g_goods_row != nullptr && goods > 0) {
+        GoodsRowOut out{};
+        g_goods_row(&out, goods);
+        if (Plausible(out.row, 1)) {
+            ffx = Q::HeldFfx(Read<u8>(out.row + RowUseAnim), Read<s32>(out.row + RowVariation));
+        }
+    }
+    last_goods = goods;
+    last_ffx = ffx;
+    return ffx;
+}
+
+void InstallFlatCoopLaunch(u64 base, u64 size) {
+    u8* const module = reinterpret_cast<u8*>(base);
+    // (The goods table's row lookup: which of the game's effects is an item's held one.)
+    if (g_goods_row == nullptr && module != nullptr && size > GoodsRowRva + GoodsRowSig.size() &&
+        std::memcmp(module + GoodsRowRva, GoodsRowSig.data(), GoodsRowSig.size()) == 0) {
+        g_goods_row = reinterpret_cast<GoodsRowFn>(module + GoodsRowRva);
+    }
+    if (g_launch_hook || module == nullptr || size < LaunchCtxRva + LaunchCtxSig.size() ||
+        std::memcmp(module + LaunchCtxRva, LaunchCtxSig.data(), LaunchCtxSig.size()) != 0) {
+        return; // installed already, or not the code we know
+    }
+    u8* const site = module + LaunchRva;
+    if (!Hook::MakeWritable(site, LaunchLen)) {
+        return;
+    }
+    try {
+        g_code = std::make_unique<Xbyak::CodeGenerator>(1024);
+        void* const stub = Hook::EmitHostCallStub(
+            *g_code, reinterpret_cast<void*>(&CoopFlatLaunch), LaunchCtxSig.data() + LaunchSiteOffset,
+            LaunchLen, reinterpret_cast<u64>(site + LaunchLen), Xbyak::util::r14);
+        Hook::WriteJump(site, LaunchLen, stub);
+        g_launch_hook = true;
+        LOG_INFO(Core, "VR coop: VR is off: the other players' projectiles still get their real line");
+    } catch (const Xbyak::Error& e) {
+        LOG_ERROR(Core, "VR coop: flat launch hook not generated ({})", e.what());
+    }
+}
+
+bool CoopLaunchPacket(u32 addr, u16 port, s64 peer_since, const u8* data, size_t size) {
+    VR::Coop::Launch l{};
+    if (!VR::Coop::DecodeLaunch(data, size, l)) {
+        return false;
+    }
+    CoopLaunch e{};
+    e.seq = l.seq;
+    e.bullet = l.bullet;
+    e.pos = {l.pos.x, l.pos.y, l.pos.z};
+    e.vel = {l.vel.x, l.vel.y, l.vel.z};
+    e.gravity = l.gravity;
+    e.pierce = l.pierce;
+    for (const float f : {e.pos[0], e.pos[1], e.pos[2], e.vel[0], e.vel[1], e.vel[2], e.gravity}) {
+        if (!std::isfinite(f)) {
+            return true; // ours, but not numbers: dropped
+        }
+    }
+    const float speed = std::sqrt(e.vel[0] * e.vel[0] + e.vel[1] * e.vel[1] + e.vel[2] * e.vel[2]);
+    if (speed > 80.0f || speed < 0.5f || e.gravity < 0.0f || e.gravity > 40.0f) {
+        return true; // no hand throws that (and nothing hangs in the air)
+    }
+    e.sender = {(static_cast<u64>(addr) << 16) | port, peer_since};
+    e.ns = NowNs();
+    e.used = false;
+    std::lock_guard lock(g_coop_launch_mutex);
+    for (const auto& have : g_coop_launches) {
+        if (have.seq == e.seq && have.bullet == e.bullet && have.sender == e.sender &&
+            e.ns - have.ns < 2'000'000'000) {
+            return true; // one of the three copies of a throw we have
+        }
+    }
+    static size_t next = 0;
+    g_coop_launches[next++ % g_coop_launches.size()] = e;
+    g_coop_launch_new.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+void CoopLaunchTick() {
+    if (g_coop_launch_new.load(std::memory_order_relaxed) == 0 ||
+        g_coop_launch_new.exchange(0, std::memory_order_relaxed) == 0) {
+        return; // the usual case: one load
+    }
+    const s64 now = NowNs();
+    const auto routes = CoopHunterRoutes(now);
+    std::lock_guard lock(g_coop_launch_mutex);
+    // Resolve each live copy once per tick, including when the actor association arrived late.
+    std::array<Coop::PeerRoute, 32> senders{};
+    for (size_t i = 0; i < g_coop_flying.size(); ++i) {
+        auto& f = g_coop_flying[i];
+        if (!f.p || now - f.ns >= VR::Coop::LaunchPairNs) {
+            continue;
+        }
+        if (!Plausible(f.p) || !(Read<u8>(f.p + OffsetPFlags) & 1) ||
+            Read<u32>(f.p + OffsetPHandle) != f.handle ||
+            Read<u32>(f.p + OffsetPOwner) != f.owner || Read<s32>(f.p + OffsetPBullet) != f.bullet) {
+            f.p = nullptr;
+            continue;
+        }
+        senders[i] = routes.Find(f.owner);
+    }
+    for (auto& e : g_coop_launches) {
+        if (e.used || now - e.ns >= VR::Coop::LaunchPairNs) {
+            continue;
+        }
+        CoopFlying* match = nullptr;
+        bool matched_close = false;
+        for (size_t i = 0; i < g_coop_flying.size(); ++i) {
+            auto& f = g_coop_flying[i];
+            if (!f.p || !VR::Coop::LaunchMatches(senders[i], e.sender, f.bullet, e.bullet, now - f.ns)) {
+                continue;
+            }
+            const bool close = CoopNear(f.pos, e.pos);
+            if (!match || (close && !matched_close) || (close == matched_close && f.ns < match->ns)) {
+                match = &f;
+                matched_close = close;
+            }
+        }
+        if (match) {
+            e.used = true;
+            CoopApplyLaunch(match->p, e);
+            match->p = nullptr;
+        } else {
+            g_coop_launch_new.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
+
 void QuickItemsRenderTick(u64 record_id, const float* rows, const float* position) {
     // Publish exactly once, including every early exit; never leave invisible grab targets.
     struct MountPublication {
@@ -7353,7 +7802,10 @@ void QuickItemsRenderTick(u64 record_id, const float* rows, const float* positio
                           steady >= status.scabbard_pose_ns &&
                           steady - status.scabbard_pose_ns < VR::Chikage::DrawFreshNs &&
                           status.weapon_family == VR::Chikage::Family;
-    if (!scabbard && !open && !folding && !held_mesh && !flashing && !g_markers && !drain && !syringe &&
+    // Co-op: the quick items the other players hold (none: one load).
+    std::array<CoopHeldItem, 4> coop_held{};
+    const int coop_held_n = CoopRemoteHeld(coop_held.data(), static_cast<int>(coop_held.size()));
+    if (coop_held_n == 0 && !scabbard && !open && !folding && !held_mesh && !flashing && !g_markers && !drain && !syringe &&
         !holsters && g_solid_shapes == 0 && !gift_visual.active && !kos_notice && !kos_toss && !cold_one_found && !cold_one_thrown &&
         !tonitrus_bolt && !blade_shine && !ArmGushDue(now) && !SparksDue(now)) {
         return;
@@ -8277,6 +8729,17 @@ void QuickItemsRenderTick(u64 record_id, const float* rows, const float* positio
     }
     if (blade_shine) {
         AddBladeShine(list, map, chr, blade_lines, blade_looks, steady, blade_blood, overlay_clip);
+    }
+    for (int i = 0; i < coop_held_n; ++i) {
+        // Co-op: another player's quick item, in his hunter's left palm (the same dummy as ours).
+        alignas(16) std::array<float, 8 * 12> rows_m{};
+        const s32 palm_id = PalmDummy;
+        if (Plausible(coop_held[static_cast<size_t>(i)].chr) &&
+            g_dmy_poly(coop_held[static_cast<size_t>(i)].chr, rows_m.data(), &palm_id, 1) >= 1) {
+            std::array<float, 12> palm_m{};
+            std::memcpy(palm_m.data(), rows_m.data(), sizeof(palm_m));
+            BuildRemoteHeld(list, map, palm_m, coop_held[static_cast<size_t>(i)].goods);
+        }
     }
     AddArmGush(list, map, now); // (the Amygdalan Arm's latch: its blood; nothing while none is due)
     AddSparks(list, map, now);  // (the weapons' sparks: nothing while none fly and nothing touches)

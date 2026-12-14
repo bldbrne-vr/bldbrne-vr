@@ -81,10 +81,13 @@ inline bool Small() {
 }
 
 // Tests: VR_FOG_GRID=large, 240 x 136 x 96 cells (3.4 times the cells): what finer cells buy.
+// (flat_large: the flat screen's default, set once at start before anything renders: main.cpp
+// --flat-graphics with vr.ini flat_fine_fog. VR_FOG_GRID set to anything else wins.)
+inline std::atomic<bool> flat_large{false};
 inline bool Large() {
     static const bool large = [] {
         const char* const env = std::getenv("VR_FOG_GRID");
-        return env != nullptr && env[0] == 'l';
+        return env != nullptr ? env[0] == 'l' : flat_large.load();
     }();
     return large;
 }
@@ -366,7 +369,9 @@ inline constexpr u32 BlastVec4 = LampSoftVec4 + 1;
 // thicker) and the wisps' turn round its middle, a metre from it.)
 // (A fourth: its long way (x, z; none: round), the height the fog has come back up to, 0.)
 inline constexpr u32 BlastVec4s = 4;
-inline constexpr u32 ParamVec4s = BlastVec4 + BlastVec4s * MaxBlasts;
+// Continuous blend centre, independent of the snapped texture origin in WorldVec4.
+inline constexpr u32 WorldCenterVec4 = BlastVec4 + BlastVec4s * MaxBlasts;
+inline constexpr u32 ParamVec4s = WorldCenterVec4 + 1;
 inline constexpr u32 ParamDwords = ParamVec4s * 4;
 
 // The moon's shadow in the mist (live keys lighting.grid_contrast, lighting.grid_lit): the mist's

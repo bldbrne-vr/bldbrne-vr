@@ -686,6 +686,11 @@ constexpr LampShadowRequest UnpackLampShadowRequest(u8 word) {
 }
 
 void PublishLampShadowRequest(std::optional<bool> enabled, std::optional<u8> tier) {
+    // (The flat screen: flat_light_shadows decides, not the headset's light_shadows. Only when the
+    // setting is published, never a frame.)
+    if (enabled && *enabled && !IsEnabled() && GraphicsOn() && !S().settings.flat_light_shadows) {
+        enabled = false;
+    }
     auto& request = S().lamp_shadow_request;
     if (enabled && tier) {
         request.store(PackLampShadowRequest({*enabled, *tier}), std::memory_order_relaxed);
@@ -1443,6 +1448,8 @@ void ParseSettingsLine(Settings& s, const std::string& key, const std::string& v
         s.lean_118_seen = value == "1" || value == "true";
     } else if (key == "ragdoll_18_seen") {
         s.ragdoll_18_seen = value == "1" || value == "true";
+    } else if (key == "ragdoll_13_seen") {
+        s.ragdoll_13_seen = value == "1" || value == "true";
     } else if (key == "lean_112_seen") {
         s.lean_112_seen = value == "1" || value == "true";
     } else if (key == "lean_108_seen") {
@@ -1457,6 +1464,8 @@ void ParseSettingsLine(Settings& s, const std::string& key, const std::string& v
         s.lean_096_seen = value == "1" || value == "true";
     } else if (key == "lean_0925_seen") {
         s.lean_0925_seen = value == "1" || value == "true";
+    } else if (key == "lean_0895_seen") {
+        s.lean_0895_seen = value == "1" || value == "true";
     } else if (key == "lean_cd_470_seen") {
         s.lean_cd_470_seen = value == "1" || value == "true";
     } else if (key == "duck_127_seen") {
@@ -1781,6 +1790,34 @@ void ParseSettingsLine(Settings& s, const std::string& key, const std::string& v
         s.moon_shafts = value == "1" || value == "true";
     } else if (key == "fog_banks") {
         s.fog_banks = value == "1" || value == "true";
+    } else if (key == "flat_fine_fog") {
+        s.flat_fine_fog = value == "1" || value == "true";
+    } else if (key == "flat_res") {
+        unsigned w = 0, h = 0;
+        if (std::sscanf(value.c_str(), "%ux%u", &w, &h) == 2 && w >= 1280 && w <= 5120 && h >= 720 &&
+            h <= 2880 && w % 8 == 0 && h % 8 == 0) {
+            s.flat_width = static_cast<int>(w);
+            s.flat_height = static_cast<int>(h);
+        } else {
+            s.flat_width = s.flat_height = 0;
+        }
+    } else if (key == "coop_boss_hp_pct") {
+        s.coop_boss_hp_pct = std::clamp(std::atoi(value.c_str()), 0, 300);
+    } else if (key == "coop_enemy_hp_pct") {
+        s.coop_enemy_hp_pct = std::clamp(std::atoi(value.c_str()), 0, 300);
+    } else if (key == "coop_allow_joins") {
+        s.coop_allow_joins = value == "1" || value == "true" || value == "on" || value == "yes";
+    } else if (key == "coop_seamless") {
+        s.coop_seamless = !(value == "0" || value == "false" || value == "off" || value == "no");
+    } else if (key.starts_with("friends_")) {
+        // Co-op with friends (friends_coop, friends_password, friends_name, ...): read by
+        // core/libraries/np/friends/friends_coop.cpp at start.
+    } else if (key == "flat_light_shadows") {
+        s.flat_light_shadows = value == "1" || value == "true";
+    } else if (key == "flat_fps_counter") {
+        s.flat_fps_counter = value == "1" || value == "true";
+    } else if (key == "flat_fps") {
+        s.flat_fps = std::clamp(std::atoi(value.c_str()), 30, 480);
     } else if (key == "ground_mist") {
         s.ground_mist = value == "1" || value == "true";
     } else if (key == "rolling_mist") {
@@ -1954,6 +1991,10 @@ void ApplyLampShadowChoice(std::string_view enabled, std::string_view tier) {
     PublishLampShadowRequest(enabled == "1" || enabled == "true", ParseLampShadowTier(tier));
 }
 
+namespace {
+std::atomic<bool> g_flat_graphics{false};
+}
+
 void ApplyCardDefaults(Settings& settings) {
     const u64 card_bytes = CardMemoryBytes();
     const CardTier::Defaults by_card = CardTier::For(CardTier::Of(card_bytes));
@@ -1967,6 +2008,16 @@ void ApplyCardDefaults(Settings& settings) {
     settings.bounce_light = by_card.bounce_light;
     settings.ambient_occlusion = by_card.ambient_occlusion;
     settings.fog_light = by_card.lamp_glow;
+    if (g_flat_graphics.load(std::memory_order_relaxed)) {
+        // The flat screen has the whole card (one view, no second eye; the user, 2026-12-08: "in
+        // flat shadows can always be high, and higher volumetric fog resolution... But users can
+        // still turn those off"): lamp shadows on at High and the fog on, whatever the card's
+        // tier; vr.ini's own keys (light_shadows, light_shadow_detail, fog_banks, flat_fine_fog)
+        // still win.
+        settings.light_shadows = true;
+        settings.light_shadow_tier = 2;
+        settings.fog_banks = true;
+    }
 }
 
 namespace {
@@ -2908,10 +2959,10 @@ void LoadSettings() {
                 << "# extra max HP for the hunter in % (makes VR a little easier), 0 = vanilla\n"
                 << "player_hp_bonus_pct=" << d.player_hp_bonus_pct << "\n"
                 << "# Blood Vials you get when you die or rest at a lamp with none carried and "
-                   "none\n# stored (1..8; offline only)\n"
+                   "none\n# stored (1..8; solo, online or offline)\n"
                 << "empty_vial_refill=" << d.empty_vial_refill << "\n"
                 << "# Quicksilver Bullets you are topped up to when you die or rest at a lamp "
-                   "with fewer\n# carried and none stored (0..20, 0 = none; offline only)\n"
+                   "with fewer\n# carried and none stored (0..20, 0 = none; solo, online or offline)\n"
                 << "low_bullet_refill=" << d.low_bullet_refill << "\n"
                 << "# 1 = a weapon's voice line the first time it comes to hand (voice/<weapon>.mp3 "
                    "next to the\n# emulator); its volume in % (0..200). weapon_voice_heard lists "
@@ -2935,6 +2986,7 @@ void LoadSettings() {
                 << "melee_ragdoll_vanilla_pct=" << d.melee_ragdoll_vanilla_pct << "\n"
                 << "# the one-time switch of the older default 22 to 18 already happened\n"
                 << "ragdoll_18_seen=1\n"
+                << "ragdoll_13_seen=1\n"
                 << "# extra invincibility after a quickstep's or roll's own i-frames, in 1/30 s "
                    "frames (0 .. 10; backsteps have none), 0 = vanilla\n"
                 << "dodge_iframes_extra=" << d.dodge_iframes_extra << "\n"
@@ -2954,6 +3006,7 @@ void LoadSettings() {
                 << "lean_100_seen=1\n"
                 << "lean_096_seen=1\n"
                 << "lean_0925_seen=1\n"
+                << "lean_0895_seen=1\n"
                 << "lean_cd_470_seen=1\n"
                 << "lean_iframes_cooldown_ms=" << d.lean_iframes_cooldown_ms << "\n"
                 << "# a quick duck of the head (down at least duck_speed m/s and 18 cm) makes "
@@ -2990,7 +3043,8 @@ void LoadSettings() {
                 << "# the game's pickup animation (only with pickup_instant=0; short; 0 if it "
                    "flickers)\n"
                 << "cinematic_pickup=" << (d.cinematic_pickup ? 1 : 0) << "\n"
-                << "# offline lamp rest / travel menu (0 = vanilla lamp menu)\n"
+                << "# Rest and travel solo, online or offline (0 = vanilla lamp menu).\n"
+                << "# In seamless co-op with friends the host can travel only.\n"
                 << "lamp_travel=1\n"
                 << "# grab and pull supported levers with either hand (0 = original interaction)\n"
                 << "physical_levers=1\n"
@@ -3208,7 +3262,10 @@ void LoadSettings() {
     // they cost some 3.6 ms in the Woods, a third of a 90 Hz frame, and a player who runs native
     // has not chosen that. A key the player wrote wins either way (the review of a9958eed5,
     // 2026-11-20, which let them run without an upscaler).
-    if (graphics_named && Graphics::Accepted().upscaler == Graphics::Upscaler::Off) {
+    // (Not on the flat screen: one view has the whole card, and it has no upscaler to choose yet;
+    // found 2026-12-08 when the user's flat sessions ran with all six switched off by this.)
+    if (graphics_named && Graphics::Accepted().upscaler == Graphics::Upscaler::Off &&
+        !g_flat_graphics.load(std::memory_order_relaxed)) {
         bool* const value[NativeHeavy.size()] = {&loaded.light_shadows, &loaded.ambient_occlusion,
                                                   &loaded.bounce_light,  &loaded.fog_light,
                                                   &loaded.moon_shafts,   &loaded.fog_banks};
@@ -3270,6 +3327,19 @@ void LoadSettings() {
         }
         loaded.ragdoll_18_seen = true;
         SaveSetting("ragdoll_18_seen", "1");
+    }
+    if (!loaded.ragdoll_13_seen) {
+        // One time (the user, 2026-12-13: "can we change the 18% to be 14%?", then "change it
+        // from 14% to 13%"): a vr.ini written before carries melee_ragdoll_vanilla_pct=18, the old
+        // default (or 14, a build of that afternoon). Another value stays.
+        if (loaded.melee_ragdoll_vanilla_pct == 18 || loaded.melee_ragdoll_vanilla_pct == 14) {
+            LOG_INFO(Core, "VR: melee_ragdoll_vanilla_pct {} -> 13 (the new default)",
+                     loaded.melee_ragdoll_vanilla_pct);
+            loaded.melee_ragdoll_vanilla_pct = 13;
+            SaveSetting("melee_ragdoll_vanilla_pct", "13");
+        }
+        loaded.ragdoll_13_seen = true;
+        SaveSetting("ragdoll_13_seen", "1");
     }
     if (!loaded.lean_118_seen) {
         // One time (2026-10-27: "reduce a little bit the speed of the lean"): a vr.ini
@@ -3379,11 +3449,21 @@ void LoadSettings() {
     }
     if (!loaded.lean_0925_seen) {
         if (std::abs(loaded.lean_dodge_speed - 0.96f) < 1e-4f) {
-            loaded.lean_dodge_speed = Lean::DefaultSpeed;
+            loaded.lean_dodge_speed = 0.925f;
             SaveSetting("lean_dodge_speed", "0.925");
         }
         loaded.lean_0925_seen = true;
         SaveSetting("lean_0925_seen", "1");
+    }
+    if (!loaded.lean_0895_seen) {
+        // The user, 2026-12-09: the lean triggers at 0.03 m/s less. A vr.ini written before
+        // carries lean_dodge_speed=0.925, the old default. Another value stays.
+        if (std::abs(loaded.lean_dodge_speed - 0.925f) < 1e-4f) {
+            loaded.lean_dodge_speed = Lean::DefaultSpeed;
+            SaveSetting("lean_dodge_speed", "0.895");
+        }
+        loaded.lean_0895_seen = true;
+        SaveSetting("lean_0895_seen", "1");
     }
     if (!loaded.lean_cd_470_seen) {
         // One time (2026-11-20: "it would be nice if the cooldown is 0.47s"): a vr.ini
@@ -3487,7 +3567,27 @@ void LoadSettings() {
         quick.throw_nudge_seen = true;
         SaveSetting("throw_nudge_seen", "1");
     }
-    if (auto& whip = Whip::GetWhipSettings(); !whip.cutter_unroll_305_seen) {
+    if (auto& quick = Quick::GetQuickSettings(); !quick.throw_assist_up2_seen) {
+        // One time (the user, 2026-12-13: the throw auto-aim 2% stronger across the board, locked
+        // on and not 2% more): a
+        // vr.ini written before carries the old stock strengths. Another value stays.
+        const Quick::QuickSettings defaults{};
+        const auto update = [](const char* key, float& value, float old_default, float new_default) {
+            if (value == old_default) {
+                LOG_INFO(Core, "VR: {} {} -> {} (the new default)", key, value, new_default);
+                value = new_default;
+                SaveSetting(key, fmt::format("{}", value));
+            }
+        };
+        update("throw_assist", quick.throw_assist, 0.35f, defaults.throw_assist);
+        update("throw_assist_unlocked", quick.throw_assist_unlocked, 0.31f,
+               defaults.throw_assist_unlocked);
+        update("knife_assist", quick.knife_assist, 0.90f, defaults.knife_assist);
+        quick.throw_assist_up2_seen = true;
+        SaveSetting("throw_assist_up2_seen", "1");
+    }
+    // (301: the 3.01 m/s default of 2026-12-14 also moves a saved 3.05, the default before it.)
+    if (auto& whip = Whip::GetWhipSettings(); !whip.cutter_unroll_301_seen) {
         if (whip.UsesOldCutterUnrollDefault()) {
             const float speed = Whip::CutterLab::DefaultStartSpeed;
             LOG_INFO(Core, "VR: whip_cutter_unroll_speed {} -> {} (the new default)",
@@ -3497,6 +3597,8 @@ void LoadSettings() {
         }
         whip.cutter_unroll_305_seen = true;
         SaveSetting("cutter_unroll_305_seen", "1");
+        whip.cutter_unroll_301_seen = true;
+        SaveSetting("cutter_unroll_301_seen", "1");
     }
     if (auto& melee = Melee::GetMeleeSettings(); !melee.charge_146_seen) {
         if (melee.UsesOldChargeDefault()) {
@@ -3507,6 +3609,78 @@ void LoadSettings() {
         }
         melee.charge_146_seen = true;
         SaveSetting("charge_146_seen", "1");
+    }
+    if (auto& melee = Melee::GetMeleeSettings(); !melee.regen_10ms_seen) {
+        // One time (the user, 2026-12-10: the light swing's regen pause 10 ms shorter for every
+        // weapon): a vr.ini written before carries 0.34 / 0.43 / 0.68, the old defaults. Another
+        // value stays.
+        const Melee::MeleeSettings d{};
+        const auto move = [&](float& value, float old, float now, const char* key) {
+            if (std::abs(value - old) < 1e-4f) {
+                LOG_INFO(Core, "VR: {} {} -> {} (the new default)", key, old, now);
+                value = now;
+                SaveSetting(key, fmt::format("{}", now));
+            }
+        };
+        const auto& old = Melee::MeleeSettings::OldLightRegenPauseS;
+        move(melee.light_regen_pause_s, old[0], d.light_regen_pause_s, "melee_light_regen_pause_s");
+        move(melee.light_regen_pause_medium_s, old[1], d.light_regen_pause_medium_s,
+             "melee_light_regen_pause_medium_s");
+        move(melee.light_regen_pause_large_s, old[2], d.light_regen_pause_large_s,
+             "melee_light_regen_pause_large_s");
+        melee.regen_10ms_seen = true;
+        SaveSetting("regen_10ms_seen", "1");
+    }
+    if (auto& melee = Melee::GetMeleeSettings(); !melee.large_660_seen) {
+        // One time (the user, 2026-12-10: "660ms for large please"): a vr.ini written by the 670 ms
+        // build carries 0.67 for large weapons. Another value stays.
+        const Melee::MeleeSettings d{};
+        if (std::abs(melee.light_regen_pause_large_s - Melee::MeleeSettings::OldLargeRegenPause670S) <
+            1e-4f) {
+            LOG_INFO(Core, "VR: melee_light_regen_pause_large_s 0.67 -> {} (the new default)",
+                     d.light_regen_pause_large_s);
+            melee.light_regen_pause_large_s = d.light_regen_pause_large_s;
+            SaveSetting("melee_light_regen_pause_large_s",
+                        fmt::format("{}", d.light_regen_pause_large_s));
+        }
+        melee.large_660_seen = true;
+        SaveSetting("large_660_seen", "1");
+    }
+    if (auto& melee = Melee::GetMeleeSettings(); !melee.regen_1213_seen) {
+        // One time (the user, 2026-12-13: the light swing's regen pause 20 ms longer for every
+        // weapon, 50 ms for large ones): a vr.ini written before carries 0.33 / 0.42 / 0.66, the
+        // old defaults. Another value stays.
+        const Melee::MeleeSettings d{};
+        const auto move = [&](float& value, float old, float now, const char* key) {
+            if (std::abs(value - old) < 1e-4f) {
+                LOG_INFO(Core, "VR: {} {} -> {} (the new default)", key, old, now);
+                value = now;
+                SaveSetting(key, fmt::format("{}", now));
+            }
+        };
+        const auto& old = Melee::MeleeSettings::OldLightRegenPause1210S;
+        move(melee.light_regen_pause_s, old[0], d.light_regen_pause_s, "melee_light_regen_pause_s");
+        move(melee.light_regen_pause_medium_s, old[1], d.light_regen_pause_medium_s,
+             "melee_light_regen_pause_medium_s");
+        move(melee.light_regen_pause_large_s, old[2], d.light_regen_pause_large_s,
+             "melee_light_regen_pause_large_s");
+        melee.regen_1213_seen = true;
+        SaveSetting("regen_1213_seen", "1");
+    }
+    if (auto& melee = Melee::GetMeleeSettings(); !melee.large_790_seen) {
+        // One time (the user, 2026-12-13: "big heavy weapons ... add +80ms of stamina regen
+        // pause"): a vr.ini written by the 710 ms builds carries 0.71 for large. Another value stays.
+        const Melee::MeleeSettings d{};
+        if (std::abs(melee.light_regen_pause_large_s - Melee::MeleeSettings::OldLargeRegenPause710S) <
+            1e-4f) {
+            LOG_INFO(Core, "VR: melee_light_regen_pause_large_s 0.71 -> {} (the new default)",
+                     d.light_regen_pause_large_s);
+            melee.light_regen_pause_large_s = d.light_regen_pause_large_s;
+            SaveSetting("melee_light_regen_pause_large_s",
+                        fmt::format("{}", d.light_regen_pause_large_s));
+        }
+        melee.large_790_seen = true;
+        SaveSetting("large_790_seen", "1");
     }
     if (auto& quick = Quick::GetQuickSettings(); !quick.molotov_wide_seen) {
         // One time (the user, 2026-11-30: Molotovs easier to shoot, "strengthen that a bit"): a
@@ -3703,6 +3877,12 @@ void LoadSettings() {
                  PlayStyle::Name(style), count);
     }
     PublishFrameSettings();
+    if (g_flat_graphics.load(std::memory_order_relaxed)) {
+        LOG_INFO(Core, "Flat graphics: lamp shadows {} (tier {}), ambient occlusion {}, bounce light {}, lamp glow {}, "
+                       "moon shafts {}, fog banks {}, water reflections {}, wet streets {}",
+                 loaded.light_shadows, loaded.light_shadow_tier, loaded.ambient_occlusion, loaded.bounce_light,
+                 loaded.fog_light, loaded.moon_shafts, loaded.fog_banks, loaded.water_reflections, loaded.wet_streets);
+    }
     LOG_INFO(Core, "VR: loaded settings from {}", Common::FS::PathToUTF8String(path));
 }
 
@@ -4066,6 +4246,30 @@ void SetEnabled(bool enabled) {
 
 bool IsEnabled() {
     return S().enabled.load(std::memory_order_relaxed);
+}
+
+void SetFlatGraphics(bool on) {
+    g_flat_graphics.store(on);
+}
+bool FlatRes(unsigned& width, unsigned& height) {
+    const auto& st = S().settings;
+    if (!g_flat_graphics.load(std::memory_order_relaxed) || st.flat_width <= 0 || st.flat_height <= 0) {
+        return false;
+    }
+    width = static_cast<unsigned>(st.flat_width);
+    height = static_cast<unsigned>(st.flat_height);
+    return true;
+}
+
+int FlatFps() {
+    return g_flat_graphics.load(std::memory_order_relaxed) ? std::clamp(S().settings.flat_fps, 30, 480) : 0;
+}
+
+bool FlatFineFog() {
+    return g_flat_graphics.load(std::memory_order_relaxed) && S().settings.flat_fine_fog;
+}
+bool GraphicsOn() {
+    return S().enabled.load(std::memory_order_relaxed) || g_flat_graphics.load(std::memory_order_relaxed);
 }
 
 void SetSimulatedHead(bool enabled) {
@@ -5535,7 +5739,7 @@ CameraOverride OnCameraTick(float game_pitch, float game_yaw, float game_vfov, b
     return result;
 }
 
-void OnGameCamera(float game_vfov, float game_aspect) {
+u64 OnGameCamera(float game_vfov, float game_aspect) {
     auto& st = S();
     // The game's own camera: not driven, no eye FOVs (native stereo keeps the game's projection
     // and only splits its default eye distance, as on every flat frame), no projection reported.
@@ -5548,6 +5752,7 @@ void OnGameCamera(float game_vfov, float game_aspect) {
     std::scoped_lock lk{st.record_mutex};
     record.id = st.next_record_id++;
     st.records[record.id % State::RecordCount] = record;
+    return record.id;
 }
 
 Vec3 RoomscaleWalkInput(bool allowed, const char* why) {
@@ -5719,6 +5924,81 @@ s64 BonesNowNs() {
         .count();
 }
 } // namespace
+
+namespace {
+// The game's last two updates of him (SetFlatPose); a read in between blends from the older to the
+// newer (one update late, no overshoot), so he moves on every frame the screen draws.
+struct FlatPoseSample {
+    Vec3 hunter{}, right{}, left{}, right_model{}, left_model{};
+    bool hands{false}, model{false};
+    s64 ns{0};
+};
+std::mutex g_flat_pose_mutex;
+FlatPoseSample g_flat_pose_old{}, g_flat_pose_new{};
+} // namespace
+
+void SetFlatPose(const Vec3& hunter, const Vec3* right, const Vec3* left, const Vec3* right_model,
+                 const Vec3* left_model) {
+    std::scoped_lock lk{g_flat_pose_mutex};
+    g_flat_pose_old = g_flat_pose_new;
+    g_flat_pose_new = {hunter,
+                       right ? *right : Vec3{},
+                       left ? *left : Vec3{},
+                       right_model ? *right_model : Vec3{},
+                       left_model ? *left_model : Vec3{},
+                       right != nullptr && left != nullptr,
+                       right_model != nullptr && left_model != nullptr,
+                       BonesNowNs()};
+}
+
+bool FlatPoseNow(Vec3& hunter, Vec3* right, Vec3* left, float* hand_speed) {
+    std::scoped_lock lk{g_flat_pose_mutex};
+    const s64 now = BonesNowNs();
+    const auto& a = g_flat_pose_old;
+    const auto& b = g_flat_pose_new;
+    if (b.ns == 0 || now - b.ns > 250'000'000) {
+        return false;
+    }
+    const s64 gap = b.ns - a.ns;
+    const bool blend = a.ns != 0 && gap > 0 && gap <= 100'000'000;
+    const float t =
+        blend ? std::clamp(static_cast<float>(now - b.ns) / static_cast<float>(gap), 0.0f, 1.0f) : 1.0f;
+    const auto mix = [t, blend](const Vec3& from, const Vec3& to) {
+        if (!blend) {
+            return to;
+        }
+        return Vec3{from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t,
+                    from.z + (to.z - from.z) * t};
+    };
+    hunter = mix(a.hunter, b.hunter);
+    if (hand_speed != nullptr) {
+        hand_speed[0] = hand_speed[1] = -1.0f;
+        if (blend && a.model && b.model) {
+            const float s = static_cast<float>(gap) * 1e-9f;
+            const auto ground = [s](const Vec3& from, const Vec3& to) {
+                return std::hypot(to.x - from.x, to.z - from.z) / s;
+            };
+            hand_speed[0] = ground(a.right_model, b.right_model);
+            hand_speed[1] = ground(a.left_model, b.left_model);
+        }
+    }
+    if (right != nullptr && left != nullptr && b.hands) {
+        const bool both = blend && a.hands;
+        *right = both ? mix(a.right, b.right) : b.right;
+        *left = both ? mix(a.left, b.left) : b.left;
+    }
+    return true;
+}
+
+namespace {
+std::atomic<float> g_swing_size{1.0f};
+} // namespace
+void SetSwingSize(float size) {
+    g_swing_size.store(size, std::memory_order_relaxed);
+}
+float SwingSize() {
+    return g_swing_size.load(std::memory_order_relaxed);
+}
 
 bool PlayerBonesWanted() {
     return BonesNowNs() < g_bones_wanted_until.load(std::memory_order_relaxed);

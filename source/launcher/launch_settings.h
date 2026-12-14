@@ -28,6 +28,10 @@ std::string PatchIntelSfx(const std::string &xml, const fs::path &eboot, bool en
 // Non-aggro mode (the launcher only, off by default): Kyo's Player Stealth, one byte of the game's
 // own debug flags (zero-initialised data), so enemies do not see you until you attack them.
 std::string PatchNonAggro(const std::string &xml, bool enabled);
+// The flat screen: the headset's render size and its light grid (the patches named "Resolution
+// Patch ... VR" and "VR Light Grid ...") are switched off, so the game renders its own 16:9. Off:
+// the text as it is.
+std::string PatchFlatScreen(const std::string &xml, bool flat);
 // param.sfo's APP_VER ("01.00" or "01.09"), nullopt when it cannot be read.
 std::optional<std::string> AppVersion(const fs::path &param_sfo);
 

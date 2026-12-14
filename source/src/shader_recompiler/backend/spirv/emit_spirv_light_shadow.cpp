@@ -1132,7 +1132,10 @@ void SceneMaskWrite(EmitContext& ctx) {
     }
     // (MarchNoise 2: interleaved. The pixel's quarter by its place in its 2 x 2 group, the ordered
     // dither 0 2 / 3 1: (x ^ y) * 2 + y; the lamp shaders' noise within the quarter.)
-    if (march && Scene::MarchNoise() == 2) {
+    if (march && Scene::FlatMask()) {
+        // (The flat screen: no dither, no noise; FlatMaskSteps the steps below. light_shadow.h)
+        s.seed = ctx.ConstF32(0.5f);
+    } else if (march && Scene::MarchNoise() == 2) {
         const Id px = ctx.OpBitwiseAnd(u1, ctx.OpConvertFToU(u1, EmitGetAttribute(ctx, IR::Attribute::FragCoord, 0, 0)), u(1u));
         const Id py = ctx.OpBitwiseAnd(u1, ctx.OpConvertFToU(u1, EmitGetAttribute(ctx, IR::Attribute::FragCoord, 1, 0)), u(1u));
         const Id quarter = ctx.OpIAdd(u1, ctx.OpShiftLeftLogical(u1, ctx.OpBitwiseXor(u1, px, py), u(1u)), py);
@@ -1279,6 +1282,10 @@ void SceneMaskWrite(EmitContext& ctx) {
                     }
                     if (Sirit::ValidId(march_fovea)) {
                         boost = Sirit::ValidId(boost) ? ctx.OpFMul(f1, boost, march_fovea) : march_fovea;
+                    }
+                    if (Scene::FlatMask()) {
+                        const Id flat = ctx.ConstF32(Scene::FlatMaskSteps());
+                        boost = Sirit::ValidId(boost) ? ctx.OpFMul(f1, boost, flat) : flat;
                     }
                     m_steps = MarchSteps(ctx, m_l, ctx.OpFSub(f1, ctx.ConstF32(1.0f), ctx.OpFMul(f1, d2l, slot.reach_k)), march_here,
                                          Scene::MarchStepShare(), s.pyr_scale, boost);

@@ -898,6 +898,8 @@ struct WorldState {
     std::atomic<std::int32_t> eye_icon{0};
     // Counts up with each throw the frame has seen: the game's side takes one out of the inventory.
     std::atomic<std::uint32_t> thrown{0};
+    // Counts up with each bottle drunk to its last swallow (the Doll's answer: pose_gestures.h).
+    std::atomic<std::uint32_t> emptied{0};
     // Which way it rolls out and how far (TumbleWays; written before `shown`): the level unit
     // direction and the metres. way_m 0: none chosen, toward the eye as before.
     std::array<std::atomic<float>, 2> way{};

@@ -186,6 +186,8 @@ bool ParseQuickSetting(const std::string& key, const std::string& value) {
         s.use_shake = Flag(value);
     } else if (key == "quick_shake_choir_bell") {
         s.shake_choir_bell = Flag(value);
+    } else if (key == "quick_bell_direct") {
+        s.bell_direct = Flag(value);
     } else if (key == "quick_shake_strokes") {
         s.shake_strokes = static_cast<int>(std::lround(std::clamp(f(), 2.0f, 6.0f)));
     } else if (key == "quick_shake_window_ms") {
@@ -286,6 +288,10 @@ bool ParseQuickSetting(const std::string& key, const std::string& value) {
         s.knife_assist_deg = std::clamp(f(), 0.0f, 30.0f);
     } else if (key == "throw_nudge_seen") {
         s.throw_nudge_seen = Flag(value);
+    } else if (key == "throw_assist_up2_seen") {
+        s.throw_assist_up2_seen = Flag(value);
+    } else if (key == "throw_assist_boss") {
+        s.throw_assist_boss = std::clamp(f(), 0.0f, 1.0f);
     } else if (key == "inframe") {
         s.inframe = Flag(value);
     } else if (key == "inframe_exposure") {
@@ -459,6 +465,7 @@ void WriteQuickDefaults(std::ostream& out) {
         << "quick_crush_hold_ms=" << d.crush_hold_ms << "\n"
         << "quick_use_shake=" << (d.use_shake ? 1 : 0) << "\n"
         << "quick_shake_choir_bell=" << (d.shake_choir_bell ? 1 : 0) << "\n"
+        << "quick_bell_direct=" << (d.bell_direct ? 1 : 0) << "\n"
         << "quick_shake_strokes=" << d.shake_strokes << "\n"
         << "quick_shake_window_ms=" << d.shake_window_ms << "\n"
         << "quick_shake_wrist=" << d.shake_wrist << "\n"
@@ -552,6 +559,10 @@ void WriteQuickDefaults(std::ostream& out) {
         << "knife_assist=" << d.knife_assist << "\n"
         << "knife_assist_deg=" << d.knife_assist_deg << "\n"
         << "throw_nudge_seen=1\n"
+        << "throw_assist_up2_seen=1\n"
+        << "# a boss fight (the game shows a boss bar): each of the three strengths above this "
+           "much more, at most 1 (0 = the same as elsewhere)\n"
+        << "throw_assist_boss=" << d.throw_assist_boss << "\n"
         << "# the hunter's own horizontal velocity carried by a throw (0 = none)\n"
         << "throw_inherit_motion=" << d.throw_inherit_motion << "\n"
         << "# real gravity and no speed clamps for thrown items / gravity (m/s^2)\n"

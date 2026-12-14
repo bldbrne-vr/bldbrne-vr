@@ -18,7 +18,8 @@ struct TransportHooks {
     u32 (*advertised_addr)() = nullptr;
     bool (*ensure_transport)() = nullptr;
 };
-void SetTransportHooks(const TransportHooks& hooks);
+// Installed tables have static storage and are immutable.
+void SetTransportHooks(const TransportHooks* hooks);
 
 int SignalingSendTo(const void* data, u32 len, u32 dest_addr, u16 dest_port);
 int SignalingRecvFrom(void* buf, u32 len, u32* from_addr, u16* from_port);
@@ -36,7 +37,10 @@ void SetMmServerEndpoint(u32 addr, u16 udp_port);
 
 bool ResolvePeer(std::string_view online_id, u32* out_addr, u16* out_port);
 bool Matching2Enabled();
-u32 MmServerAddr();
-u16 MmServerUdpPort();
+struct ServerEndpoint {
+    u32 addr;
+    u16 port;
+};
+ServerEndpoint MmServerEndpoint();
 
 } // namespace Libraries::Np::NpSignaling::Stubs

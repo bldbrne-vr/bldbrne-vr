@@ -654,6 +654,20 @@ void ImeDialogUi::FinishDialog(OrbisImeDialogEndStatus endstatus, bool restore_o
     Free();
 }
 
+void ImeDialogUi::FinishFromHeadset(bool ok, const std::string& text) {
+    std::unique_lock<std::mutex> lock{draw_mutex};
+    if (!state || !status || !result || *status != OrbisImeDialogStatus::Running) {
+        return;
+    }
+    if (ok) {
+        state->current_text.FromString(text);
+        state->input_changed = true;
+        FinishDialog(OrbisImeDialogEndStatus::Ok, false, "OK (headset keyboard)");
+    } else {
+        FinishDialog(OrbisImeDialogEndStatus::UserCanceled, true, "Cancel (headset keyboard)");
+    }
+}
+
 void ImeDialogUi::Draw() {
     std::unique_lock<std::mutex> lock{draw_mutex};
 

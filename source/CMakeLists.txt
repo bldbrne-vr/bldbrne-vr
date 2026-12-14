@@ -690,6 +690,9 @@ set(NP_LIBS src/core/libraries/np/np_error.h
             src/core/libraries/np/object_manager.h
             src/core/libraries/np/np_handler.cpp
             src/core/libraries/np/np_handler.h
+            src/core/libraries/np/friends/friends_coop.cpp
+            src/core/libraries/np/friends/friends_coop.h
+            src/core/libraries/np/friends/friends_password.h
             src/core/libraries/np/np_commerce/np_commerce.cpp
             src/core/libraries/np/np_commerce/np_commerce.h
             src/core/libraries/np/np_commerce/np_commerce_ui.cpp
@@ -1100,6 +1103,11 @@ set(CORE src/core/aerolib/stubs.cpp
          src/core/vr/bloodborne_status.cpp
          src/core/vr/bloodborne_status.h
          src/core/vr/bloodborne_summon_bell.cpp
+         src/core/vr/bloodborne_coop.cpp
+         src/core/vr/bloodborne_seamless.cpp
+         src/core/vr/bloodborne_seamless.h
+         src/core/vr/bloodborne_coop.h
+         src/core/vr/bloodborne_solo.h
          src/core/vr/bloodborne_levers.cpp
          src/core/vr/bloodborne_levers.h
          src/core/vr/bloodborne_pickup.cpp
@@ -1128,6 +1136,7 @@ set(CORE src/core/aerolib/stubs.cpp
          src/core/vr/soft_save_policy.h
          src/core/vr/soft_save_read_lease.h
          src/core/vr/soft_save_storage.h
+         src/core/vr/soft_save_paths.h
          src/core/vr/lamp_channel.h
          src/core/vr/lamp_sequence.h
          src/core/vr/lamp_presentation.h
@@ -1286,6 +1295,9 @@ set(CORE src/core/aerolib/stubs.cpp
          src/core/vr/controls_session.cpp
          src/core/vr/controls_session.h
          src/core/vr/controls_view.h
+         src/core/vr/keyboard_channel.h
+         src/core/vr/keyboard_render.cpp
+         src/core/vr/keyboard_view.h
          src/core/vr/dlss5_file.cpp
          src/core/vr/dlss5_file.h
          src/core/vr/vr_page_runtime.cpp
@@ -1847,6 +1859,13 @@ cmrc_add_resource_library(embedded-resources
 
 if(NOT ENABLE_TESTS)
 
+option(FRIENDS_SERVICE_TEST_DRIVER "Build the loopback Friends integration test entry point" OFF)
+if(FRIENDS_SERVICE_TEST_DRIVER)
+    set(SHADPS4_ENTRY_POINT tests/network/friends_service_main.cpp)
+else()
+    set(SHADPS4_ENTRY_POINT src/main.cpp)
+endif()
+
 add_executable(shadps4
     ${AUDIO_CORE}
     ${IMGUI}
@@ -1857,7 +1876,7 @@ add_executable(shadps4
     ${VIDEO_CORE}
     ${EMULATOR}
     ${SHADNET}
-    src/main.cpp
+    ${SHADPS4_ENTRY_POINT}
     src/emulator.cpp
     src/emulator.h
     src/sdl_window.h

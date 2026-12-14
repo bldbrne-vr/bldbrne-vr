@@ -27,13 +27,33 @@ constexpr bool SwingBlocksLean(bool blade_equipped, bool follow_through, bool bu
 }
 
 constexpr u32 LeanWindowMs = 900;
-// An earned full lean takes 0.731 m/s at the default setting and scales with custom speeds.
-constexpr float LeanSpeedScale = 0.731f / Lean::DefaultSpeed;
+// An earned full lean takes 0.701 m/s at the default setting and scales with custom speeds.
+constexpr float LeanSpeedScale = 0.701f / Lean::DefaultSpeed;
 constexpr float LeanDistanceScale = 0.85f;
-constexpr u32 LeanExtraMs = 80;
+// The transformed Blade of Mercy and Rakuyo lengthen leans. A landed hit earns a longer
+// lean. Durations in ms with lean_iframes_ms set to its default of 280.
+//              early  full  long
+//   any other    100   280   360
+//   split        120   320   364
+//   earned       135   370   405
+constexpr u32 SplitEarlyExtraMs = 20;
+constexpr u32 SplitLeanMs = 40;
+constexpr u32 SplitLongBonusMs = 44;
+constexpr u32 LeanEarlyExtraMs = 35;
+constexpr u32 LeanExtraMs = 90;
+constexpr u32 LeanLongBonusMs = 35;
+// What an earned lean's request loses when its hit is not claimed (it stays a split lean).
+constexpr u32 LeanOverSplitMs = LeanExtraMs - SplitLeanMs;
 
-constexpr u32 EarlyGrantMs(u32 configured_ms, bool boosted) {
-    return std::min(configured_ms, Lean::EarlyMs + (boosted ? 10u : 0u));
+// A full lean's length: lean_iframes_ms, plus the split blades' or the earned lean's own.
+constexpr s32 FullLeanMs(s32 base_ms, bool split, bool earned) {
+    return base_ms + static_cast<s32>(earned ? LeanExtraMs : split ? SplitLeanMs : 0u);
+}
+
+constexpr u32 EarlyGrantMs(u32 configured_ms, bool split, bool earned) {
+    return std::min(configured_ms, Lean::EarlyMs + (earned  ? LeanEarlyExtraMs
+                                                    : split ? SplitEarlyExtraMs
+                                                            : 0u));
 }
 
 inline void EaseFullLean(Lean::Config& config) {
@@ -41,9 +61,13 @@ inline void EaseFullLean(Lean::Config& config) {
     config.dist_m *= LeanDistanceScale;
 }
 
-constexpr u32 LongBonusMs(u32 full_ms) {
-    return std::min(Lean::ExtraMs, Iframes::LeanGrant::MaxMs -
-                                      std::min(full_ms, Iframes::LeanGrant::MaxMs));
+// What the long lean adds to a full lean of `full_ms`. Any other weapon: Lean::ExtraMs, 380 ms in
+// all at the most (as before the split blades' own lengths).
+constexpr u32 OrdinaryMaxMs = 380;
+constexpr u32 LongBonusMs(u32 full_ms, bool split, bool earned) {
+    const u32 cap = split || earned ? Iframes::LeanGrant::MaxMs : OrdinaryMaxMs;
+    const u32 want = earned ? LeanLongBonusMs : split ? SplitLongBonusMs : Lean::ExtraMs;
+    return std::min(want, cap - std::min(full_ms, cap));
 }
 
 constexpr float RimFadeS = 0.060f;

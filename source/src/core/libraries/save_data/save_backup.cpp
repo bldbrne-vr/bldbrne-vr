@@ -10,6 +10,7 @@
 #include <magic_enum/magic_enum.hpp>
 
 #include "save_backup.h"
+#include "save_backup_lock.h"
 #include "save_instance.h"
 
 #include "common/io_file.h"
@@ -65,8 +66,6 @@ static void CopyShareReadWrite(const std::filesystem::path& from, const std::fil
 static std::jthread g_backup_thread;
 static std::counting_semaphore g_backup_thread_semaphore{0};
 
-static std::mutex g_backup_running_mutex;
-
 static std::mutex g_backup_queue_mutex;
 static std::deque<BackupRequest> g_backup_queue;
 static std::deque<BackupRequest> g_result_queue;
@@ -75,7 +74,7 @@ static std::atomic_int g_backup_progress = 0;
 static std::atomic g_backup_status = WorkerStatus::NotStarted;
 
 static void backup(const std::filesystem::path& dir_name) {
-    std::unique_lock lk{g_backup_running_mutex};
+    std::unique_lock lk{RunningMutex()};
     if (!fs::exists(dir_name)) {
         return;
     }
@@ -236,7 +235,7 @@ bool NewRequest(Libraries::UserService::OrbisUserServiceUserId user_id, std::str
 
 bool Restore(const std::filesystem::path& save_path) {
     LOG_INFO(Lib_SaveData, "Restoring backup for {}", fmt::UTF(save_path.u8string()));
-    std::unique_lock lk{g_backup_running_mutex};
+    std::unique_lock lk{RunningMutex()};
     if (!fs::exists(save_path) || !fs::exists(save_path / backup_dir)) {
         return false;
     }

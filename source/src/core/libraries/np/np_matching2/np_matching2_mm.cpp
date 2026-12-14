@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "core/libraries/np/np_matching2/room_authority.h"
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -8,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -42,13 +44,13 @@ struct MmClientState {
     u32 server_addr = 0;
     u16 server_udp_port = 0;
     bool matching2_enabled = false;
+    std::array<OwnerLookup, ContextManager::kMaxContexts + 1> owner_lookups{}; // under mutex
 
-    std::mutex pending_mutex;
     std::map<u64, PendingRequest> pending;
 
-    std::mutex sig_mutex;
+    u64 session{}; // under mutex, also cancels address lookups on disconnect
     std::condition_variable sig_cv;
-    std::map<u64, std::pair<ShadNet::ErrorType, std::vector<u8>>> sig_replies;
+    std::map<u64, std::optional<std::pair<ShadNet::ErrorType, std::vector<u8>>>> sig_replies;
 };
 
 MmClientState g_mm;
@@ -340,6 +342,33 @@ void BuildMemberUpdate(CallbackPayload& p, const RoomCache& rc, const MemberCach
     p.room_event_data = p.room_member_update.get();
 }
 
+// Called with g_mm.mutex held. Only the signaling timer and membership events
+// submit these requests. They never consume a guest request ID or callback.
+void TryOwnerLookup(u16 ctx, OwnerLookup& lookup, OwnerLookup::Clock::time_point now) {
+    if (!OwnerLookupCurrent(ctx, lookup.room, lookup.revision)) {
+        lookup = {};
+        return;
+    }
+    u64 id = 0;
+    if (g_mm.client && g_mm.matching2_enabled && g_mm.client->IsAuthenticated()) {
+        shadnet::GetRoomMemberDataExternalListRequest req;
+        req.set_room_id(lookup.room);
+        id = g_mm.client->SubmitRequest(ShadNet::CommandType::GetRoomMemberDataExternalList,
+                                        MakeProtoPayload(req));
+    }
+    lookup.Attempted(id, now);
+}
+
+void RequestRoomOwner(u16 ctx_id, u64 room, u16 departed) {
+    std::lock_guard lock(g_mm.mutex);
+    const u64 revision = BeginOwnerRefresh(ctx_id, room, departed);
+    if (revision) {
+        auto& lookup = g_mm.owner_lookups[ctx_id];
+        lookup = {room, revision};
+        TryOwnerLookup(ctx_id, lookup, OwnerLookup::Clock::now());
+    }
+}
+
 void HandleRoomEvent(const ShadNet::NotifyRoomEvent& n) {
     ContextObject* ctx =
         ContextManager::Instance().Get(static_cast<OrbisNpMatching2ContextId>(n.ctx_id));
@@ -350,6 +379,15 @@ void HandleRoomEvent(const ShadNet::NotifyRoomEvent& n) {
     const auto cause = static_cast<OrbisNpMatching2EventCause>(n.event_cause);
     const auto room_id = static_cast<OrbisNpMatching2RoomId>(n.room_id);
     const auto member_id = static_cast<OrbisNpMatching2RoomMemberId>(n.member_id);
+
+    if (event == ORBIS_NP_MATCHING2_ROOM_EVENT_ROOM_OWNER_CHANGED) {
+        RequestRoomOwner(ctx->ctx_id, room_id, 0);
+        return; // Internal authority refresh. This event has no guest payload implementation.
+    }
+    if (event == ORBIS_NP_MATCHING2_ROOM_EVENT_KICKEDOUT ||
+        event == ORBIS_NP_MATCHING2_ROOM_EVENT_ROOM_DESTROYED) {
+        InvalidateRoomAuthority(ctx->ctx_id, room_id);
+    }
 
     auto payload_owner = std::make_shared<CallbackPayload>();
     CallbackPayload& p = *payload_owner;
@@ -386,6 +424,7 @@ void HandleRoomEvent(const ShadNet::NotifyRoomEvent& n) {
         SetNpOnlineId(pi.online_id, n.member_npid);
         ctx->peers[member_id] = pi;
 
+        AddAuthorityMember(ctx->ctx_id, room_id, member_id, mc.addr, mc.port);
         BuildMemberUpdate(p, room_it->second, mc, cause, ctx->a_variant);
         break;
     }
@@ -404,8 +443,20 @@ void HandleRoomEvent(const ShadNet::NotifyRoomEvent& n) {
                                      ORBIS_NP_MATCHING2_SIGNALING_ERROR_TERMINATED_BY_PEER);
         room_it->second.members.erase(mem_it);
         ctx->peers.erase(member_id);
+        RequestRoomOwner(ctx->ctx_id, room_id, member_id);
         break;
     }
+    case ORBIS_NP_MATCHING2_ROOM_EVENT_ROOM_DESTROYED:
+        if (ctx->room_id != room_id) {
+            return;
+        }
+        QueueMatching2DeadForRoomPeers(*ctx, room_id,
+                                       ORBIS_NP_MATCHING2_SIGNALING_ERROR_TERMINATED_BY_PEER);
+        ctx->room_cache.erase(room_id);
+        ctx->peers.clear();
+        ctx->room_id = ctx->my_member_id = 0;
+        ctx->is_room_owner = false;
+        [[fallthrough]];
     case ORBIS_NP_MATCHING2_ROOM_EVENT_KICKEDOUT: {
         p.room_update = std::make_unique<OrbisNpMatching2RoomUpdate>();
         OrbisNpMatching2RoomUpdate& u = *p.room_update;
@@ -626,18 +677,68 @@ void HandleRoomMessage(const ShadNet::NotifyRoomMessage& n) {
 
 } // namespace
 
-void OnMatchingReply(ShadNet::CommandType cmd, u64 pkt_id, ShadNet::ErrorType error,
+void RetryRoomOwnerLookups(std::chrono::steady_clock::time_point now) {
+    std::lock_guard lock(g_mm.mutex);
+    for (u16 ctx = 1; ctx < g_mm.owner_lookups.size(); ++ctx) {
+        auto& lookup = g_mm.owner_lookups[ctx];
+        if (lookup.Due(now)) {
+            TryOwnerLookup(ctx, lookup, now);
+        }
+    }
+}
+
+void OnMatchingReply(ShadNet::ShadNetClient* source, ShadNet::CommandType cmd, u64 pkt_id, ShadNet::ErrorType error,
                      const std::vector<u8>& body) {
     if (cmd == ShadNet::CommandType::RequestSignalingInfos) {
-        std::lock_guard lock(g_mm.sig_mutex);
-        g_mm.sig_replies[pkt_id] = {error, body};
+        std::lock_guard lock(g_mm.mutex);
+        const auto it = g_mm.sig_replies.find(pkt_id);
+        if (g_mm.client.get() != source || it == g_mm.sig_replies.end()) {
+            return;
+        }
+        it->second.emplace(error, body);
         g_mm.sig_cv.notify_all();
         return;
     }
 
+    if (cmd == ShadNet::CommandType::GetRoomMemberDataExternalList) {
+        u64 revision = 0;
+        u16 ctx = 0;
+        {
+            std::lock_guard lock(g_mm.mutex);
+            if (g_mm.client.get() != source) {
+                return;
+            }
+            for (u16 i = 1; i < g_mm.owner_lookups.size(); ++i) {
+                if (g_mm.owner_lookups[i].Matches(pkt_id)) {
+                    ctx = i;
+                    revision = g_mm.owner_lookups[i].revision;
+                    break;
+                }
+            }
+        }
+        if (revision) {
+            shadnet::GetRoomMemberDataExternalListReply roster;
+            if (error == ShadNet::ErrorType::NoError && roster.ParseFromString(ExtractProtoBytes(body))) {
+                u16 owner = 0;
+                for (const auto& member : roster.members()) {
+                    if (member.role() == ORBIS_NP_MATCHING2_ROLE_OWNER) {
+                        if (owner || !member.member_id() || member.member_id() > UINT16_MAX) {
+                            return;
+                        }
+                        owner = static_cast<u16>(member.member_id());
+                    }
+                }
+                ConfirmRoomOwner(ctx, revision, owner);
+            }
+            return;
+        }
+    }
     PendingRequest pr;
     {
-        std::lock_guard lock(g_mm.pending_mutex);
+        std::lock_guard lock(g_mm.mutex);
+        if (g_mm.client.get() != source) {
+            return;
+        }
         auto it = g_mm.pending.find(pkt_id);
         if (it == g_mm.pending.end()) {
             LOG_WARNING(Lib_NpMatching2, "reply pkt_id={} cmd={} has no pending entry (have {})",
@@ -659,6 +760,13 @@ void SetMmShadNetClient(std::shared_ptr<ShadNet::ShadNetClient> client,
     bool matching2_enabled = false;
     {
         std::lock_guard lock(g_mm.mutex);
+        if (g_mm.client != client) {
+            g_mm.pending.clear();
+            ++g_mm.session;
+            g_mm.sig_replies.clear();
+            g_mm.sig_cv.notify_all();
+            g_mm.owner_lookups = {};
+        }
         g_mm.client = client;
         g_mm.matching2_enabled = client ? client->IsMatching2Enabled() : false;
         matching2_enabled = g_mm.matching2_enabled;
@@ -675,7 +783,7 @@ void SetMmShadNetClient(std::shared_ptr<ShadNet::ShadNetClient> client,
     Net::UPnPClient::Instance().SetP2PFeaturesEnabled(matching2_enabled);
 
     if (!client) {
-        NpSignaling::Stubs::SetTransportHooks({});
+        NpSignaling::Stubs::SetTransportHooks(nullptr);
         NpSignaling::Stubs::SetPeerResolver(nullptr);
         NpSignaling::Stubs::SetMatching2Enabled(false);
         NpSignaling::Stubs::SetMmServerEndpoint(0, 0);
@@ -683,7 +791,7 @@ void SetMmShadNetClient(std::shared_ptr<ShadNet::ShadNetClient> client,
         return;
     }
 
-    NpSignaling::Stubs::SetTransportHooks({
+    static constexpr NpSignaling::Stubs::TransportHooks transport{
         .signaling_send = Net::P2PSignalingSendTo,
         .signaling_recv = Net::P2PSignalingRecvFrom,
         .control_send = Net::P2PControlSendTo,
@@ -692,7 +800,8 @@ void SetMmShadNetClient(std::shared_ptr<ShadNet::ShadNetClient> client,
         .configured_port = Net::GetP2PConfiguredPort,
         .advertised_addr = Net::GetP2PAdvertisedAddr,
         .ensure_transport = Net::EnsureP2PTransport,
-    });
+    };
+    NpSignaling::Stubs::SetTransportHooks(&transport);
     NpSignaling::Stubs::SetPeerResolver(matching2_enabled ? RequestSignalingInfos : nullptr);
     NpSignaling::Stubs::SetMatching2Enabled(matching2_enabled);
     NpSignaling::Stubs::SetMmServerEndpoint(server_addr, server_udp_port);
@@ -710,6 +819,11 @@ void ClearMmShadNetClient() {
     {
         std::lock_guard lock(g_mm.mutex);
         old_client = std::move(g_mm.client);
+        g_mm.pending.clear();
+        ++g_mm.session;
+        g_mm.sig_replies.clear();
+        g_mm.sig_cv.notify_all();
+        g_mm.owner_lookups = {};
         g_mm.server_addr = 0;
         g_mm.server_udp_port = 0;
         g_mm.matching2_enabled = false;
@@ -719,16 +833,11 @@ void ClearMmShadNetClient() {
         old_client->onRoomEvent = nullptr;
         old_client->onRoomMessage = nullptr;
     }
-    NpSignaling::Stubs::SetTransportHooks({});
+    NpSignaling::Stubs::SetTransportHooks(nullptr);
     NpSignaling::Stubs::SetPeerResolver(nullptr);
     NpSignaling::Stubs::SetMatching2Enabled(false);
     NpSignaling::Stubs::SetMmServerEndpoint(0, 0);
     StopMatching2HandshakeThread();
-    {
-        std::lock_guard lock(g_mm.pending_mutex);
-        g_mm.pending.clear();
-    }
-    g_mm.sig_cv.notify_all();
 }
 
 bool IsMmClientRunning() {
@@ -821,9 +930,13 @@ s32 MmSubmitRequest(OrbisNpMatching2ContextId ctx_id, OrbisNpMatching2RequestId 
              ctx_id, req_id, static_cast<u16>(req_event), static_cast<u16>(cmd), a_variant,
              reinterpret_cast<std::uintptr_t>(request_cb.callback), fmt::ptr(request_cb.arg));
 
-    const u64 pkt_id = client->SubmitRequest(static_cast<ShadNet::CommandType>(cmd), payload);
+    u64 pkt_id;
     {
-        std::lock_guard lock(g_mm.pending_mutex);
+        std::lock_guard lock(g_mm.mutex);
+        if (g_mm.client != client) {
+            return ORBIS_NP_MATCHING2_ERROR_INVALID_CONTEXT_ID;
+        }
+        pkt_id = client->SubmitRequest(static_cast<ShadNet::CommandType>(cmd), payload);
         g_mm.pending[pkt_id] = {ctx_id,        req_id, req_event, a_variant, request_cb.callback,
                                 request_cb.arg};
     }
@@ -1186,33 +1299,31 @@ bool RequestSignalingInfos(std::string_view target_online_id, u32* out_addr, u16
     if (!out_addr || !out_port) {
         return false;
     }
-    if (IsMatching2BackendDisabled()) {
-        return false;
-    }
-    std::shared_ptr<ShadNet::ShadNetClient> client;
-    {
-        std::lock_guard lock(g_mm.mutex);
-        client = g_mm.client;
-    }
-    if (!client || !client->IsAuthenticated()) {
-        return false;
-    }
-
     shadnet::RequestSignalingInfosRequest req;
     req.set_target_npid(std::string(target_online_id));
-    const u64 pkt_id =
-        client->SubmitRequest(ShadNet::CommandType::RequestSignalingInfos, MakeProtoPayload(req));
-
+    const auto payload = MakeProtoPayload(req);
     std::pair<ShadNet::ErrorType, std::vector<u8>> reply;
     {
-        std::unique_lock lock(g_mm.sig_mutex);
-        if (!g_mm.sig_cv.wait_for(lock, std::chrono::seconds(5),
-                                  [&] { return g_mm.sig_replies.count(pkt_id) > 0; })) {
-            LOG_WARNING(Lib_NpMatching2, "timed out for '{}'", target_online_id);
+        std::unique_lock lock(g_mm.mutex);
+        if (!g_mm.matching2_enabled || !g_mm.client || !g_mm.client->IsAuthenticated()) {
             return false;
         }
-        reply = std::move(g_mm.sig_replies[pkt_id]);
-        g_mm.sig_replies.erase(pkt_id);
+        const u64 session = g_mm.session;
+        const u64 id = g_mm.client->SubmitRequest(ShadNet::CommandType::RequestSignalingInfos, payload);
+        const auto it = g_mm.sig_replies.try_emplace(id).first;
+        const bool ready = g_mm.sig_cv.wait_for(lock, std::chrono::seconds(5), [&] {
+            return session != g_mm.session || it->second.has_value();
+        });
+        if (session != g_mm.session) {
+            return false;
+        }
+        if (ready) {
+            reply = std::move(*it->second);
+        }
+        g_mm.sig_replies.erase(it);
+        if (!ready) {
+            return false;
+        }
     }
     if (reply.first != ShadNet::ErrorType::NoError) {
         return false;

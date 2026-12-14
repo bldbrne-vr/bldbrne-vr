@@ -57,6 +57,17 @@ inline std::string_view Trim(std::string_view s) {
     return s;
 }
 
+// Missing Friends mode settings default on. Explicit, unrecognized values stay offline.
+inline bool FriendsCoopOn(std::string_view value) {
+    value = Trim(value);
+    const auto matches = [&](std::string_view word) {
+        return std::ranges::equal(value, word, [](char a, char b) {
+            return (a >= 'A' && a <= 'Z' ? a + ('a' - 'A') : a) == b;
+        });
+    };
+    return value == "1" || matches("true") || matches("on") || matches("yes");
+}
+
 // A setting line's trimmed key and value; nullopt for comments, blank lines and lines without
 // '=' (the loader skips those too).
 struct KeyValue {

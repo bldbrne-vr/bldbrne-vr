@@ -453,6 +453,13 @@ constexpr float DollHoldS = 0.5f;     // a pose held this long reaches the Doll
 constexpr float DollCooldownS = 5.0f;
 constexpr float DollCooldownRallyS = 8.0f; // after 161 (her 7001)
 
+// The Great Cold One drunk to its last swallow in front of the Doll (the user, 2026-12-09: "we
+// drink the entire beer next to the doll and she claps once we do it (as if she's impressed at our
+// drinking capabilities)"): the marker of the gestures she claps at, once per bottle, through the
+// same gates and cooldown as a pose. A bottle emptied while she is busy waits CheerWaitS for her.
+constexpr std::int32_t MarkerCheer = MarkerRally;
+constexpr float CheerWaitS = 10.0f;
+
 struct TriggerInput {
     Zone zone{Zone::None};
     bool in_region{false}; // the Brain: inside the game's region now
@@ -522,6 +529,22 @@ public:
         out.count = 1;
         out.markers[0] = last_doll_marker_;
         return out;
+    }
+
+    // The emptied bottle: the Doll's marker now, or -1 (not before her, blocked, or she is still
+    // answering the last one: ask again).
+    std::int32_t Cheer(Zone zone, const char* block, double now_s,
+                       std::int32_t marker = MarkerCheer) {
+        if (zone != Zone::Doll || block != nullptr) {
+            return -1;
+        }
+        const float cooldown = last_doll_marker_ == MarkerRally ? DollCooldownRallyS : DollCooldownS;
+        if (now_s - last_doll_s_ < cooldown) {
+            return -1;
+        }
+        last_doll_s_ = now_s;
+        last_doll_marker_ = marker;
+        return marker;
     }
 
 private:

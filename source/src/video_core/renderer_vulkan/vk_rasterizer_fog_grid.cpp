@@ -208,7 +208,32 @@ bool Rasterizer::VrFogGridParams(std::span<u32> out, bool past, bool atlas, bool
     if (!Air::FrameNear(vr_air.mist_carry_frame, rec.id, Air::HalfHostFrames + 1)) {
         return false;
     }
-    const std::array<u32, 32>& carry = vr_air.mist_carry;
+    // The blur host can run before reflections, or be absent during a host
+    // change. Refresh the pose for both the grid and the following scene copy,
+    // without extending the lifetime of the carried weather parameters.
+    auto& carry = vr_air.mist_carry;
+    const bool older = vr_air.mist_carry_frame < rec.id;
+    const bool ssr = vr_air.view_frame == rec.id;
+    const bool need_view = vr_air.mist_view != AirViewSource::Reflections &&
+                           (ssr || vr_air.mist_view != AirViewSource::Scene);
+    if (rec.has_render_position && (older || (vr_air.mist_carry_frame == rec.id && need_view))) {
+        std::array<float, 12> scene;
+        if (ssr || VrAirView(rec.id, scene) == AirViewSource::Scene) {
+            const auto& rotation = ssr ? vr_air.view : scene;
+            for (u32 r = 0; r < 3; ++r) {
+                for (u32 c = 0; c < 3; ++c) {
+                    carry[4 * r + c] = std::bit_cast<u32>(rotation[4 * r + c]);
+                }
+            }
+            carry[3] = std::bit_cast<u32>(rec.render_position.x);
+            carry[7] = std::bit_cast<u32>(rec.render_position.y);
+            carry[11] = std::bit_cast<u32>(rec.render_position.z);
+            carry[15] = std::bit_cast<u32>(std::clamp(rec.render_position.y - vr_air.ground, -20.0f, 60.0f));
+            if (older && rec.has_player_position) {
+                vr_air.mist_place = {rec.player_position.x, rec.player_position.y + 1.6f, rec.player_position.z};
+            }
+        }
+    }
     const u32* const mist = carry.data() + 12;
     const bool misty = std::bit_cast<float>(mist[1]) > 1e-5f;
     // The moon: its glow in the thin air and its cascades, as the light composite's buffer has
@@ -462,6 +487,11 @@ bool Rasterizer::VrFogGridParams(std::span<u32> out, bool past, bool atlas, bool
         put(Grid::WorldVec4, 1, std::floor((camera[1] - 1.6f - W::BelowM) / W::TallM) * W::TallM);
         put(Grid::WorldVec4, 2, std::floor(camera[2] / W::CubeM) * W::CubeM - 0.5f * float(W::SizeZ) * W::CubeM);
         put(Grid::WorldVec4, 3, state.volume ? (W::Mode() == 3 ? 3.0f : 1.0f) : 0.0f);
+        // floor() puts the texture centre between zero and one cell behind the
+        // continuous position. Centre the fade halfway through that interval.
+        put(Grid::WorldCenterVec4, 0, camera[0] - 0.5f * W::CubeM);
+        put(Grid::WorldCenterVec4, 1, camera[1] - 1.6f - W::BelowM + 0.5f * (W::SizeY - 1) * W::TallM);
+        put(Grid::WorldCenterVec4, 2, camera[2] - 0.5f * W::CubeM);
     }
     // The mist's ground from the map (core/vr/mist_ground.h): the lattice the game's loop grows
     // round the hunter, eased here (a lattice begun anew glides); a cell not known yet at the one
@@ -587,8 +617,12 @@ bool Rasterizer::VrFogGridParams(std::span<u32> out, bool past, bool atlas, bool
             std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(), 86400.0));
         std::array<float, 3> feet{camera[0], camera[1] - 1.6f, camera[2]};
         // (His own place where the game's loop gave it: in third person the camera is metres
-        // behind him.)
-        if (std::array<float, 3> hunter{}; VR::GameArea::Hunter(hunter, 500)) {
+        // behind him. Flat screen: the frame's own, blended between the game's updates of him,
+        // VR::FlatPoseNow; as it stood, his trail blinked as he walked. 2026-12-14.)
+        static const bool flat_trail = !VR::IsEnabled();
+        if (flat_trail && rec.has_player_position) {
+            feet = {rec.player_position.x, rec.player_position.y, rec.player_position.z};
+        } else if (std::array<float, 3> hunter{}; VR::GameArea::Hunter(hunter, 500)) {
             feet = hunter;
         }
         // (Tests: VR_FOG_WAKE_GHOST, fog_patches.h Wake::Ghost: one of the others, an enemy walking
@@ -656,7 +690,12 @@ bool Rasterizer::VrFogGridParams(std::span<u32> out, bool past, bool atlas, bool
         };
         // The hunter's body (his own place where the game's loop gave it: fog_patches.h Wake).
         std::array<float, 3> feet{camera[0], camera[1] - 1.6f, camera[2]};
-        if (std::array<float, 3> hunter{}; VR::GameArea::Hunter(hunter, 500)) {
+        // (Flat screen: the frame's own place of him, blended between the game's updates of him
+        // (VR::FlatPoseNow); read as it stands, his wake blinked as he walked. 2026-12-14.)
+        static const bool flat_place = !VR::IsEnabled();
+        if (flat_place && rec.has_player_position) {
+            feet = {rec.player_position.x, rec.player_position.y, rec.player_position.z};
+        } else if (std::array<float, 3> hunter{}; VR::GameArea::Hunter(hunter, 500)) {
             feet = hunter;
         }
         const s64 now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
@@ -729,9 +768,18 @@ bool Rasterizer::VrFogGridParams(std::span<u32> out, bool past, bool atlas, bool
         state.stir_hunter = feet;
         state.stir_hunter_known = true;
         // His hands (the weapon's swing): his bones this frame, where the frame has his place.
-        if (std::array<VR::Vec3, VR::PlayerBoneCount> bones{};
-            (S::Test() & 16) == 0 && rec.id != 0 && rec.has_player_position && VR::RecordPlayerBones(rec.id, bones)) {
-            namespace C = VR::Body::C0000;
+        namespace C = VR::Body::C0000;
+        std::array<VR::Vec3, VR::PlayerBoneCount> bones{};
+        // (Flat screen: no record has his bones; the game's own weapon bones, VR::FlatPoseNow.)
+        static const bool flat = !VR::IsEnabled();
+        VR::Vec3 flat_now{};
+        // (Flat: each hand's speed in his own space; -1 in VR, where the hands' world speed counts.)
+        std::array<float, 2> own_speed{-1.0f, -1.0f};
+        bool rec_bones = false;
+        if ((S::Test() & 16) == 0 && rec.id != 0 && rec.has_player_position &&
+            ((rec_bones = VR::RecordPlayerBones(rec.id, bones)) ||
+             (flat && VR::FlatPoseNow(flat_now, &bones[C::R_Weapon], &bones[C::L_Weapon], own_speed.data()) &&
+              (bones[C::R_Weapon].x != 0.0f || bones[C::R_Weapon].y != 0.0f)))) {
             static constexpr std::array<u32, 2> Hands{C::R_Weapon, C::L_Weapon};
             // A snap turn swings both hands round his body in one frame (a 45 degree snap moves a
             // hand 0.4 m out at some 9 m/s at 30 game frames a second: a swing's speed, a blast
@@ -754,17 +802,26 @@ bool Rasterizer::VrFogGridParams(std::span<u32> out, bool past, bool atlas, bool
                 const std::array<float, 3> at{rec.player_position.x + b.x, rec.player_position.y + b.y,
                                               rec.player_position.z + b.z};
                 const auto v = speed(at[0], at[2], state.stir_hand[h][0], state.stir_hand[h][2], state.stir_hand_known[h]);
-                const float strength = S::HandStrength(std::hypot(v[0], v[1]), at[1] - feet[1]);
+                // (Flat: a swing is the hand's own speed against his body, so turning on the spot is
+                // none; with no own speed known there, none either.)
+                const float own = flat && own_speed[0] != -1.0f ? std::max(own_speed[h], 0.0f) : -1.0f;
+                const bool flat_hand = flat && !rec_bones;
+                const float hand_speed = flat_hand ? std::max(own, 0.0f) : std::hypot(v[0], v[1]);
+                const float strength = S::HandStrength(hand_speed, at[1] - feet[1]);
                 mover({at[0], feet[1], at[2]}, S::HandRadiusM, v[0], v[1], strength, strength);
                 // His own swing's blast: by the hand's speed against his body's (a sprint is no
                 // swing), a little ahead of the hand along its way.
                 const std::array<float, 2> rel{v[0] - body_v[0], v[1] - body_v[1]};
                 const float fast = std::hypot(rel[0], rel[1]);
-                if (const float swing = hand_known ? S::HandStrength(fast, at[1] - feet[1]) : 0.0f;
+                const float swing_speed = flat_hand ? std::max(own, 0.0f) : fast;
+                if (const float swing = hand_known && fast > 0.05f ? S::HandStrength(swing_speed, at[1] - feet[1]) : 0.0f;
                     swing >= FI::SwingBlastFrom && now_ns - state.stir_hand_blast_ns[h] > FI::SwingBlastGapNs) {
                     state.stir_hand_blast_ns[h] = now_ns;
-                    state.stir_blasts.Add(now_ns, at[0] + 0.4f * rel[0] / fast, at[2] + 0.4f * rel[1] / fast, rel[0], rel[1],
-                                          FI::SwingBlastRadiusM, FI::SwingBlastStrength * swing, FI::BlastLifeS, feet[1]);
+                    // (A big weapon's further ahead and wider: fog_impulse.h SwingSizeOf.)
+                    const float size = std::clamp(VR::SwingSize(), 1.0f, 2.0f);
+                    const float lead = FI::SwingLeadM + 1.2f * (size - 1.0f);
+                    state.stir_blasts.Add(now_ns, at[0] + lead * rel[0] / fast, at[2] + lead * rel[1] / fast, rel[0], rel[1],
+                                          FI::SwingBlastRadiusM * size, FI::SwingBlastStrength * swing, FI::BlastLifeS, feet[1]);
                 }
                 state.stir_hand[h] = at;
                 state.stir_hand_known[h] = true;
@@ -1183,6 +1240,8 @@ static_assert(Air::MistDword + 16 <= Air::RaysDword, "the mist's 16 dwords, as v
 static_assert(Grid::PatchVec4 == Grid::CascadeVec4 + Moon::Cascades * Moon::CascadeDwords / 4 &&
                   Moon::CascadeDwords == 16,
               "the cascades, as the moon's buffer holds them");
+static_assert(Grid::WorldCenterVec4 == Grid::BlastVec4 + 24 && Grid::ParamVec4s == Grid::WorldCenterVec4 + 1,
+              "host_shaders/vr_fog_grid.comp world_center");
 static_assert(Patches::MaxPatches == 32, "host_shaders/vr_fog_grid.comp MAX_PATCHES");
 static_assert(Grid::MaxWake == 8 && Grid::WakeVec4 == Grid::LampTileVec4 + 480 && Grid::RectVec4 == Grid::WakeVec4 + 11 &&
                   Grid::LampShapeVec4 == Grid::RectVec4 + 32 && Grid::LampFreeVec4 == Grid::LampShapeVec4 + 1 &&
@@ -1200,7 +1259,7 @@ static_assert(Grid::Lamps::MaxLights == 25 && Grid::Lamps::TilesX == 20 && Grid:
 // grid, built from this frame's numbers. The scene's copy is drawn after the sky and every
 // particle, and everything the grid needs is known by then.
 void Rasterizer::VrFogGridBeforeDraw(const GraphicsPipeline* pipeline) {
-    if (!Grid::Enabled() || !vr_fog_grid || !VR::IsEnabled() || VrInMirrorPass()) {
+    if (!Grid::Enabled() || !vr_fog_grid || !VR::GraphicsOn() || VrInMirrorPass()) {
         return;
     }
     const auto* fs = pipeline->GetStages()[u32(Shader::LogicalStage::Fragment)];

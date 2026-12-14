@@ -50,7 +50,7 @@
                  ? "Auto uses Simplified Rendering because this driver lacks multiview."
              : auto_dibr && profile.stereo == StereoChoice::Auto
                  ? "Simplified Rendering is the default on this AMD card. Untick it for native stereo."
-                 : "Renders one view for both eyes to reduce GPU load. Small edge artifacts are possible.");
+                 : "Builds the second eye from depth to reduce GPU load. Small edge artifacts are possible.");
     }
     // Play style (core/vr/play_style.h, vr.ini play_style): motion controls, or a gamepad in
     // first or third person. A gamepad style sets the motion settings it cannot use while it
@@ -60,46 +60,83 @@
         // Short names in the box; the line under it says what the chosen one is.
         static constexpr std::array<std::pair<const char *, Style>, 3> styles{{
             {"First Person / Motion", Style::Motion},
-            {"Gamepad", Style::PadFirst},
+            {"First Person / Gamepad", Style::PadFirst},
             {"Third Person / Gamepad", Style::PadThird},
         }};
         const Style current = PlayStyleNow();
+        // Flat Screen (no headset: the user, 2026-12-09, "an option in the main, under third
+        // person/gamepad"): not a VR play style but the launch's own choice (profile.flat_screen),
+        // shown as the box's fourth entry; its two settings appear under the box while it is picked.
+        static constexpr const char *FlatLabel = "Flat Screen / Gamepad";
+#ifdef _WIN32
+        const bool flat = profile.flat_screen;
+#else
+        const bool flat = false; // (the Linux launcher prepares its own start: no flat start yet)
+#endif
         std::vector<Pick> picks;
         for (const auto &[label, style] : styles)
-            picks.push_back({label, style == current, true, ""});
+            picks.push_back({label, !flat && style == current, true, ""});
+#ifdef _WIN32
+        picks.push_back({FlatLabel, flat, true, ""});
+#endif
         // A little room above and below sets the row apart from its neighbours.
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + S(4));
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {S(12), S(7)});
         ImGui::AlignTextToFramePadding();
         ImGui::TextColored({.91f, .82f, .67f, 1.f}, "Play style");
         constexpr const char *help =
-            "First Person / Motion: swing, shoot and heal with the VR controllers. Gamepad: play "
-            "in first person with the game's own buttons on a controller, no motion controls. "
-            "Third Person / Gamepad: the same, with the hunter in view. The motion settings a "
-            "gamepad can't use are set for it and locked; yours come back when you switch to "
-            "First Person / Motion. Applies on the next launch.";
+            "Use motion controllers in first person or a gamepad in first or third person. "
+            "Your motion settings return when you switch back. "
+#ifdef _WIN32
+            "Flat Screen plays on your monitor without a headset. "
+#endif
+            "Applies on the next launch.";
         HelpMarker(help);
         ImGui::SameLine(0.f, S(12));
         ImGui::SetNextItemWidth(S(ValueWidth + 40));
         ImGui::PushID("play_style");
-        const int pick = Combo(styles[size_t(current)].first, picks);
+        const int pick = Combo(flat ? FlatLabel : styles[size_t(current)].first, picks);
         ImGui::PopID();
         const float row_height = ImGui::GetFrameHeight(); // the box's, with its padding
         ImGui::PopStyleVar();
         // Left-handed right beside it (the user, 2026-11-25), centred on the box's height.
         ImGui::SameLine(0.f, S(18));
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (row_height - ImGui::GetFrameHeight()) * .5f);
+        ImGui::BeginDisabled(flat); // (the flat screen plays with a gamepad: no hands to swap)
         LeftHandedOption(current);
-        if (pick >= 0 && styles[size_t(pick)].second != current)
+        ImGui::EndDisabled();
+#ifdef _WIN32
+        const bool picked_flat = pick == int(styles.size());
+        if (pick >= 0 && picked_flat != flat)
+            Try([&] {
+                RequireStopped();
+                auto updated = profile;
+                updated.flat_screen = picked_flat;
+                SaveUiProfile(updated);
+                profile = std::move(updated);
+                status = picked_flat ? "Flat screen on the next launch (no headset)."
+                                     : "Headset on the next launch.";
+            });
+#else
+        const bool picked_flat = false;
+#endif
+        if (pick >= 0 && !picked_flat && styles[size_t(pick)].second != current)
             Try([&] {
                 RequireStopped();
                 SetPlayStyle(styles[size_t(pick)].second);
             });
         // (Third person as the game reads first_person: VR::Mirror::ThirdPersonWord, "0" or "0.0".)
         const auto first_person = Value("first_person");
+        if (flat) {
+            Hint("No headset: the game on your monitor at 16:9, third person with a gamepad, with "
+                 "this build's lighting, shadows and fog. The headset settings are kept.");
+            FlatScreenOptions();
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + S(4));
+            return;
+        }
         Hint(current == Style::Motion && LeftHandedTicked() && first_person &&
                      VR::Mirror::ThirdPersonWord(*first_person)
-                 ? "Left-handed needs the first-person camera (VR settings > Extras > Camera). "
+                 ? "Left-handed needs the first-person camera (Settings > Extras > Camera). "
                    "In third person you play right-handed."
              : current == Style::Motion && LeftHandedTicked()
                  ? "Swing, shoot and heal with the VR controllers. Left-handed: the weapon in "
@@ -112,6 +149,81 @@
                  : "Third person with a gamepad: the hunter in view, the game's own buttons. "
                    "Motion-only settings are locked.");
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + S(4));
+    }
+    // Flat Screen's own two settings, under the play style box while it is picked (vr.ini
+    // flat_res, flat_fps: the game reads them with --flat-graphics).
+    void FlatScreenOptions() {
+        static constexpr std::array<std::pair<const char *, const char *>, 4> sizes{{
+            {"1280 x 720", "1280x720"}, {"1920 x 1080", "1920x1080"}, {"2560 x 1440", "2560x1440"}, {"3840 x 2160", "3840x2160"}}};
+        // (480: the game's own pacer's limit, no cap that a player would meet.)
+        static constexpr std::array<std::pair<const char *, const char *>, 5> caps{{
+            {"60", "60"}, {"120", "120"}, {"144", "144"}, {"240", "240"}, {"Uncapped", "480"}}};
+        const std::string size_now = Value("flat_res").value_or("1920x1080");
+        const std::string cap_now = Value("flat_fps").value_or("120");
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {S(12), S(7)});
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored({.91f, .82f, .67f, 1.f}, "Render size");
+        HelpMarker("The size the game renders at on the flat screen. Larger is sharper and "
+                   "costs frame rate. Applies on the next launch.");
+        ImGui::SameLine(0.f, S(12));
+        ImGui::SetNextItemWidth(S(ValueWidth));
+        ImGui::PushID("flat_res");
+        {
+            std::vector<Pick> picks;
+            const char *shown = size_now.c_str();
+            for (const auto &[label, value] : sizes) {
+                picks.push_back({label, size_now == value, true, ""});
+                if (size_now == value)
+                    shown = label;
+            }
+            if (const int pick = Combo(shown, picks); pick >= 0 && size_now != sizes[size_t(pick)].second)
+                Try([&] {
+                    RequireStopped();
+                    Edit("flat_res", std::string(sizes[size_t(pick)].second), std::string("1920x1080"));
+                });
+        }
+        ImGui::PopID();
+        ImGui::SameLine(0.f, S(18));
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored({.91f, .82f, .67f, 1.f}, "Frame rate cap");
+        HelpMarker("The most frames a second on the flat screen. Uncapped: as fast as your PC "
+                   "runs it. Applies on the next launch.");
+        ImGui::SameLine(0.f, S(12));
+        ImGui::SetNextItemWidth(S(ValueWidth - 40));
+        ImGui::PushID("flat_fps");
+        {
+            std::vector<Pick> picks;
+            const char *shown = cap_now.c_str();
+            for (const auto &[label, value] : caps) {
+                picks.push_back({label, cap_now == value, true, ""});
+                if (cap_now == value)
+                    shown = label;
+            }
+            if (const int pick = Combo(shown, picks); pick >= 0 && cap_now != caps[size_t(pick)].second)
+                Try([&] {
+                    RequireStopped();
+                    Edit("flat_fps", std::string(caps[size_t(pick)].second), std::string("120"));
+                });
+        }
+        ImGui::PopID();
+        // The small FPS counter (vr.ini flat_fps_counter; the user, 2026-12-13).
+        const bool counter = Value("flat_fps_counter").value_or("0") == "1";
+        ImGui::SameLine(0.f, S(18));
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored({.91f, .82f, .67f, 1.f}, "FPS");
+        HelpMarker("A small frame rate counter in the top right corner. F10 in the game shows or "
+                   "hides it. Applies on the next launch.");
+        ImGui::SameLine(0.f, S(12));
+        ImGui::SetNextItemWidth(S(ValueWidth - 110));
+        ImGui::PushID("flat_fps_counter");
+        if (const int pick = Combo(counter ? "On" : "Off", {{"Off", !counter, true, ""}, {"On", counter, true, ""}});
+            pick >= 0 && (pick == 1) != counter)
+            Try([&] {
+                RequireStopped();
+                Edit("flat_fps_counter", pick == 1 ? std::optional<std::string>("1") : std::nullopt);
+            });
+        ImGui::PopID();
+        ImGui::PopStyleVar();
     }
     void SetPlayStyle(VR::PlayStyle::Style chosen) {
         const auto saved = VR::Ini::ValueOf(ini, "play_style");

@@ -95,8 +95,19 @@ struct Pages {
             {"edits",extra_edits},{"launch",launch}};
     }
     void SaveDraft(bool launch) { Send("save-graphics",DraftPayload(launch)); }
-    void StartGame() { if(HasUiEdits()) SaveDraft(true); else Send("launch"); }
+    void StartGame(bool bypass_mods = false) {
+        if (HasUiEdits()) {
+            auto data = DraftPayload(true);
+            data["bypass_mods"] = bypass_mods;
+            Send("save-graphics", std::move(data));
+        } else Send(bypass_mods ? "play-without-mods" : "launch");
+    }
     void RefreshPlayDlc() {} // The host validates DLC whenever the game or DLC path changes.
+    bool PlayDlcFound() const { return state.value("dlc_found", false); }
+    int PlayModCount() const { return state.value("enabled_mods", -1); }
+    const char* ScannedHeadset() const {
+        return benchmark_headset && known ? known->system.c_str() : nullptr;
+    }
     void ApplyFittingScale(const GraphicsFields& scaled, VR::Graphics::Extent) {
         Try([&] {
             RequireStopped();
@@ -140,6 +151,7 @@ struct Pages {
 #include "../ui_settings_navigation.inl"
 #include "../ui_settings_search.inl"
 #include "../ui_extras.inl"
+#include "../ui_online.inl"
     void DetectBenchmarkHeadset() { Send("detect"); }
     void StartScan() { Send("scan",{{"hz",benchmark_auto_hz?"Auto":std::to_string(benchmark_hz)},{"thorough",benchmark_thorough}}); }
     std::optional<Benchmark::Report> benchmark_report;
@@ -152,7 +164,7 @@ struct Pages {
         if (!benchmark_headset) return "Detect your headset first.";
         if (running) return "Close the game before starting a scan.";
         if (Busy()) return "Wait for the current launcher task to finish.";
-        if (HasUiEdits()) return "Save or discard your VR settings before scanning.";
+        if (HasUiEdits()) return "Save or discard your settings before scanning.";
         if (game_folder_needed) return "Choose a supported Bloodborne game folder on Play.";
         if (!state.value("scan_files",false)) return "The benchmark files are missing from this installation.";
         return nullptr;
@@ -341,7 +353,7 @@ struct Pages {
 #include "../ui_setting_rows.inl"
 #include "../ui_controller_guide.inl"
 #include "../ui_settings_words.inl"
-    static constexpr const char* mod_import_hint = "Choose a mod ZIP to import. Imported mods start disabled.";
+    static constexpr const char* mod_import_hint = "Choose a ZIP or 7z to import. Imported mods start disabled.";
     fs::path mod_game;
     std::vector<Mods::Package> mods;
     std::optional<Mods::Package> mod_selection;
@@ -353,6 +365,8 @@ struct Pages {
     void RefreshMods() {
         if(mod_game!=profile.game) {
             mod_game=profile.game;
+            mod_zip={};
+            confirm_without_mods=false;
             mod_refresh=true;
             mods.clear();
             mod_selection.reset();
@@ -365,14 +379,32 @@ struct Pages {
         }
     }
     void PickModZip() { Send("mod",{{"action","import"}}); }
-    void CheckMod(const Mods::Package& pkg) { Send("mod",{{"action","review"},{"package",pkg.path.string()}}); }
-    void ToggleMod(const Mods::Package& pkg) {
-        Send("mod",{{"action","toggle"},{"package",pkg.path.string()},{"has_file_list",mod_report.has_file_list},
-                    {"overrides",mod_report.overrides}});
+    void ImportMod(const std::filesystem::path& zip, const std::string& token, size_t folder) {
+        Send("mod",{{"action","select-zip"},{"zip",zip.string()},{"token",token},{"folder",folder}});
+    }
+    void CheckMod(const Mods::Package& pkg, Mods::Options options = {}) {
+        Send("mod",{{"action","review"},{"package",pkg.path.string()},
+                    {"mode",options.mode},{"position",options.position}});
+    }
+    void ApplyMod(const Mods::Package& pkg) { ToggleMod(pkg, "apply-order"); }
+    void ToggleMod(const Mods::Package& pkg, const char* action = "toggle") {
+        Send("mod",{{"action",action},{"package",pkg.path.string()},{"has_file_list",mod_report.has_file_list},
+                    {"overrides",mod_report.overrides},{"reviewed",mod_report.reviewed},
+                    {"mode",mod_report.options.mode},{"position",mod_report.options.position}});
     }
     void RemoveMod(const Mods::Package& pkg) { Send("mod",{{"action","remove"},{"package",pkg.path.string()}}); }
     void SetMods(const Json& result) {
         if(result.at("game")!=profile.game) { mod_refresh=true; return; }
+        mod_zip={};
+        zip_choice=0;
+        if(result.contains("zip")) {
+            mod_zip.zip=result.at("zip").get<std::string>();
+            mod_zip.folders=result.at("folders").get<std::vector<std::string>>();
+            mod_zip.bbhost_folders=result.value("bbhost_folders",std::vector<size_t>{});
+            mod_zip.token=result.at("token").get<std::string>();
+            mod_zip.skipped=result.at("skipped");
+            return;
+        }
         mods.clear();
         mod_selection.reset();
         mod_report={};
@@ -383,6 +415,7 @@ struct Pages {
             if(result.at("selected")==item.at("path")) mod_selection=mods.back();
         }
         mod_list_ok=true;
+        mod_refresh=false;
         if(mod_selection && result.contains("review")) {
             const auto& review=result.at("review");
             mod_report.files=review.at("files");
@@ -390,11 +423,22 @@ struct Pages {
             mod_report.overrides=review.at("overrides");
             mod_report.shared=review.at("shared");
             mod_report.has_file_list=review.at("has_file_list");
+            mod_report.cautions=review.at("cautions");
+            mod_report.bbhost_extras=review.value("bbhost_extras",false);
+            mod_report.warnings=review.at("warnings");
+            mod_report.resolved=review.at("resolved");
+            mod_report.reviewed=review.at("reviewed").get<std::string>();
+            mod_report.options.mode=review.at("mode").get<std::string>();
+            mod_report.options.position=review.at("position");
+            mod_report.positions=review.at("positions");
+            mod_report.pending=review.at("pending");
+            mod_report.priority_changed=review.value("priority_changed",false);
+            PreviewModOrder();
         }
     }
 #include "../ui_mods.inl"
     void OpenSearchPlace(int target) {
-        if(target==4) { page=4; mod_refresh=true; mod_selection.reset(); }
+        if(target==4) OpenModLibrary();
         else if(target==0 || target==1 || target==3) page=target;
         else Send(target<0 ? "saves" : "updates");
     }
@@ -404,6 +448,8 @@ struct Pages {
     void GraphicsTab() { GraphicsControls(false); }
 #include "../ui_settings_list.inl"
     void Draw() {
+        if (password_copied_until && std::chrono::steady_clock::now() >= *password_copied_until)
+            password_copied_until.reset();
         const auto size=ImGui::GetIO().DisplaySize;
         ImGui::SetNextWindowPos({0,0}); ImGui::SetNextWindowSize(size);
         ImGui::Begin("Bldbrne-VR",nullptr,ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_NoSavedSettings);
@@ -446,8 +492,10 @@ struct Pages {
             if(Button("Reload")) Send("reload",HasUiEdits());
             ImGui::SameLine(); if(Button("Import vr.ini")) Send("import-ini",HasUiEdits());
             ImGui::SameLine(); if(Button("Reset defaults")) Send("reset-ini");
-            ImGui::SameLine(); const auto* tab=Categories()[category];
-            if(Button((std::string(tab)+" defaults").c_str())) CategoryDefaults(tab);
+            if(needle.empty()) {
+                ImGui::SameLine(); const auto* tab=Categories()[category];
+                if(Button(DefaultsLabel(tab).c_str())) CategoryDefaults(tab);
+            }
             ImGui::EndDisabled();
             Hint("Reset restores every VR option.");
 

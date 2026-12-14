@@ -24,6 +24,8 @@
 #include "core/vr/bloodborne_evasion.h"
 #include "core/vr/bloodborne_headshot.h"
 #include "core/vr/bloodborne_melee.h"
+#include "core/vr/bloodborne_coop.h"
+#include "core/vr/bloodborne_push.h"
 #include "core/vr/bloodborne_ragdoll.h"
 #include "core/vr/bloodborne_sever.h"
 #include "core/vr/bloodborne_stagger.h"
@@ -240,6 +242,7 @@ struct Pending {
     s32 anim{-1};
     R::DeathAnim death{};
     R::VanillaRoll roll{}; // melee_ragdoll_vanilla_pct: this kill's one roll
+    bool remote{false}; // co-op: another player's kill, thrown here as his game threw it
 };
 
 u8* g_base = nullptr;
@@ -316,10 +319,44 @@ struct ArmHold {
     float up_at{};   // s into it: lying, about to get up
     Body::Vec3 lever_tip{}, lever_v{}; // the lever's tip last update and its velocity, when swung
     s64 lever_ns{};
+    // Co-op: another player's hold played here (his hand drives it), or what ours tells the others.
+    bool remote{};
+    Body::Vec3 coop_contact{}, coop_launch{};
+    float coop_rope{};
+    s64 coop_sent{};
+    bool coop_was_held{}, coop_end_sent{};
+    Body::Vec3 coop_pelvis{}; // his copy's pelvis (a remote hold: ours follows it)
+    s64 coop_pelvis_ns{};
 };
 // Shared with the entry stub; zero when there is no living hook. No borrowed
 // pointer is dereferenced on another thread merely because it is in this slot.
 std::atomic<u64> g_arm_target{};
+// Co-op: where an enemy stands after its living ragdoll. Measured 2026-12-09: the game carries an
+// enemy's place and animation while it fights someone (within 0.3 m on both games), not while it
+// stands or patrols; two copies that lay apart after a ragdoll stood 1.5 m apart for as long as it
+// stood still (and a 1 cm push did not make the game send it). So the game that ran the hold says
+// where it stands, three times (at once, after 1 s and after 2.5 s: a copy still getting up takes
+// the later one), and the others move theirs. VR_COOP_SETTLE=0 (tests): none.
+struct CoopSettle {
+    std::atomic<u64> chr{0};
+    std::atomic<u32> handle{0};
+    std::atomic<s64> start{0};
+    std::atomic<int> done{0};
+};
+CoopSettle g_coop_settle;
+static void CoopSettleStart(u8* chr, u32 handle, s64 now) {
+    static const bool on = [] {
+        const char* v = std::getenv("VR_COOP_SETTLE");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+    if (on && CoopInSession()) {
+        g_coop_settle.done.store(0, std::memory_order_relaxed);
+        g_coop_settle.start.store(now, std::memory_order_relaxed);
+        g_coop_settle.chr.store(reinterpret_cast<u64>(chr), std::memory_order_relaxed);
+        g_coop_settle.handle.store(handle, std::memory_order_release);
+    }
+}
+
 SeqLock<AmygdalanHook::HaulOwner> g_haul_owner; // writers serialized by g_recovery_mutex
 struct StandingTarget {
     u64 owner{};
@@ -709,7 +746,16 @@ bool KillUpdate(u8* ctrl) {
     ++p.updates;
     switch (p.phase) {
     case Phase::Armed: {
-        if (!RagdollWanted()) {
+        if (p.remote && Hp(p.target) > 0) {
+            // (His blow's damage comes by the game's own packets: up to two seconds behind ours.)
+            if (p.updates < 150 && NowNs() - p.armed_ns < 2'000'000'000) {
+                return true;
+            }
+            LOG_INFO(Core, "VR ragdoll: {}: another player's kill never came here (it lives): nothing done", Enemy(p));
+            Release(i);
+            return true;
+        }
+        if (!p.remote && !RagdollWanted()) {
             // Switched off (the VR page) between the blow and its death: the game's own death.
             LOG_INFO(Core, "VR ragdoll: {} killed by {}: kept the death animation: "
                            "melee_kill_ragdoll=0 now",
@@ -718,11 +764,15 @@ bool KillUpdate(u8* ctrl) {
             return true;
         }
         const s32 hp = Hp(p.target);
-        const bool killer = Read<u32>(p.target + OffsetKiller) == p.hunter;
+        const bool killer = p.remote || Read<u32>(p.target + OffsetKiller) == p.hunter;
         if (p.death.kind == R::Death::Unknown) {
             p.death = ScanDeath(p);
         }
-        const R::Step step = R::DecideStep(p.updates, hp, killer, p.death.kind);
+        // (A remote kill's updates were spent waiting for its death: counted from there.)
+        if (p.remote && p.switched_at == 0) {
+            p.switched_at = -p.updates;
+        }
+        const R::Step step = R::DecideStep(p.remote ? p.updates + p.switched_at : p.updates, hp, killer, p.death.kind);
         if (step == R::Step::Wait) {
             return true;
         }
@@ -737,7 +787,7 @@ bool KillUpdate(u8* ctrl) {
         // it keeps the game's own death instead: nothing written, the death animation plays to its
         // end and the game's own event 228 hands it to the ragdoll there, no push. A charged
         // attack's kill and the stake's blast never roll: they always go limp here.
-        if (!p.stake_blast && !p.spear_shot && !p.charged &&
+        if (!p.remote && !p.stake_blast && !p.spear_shot && !p.charged &&
             R::RollVanilla(p.roll, VR::GetSettings().melee_ragdoll_vanilla_pct, g_dice)) {
             LOG_INFO(Core,
                      "VR ragdoll: {} killed by {} -> kept the death animation: the {}% chance "
@@ -753,6 +803,20 @@ bool KillUpdate(u8* ctrl) {
         const float weight = 1.0f;
         std::memcpy(ctrl + OffsetRagdollRequest, &request, sizeof(request));
         std::memcpy(ctrl + OffsetRagdollWeight, &weight, sizeof(weight));
+        if (!p.remote) {
+            // Co-op: the other games played its death animation: thrown limp there as here.
+            CoopKill k{};
+            k.blade = p.blade, k.stake_blast = p.stake_blast, k.spear_shot = p.spear_shot;
+            k.charged = p.charged, k.swing = p.swing;
+            k.push = static_cast<int>(p.push_attack);
+            const R::Vec3 hit = p.hit - p.target_pos, killer = p.hunter_pos - p.target_pos;
+            k.hit[0] = hit.x, k.hit[1] = hit.y, k.hit[2] = hit.z;
+            k.killer[0] = killer.x, k.killer[1] = killer.y, k.killer[2] = killer.z;
+            k.blade_vel[0] = p.blade_vel.x, k.blade_vel[1] = p.blade_vel.y, k.blade_vel[2] = p.blade_vel.z;
+            k.hit_speed = p.hit_speed;
+            k.tip_speed = p.tip_speed;
+            CoopEnemyKilled(p.handle, k);
+        }
         p.phase = Phase::Switched;
         p.switched_at = p.updates;
         if (g_log) {
@@ -1011,6 +1075,9 @@ bool ArmHookStep(u8* ctrl) {
                      "impulse {:.3f}Ns, root displacement {:.3f}m",
                      p.handle, state, Hp(owner), p.pulls, p.impulse,
                      Body::Length(p.status.root - p.status.original_root));
+            if (!p.remote) {
+                CoopSettleStart(owner, p.handle, now); // (co-op: where it stands now, to the other games)
+            }
             ClearArm();
         }
         return true;
@@ -1166,6 +1233,22 @@ bool ArmHookStep(u8* ctrl) {
             }
         }
     }
+    // Co-op, another player's hold played here: our copy's pelvis follows his (the two ragdolls
+    // run apart by themselves: 1.5 m after five hauls in the mock, 2026-12-09; 0.3 to 0.9 m with a
+    // softer follow). A share of the velocity that would close the gap in a sixth of a second,
+    // each update, while his says where.
+    if (p.remote && physics && now - p.coop_pelvis_ns <= 300'000'000 && pelvis->body.dynamic &&
+        (p.phase == ArmPhase::Held || p.phase == ArmPhase::Coast || p.phase == ArmPhase::Lie)) {
+        const Body::Vec3 gap = p.coop_pelvis - pelvis->body.com;
+        if (const float off = Body::Length(gap); off > .04f && off < 4.f) {
+            const Body::Vec3 want = gap * (std::min(off * 6.f, 5.f) / off);
+            const Body::Vec3 j = (want - pelvis->body.vel) * (pelvis->body.mass * .3f);
+            if (Body::IsFinite(j)) {
+                alignas(16) const float v[4]{j.x, j.y, j.z, 0};
+                g_apply(world, pelvis->id, v);
+            }
+        }
+    }
     if (p.phase == ArmPhase::Coast || p.phase == ArmPhase::Lie) {
         const bool resting = physics && AmygdalanHook::AtRest(caught->body.vel, pelvis->body.vel, p.input.scale);
         if (!physics) {
@@ -1233,6 +1316,7 @@ bool SameKill(const Pending& p, const u8* target, u32 handle, const u8* ctrl, s6
            (now - p.armed_ns <= StaleNs || GuardOwnsKill(p, now));
 }
 
+void ArmPending(Pending& p, u8* target, u8* ctrl);
 void Arm(u8* res, u8* player, u8* target, bool spear_shot = false) {
     g_kills.fetch_add(1, std::memory_order_relaxed);
     Pending p{};
@@ -1313,6 +1397,11 @@ void Arm(u8* res, u8* player, u8* target, bool spear_shot = false) {
     p.ring_next = RingWrite(target);
     p.armed_ns = NowNs();
     p.phase = Phase::Armed;
+    ArmPending(p, target, ctrl);
+}
+
+// Into a kill slot, watched from its next ChrCtrl update on.
+void ArmPending(Pending& p, u8* target, u8* ctrl) {
     std::scoped_lock lock{g_mutex};
     const s64 arrival = VR::LastPlayerArrivalNs();
     size_t slot = g_pending.size();
@@ -1407,6 +1496,45 @@ void ArmHookHooksReady() {
 }
 
 enum class LivingImpact { Tether, Lash, Hammer };
+// (A throw another player's game asked for is not sent back to it.)
+thread_local bool t_coop_remote_throw = false;
+thread_local bool t_coop_remote_tether = false;
+// The holder of a hold another game sent: no hunter of this game (never our own hand's input).
+constexpr u64 CoopRemoteHolder = 1;
+
+// Our own tethered hold to the other games (g_recovery_mutex held): at its start, 20 times a
+// second while the hand holds it, and twice when it lets go.
+static void CoopTetherOut(ArmHold& p, s64 now) {
+    if (p.remote || p.free_fling || p.hammer || !p.ctrl) {
+        return;
+    }
+    const bool held = p.input.held && (p.phase == ArmPhase::Armed || p.phase == ArmPhase::Held);
+    // (Let go: on while it flies and lies, 10 times a second, for its pelvis alone.)
+    const bool limp = p.phase == ArmPhase::Held || p.phase == ArmPhase::Coast || p.phase == ArmPhase::Lie;
+    if ((!held && p.coop_end_sent && (!limp || now - p.coop_sent < 100'000'000)) ||
+        (held && p.coop_was_held && now - p.coop_sent < 50'000'000)) {
+        return;
+    }
+    CoopTether t{};
+    t.begin = now - p.start < 200'000'000;
+    t.held = held;
+    t.clear = p.input.clear;
+    const Body::Vec3 grip = p.input.grip - p.status.original_root;
+    const Body::Vec3 all[6] = {grip, p.input.velocity, p.input.lever, p.coop_contact, p.coop_launch,
+                               p.status.pelvis - p.status.original_root};
+    float* const to[6] = {t.grip, t.velocity, t.lever, t.contact, t.launch, t.pelvis};
+    for (int i = 0; i < 6; ++i) {
+        to[i][0] = all[i].x, to[i][1] = all[i].y, to[i][2] = all[i].z;
+    }
+    t.scale = p.input.scale;
+    t.rope = p.coop_rope;
+    t.power = p.budget.power;
+    t.strength = p.input.strength;
+    CoopEnemyTether(p.handle, t);
+    p.coop_sent = now;
+    p.coop_was_held = held;
+    p.coop_end_sent = !held;
+}
 
 static bool BeginLivingImpact(u8* target, const ArmHookInput& in, Body::Vec3 contact, float rope,
                               Body::Vec3 launch_velocity, LivingImpact source,
@@ -1414,7 +1542,7 @@ static bool BeginLivingImpact(u8* target, const ArmHookInput& in, Body::Vec3 con
     const bool free_fling = source != LivingImpact::Tether;
     const bool hammer = source == LivingImpact::Hammer;
     if (!g_installed || !g_toggle_ragdoll ||
-        !IsStaggerSpeedInstalled() || !Plausible(target) || (!free_fling && !in.held) || !in.clear || !in.player ||
+        !StaggerHoldsRagdolls() || !Plausible(target) || (!free_fling && !in.held) || !in.clear || !in.player ||
         !Body::IsFinite(launch_velocity) || (free_fling && Body::LengthSq(launch_velocity) <= 0.f) ||
         !Body::IsFinite(contact) || !Body::IsFinite(in.grip) || !Body::IsFinite(in.velocity) ||
         !std::isfinite(in.scale) || in.scale < .25f || in.scale > 4.f)
@@ -1476,6 +1604,9 @@ static bool BeginLivingImpact(u8* target, const ArmHookInput& in, Body::Vec3 con
     p.offset = Body::Rotate(Body::Conjugate(Body::Normalize(contact_rotation)),
                             contact - contact_com);
     p.length = rope >= 0.f ? rope : Body::Length(contact - in.grip) / in.scale;
+    p.remote = t_coop_remote_tether;
+    p.coop_rope = p.length;
+    p.coop_launch = launch_velocity;
     if ((!hammer && (!std::isfinite(p.length) || p.length < AmygdalanHook::MinRopeM ||
                      p.length > AmygdalanHook::MaxRopeM)) ||
         !Position(target, p.status.original_root))
@@ -1491,12 +1622,50 @@ static bool BeginLivingImpact(u8* target, const ArmHookInput& in, Body::Vec3 con
     p.status.root = p.status.original_root;
     p.status.point = contact;
     p.status.attached = !free_fling;
+    p.coop_contact = contact - p.status.original_root;
     g_arm = p;
+    CoopTetherOut(g_arm, now); // (co-op: the others' games take it up on their own ragdoll)
     if (!hammer)
         g_haul_owner.Store({reinterpret_cast<u64>(target), in.player, in.target});
     g_watch[HookSlot].store(reinterpret_cast<u64>(ctrl), std::memory_order_release);
     g_arm_target.store(reinterpret_cast<u64>(target), std::memory_order_release);
+    if (free_fling && !t_coop_remote_throw) {
+        // Co-op: the game does not carry a living ragdoll (measured 2026-12-09): the others' games
+        // throw their copy of it too.
+        const Body::Vec3 o = contact - p.status.original_root;
+        // (In the game's own metres a second: our world scale taken out here, 1 on the receiver.)
+        const Body::Vec3 v = p.launch_velocity * in.scale;
+        CoopEnemyThrown(in.target, o.x, o.y, o.z, v.x, v.y, v.z);
+    }
     return true;
+}
+
+bool CoopRemoteThrow(u8* target, Body::Vec3 offset, Body::Vec3 velocity) {
+    if (!g_installed || !Plausible(target) || !Body::IsFinite(offset) || !Body::IsFinite(velocity) ||
+        g_arm_target.load(std::memory_order_acquire) || RagdollKillPending(target)) {
+        return false;
+    }
+    Body::Vec3 root{};
+    u8* const world = Read<u8*>(g_base + 0x553E878); // WorldChrMan: the hunter this copy plays
+    u8* const me = Plausible(world) ? Read<u8*>(world + 0x60) : nullptr;
+    if (!Position(target, root) || !Plausible(me)) {
+        return false;
+    }
+    // A throw off the wire: never faster than our own hardest (6 m/s; its bytes allow 22).
+    if (const float speed = Body::Length(velocity); speed > 6.f) {
+        velocity = velocity * (6.f / speed);
+    }
+    ArmHookInput in{};
+    in.ns = NowNs();
+    in.player = reinterpret_cast<u64>(me);
+    in.target = Read<u32>(target + OffsetHandle);
+    in.clear = true;
+    in.scale = 1.f;
+    in.grip = root + offset;
+    t_coop_remote_throw = true;
+    const bool ok = BeginLivingImpact(target, in, root + offset, 0.f, velocity, LivingImpact::Hammer);
+    t_coop_remote_throw = false;
+    return ok;
 }
 
 bool BeginArmHook(u8* target, const ArmHookInput& in, Body::Vec3 contact, float rope,
@@ -1570,9 +1739,185 @@ void UpdateArmHook(const ArmHookInput& in) {
     if (!g_arm_target.load(std::memory_order_acquire))
         return;
     std::scoped_lock lock{g_recovery_mutex};
-    if (!g_arm.ctrl || g_arm.free_fling)
+    if (!g_arm.ctrl || g_arm.free_fling || g_arm.remote) // (another player's: his hand, not ours)
         return;
-    AmygdalanHook::ContinueHold(g_arm.input, in, NowNs());
+    const s64 now = NowNs();
+    AmygdalanHook::ContinueHold(g_arm.input, in, now);
+    CoopTetherOut(g_arm, now);
+}
+
+namespace {
+struct RemoteTether {
+    u32 handle{};
+    ArmHookInput in{};
+    s64 packet_ns{};
+};
+RemoteTether g_remote_tether; // the game thread
+} // namespace
+
+bool CoopRemoteTether(u8* target, const CoopTether& t) {
+    if (!g_installed || !Plausible(target)) {
+        return false;
+    }
+    const s64 now = NowNs();
+    const u32 handle = Read<u32>(target + OffsetHandle);
+    ArmHookInput in{};
+    in.ns = now;
+    in.player = CoopRemoteHolder;
+    in.target = handle;
+    in.velocity = {t.velocity[0], t.velocity[1], t.velocity[2]};
+    in.lever = {t.lever[0], t.lever[1], t.lever[2]};
+    if (Body::LengthSq(in.lever) > .25f) {
+        in.lever = Body::Normalize(in.lever);
+    } else {
+        in.lever = {};
+    }
+    in.scale = t.scale;
+    in.strength = std::clamp(t.strength, 0, 99);
+    in.held = t.held;
+    in.clear = t.clear;
+    const Body::Vec3 grip{t.grip[0], t.grip[1], t.grip[2]};
+    if (!Body::IsFinite(grip) || !Body::IsFinite(in.velocity) || !Body::IsFinite(in.lever)) {
+        return false;
+    }
+    {
+        std::scoped_lock lock{g_recovery_mutex};
+        if (g_arm.ctrl && g_arm.remote && g_arm.handle == handle) {
+            // Ours already: his hand moved, or let go.
+            in.grip = g_arm.status.original_root + grip;
+            if (const Body::Vec3 pelvis{t.pelvis[0], t.pelvis[1], t.pelvis[2]}; Body::IsFinite(pelvis)) {
+                g_arm.coop_pelvis = g_arm.status.original_root + pelvis;
+                g_arm.coop_pelvis_ns = now;
+            }
+            g_remote_tether = {handle, in, now};
+            AmygdalanHook::ContinueHold(g_arm.input, in, now);
+            return true;
+        }
+    }
+    if (!t.held || !t.clear || g_arm_target.load(std::memory_order_acquire) || RagdollKillPending(target)) {
+        return false; // (nothing starts from a let-go; the one slot is ours or a kill's)
+    }
+    Body::Vec3 root{};
+    if (!Position(target, root)) {
+        return false;
+    }
+    in.grip = root + grip;
+    const Body::Vec3 contact = root + Body::Vec3{t.contact[0], t.contact[1], t.contact[2]};
+    // The yank's first stroke only from his start (a hold taken up late is pulled, not struck
+    // again), and never harder than our own hardest.
+    Body::Vec3 launch = t.begin ? Body::Vec3{t.launch[0], t.launch[1], t.launch[2]} : Body::Vec3{};
+    if (const float speed = Body::Length(launch); speed > 6.f) {
+        launch = launch * (6.f / speed);
+    }
+    t_coop_remote_throw = true;
+    t_coop_remote_tether = true;
+    const bool ok = BeginLivingImpact(target, in, contact, t.rope, launch, LivingImpact::Tether,
+                                      {0, std::clamp(t.power, 0.f, 1.1f)});
+    t_coop_remote_tether = false;
+    t_coop_remote_throw = false;
+    if (ok) {
+        g_remote_tether = {handle, in, now};
+        LOG_INFO(Core, "VR Arm hook: {:#x} limp on another player's tether here too (rope {:.2f} m{})", handle,
+                 t.rope, t.begin ? "" : ", taken up late");
+    }
+    return ok;
+}
+
+bool CoopRemoteKill(u8* target, const CoopKill& k) {
+    if (!g_installed || !Plausible(target)) {
+        return false;
+    }
+    Pending p{};
+    p.remote = true;
+    p.target = target;
+    p.handle = Read<u32>(target + OffsetHandle);
+    p.chr_id = Read<s32>(target + OffsetChrId);
+    p.npc = Read<s32>(target + OffsetNpcParam);
+    p.kind = "another player's";
+    u8* const ctrl = RagdollCtrl(target);
+    if (ctrl == nullptr || !R::ChrCanRagdoll(p.chr_id) || !Position(target, p.target_pos)) {
+        return false;
+    }
+    const R::Vec3 hit{k.hit[0], k.hit[1], k.hit[2]}, killer{k.killer[0], k.killer[1], k.killer[2]};
+    const R::Vec3 blade{k.blade_vel[0], k.blade_vel[1], k.blade_vel[2]};
+    if (!Body::IsFinite(hit) || !Body::IsFinite(killer) || !Body::IsFinite(blade) ||
+        !std::isfinite(k.hit_speed) || !std::isfinite(k.tip_speed)) {
+        return false;
+    }
+    p.hit = p.target_pos + hit;
+    p.hunter_pos = p.target_pos + killer;
+    p.blade = k.blade;
+    p.blade_vel = blade;
+    p.hit_speed = std::clamp(k.hit_speed, 0.f, 51.f);
+    p.tip_speed = std::clamp(k.tip_speed, 0.f, 51.f);
+    p.stake_blast = k.stake_blast;
+    p.spear_shot = k.spear_shot;
+    p.charged = k.charged;
+    p.swing = k.swing;
+    p.push_attack = static_cast<R::PushAttack>(std::clamp(k.push, 0, 4));
+    p.ctrl = ctrl;
+    p.ring_next = RingWrite(target);
+    p.armed_ns = NowNs();
+    p.phase = Phase::Armed;
+    ArmPending(p, target, ctrl);
+    return true;
+}
+
+bool CoopRemotePlace(u8* target, Body::Vec3 place) {
+    Body::Vec3 at{};
+    if (!Plausible(target) || !Body::IsFinite(place) || Hp(target) <= 0 || InThrow(target) ||
+        g_arm_target.load(std::memory_order_acquire) == reinterpret_cast<u64>(target) ||
+        !PushInstalled() || !Position(target, at)) {
+        return false; // (our own ragdoll of it still runs: his next one)
+    }
+    const float dx = place.x - at.x, dz = place.z - at.z;
+    const float off = std::hypot(dx, dz);
+    if (!(off > .05f) || off > 3.f) {
+        return false; // there already, or too far for a slide (the game's own sync has it)
+    }
+    const bool ok = PushChr(target, dx, dz, off, .25f);
+    LOG_INFO(Core, "VR coop: {:#x} stands {:.2f} m from where the game that held it has it: {}",
+             Read<u32>(target + OffsetHandle), off, ok ? "moved there" : "not moved (no push)");
+    return ok;
+}
+
+void CoopRemoteTetherTick() {
+    const s64 now = NowNs();
+    if (const u32 settle = g_coop_settle.handle.load(std::memory_order_acquire); settle != 0) {
+        constexpr s64 At[3] = {0, 1'000'000'000, 2'500'000'000};
+        const int done = g_coop_settle.done.load(std::memory_order_relaxed);
+        if (now - g_coop_settle.start.load(std::memory_order_relaxed) >= At[done]) {
+            u8* const chr = reinterpret_cast<u8*>(g_coop_settle.chr.load(std::memory_order_relaxed));
+            Body::Vec3 at{};
+            const bool ok = Plausible(chr) && Read<u32>(chr + OffsetHandle) == settle && Hp(chr) > 0 &&
+                            Position(chr, at);
+            if (ok) {
+                CoopEnemyPlace(settle, at.x, at.y, at.z);
+            }
+            LOG_INFO(Core, "VR coop: {:#x} stands at ({:.2f}, {:.2f}, {:.2f}) after its ragdoll, said to the other player(s) ({} of 3){}",
+                     settle, at.x, at.y, at.z, done + 1, ok ? "" : ": not said (gone)");
+            if (done + 1 >= 3) {
+                g_coop_settle.handle.store(0, std::memory_order_release);
+            } else {
+                g_coop_settle.done.store(done + 1, std::memory_order_relaxed);
+            }
+        }
+    }
+    if (g_remote_tether.handle == 0) {
+        return;
+    }
+    std::scoped_lock lock{g_recovery_mutex};
+    if (!g_arm.ctrl || !g_arm.remote || g_arm.handle != g_remote_tether.handle || !g_arm.input.held) {
+        g_remote_tether = {}; // over (let go, recovered, or the slot is another's)
+        return;
+    }
+    if (now - g_remote_tether.packet_ns > 250'000'000) {
+        g_remote_tether = {}; // his packets stopped: the hold runs out by itself (stale input)
+        return;
+    }
+    ArmHookInput in = g_remote_tether.in;
+    in.ns = now; // (his hand as he last said it, fresh between his packets)
+    AmygdalanHook::ContinueHold(g_arm.input, in, now);
 }
 
 ArmHookStatus ArmHookNow() {
@@ -1890,6 +2235,15 @@ void SeverOnPlayerHit(u8* res, u8* player, float damage) {
              info.blade ? "" : " (no blade pose)");
 }
 
+// A flat copy (VR off) in co-op: the same hooks for the living ragdolls the other players' games
+// send (a hammer's knockdown, the Arm's fling and haul). Nothing of its own arms one: the final
+// damage detour that would is not installed there.
+static bool g_flat_coop = false;
+void InstallRagdollForFlatCoop(VAddr base, u64 size) {
+    g_flat_coop = true;
+    InstallRagdoll(base, size);
+}
+
 void InstallRagdoll(VAddr base, u64 size) {
     if (g_code) {
         return;
@@ -1912,7 +2266,7 @@ void InstallRagdoll(VAddr base, u64 size) {
     // Installed whatever melee_kill_ragdoll says at the start: the VR page (Assists > Instant
     // ragdoll) switches it live, and the damage detour reads it at every hit (RagdollOnPlayerHit).
     // Off, nothing is armed: the entry's compares find no watched ChrCtrl.
-    if (!IsOffhandDamageInstalled()) {
+    if (!g_flat_coop && !IsOffhandDamageInstalled()) {
         LOG_WARNING(Core, "VR ragdoll: not installed (the final-damage detour is not in): every "
                           "death the game's own");
         return;

@@ -566,6 +566,25 @@ static bool LightingBufferImpl(Upload& stream, const float* source, u32 size,
     if (world_scale) *world_scale = record.world_scale;
     return true;
 }
+void PublishFlatLightInverse(const float* source, u32 size, u64 record_id) {
+    static u64 published_record = ~0ull;
+    if (source == nullptr || size < 64 || record_id == 0 || record_id == published_record ||
+        NativeProjection::RecognizeLighting({source, size / sizeof(float)}) !=
+            NativeProjection::LightingLayout::Light) {
+        return;
+    }
+    std::array<float, 16> m{};
+    std::memcpy(m.data(), source, sizeof(m));
+    for (const float v : m) {
+        if (!std::isfinite(v)) {
+            return;
+        }
+    }
+    published_record = record_id;
+    std::scoped_lock lock{g_light_inverse_mutex};
+    g_light_inverse = {m, m};
+    g_light_inverse_valid = true;
+}
 bool LightInverseProjections(std::array<std::array<float, 16>, 2>& out) {
     std::scoped_lock lock{g_light_inverse_mutex};
     if (!g_light_inverse_valid) return false;

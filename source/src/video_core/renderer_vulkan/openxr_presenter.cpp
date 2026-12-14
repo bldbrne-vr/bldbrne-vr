@@ -8,6 +8,7 @@
 // https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
 // and meet the conditions of the licence you choose.
 
+#include "core/vr/bloodborne_coop.h"
 #include "core/vr/graphics_settings.h"
 #include "core/vr/eye_distance.h"
 #include "core/vr/eye_history.h"
@@ -178,6 +179,7 @@
 #include "core/vr/vr_page_runtime.h"
 #include "core/vr/menu_exit_input.h"
 #include "core/vr/motion_record.h"
+#include "core/vr/keyboard_channel.h"
 #include "core/vr/lamp_channel.h"
 #include "core/vr/soft_save_channel.h"
 #include "core/vr/whip_moves.h"
@@ -1652,6 +1654,7 @@ struct OpenXRPresenter::Impl {
         // DIBR (stereo_mode 2): both eyes of one game frame, the left in `swapchain`, the right in
         // RightSwapchain (image `right_index`), released and published together.
         bool stereo{false};
+        bool native{false};
         bool edges_baked{false}; // StereoEyes::edges_baked (the present thread's copy)
         u32 right_index{};
         // A menu panel frame (FrameTag::menu), in PanelSwapchain, and the horizontal FOV (degrees)
@@ -1915,6 +1918,7 @@ struct OpenXRPresenter::Impl {
         StopWarpDoneWatcher();
         late.Shutdown();
         eye_cant.Shutdown();
+        present_eye_transform.Shutdown();
         if (warp_done_semaphore) {
             late.SetDoneSemaphore({});
             instance.GetDevice().destroySemaphore(warp_done_semaphore);
@@ -5771,7 +5775,9 @@ struct OpenXRPresenter::Impl {
         // the menu controls stay 100 ms after a close (the game's own close already takes about
         // 0.2 s, so a roll right after closing a menu is still a roll).
         const bool lamp_owned = VR::Lamps::Mailbox().Input().has_value();
-        const bool menu_open = VR::IsGameMenuOpen() || lamp_owned || VR::SoftSave::Mailbox().Prompt();
+        // (The game's Chalice Glyph box keeps the menu controls while the headset keyboard is up.)
+        const bool menu_open = VR::IsGameMenuOpen() || lamp_owned || VR::SoftSave::Mailbox().Prompt() ||
+                               VR::Keyboard::Mailbox().Busy();
         const float closed_for = menu_closed_time;
         menu_closed_time = menu_open ? 0.0f : std::min(menu_closed_time + dt, 10.0f);
         const bool game_menu = menu_open || (menu_context && menu_closed_time < 0.1f);
@@ -9741,8 +9747,8 @@ struct OpenXRPresenter::Impl {
                 (melee.Pending() || melee_left.Pending() || hand_speed > 1.5f ||
                  relative_speed(left) > 1.5f);
         }
-        const s32 full_ms = settings.lean_iframes_ms +
-                            (blade_hit ? static_cast<s32>(VR::DualBlades::LeanExtraMs) : 0);
+        const s32 full_ms =
+            VR::DualBlades::FullLeanMs(settings.lean_iframes_ms, split != 0, blade_hit != 0);
         // The early lean: a short grant at once, extended by the full lean (lean_dodge.h EarlyMs).
         // It takes 0.1 m/s less than the full lean (and 4.5 cm: Config's own default).
         iframes_config.early_hold_s = VR::Lean::EarlyHoldS;
@@ -9773,7 +9779,8 @@ struct OpenXRPresenter::Impl {
             dodge_side = VR::DodgeGlow::OfLean(iframes_out.angle_deg);
             // (Never past the player's own lean_iframes_ms: a code review, 2026-11-20.)
             const u32 early_ms = VR::DualBlades::EarlyGrantMs(
-                static_cast<u32>(std::max(settings.lean_iframes_ms, 0)), blade_hit != 0);
+                static_cast<u32>(std::max(settings.lean_iframes_ms, 0)), split != 0,
+                blade_hit != 0);
             const bool granted = early_ms > 0 && VR::Bloodborne::IframesLeanGrant(early_ms, name);
             iframes_granted_t = input.t;
             iframes_granted_duck = false;
@@ -9795,7 +9802,8 @@ struct OpenXRPresenter::Impl {
                                                              blade_hit, true, ordinary_full);
             iframes_full_until = granted ? iframes_early_t + full_ms * 0.001 : -1.0;
             iframes_blade_variation = granted && blade_hit ? split : 0;
-            iframes_long_bonus_ms = VR::DualBlades::LongBonusMs(full_ms);
+            iframes_long_bonus_ms =
+                VR::DualBlades::LongBonusMs(full_ms, split != 0, blade_hit != 0);
             iframes_early_t = -1.0;
             LOG_INFO(Core,
                      "VR lean: I-FRAMES extended by the full lean: {} ms more ({} ms in all) {} | "
@@ -9837,7 +9845,8 @@ struct OpenXRPresenter::Impl {
             iframes_granted_duck = false;
             iframes_full_until = granted ? input.t + full_ms * 0.001 : -1.0;
             iframes_blade_variation = granted && blade_hit ? split : 0;
-            iframes_long_bonus_ms = VR::DualBlades::LongBonusMs(full_ms);
+            iframes_long_bonus_ms =
+                VR::DualBlades::LongBonusMs(full_ms, split != 0, blade_hit != 0);
             LOG_INFO(Core,
                      "VR lean: I-FRAMES {} ms {} ({:+.0f} deg from the view) | head {:.2f} "
                      "m/s travel {:.2f} m yaw {:.0f} deg/s{}",
@@ -11688,6 +11697,7 @@ struct OpenXRPresenter::Impl {
         c.crush_cfg.hold_s = qs.crush_hold_ms * 0.001f;
         c.shake = qs.use_shake;
         c.shake_choir = qs.shake_choir_bell;
+        c.bell_direct = qs.bell_direct;
         c.shake_cfg.strokes = qs.shake_strokes;
         c.shake_cfg.window_s = qs.shake_window_ms * 0.001f;
         c.shake_cfg.ang_hi = qs.shake_wrist;
@@ -15659,13 +15669,16 @@ struct OpenXRPresenter::Impl {
         // must never become a canned R1 because the status was a moment late.
         const bool fresh = have && now - st.ns < 250'000'000;
         const bool held = melee_physical && have && now - st.ns < 2'000'000'000;
-        const bool physical = fresh ? st.physical && st.ok : held;
+        // Co-op with a player whose build cannot draw our arms: the game's own attacks, which he sees.
+        const bool plain_peer = VR::Bloodborne::CoopPlainPeer();
+        const bool physical = !plain_peer && (fresh ? st.physical && st.ok : held);
         if (fresh && st.variation >= 0) {
             melee_variation = st.variation; // the combo budget's pace (UpdatePhysicalMelee)
             melee_form_b = st.form_b;
             melee_charged_row = st.charged_melee;
         }
         const char* why = physical      ? ""
+                          : plain_peer  ? "a player here cannot see your arms"
                           : !fresh      ? "no game status"
                           : !st.physical ? "not installed"
                                          : st.why;
@@ -15869,6 +15882,9 @@ struct OpenXRPresenter::Impl {
         ti.stroke_live = melee_left.StrokeLive();
         ti.stroke = melee_left.CurrentStroke();
         ti.cocked = melee_left.CurrentCocked();
+        ti.hand_tracked = input.pos_valid && input.head_ok;
+        ti.stroke_hand_lost = melee_left.CurrentHandLost();
+        ti.result_hand_lost = out.stats.travel_est;
         ti.recovery = melee_left.Recovery();
         ti.blade_rate = melee_left.Rate();
         ti.stroke_peak = melee_left.StrokePeak();
@@ -15904,6 +15920,11 @@ struct OpenXRPresenter::Impl {
         tc.budget.quick_charges = ms.budget_quick_charges;
         tc.budget.quick_s = ms.budget_quick_s;
         tc.budget.miss_refund = ms.budget_miss_refund;
+        tc.budget.chain_pct = ms.budget_chain_pct;
+        tc.budget.chain_rest_s = ms.budget_chain_rest_s;
+        tc.budget.chain_free = ms.budget_chain_free;
+        tc.budget.extra_s = 0.001f * M::BudgetExtraMs(melee_variation, recover, ms.budget_extra_ms,
+                                                      ms.budget_extra_large_ms);
         if (dual_hands) {
             DualBudget(tc.budget, ms); // its own (PayFrom nullptr)
         }
@@ -16202,6 +16223,7 @@ struct OpenXRPresenter::Impl {
         p.tip_speed = w.tip_speed;
         p.tip_peak = w.tip_peak;
         p.hand_peak = w.hand_peak;
+        p.hand_tracking_lost = w.hand_tracking_lost;
         p.arc_peak = w.arc_peak;
         p.since_counted_s = w.since_counted;
         p.open_ns = melee_left_open_ns;
@@ -16827,6 +16849,7 @@ struct OpenXRPresenter::Impl {
         p.tip_sample_ns = melee_tip_sample_ns;
         p.tip_peak = w.tip_peak;
         p.hand_peak = w.hand_peak;
+        p.hand_tracking_lost = w.hand_tracking_lost;
         p.arc_peak = w.arc_peak;
         p.since_counted_s = w.since_counted;
         p.open_ns = melee_open_ns;
@@ -16844,7 +16867,9 @@ struct OpenXRPresenter::Impl {
         p.budget_used = w.charges;
         p.budget_left = w.left;
         p.budget_cap = w.capacity;
-        p.budget_refill_s = w.refill_s;
+        p.budget_refill_s = w.refill_s * w.chain_scale;
+        p.budget_chain_scale = w.chain_scale;
+        p.budget_chain_step = w.chain_step;
         p.budget_late = w.late;
         p.budget_downgraded = w.downgraded;
         p.powered = w.powered;
@@ -17558,6 +17583,15 @@ struct OpenXRPresenter::Impl {
                     cfg.offset_s = ms.budget_offset_ms * .001f;
                     cfg.quick_charges = ms.budget_quick_charges;
                     cfg.quick_s = ms.budget_quick_s;
+                    cfg.chain_pct = ms.budget_chain_pct;
+                    cfg.chain_rest_s = ms.budget_chain_rest_s;
+                    cfg.chain_free = ms.budget_chain_free;
+                    cfg.extra_s = 0.001f * VR::Melee::BudgetExtraMs(
+                                               melee_variation,
+                                               VR::Melee::PaceRecover(
+                                                   VR::Melee::FindPace(melee_variation), melee_form_b,
+                                                   VR::Melee::MoveKind::Light),
+                                               ms.budget_extra_ms, ms.budget_extra_large_ms);
                     melee_window.ResolveLightAttack(e.serial, cfg);
                 }
                 break;
@@ -18274,6 +18308,8 @@ struct OpenXRPresenter::Impl {
         ti.heavy_speed = melee_heavy_speed;
         ti.stroke_hand_peak = melee.CurrentHandPeak();
         ti.stroke_hand_lost = melee.CurrentHandLost();
+        ti.hand_tracked = right.valid && gesture.head_ok;
+        ti.result_hand_lost = out.stats.travel_est;
         ti.fired_hand_peak = out.fired ? out.stats.vpeak : 0.0f;
         ti.armed_speed = melee_armed_speed;
         ti.recovery = melee.Recovery(); // bringing the weapon back: no window
@@ -18347,6 +18383,14 @@ struct OpenXRPresenter::Impl {
         tc.budget.quick_charges = ms.budget_quick_charges;
         tc.budget.quick_s = ms.budget_quick_s;
         tc.budget.miss_refund = ms.budget_miss_refund;
+        tc.budget.chain_pct = ms.budget_chain_pct;
+        tc.budget.chain_rest_s = ms.budget_chain_rest_s;
+        tc.budget.chain_free = ms.budget_chain_free;
+        tc.budget.extra_s = 0.001f * M::BudgetExtraMs(
+                                         melee_variation,
+                                         M::PaceRecover(M::FindPace(melee_variation), melee_form_b,
+                                                        M::MoveKind::Light),
+                                         ms.budget_extra_ms, ms.budget_extra_large_ms);
         if (DualSplit() && ms.dual_hands) {
             DualBudget(tc.budget, ms); // the left hand has one of its own (UpdateLeftMelee)
         }
@@ -22209,9 +22253,10 @@ struct OpenXRPresenter::Impl {
     // into the image slot that is not on display (left) and the right swapchain, each at its
     // crop's place, so the submission (FOV, imageRect, pose) is exactly CopyFrame's for that
     // frame. ReleaseFrame releases and publishes both at once. Eyes that do not fit the
-    // swapchains go through CopyFrame instead (the centre image to both eyes).
+    // swapchains go through CopyFrame for DIBR. Native eyes retain their individual projections.
     bool CopyStereoFrame(vk::CommandBuffer cmdbuf, const OpenXRPresenter::StereoEyes& eyes,
-                         vk::Image source, vk::Extent2D extent, const VR::FrameTag& tag) {
+                         vk::Image source, vk::Extent2D extent, const VR::FrameTag& tag,
+                         MasterSemaphore& present_gpu) {
         CopyTimer timer{*this};
         pending = {};
         if (!ready || !tag.valid || extent.width == 0 || extent.height == 0) {
@@ -22224,6 +22269,55 @@ struct OpenXRPresenter::Impl {
         u32 left_index = 0;
         u32 right_index = 0;
         pending.seq = tag.seq;
+        const bool turn = eyes.native && TurnEyes(tag.record);
+        std::array<bool, 2> transform{};
+        std::array<XrFovf, 2> source_fovs{};
+        std::array<XrFovf, 2> output_fovs{};
+        std::array<vk::Rect2D, 2> destinations{};
+        for (u32 i = 0; i < 2; ++i) {
+            const auto& f = eyes.crop[i].fov;
+            source_fovs[i] = output_fovs[i] =
+                {f.angle_left, f.angle_right, f.angle_up, f.angle_down};
+            destinations[i] = eyes.crop[i].rect;
+        }
+        if (eyes.native && !mirror_world) {
+            // EnsureSwapchains uses this same size. Prepare working images before acquiring
+            // either eye or locking the queues used by the compositor.
+            const auto limit = VrXrSize::CentreSwapchain({extent.width, extent.height},
+                                                         {max_swapchain_w, max_swapchain_h}).size;
+            if (limit.width < 2 || limit.height < 2) {
+                return false;
+            }
+            // Each native image contains one entire eye, including any upscale.
+            // Its former position in the guest frame does not belong in the XR image.
+            for (u32 i = 0; i < 2; ++i) {
+                if (!eyes.image[i] || !eyes.extent[i].width || !eyes.extent[i].height ||
+                    !VR::EyeFov::Valid(eyes.crop[i].fov)) {
+                    return false;
+                }
+                auto out = eyes.extent[i];
+                if (turn) {
+                    const auto& f = tag.record.eye_located_fov[i];
+                    output_fovs[i] = {f.angle_left, f.angle_right, f.angle_up, f.angle_down};
+                    const auto size = VrEyeCant::Extent(output_fovs[i], source_fovs[i], out);
+                    out = vk::Extent2D{std::min(out.width, size.width),
+                                       std::min(out.height, size.height)};
+                }
+                const auto fit = VrXrSize::FitEye({out.width, out.height}, limit);
+                destinations[i] = vk::Rect2D{{0, 0}, {fit.width, fit.height}};
+                transform[i] = turn || destinations[i].extent != eyes.extent[i];
+                if (transform[i]) {
+                    if (!present_eye_transform_tried) {
+                        present_eye_transform_tried = true;
+                        present_eye_transform.Init(instance.GetDevice(), instance.GetAllocator());
+                    }
+                    if (!present_eye_transform.PrepareCopy(i, false, eyes.extent[i],
+                                                           destinations[i].extent, &present_gpu)) {
+                        return false; // Keep the last complete pair.
+                    }
+                }
+            }
+        }
         {
             const Common::Log::DeferScope log_defer; // its log lines: once the lock is released
             const LockTrace::Start lock_start;
@@ -22245,8 +22339,8 @@ struct OpenXRPresenter::Impl {
                 HoldUnflipped("the stereo copy"); // left-handed play: never unflipped eyes
                 return false;
             }
-            bool fits = swapchain_extent == extent && !scaler_image;
-            for (u32 i = 0; i < 2 && fits; ++i) {
+            bool fits = eyes.native || (swapchain_extent == extent && !scaler_image);
+            for (u32 i = 0; !eyes.native && i < 2 && fits; ++i) {
                 const vk::Rect2D& rect = eyes.crop[i].rect;
                 fits = eyes.image[i] && eyes.extent[i] == rect.extent && rect.offset.x >= 0 &&
                        rect.offset.y >= 0 && rect.offset.x + rect.extent.width <= extent.width &&
@@ -22333,19 +22427,25 @@ struct OpenXRPresenter::Impl {
         for (u32 i = 0; i < 2; ++i) {
             // Same-size 32-bit formats: a bit copy (the warp wrote sRGB-encoded bytes in the
             // swapchain's byte order).
-            const vk::Rect2D& rect = eyes.crop[i].rect;
-            const vk::ImageCopy region{
-                .srcSubresource = layers,
-                .srcOffset = {0, 0, 0},
-                .dstSubresource = layers,
-                .dstOffset = {rect.offset.x, rect.offset.y, 0},
-                .extent = {eyes.extent[i].width, eyes.extent[i].height, 1},
-            };
-            cmdbuf.copyImage(eyes.image[i], vk::ImageLayout::eTransferSrcOptimal, xr_images[i],
-                             vk::ImageLayout::eTransferDstOptimal, region);
+            const auto& rect = destinations[i];
+            if (transform[i]) {
+                const auto& q = record.eye_cant[i];
+                const auto rotation =
+                    turn ? XrQuaternionf{q.x, q.y, q.z, q.w} : XrQuaternionf{0, 0, 0, 1};
+                present_eye_transform.RecordPreparedCopy(cmdbuf, i, eyes.image[i], {},
+                    eyes.extent[i], source_fovs[i], xr_images[i], rect.extent, output_fovs[i], rotation);
+            } else {
+                const vk::ImageCopy region{
+                    .srcSubresource = layers,
+                    .dstSubresource = layers,
+                    .dstOffset = {rect.offset.x, rect.offset.y, 0},
+                    .extent = {eyes.extent[i].width, eyes.extent[i].height, 1},
+                };
+                cmdbuf.copyImage(eyes.image[i], vk::ImageLayout::eTransferSrcOptimal, xr_images[i],
+                                 vk::ImageLayout::eTransferDstOptimal, region);
+            }
             pending.projections[i] = {
-                {eyes.crop[i].fov.angle_left, eyes.crop[i].fov.angle_right,
-                 eyes.crop[i].fov.angle_up, eyes.crop[i].fov.angle_down},
+                output_fovs[i],
                 {{rect.offset.x, rect.offset.y},
                  {static_cast<s32>(rect.extent.width), static_cast<s32>(rect.extent.height)}}};
             if (StampsEnabled()) {
@@ -22372,13 +22472,15 @@ struct OpenXRPresenter::Impl {
             const VR::Vec3 offset = VR::Rotate(orientation, VR::Vec3{side, 0.0f, 0.0f});
             const auto& p = record.head_position;
             pending.eye_poses[i] =
-                ToXr(orientation, {p.x + offset.x, p.y + offset.y, p.z + offset.z});
+                ToXr(turn ? Multiply(orientation, record.eye_cant[i]) : orientation,
+                     {p.x + offset.x, p.y + offset.y, p.z + offset.z});
         }
         pending.aspect = static_cast<float>(extent.width) / static_cast<float>(extent.height);
         LogProjection(record, record.aspect > 0.0f ? record.aspect : pending.aspect,
                       pending.aspect, extent, pending.projections);
         pending.active = true;
         pending.stereo = true;
+        pending.native = eyes.native;
         pending.edges_baked = eyes.edges_baked;
         pending.swapchain = left;
         pending.image_index = left_index;
@@ -22468,6 +22570,7 @@ struct OpenXRPresenter::Impl {
             content[1] = {true, pending.eye_poses[1], pending.projections[1], RightSwapchain,
                           pending.source};
             content[0].dibr = content[1].dibr = true;
+            content[0].native = content[1].native = pending.native;
             // A plain copy (the present thread's fallback): nothing composed into these eyes.
             shown_ui_composed = shown_overlay_composed = shown_page_composed = false;
             shown_edges_baked = pending.edges_baked;
@@ -30037,6 +30140,8 @@ struct OpenXRPresenter::Impl {
     // Canted displays: the game-rate pair's eyes turned into their own views (RecordStereoCopy;
     // initialized at the first canted pair, once).
     VrEyeCant eye_cant;
+    VrEyeCant present_eye_transform; // The present queue owns its working images.
+    bool present_eye_transform_tried{false};
     bool eye_cant_tried{false};
     // vr.ini vignette_in_warp: this frame's vignettes for the late warp (DrawOverlay ->
     // LateWarp), whether the last frame's warp could take them (Submit / LateWarp), and
@@ -30418,8 +30523,9 @@ vk::Extent2D OpenXRPresenter::NativeEyeLimit() const {
 
 bool OpenXRPresenter::CopyStereoFrame(vk::CommandBuffer command_buffer, const StereoEyes& eyes,
                                       vk::Image source_image, vk::Extent2D source_extent,
-                                      const VR::FrameTag& tag) {
-    return impl && impl->CopyStereoFrame(command_buffer, eyes, source_image, source_extent, tag);
+                                      const VR::FrameTag& tag, MasterSemaphore& present_gpu) {
+    return impl && impl->CopyStereoFrame(command_buffer, eyes, source_image, source_extent, tag,
+                                         present_gpu);
 }
 
 bool OpenXRPresenter::RecordStereoCopy(vk::CommandBuffer command_buffer, const StereoEyes& eyes,
@@ -30529,7 +30635,7 @@ vk::Extent2D OpenXRPresenter::NativeEyeLimit() const {
     return {};
 }
 bool OpenXRPresenter::CopyStereoFrame(vk::CommandBuffer, const StereoEyes&, vk::Image,
-                                      vk::Extent2D, const VR::FrameTag&) {
+                                      vk::Extent2D, const VR::FrameTag&, MasterSemaphore&) {
     return false;
 }
 bool OpenXRPresenter::RecordStereoCopy(vk::CommandBuffer, const StereoEyes&, const VR::FrameTag&) {

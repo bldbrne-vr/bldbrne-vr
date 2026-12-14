@@ -14,6 +14,7 @@
 #include "common/logging/log.h"
 #include "core/vr/eye_cant.h"
 #include "video_core/host_shaders/vr_eye_cant_comp.h"
+#include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
@@ -230,16 +231,29 @@ bool VrEyeCant::TurnCopy(vk::CommandBuffer cmd, u32 eye, vk::Image src, vk::Imag
                          vk::Extent2D src_extent, const XrFovf& src_fov, vk::Image dst,
                          vk::Extent2D dst_extent, const XrFovf& dst_fov,
                          const XrQuaternionf& cant) {
-    if (!pipeline || eye > 1 || !src || !dst) {
+    if (!src || !dst || !PrepareCopy(eye, bool(src_view), src_extent, dst_extent)) {
         return false;
     }
-    ++calls;
-    Collect(false);
+    RecordPreparedCopy(cmd, eye, src, src_view, src_extent, src_fov, dst, dst_extent, dst_fov, cant);
+    return true;
+}
+
+bool VrEyeCant::PrepareCopy(u32 eye, bool has_src_view, vk::Extent2D src, vk::Extent2D dst,
+                           MasterSemaphore* timeline) {
+    if (!pipeline || eye > 1) {
+        return false;
+    }
+    retirement_tick = timeline ? timeline->CurrentTick() : retirement_tick + 1;
+    Collect(false, timeline);
+    return (has_src_view || EnsureImage(work[eye][0], src)) && EnsureImage(work[eye][1], dst);
+}
+
+void VrEyeCant::RecordPreparedCopy(vk::CommandBuffer cmd, u32 eye, vk::Image src,
+                                   vk::ImageView src_view, vk::Extent2D src_extent,
+                                   const XrFovf& src_fov, vk::Image dst, vk::Extent2D dst_extent,
+                                   const XrFovf& dst_fov, const XrQuaternionf& cant) {
     Image& parallel = work[eye][0];
     Image& turned = work[eye][1];
-    if ((!src_view && !EnsureImage(parallel, src_extent)) || !EnsureImage(turned, dst_extent)) {
-        return false;
-    }
     using L = vk::ImageLayout;
     using S = vk::PipelineStageFlagBits2;
     using A = vk::AccessFlagBits2;
@@ -293,7 +307,6 @@ bool VrEyeCant::TurnCopy(vk::CommandBuffer cmd, u32 eye, vk::Image src, vk::Imag
                       .dstSubresource = ColorLayers,
                       .extent = {dst_extent.width, dst_extent.height, 1},
                   });
-    return true;
 }
 
 bool VrEyeCant::EnsureImage(Image& image, vk::Extent2D extent) {
@@ -301,7 +314,7 @@ bool VrEyeCant::EnsureImage(Image& image, vk::Extent2D extent) {
         return true;
     }
     if (image.image) {
-        retired.push_back({image, calls});
+        retired.push_back({image, retirement_tick});
         image = {};
     }
     const VkImageCreateInfo info{
@@ -354,9 +367,15 @@ void VrEyeCant::Destroy(Image& image) {
     image = {};
 }
 
-void VrEyeCant::Collect(bool all) {
+void VrEyeCant::Collect(bool all, MasterSemaphore* timeline) {
+    if (retired.empty()) {
+        return;
+    }
+    if (timeline && !timeline->IsFree(retired.back().at)) {
+        timeline->Refresh();
+    }
     std::erase_if(retired, [&](Retired& r) {
-        if (!all && calls - r.at < RetireCalls) {
+        if (!all && (timeline ? !timeline->IsFree(r.at) : retirement_tick - r.at < RetireCalls)) {
             return false;
         }
         Destroy(r.image);

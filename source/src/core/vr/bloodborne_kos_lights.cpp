@@ -18,6 +18,7 @@
 #include "core/emulator_settings.h"
 #include "core/file_sys/file_override.h"
 #include "core/file_sys/fs.h"
+#include "core/libraries/np/friends/community_glyphs.h"
 #include "core/vr/bloodborne_cold_one.h"
 #include "core/vr/bloodborne_held.h"
 #include "core/vr/cold_one.h"
@@ -74,18 +75,23 @@ Bytes Pack(const Bytes& original, const VR::TpfPatch::Dcx& dcx, const Bytes& dat
     return VR::TpfPatch::RebuildDcx(original, dcx, stream, static_cast<u32>(data.size()));
 }
 
-void Serve(const char* path, Bytes original, VR::TpfPatch::Dcx dcx, Bytes data) {
+void Serve(const char* path, Bytes original, VR::TpfPatch::Dcx dcx, Bytes data,
+           bool echo_added = false) {
     Core::FileSys::SetFileOverrideDeferred(
         path,
-        [original = std::move(original), dcx, data = std::move(data)]() {
-            return Pack(original, dcx, data);
+        [original = std::move(original), dcx, data = std::move(data), echo_added]() {
+            auto packed = Pack(original, dcx, data);
+            if (echo_added && !packed.empty()) {
+                Libraries::Np::Friends::Glyphs::echo_chalice_ready.store(true, std::memory_order_relaxed);
+            }
+            return packed;
         },
         Tag);
 }
 
 // Our goods rows (Kos Lights, then the Great Cold One), each unless the archive has it, into
 // `bnd`. Returns for each why it was left as it is ("" when added).
-std::array<std::string, 2> AddGoodsRows(Bytes& bnd) {
+std::array<std::string, 2> AddGoodsRows(Bytes& bnd, bool& echo_added) {
     std::array<std::string, 2> why;
     const auto entry = FindBnd4Named(bnd, u"EquipParamGoods.param");
     if (!entry) {
@@ -94,13 +100,29 @@ std::array<std::string, 2> AddGoodsRows(Bytes& bnd) {
     }
     const auto original = EntryData(bnd, *entry);
     Bytes param(original.begin(), original.end());
+    const auto grails = FindBnd4Named(bnd, u"HolygrailExParam.param");
+    const bool echo_config = grails && HasEchoConfig(EntryData(bnd, *grails));
     bool changed = false;
     // `icon_from`: a goods row whose menu icon it takes (none: -1), else `icon`.
-    const auto add = [&param, &changed](s32 goods, s32 icon_from, s32 icon) -> std::string {
+    const auto add = [&param, &changed, echo_config](s32 goods, s32 icon_from, s32 icon) -> std::string {
         std::string w;
         const auto rows = ParamRows(param, w);
         if (!rows) {
             return w;
+        }
+        // Check the original table once, before our own appended rows.
+        if (goods == Goods) {
+            const bool separate = SeparateGoodsRows(param, *rows);
+            for (const auto& row : *rows) {
+                if (row.id < 6100 || row.id >= 6900 || (row.id == 6809 && !echo_config)) {
+                    continue;
+                }
+                const auto data = separate ? std::span<const u8>(param).subspan(row.data, RowSize)
+                                           : CheckedRow(param, *rows, row.id, RowSize);
+                if (IsChalice(data)) {
+                    Libraries::Np::Friends::Glyphs::RegisterGoods(row.id);
+                }
+            }
         }
         if (HasRow(*rows, goods)) {
             return fmt::format("it has goods {} already (the patch is installed, or a mod's own "
@@ -131,11 +153,16 @@ std::array<std::string, 2> AddGoodsRows(Bytes& bnd) {
             if (const auto icon = IconOfRow(param, *rows, VR::ColdOne::EyeIconFrom)) {
                 VR::ColdOne::World().eye_icon = static_cast<s32>(*icon);
             }
+            // A saved altar can outlive the catalog setting or a co-op session.
+            // Supply its missing item on every boot, even offline and in flat mode.
+            echo_added = echo_config && AddEchoChalice(param, *rows);
+            changed |= echo_added;
         }
     }
     if (changed) {
         auto rebuilt = ReplaceBnd4(bnd, *entry, param);
         if (!rebuilt) {
+            echo_added = false;
             for (auto& w : why) {
                 if (w.empty()) {
                     w = "the archive would pass 4 GB";
@@ -203,12 +230,13 @@ std::string PrepareParams(Core::FileSys::MntPoints& mnt) {
     if (!bnd) {
         return "not a DCX that unpacks";
     }
-    const auto goods = AddGoodsRows(*bnd);
+    bool echo_added = false;
+    const auto goods = AddGoodsRows(*bnd, echo_added);
     const std::string crackle = BlankIdleCrackle(*bnd);
     const bool wave = VR::IsEnabled() && VR::Chikage::AddWaveRows(*bnd);
     VR::Chikage::wave_rows_ready.store(wave, std::memory_order_release);
-    if (wave || goods[0].empty() || goods[1].empty() || crackle.empty()) {
-        Serve(ParamPath, std::move(*file), dcx, std::move(*bnd));
+    if (echo_added || wave || goods[0].empty() || goods[1].empty() || crackle.empty()) {
+        Serve(ParamPath, std::move(*file), dcx, std::move(*bnd), echo_added);
     }
     const auto row = [](const std::string& why) {
         return why.empty() ? std::string{"served"} : "left as it is (" + why + ")";

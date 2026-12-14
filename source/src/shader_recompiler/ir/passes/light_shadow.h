@@ -933,6 +933,25 @@ constexpr u32 EdgePassLampCapacity(u32 pixel_bits) {
 }
 static_assert(Slots + EdgeSlotShift <= 32);
 inline constexpr u32 HeroLamps = 3;
+// The flat screen (--flat-graphics; set once at start, before anything compiles: main.cpp): its
+// mask is read with no upscaler to settle the 2 x 2 dither (MarchNoise 2), which showed as dots
+// (the user, 2026-12-14: flat lamp shadows "too dotted... too low res"). There the AO pass's march
+// takes no quarter and no noise, and FlatMaskSteps times the steps: each mask pixel its own whole
+// march. The AO programs made so are another binary (vk_pipeline_serialization.cpp); a headset
+// session never sets it, so its shaders are the same as before, byte for byte.
+inline std::atomic<bool> flat_mask{false};
+inline bool FlatMask() {
+    return flat_mask.load(std::memory_order_relaxed);
+}
+// VR_FLAT_MASK_STEPS=<x> (tests): the steps' factor in flat (default 4: the dither's four quarters).
+inline float FlatMaskSteps() {
+    static const float v = [] {
+        const char* const env = std::getenv("VR_FLAT_MASK_STEPS");
+        const float x = env != nullptr ? float(std::atof(env)) : 4.0f;
+        return x > 0.0f && x <= 8.0f ? x : 4.0f;
+    }();
+    return v;
+}
 inline constexpr float HeroKeepShare = 0.67f;
 // A lamp keeps its slot within SlotKeepM (and the same reach): a moving one (the torch in your
 // hand) too, its last cube a frame behind it.

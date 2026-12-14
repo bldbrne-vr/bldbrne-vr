@@ -617,7 +617,13 @@ inline float ThrowReachOf(const BulletFlight& b, float range_factor, float h) {
 
 // ---- Lock-on assist ---------------------------------------------------------------------------
 
-// The very gentle lock-on assist (the tester's spec): only the yaw of the launch, turned
+// A boss fight (throw_assist_boss): an assist strength `add` more, at most 1 (full). A strength of 0
+// (that assist switched off) stays off.
+inline float BossAssist(float strength, float add) {
+    return strength > 0.0f && add > 0.0f ? std::min(1.0f, strength + add) : strength;
+}
+
+// The very gentle lock-on assist (the user's spec): only the yaw of the launch, turned
 // `strength` of the way toward the target while the throw already points within `cone_deg` of it
 // (full strength to 60% of the cone, fading to none at its edge: a clear miss is never pulled
 // onto the target). The pitch, the horizontal speed and so the range are kept. `turn_deg`: the
@@ -2538,6 +2544,17 @@ inline constexpr std::int32_t Monocular = 1411; // Config::optic
 constexpr bool IsBellItem(std::int32_t goods) {
     return goods == 200 || goods == 205 || goods == 225 || goods == ChoirBell;
 }
+// The online bells: rung by the hand's own shake, their use is the game's use at once, without
+// the hunter's ringing clip on top (the user, 2026-12-09: "make them not play their default
+// animation - same we did when summoning an NPC for a boss fight"; Config::bell_direct). All three
+// are a SpEffect and nothing else in the 1.09 goods params (refId 9000 / 9005 / 9025, goodsUseAnim
+// 14), so UseGoods alone does what their clip did. NOT the Silencing Blank (111): its row is of
+// another kind (refId 7, goodsUseAnim 15, a second reference at +0x24, as the Hunter's Mark has):
+// whether its use works without its clip is not known, and it is the one way to end a search or
+// send a guest home, so it keeps the game's own use.
+constexpr bool IsOnlineBell(std::int32_t goods) {
+    return goods == 200 || goods == 205 || goods == 225;
+}
 constexpr GestureKind GestureOf(std::int32_t goods) {
     switch (goods) {
     case QueenlyBlood: // squeezed; its native injection animation is bypassed
@@ -4222,6 +4239,7 @@ struct Config {
     CrushConfig crush_cfg{};
     bool shake{false};
     bool shake_choir{true};
+    bool bell_direct{true}; // the online bells' use at once, no ringing clip (IsOnlineBell)
     ShakeConfig shake_cfg{};
     // Legacy quick-stab configuration retained for compatibility. StabOf maps no
     // goods: bottled blood is drunk, Queenly Blood squeezed, regular vials use heal.
@@ -6025,6 +6043,10 @@ private:
                             " of " + std::to_string(ColdOne::BottleSips) + "), its mouth " +
                             std::to_string(100.0f * gap).substr(0, 4) + " cm from yours, tipped " +
                             std::to_string(in.cold_one_tip).substr(0, 5));
+                    if (cold_one_sip_.Level() <= 0.0f) { // the last swallow
+                        ColdOne::World().emptied.fetch_add(1, std::memory_order_relaxed);
+                        out.Log("COLD ONE: drunk to the last swallow");
+                    }
                 }
                 return; // cosmetic only, as Kos Lights
             }
@@ -6692,14 +6714,18 @@ private:
             UseTool(c, in, out);
             return;
         }
+        const bool bell = c.bell_direct && IsOnlineBell(held_goods_);
         const bool instant =
-            c.instant && (held_class_.use == UseKind::Instant || held_class_.use == UseKind::Bullet);
+            bell ||
+            (c.instant && (held_class_.use == UseKind::Instant || held_class_.use == UseKind::Bullet));
         if (instant && !latched(held_goods_)) {
             Send(out, c.select && in.snapshot.selected != held_slot_ ? held_slot_ : -1,
                  Action::Use, in);
             Enter(Phase::Waiting);
             wait_t_ = in.t;
-            out.Log("USE goods=" + std::to_string(held_goods_) + " (instant, held " +
+            out.Log("USE goods=" + std::to_string(held_goods_) +
+                    (bell ? " (a bell rung: the game's use at once, no ringing clip; held "
+                          : " (instant, held ") +
                     HoldText(in) + ")");
         } else {
             StartSquare(c, in, out);

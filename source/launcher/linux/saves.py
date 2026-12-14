@@ -69,6 +69,32 @@ def backup(home, root):
     return target
 
 
+def _restore_journal(home, stage, title):
+    # Match core/vr/soft_save_paths.h. An unrelated title never settles a pending load.
+    home = home.resolve(strict=True)
+    if not home.name or home.name.lower().startswith("soft_save"):
+        return None
+    archive = "soft_save" if home.name == "home" else "soft_save_" + home.name
+    directory = home.parent / archive
+    if title != Path("1000/savedata/CUSA00207"):
+        directory /= f"{title.parts[0]}_{title.name}"
+    journal = directory / "restore_pending"
+    try:
+        journal.lstat()
+    except FileNotFoundError:
+        return None
+    if not journal.is_file() or journal.resolve(strict=True) != journal:
+        raise ValueError("Invalid soft-save recovery journal. Restore cancelled.")
+    save = stage / title / "SPRJ0005"
+    system = save / "userdata0010"
+    if not system.is_file() or system.stat().st_size != 0x40000:
+        raise ValueError("Backup lacks complete Bloodborne system data. Restore cancelled.")
+    if not any(file.is_file() and file.stat().st_size == 0x140000
+               for file in (save / f"userdata000{i}" for i in range(10))):
+        raise ValueError("Backup lacks a complete hunter. Restore cancelled.")
+    return journal
+
+
 def restore(home, root, source):
     if source not in history(root) or not source.resolve().is_relative_to(root.resolve()):
         raise ValueError("Select a complete backup from this launcher.")
@@ -83,8 +109,10 @@ def restore(home, root, source):
             if parent.resolve() != home.resolve() / folder.parent or (home / folder).is_symlink():
                 raise ValueError("The save destination contains a redirected path.")
             shutil.copytree(source / folder, stage / "new" / folder)
+        journals = [marker for folder in saves
+                    if (marker := _restore_journal(home, stage / "new", folder))]
         backup(home, root)
-        replaced = []
+        replaced, cleared = [], []
         try:
             for folder in saves:
                 dest, old = home / folder, stage / "old" / folder
@@ -94,7 +122,14 @@ def restore(home, root, source):
                     dest.rename(old)
                 replaced.append((dest, old))
                 (stage / "new" / folder).rename(dest)
+            # Keep each journal until all titles have been installed successfully.
+            for i, journal in enumerate(journals):
+                retired = stage / f"journal-{i}"
+                journal.rename(retired)
+                cleared.append((journal, retired))
         except OSError:
+            for journal, retired in reversed(cleared):
+                retired.rename(journal)
             for dest, old in reversed(replaced):
                 if dest.exists():
                     dest.rename(stage / "new" / dest.relative_to(home))

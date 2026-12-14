@@ -298,6 +298,27 @@ std::string PatchIntelSfx(const std::string &xml, const fs::path &eboot, bool en
     document.save(output, "    ", pugi::format_default, pugi::encoding_utf8);
     return output.str();
 }
+std::string PatchFlatScreen(const std::string &xml, bool flat) {
+    if (!flat)
+        return xml;
+    pugi::xml_document document;
+    if (!document.load_buffer(xml.data(), xml.size(), pugi::parse_full))
+        throw std::runtime_error("Invalid game patch file.");
+    size_t found = 0;
+    for (auto entry : document.child("Patch").children("Metadata")) {
+        const std::string_view name = entry.attribute("Name").value();
+        const bool size = name.starts_with("Resolution Patch ") && name.ends_with(" VR");
+        if ((size || name.starts_with("VR Light Grid ")) && entry.attribute("isEnabled")) {
+            entry.attribute("isEnabled").set_value("false");
+            found += size;
+        }
+    }
+    if (found == 0)
+        throw std::runtime_error("This package has no headset resolution patch to switch off.");
+    std::ostringstream output;
+    document.save(output, "    ", pugi::format_default, pugi::encoding_utf8);
+    return output.str();
+}
 std::string PatchNonAggro(const std::string &xml, bool enabled) {
     pugi::xml_document document;
     if (!document.load_buffer(xml.data(), xml.size(), pugi::parse_full))

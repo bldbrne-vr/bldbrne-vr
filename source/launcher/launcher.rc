@@ -5,7 +5,6 @@
 // LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR, offer your
 // changes under the same licence, and release any model trained on this file as it requires.
 #include "resource.h"
-#include <winver.h>
 
 // Only the icon and the publisher block are resources, and no pictures are packed into the exe:
 // they are files beside it (asset_files.h). Velopack copies every resource of the launcher into the

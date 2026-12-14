@@ -75,6 +75,19 @@ void HeldRenderTick(u64 record_id, const float* rows, const float* position);
 // (`now_ns`: steady clock).
 [[nodiscard]] bool HeldVialOurs(s64 now_ns, u64& drain_word);
 
+// Co-op: the Blood Vial is in our hunter's hand now (the last update showed it; stale after
+// 150 ms) ...
+[[nodiscard]] bool HeldVialInHand(s64 now_ns);
+// ... and the same vial asked for in another player's hand (the game's own effect on his palm,
+// a slot of its own per player; it ends by itself when no longer asked). Game loop thread.
+void HeldRemoteVial(u8* chr, int who);
+// A flat copy (VR off) in co-op: the game's own held effect of another player's quick item on his
+// palm (core/vr/quick_items.h HeldFfx: the bottle, the knife, the pebble the game itself shows in
+// a throw's clip), asked every update while he holds it. A VR copy draws our own model instead.
+void HeldRemoteEffect(u8* chr, int who, s32 ffx);
+// With VR off: the effect call alone, checked (the vial and the items in the other players' hands).
+void InstallHeldForFlatCoop(VAddr base, u64 size);
+
 // The grip the hunter's left fingers close into for what the last update showed in his hand
 // (VR::Body::Grip::Kind; 0 = nothing held). The body's pose copy writes it (vr.ini held_grip).
 struct HeldGripState {

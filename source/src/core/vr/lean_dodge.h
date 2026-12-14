@@ -26,7 +26,7 @@
 // meters, radians, seconds; the stick is +x right, +y forward.
 namespace VR::Lean {
 
-inline constexpr float DefaultSpeed = 0.925f; // m/s of horizontal head motion for a full lean
+inline constexpr float DefaultSpeed = 0.895f; // m/s of horizontal head motion for a full lean
 
 // The early lean (Config::early_hold_s > 0; lean i-frames): the same speed held EarlyHoldS with
 // EarlyDistM of travel, through the same gates, is Output::early, once per lean, before the full

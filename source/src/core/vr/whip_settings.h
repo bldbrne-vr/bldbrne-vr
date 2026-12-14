@@ -75,7 +75,8 @@ struct CutterLab {
     // much easily now", then "do, 3.7". In their two recorded sessions the slips (under 0.85 m
     // of chain) came at 2.3 to 5.4 m/s, the real throws at 12 to 25.5 (10% to 90%). vr.ini
     // whip_cutter_unroll_speed. The startup migration updates earlier saved defaults once.
-    static constexpr float DefaultStartSpeed = 3.05f;
+    // (3.05 until 2026-12-14, the user: "I want beastcutter whip to extend 0.1m/s more easily", then "actually 0.05m/s", then "let's do 3.01m/s".)
+    static constexpr float DefaultStartSpeed = 3.01f;
     float pstart{DefaultStartSpeed};
     float pmin{0.5f}; // once out, at least this share of the full length (until it falls below pin)
     float pturn{0.0f};  // s of slowness before the momentum fades (a turn of the stroke keeps it)
@@ -144,10 +145,11 @@ struct WhipSettings {
     // The earlier migration distinguishes saved overrides of the original defaults (vr_session.cpp).
     bool cutter_unroll_28_seen{false};
     bool cutter_unroll_305_seen{false};
+    bool cutter_unroll_301_seen{false};
 
     bool UsesOldCutterUnrollDefault() const {
         const float speed = cutter_lab.pstart;
-        return speed == 2.8f || speed == 2.82f ||
+        return speed == 3.05f || speed == 2.8f || speed == 2.82f ||
                (!cutter_unroll_28_seen && (speed == 3.7f || speed == 2.85f || speed == 2.5f));
     }
     // whip_cutter_reel_s: the passive reel-in, s from out to closed (0: the chain's 0.40 s); the

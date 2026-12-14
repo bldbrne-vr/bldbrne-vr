@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -40,7 +41,9 @@
 #include "core/vr/bow.h"
 #include "core/vr/bow_channel.h"
 #include "core/vr/c0000_skeleton.h"
+#include "core/libraries/network/sockets.h"
 #include "core/vr/combat_channel.h"
+#include "core/vr/coop_pose.h"
 #include "core/vr/bloodborne_quickitems.h"
 #include "core/vr/cutter_path.h"
 #include "core/vr/hook_util.h"
@@ -191,6 +194,8 @@ bool g_untested = false; // VR_WHIP_UNTESTED: the whips the mock has not swung t
 // off by default (offline analysis; the clean fix is this frame's hand from the
 // body solver).
 bool g_lead = false;
+// VR is off (a flat co-op player): the detour only, for the other players' chains.
+bool g_coop_only = false;
 
 // The node the stub compares rbx with (the pose tick writes it; 0 = none).
 alignas(8) volatile u64 g_node_cmp = 0;
@@ -1008,6 +1013,15 @@ struct KosHandState {
 std::array<KosHandState, 2> g_kos_hands{}; // (the hook's thread only)
 W::Kos::GripFit<MaxBones> g_kos_right_fit{}; // bounded pose cache, right bundle only
 
+// Co-op: a hand's three tendrils as written (their points in the part's own space), for the
+// other players' copies of them (WhipCoopSend).
+struct CoopOwnKos {
+    s64 ns{0};
+    std::array<s32, 3> n{};
+    std::array<std::array<B::Vec3, VR::Coop::TendrilMaxPoints>, 3> p{};
+};
+std::array<SeqLock<CoopOwnKos>, 2> g_coop_own_kos;
+
 // One bundle part's pose (Game:Main, inside its animation update). True when `node` is one of them.
 bool KosBundleHook(u8* node) {
     KosBundleRig r{};
@@ -1177,6 +1191,7 @@ bool KosBundleHook(u8* node) {
         }
         h.prev = grip;
     }
+    CoopOwnKos coop_own{};
     for (int i = 0; i < 3; ++i) {
         KosTendrilState& t = h.t[i];
         const auto& look = looks[i];
@@ -1278,15 +1293,374 @@ bool KosBundleHook(u8* node) {
         }
         for (s32 k = 0; k < n; ++k)
             B::ToHavok(outs[k], local[r.bones[hand][i][k]]);
+        if (n <= VR::Coop::TendrilMaxPoints) {
+            coop_own.n[i] = n;
+            std::copy_n(p.begin(), n, coop_own.p[i].begin());
+        }
     }
+    coop_own.ns = now;
+    g_coop_own_kos[hand].Store(coop_own);
     h.prev = grip;
     h.have_prev = true;
     return true;
 }
 
+// ---- Co-op: the chain on the other players' screens (TRIAL) --------------------------------------
+// The simulated chain exists only here: the game's netcode sends the hunter and his weapon's idle
+// clip. While our chain is driven its points (the part's own space) go to the other players on the
+// P2P side channel (core/vr/coop_pose.h Chain, 30 a second, 51 bytes for the Beast Cutter); a
+// receiver writes them into its copy of that hunter's whip part through the same detour, eased
+// between packets. No packet for 0.3 s: the clip's pose again (blended over BlendS).
+struct CoopOwn {
+    s64 ns{0};
+    s32 variation{-1};
+    s32 n{0};
+    std::array<std::array<float, 3>, W::MaxPoints> p{};
+};
+SeqLock<CoopOwn> g_coop_own; // the hook writes, the sender (the body's pose tick) reads
+// A part driven bone by bone (the Amygdalan Arm's three): those bones' locals as written.
+struct CoopOwnBones {
+    s64 ns{0};
+    s32 variation{-1};
+    s32 first{0};
+    s32 n{0};
+    s32 part{2};
+    std::array<B::QsTransform, VR::Coop::BonesMax> b{};
+};
+SeqLock<CoopOwnBones> g_coop_own_bones;
+
+// A hand's tendril part of another player (the Kos Parasite's form B).
+struct CoopKosHand {
+    VR::Coop::Tendrils pkt{}; // the newest (the receive thread)
+    s64 ns{0};
+    u8* node{nullptr}; // his part here (the pose tick)
+    u8* failed{nullptr};
+    u8* state{nullptr};
+    bool rig_ok{false};
+    s32 count{0};
+    std::array<s16, MaxBones> parents{};
+    std::array<std::array<s16, W::MaxPoints>, 3> bones{};
+    std::array<s32, 3> n{};
+    // The hook's own.
+    u8* rest_node{nullptr};
+    std::array<bool, 3> have_rest{};
+    std::array<std::array<B::Quat, W::MaxPoints>, 3> rest_q{};
+    std::array<std::array<B::Vec3, W::MaxPoints>, 3> shown{};
+    std::array<bool, 3> have_shown{};
+    float weight{0.0f};
+    s64 last_ns{0};
+    bool logged{false};
+};
+
+struct CoopChainSlot {
+    u32 addr{0};
+    u16 port{0};
+    bool have{false};
+    VR::Coop::Chain chain{}; // the newest (the receive thread)
+    s64 at_ns{0};
+    VR::Coop::Bones bones{}; // ... or a part's bones (the Amygdalan Arm)
+    s64 bones_ns{0};
+    float bones_weight{0.0f};
+    bool bones_logged{false};
+    bool bones_only{false}; // the rig is a part without a whip chain (the bow): only its bones
+    Rig rig{}; // his whip part here (the pose tick)
+    bool rig_ok{false};
+    s64 seen_ns{0}; // any packet of his (the slot kept longest unheard is the one reused)
+    // The hook's own.
+    u8* rest_node{nullptr};
+    bool have_rest{false};
+    std::array<B::Quat, W::MaxPoints> rest_q{};
+    std::array<B::Vec3, W::MaxPoints> shown{};
+    bool have_shown{false};
+    float weight{0.0f};
+    s64 last_ns{0};
+    bool logged{false};
+    std::array<CoopKosHand, 2> kos{};
+};
+std::mutex g_coop_mutex;
+std::array<CoopChainSlot, 4> g_coop_slots{};
+// The stub's compares (0: none): a player's whip part [0..3], then his two tendril parts
+// [4 + 2 * player + hand].
+constexpr int CoopCmpCount = 12;
+alignas(8) volatile u64 g_coop_node_cmp[CoopCmpCount] = {};
+constexpr s64 CoopChainStaleNs = 300 * Ms;
+
+// The detour, a node of another player's whip part: true when it was his (handled).
+bool CoopWhipHook(u8* node) {
+    if (g_coop_node_cmp[0] != reinterpret_cast<u64>(node) &&
+        g_coop_node_cmp[1] != reinterpret_cast<u64>(node) &&
+        g_coop_node_cmp[2] != reinterpret_cast<u64>(node) &&
+        g_coop_node_cmp[3] != reinterpret_cast<u64>(node)) {
+        return false;
+    }
+    const s64 now = NowNs();
+    std::lock_guard lock(g_coop_mutex);
+    for (size_t slot = 0; slot < g_coop_slots.size(); ++slot) {
+        CoopChainSlot& c = g_coop_slots[slot];
+        const Rig& r = c.rig;
+        if (!c.rig_ok || r.node != node || (r.n < 3 && !c.bones_only)) {
+            continue;
+        }
+        // No packet for a second (he left, died, put the whip away): the stub stops looking for
+        // this node before the game can hand its address to another part, and nothing of his
+        // part is read (the pose tick that would clear it stops with his frames).
+        if (!c.have || now - std::max(c.at_ns, c.bones_ns) > 1'000 * Ms) {
+            g_coop_node_cmp[slot] = 0;
+            c.rig_ok = false;
+            return false;
+        }
+        u8* const pose = node + OffsetNodePose;
+        auto* const local = Read<B::HkQsTransform*>(pose + OffsetPoseLocal);
+        const s32 count = Read<s32>(pose + OffsetPoseLocalSize);
+        if (!Plausible(reinterpret_cast<u8*>(local), 16) || count != r.count || count > MaxBones) {
+            return true;
+        }
+        const bool idle = Read<s32>(r.state + OffsetStatePlaying) == IdleClip;
+        static std::array<B::QsTransform, MaxBones> loc, mod; // (under the mutex)
+        for (s32 i = 0; i < count; ++i) {
+            loc[i] = B::FromHavok(local[i]);
+        }
+        if (!B::LocalToModel(loc.data(), r.parents.data(), count, mod.data())) {
+            return true;
+        }
+        if (c.rest_node != node) {
+            c.rest_node = node;
+            c.have_rest = c.have_shown = false;
+            c.weight = 0.0f;
+            c.bones_weight = 0.0f;
+        }
+        if (idle && !c.have_rest && !c.bones_only) {
+            // Once, from the clip's own pose before anything of ours is in it.
+            std::array<B::Vec3, W::MaxPoints> rest{};
+            for (s32 k = 0; k < r.n; ++k) {
+                rest[k] = mod[r.chain[k]].t;
+                c.rest_q[k] = B::Normalize(mod[r.chain[k]].q);
+            }
+            W::RestToBlade(rest.data(), c.rest_q.data(), r.n);
+            c.have_rest = true;
+        }
+        const float dt = c.last_ns != 0 && now - c.last_ns < 200 * Ms
+                             ? static_cast<float>(now - c.last_ns) * 1e-9f
+                             : 0.0f;
+        c.last_ns = now;
+        if (c.bones_ns != 0 && c.bones.variation / 100 == r.variation / 100) {
+            // A part his build drives bone by bone (the Amygdalan Arm): those bones as he wrote
+            // them, blended in over BlendS and out when his packets stop.
+            const bool live = now - c.bones_ns < CoopChainStaleNs &&
+                              c.bones.first + c.bones.n <= count;
+            c.bones_weight = std::clamp(c.bones_weight + (live ? dt : -dt) / BlendS, 0.0f, 1.0f);
+            if (c.bones_weight <= 0.0f || c.bones.first + c.bones.n > count) {
+                return true;
+            }
+            std::array<B::QsTransform, VR::Coop::BonesMax> out{};
+            for (int k = 0; k < c.bones.n; ++k) {
+                const auto& b = c.bones.b[static_cast<size_t>(k)];
+                const B::QsTransform sent{{b.t.x, b.t.y, b.t.z}, {b.q.x, b.q.y, b.q.z, b.q.w},
+                                          {b.s.x, b.s.y, b.s.z}};
+                out[static_cast<size_t>(k)] = B::Blend(loc[c.bones.first + k], sent, c.bones_weight);
+                out[static_cast<size_t>(k)].q = B::Normalize(out[static_cast<size_t>(k)].q);
+                // (The Arm's own lash stretches a link a few metres: never more than 8.)
+                if (!B::IsFinite(out[static_cast<size_t>(k)]) || B::Length(out[static_cast<size_t>(k)].t) > 8.0f) {
+                    return true;
+                }
+            }
+            for (int k = 0; k < c.bones.n; ++k) {
+                B::ToHavok(out[static_cast<size_t>(k)], local[c.bones.first + k]);
+            }
+            // (As the bow's own write does: the locals are the pose's truth for syncModelSpace.)
+            if (auto* const flags = Read<u32*>(pose + 0x28);
+                c.bones_only && Plausible(reinterpret_cast<const u8*>(flags), 4) && Read<s32>(pose + 0x30) == count) {
+                for (s32 i = 0; i < count; ++i) {
+                    flags[i] = 2;
+                }
+                const u16 dirty = 0x0100;
+                std::memcpy(pose + 0x38, &dirty, sizeof(dirty));
+            }
+            if (!c.bones_logged) {
+                c.bones_logged = true;
+                LOG_INFO(Core, "VR coop: another player's weapon part is posed from his own ({} bones from {}, variation {})",
+                         c.bones.n, c.bones.first, c.bones.variation);
+            }
+            return true;
+        }
+        if (c.bones_only) {
+            return true;
+        }
+        const bool fresh = c.have && now - c.at_ns < CoopChainStaleNs && c.chain.n == r.n &&
+                           c.chain.variation / 100 == r.variation / 100 && idle && c.have_rest;
+        c.weight = std::clamp(c.weight + (fresh ? dt : -dt) / BlendS, 0.0f, 1.0f);
+        if (c.weight <= 0.0f || !c.have_rest || c.chain.n != r.n) {
+            c.have_shown = false;
+            return true;
+        }
+        // Eased toward the newest points (the packets come 30 a second, the game draws faster).
+        const float ease = c.have_shown && dt > 0.0f ? 1.0f - std::exp(-dt / 0.045f) : 1.0f;
+        for (s32 k = 0; k < r.n; ++k) {
+            const auto& v = c.chain.p[static_cast<size_t>(k)];
+            const B::Vec3 want{v.x, v.y, v.z};
+            c.shown[k] = c.have_shown ? c.shown[k] + (want - c.shown[k]) * ease : want;
+        }
+        c.have_shown = true;
+        std::array<B::Quat, W::MaxPoints> q{};
+        W::ChainRotations(c.shown.data(), c.rest_q.data(), r.n, q.data());
+        std::array<B::QsTransform, W::MaxPoints> clip{}, out{};
+        for (s32 k = 0; k < r.n; ++k) {
+            clip[k] = loc[r.chain[k]];
+        }
+        W::ChainLocals(mod[r.parents[r.chain[0]]], c.shown.data(), q.data(), clip.data(), r.n,
+                       c.weight, out.data());
+        // The chain starts in his hand (a packet that says otherwise is not drawn).
+        if (!(B::Length(c.shown[0]) < 1.0f)) {
+            return true;
+        }
+        for (s32 k = 0; k < r.n; ++k) {
+            // (A link of the game's own lashes is 24 cm at most; never a broken pose.)
+            if (!B::IsFinite(out[k]) || (k > 0 && B::Length(out[k].t) > 0.6f)) {
+                return true;
+            }
+        }
+        for (s32 k = 0; k < r.n; ++k) {
+            B::ToHavok(out[k], local[r.chain[k]]);
+        }
+        if (!c.logged) {
+            c.logged = true;
+            const B::Vec3 tip = c.shown[r.n - 1];
+            LOG_INFO(Core,
+                     "VR coop: another player's whip chain is drawn from his own ({} points, its end "
+                     "{:.2f} m from his grip)",
+                     r.n, B::Length(tip));
+        }
+        return true;
+    }
+    return false; // a compare left from a slot that is gone: the node is not his
+}
+
+// The detour, a node of another player's tendril part (the Kos Parasite's form B): his three
+// tendrils drawn through the points his own game sent. True when it was his (handled).
+bool CoopKosHook(u8* node) {
+    bool any = false;
+    for (int i = 4; i < CoopCmpCount; ++i) {
+        any = any || g_coop_node_cmp[i] == reinterpret_cast<u64>(node);
+    }
+    if (!any) {
+        return false;
+    }
+    const s64 now = NowNs();
+    std::lock_guard lock(g_coop_mutex);
+    for (size_t slot = 0; slot < g_coop_slots.size(); ++slot) {
+        for (int hand = 0; hand < 2; ++hand) {
+            CoopKosHand& k = g_coop_slots[slot].kos[static_cast<size_t>(hand)];
+            if (!k.rig_ok || k.node != node) {
+                continue;
+            }
+            if (now - k.ns > 1'000 * Ms) {
+                g_coop_node_cmp[4 + 2 * slot + static_cast<size_t>(hand)] = 0;
+                k.rig_ok = false;
+                return false;
+            }
+            u8* const pose = node + OffsetNodePose;
+            auto* const local = Read<B::HkQsTransform*>(pose + OffsetPoseLocal);
+            const s32 count = Read<s32>(pose + OffsetPoseLocalSize);
+            if (!Plausible(reinterpret_cast<u8*>(local), 16) || count != k.count || count <= 0 ||
+                count > MaxBones || !Plausible(k.state)) {
+                return true;
+            }
+            const bool idle = Read<s32>(k.state + OffsetStatePlaying) == IdleClip;
+            static std::array<B::QsTransform, MaxBones> loc, mod; // (under the mutex)
+            for (s32 i = 0; i < count; ++i) {
+                loc[i] = B::FromHavok(local[i]);
+            }
+            if (!B::LocalToModel(loc.data(), k.parents.data(), count, mod.data())) {
+                return true;
+            }
+            if (k.rest_node != node) {
+                k.rest_node = node;
+                k.have_rest = {};
+                k.have_shown = {};
+                k.weight = 0.0f;
+            }
+            bool rest_ok = true;
+            for (size_t i = 0; i < 3; ++i) {
+                const s32 n = k.n[i];
+                if (idle && !k.have_rest[i] && n >= 3) {
+                    for (s32 j = 0; j < n; ++j) {
+                        k.rest_q[i][j] = B::Normalize(mod[k.bones[i][j]].q);
+                    }
+                    k.have_rest[i] = true;
+                }
+                rest_ok = rest_ok && k.have_rest[i];
+            }
+            const float dt = k.last_ns != 0 && now - k.last_ns < 200 * Ms
+                                 ? static_cast<float>(now - k.last_ns) * 1e-9f
+                                 : 0.0f;
+            k.last_ns = now;
+            const bool fresh = now - k.ns < CoopChainStaleNs && idle && rest_ok;
+            k.weight = std::clamp(k.weight + (fresh ? dt : -dt) / BlendS, 0.0f, 1.0f);
+            if (k.weight <= 0.0f || !rest_ok) {
+                k.have_shown = {};
+                return true;
+            }
+            const float ease = dt > 0.0f ? 1.0f - std::exp(-dt / 0.045f) : 1.0f;
+            int drawn = 0;
+            for (size_t i = 0; i < 3; ++i) {
+                const s32 n = k.n[i];
+                if (n < 3 || k.pkt.n[i] != n) {
+                    k.have_shown[i] = false;
+                    continue;
+                }
+                auto& shown = k.shown[i];
+                for (s32 j = 0; j < n; ++j) {
+                    const auto& v = k.pkt.p[i][static_cast<size_t>(j)];
+                    const B::Vec3 want{v.x, v.y, v.z};
+                    shown[j] = k.have_shown[i] ? shown[j] + (want - shown[j]) * ease : want;
+                }
+                k.have_shown[i] = true;
+                const s32 parent = k.parents[k.bones[i][0]];
+                // A tendril starts at his hand (a packet that says otherwise is not drawn).
+                if (parent < 0 || parent >= count || !(B::Length(shown[0]) < 1.0f)) {
+                    continue;
+                }
+                std::array<B::Quat, W::MaxPoints> q{};
+                W::ChainRotations(shown.data(), k.rest_q[i].data(), n, q.data());
+                std::array<B::QsTransform, W::MaxPoints> clip{}, out{};
+                for (s32 j = 0; j < n; ++j) {
+                    clip[j] = loc[k.bones[i][j]];
+                }
+                W::ChainLocals(mod[parent], shown.data(), q.data(), clip.data(), n, k.weight,
+                               out.data());
+                bool good = true;
+                for (s32 j = 0; j < n && good; ++j) {
+                    // (A charged lash stretches a link to some 35 cm: never a broken pose.)
+                    good = B::IsFinite(out[j]) && (j == 0 || B::Length(out[j].t) < 1.2f);
+                }
+                if (!good) {
+                    continue;
+                }
+                for (s32 j = 0; j < n; ++j) {
+                    B::ToHavok(out[j], local[k.bones[i][j]]);
+                }
+                ++drawn;
+            }
+            if (drawn > 0 && !k.logged) {
+                k.logged = true;
+                LOG_INFO(Core, "VR coop: another player's {} hand tendrils are drawn from his own ({} of 3)",
+                         hand == 0 ? "right" : "left", drawn);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
 void PS4_SYSV_ABI WhipHook(u8* node) {
     MeleeBowPartPose(node); // native bowstring shares this signature-checked pose tail
     g_hook_calls.fetch_add(1, std::memory_order_relaxed);
+    if (CoopWhipHook(node)) {
+        return; // another player's whip (co-op)
+    }
+    if (CoopKosHook(node)) {
+        return; // ... or his tendrils
+    }
     if (KosMouthHook(node)) {
         return;
     }
@@ -1490,6 +1864,18 @@ void PS4_SYSV_ABI WhipHook(u8* node) {
                 }
             }
             arm_bones = {out[1], out[2], out[3]};
+            {
+                CoopOwnBones own{}; // co-op: the other players pose their copy of the Arm with these
+                own.ns = now;
+                own.variation = r.variation;
+                own.first = 1;
+                own.n = 3;
+                own.part = WhipPartSlot - 11;
+                own.b[0] = out[1];
+                own.b[1] = out[2];
+                own.b[2] = out[3];
+                g_coop_own_bones.Store(own);
+            }
             B::ToHavok(out[1], local[1]);
             B::ToHavok(out[2], local[2]);
             B::ToHavok(out[3], local[3]);
@@ -2217,6 +2603,16 @@ void PS4_SYSV_ABI WhipHook(u8* node) {
         }
         B::ToHavok(blended, local[b]);
     }
+    if (h.weight >= 0.99f && (r.variation == 2200 || r.variation == 2400)) {
+        CoopOwn own{}; // co-op: the other players draw it too
+        own.ns = now;
+        own.variation = r.variation;
+        own.n = r.n;
+        for (s32 k = 0; k < r.n; ++k) {
+            own.p[static_cast<size_t>(k)] = {p[k].x, p[k].y, p[k].z};
+        }
+        g_coop_own.Store(own);
+    }
     // The lash's statistics and logs (a lash: the chain asked out by the swing's speed, until it
     // is back on its stick).
     const float tip_speed = h.chain.TipSpeed();
@@ -2356,6 +2752,11 @@ bool InstallHook(u8* module) {
     c.je(override_pose, Xbyak::CodeGenerator::T_NEAR);
     c.cmp(rbx, ptr[rax + 16]); // ... and its mouth tendril
     c.je(override_pose, Xbyak::CodeGenerator::T_NEAR);
+    c.mov(rax, reinterpret_cast<u64>(&g_coop_node_cmp[0])); // co-op: the other players' whips
+    for (int i = 0; i < CoopCmpCount; ++i) {
+        c.cmp(rbx, ptr[rax + 8 * i]);
+        c.je(override_pose, Xbyak::CodeGenerator::T_NEAR);
+    }
     c.mov(rax, reinterpret_cast<u64>(&Combat::BowPartNode()));
     c.cmp(rbx, ptr[rax]);
     c.jne(original, Xbyak::CodeGenerator::T_NEAR);
@@ -2596,6 +2997,9 @@ void InstallWhip(VAddr base, u64 size) {
     if (g_base != nullptr) {
         return;
     }
+    if (g_coop_only) {
+        W::GetWhipSettings().physical = false; // VR is off: nothing of ours is simulated
+    }
     auto* const module = reinterpret_cast<u8*>(base);
     // The presenter reads the setting (the swing speed it publishes, a spin's revolutions, the
     // cracks): on every way out it says what is installed (VR_WHIP, a failed check: canned).
@@ -2618,7 +3022,7 @@ void InstallWhip(VAddr base, u64 size) {
         LOG_INFO(Core, "VR whip: eboot too small ({:#x}) for Bloodborne 1.09; whips canned", size);
         return;
     }
-    if (!g_physical && !g_ref && !VR::Bow::GetBowSettings().enabled) {
+    if (!g_physical && !g_ref && !VR::Bow::GetBowSettings().enabled && !g_coop_only) {
         LOG_INFO(Core, "VR whip: whip=canned: a whip form's swing presses R1 / R2");
         return;
     }
@@ -2659,7 +3063,7 @@ void InstallWhip(VAddr base, u64 size) {
     g_base = module;
     g_checked = true;
     g_dmy_poly = reinterpret_cast<DmyPolyFn>(module + DmyPolyRva);
-    if (g_physical || VR::Bow::GetBowSettings().enabled) {
+    if (g_physical || VR::Bow::GetBowSettings().enabled || g_coop_only) {
         try {
             g_code = std::make_unique<Xbyak::CodeGenerator>(1024);
             g_hooked = InstallHook(module);
@@ -3088,6 +3492,334 @@ WhipChainState WhipChainNow(s64 now_ns) {
     st.variation = o.variation;
     st.grip = o.grip;
     return st;
+}
+
+// ---- Co-op (public) ------------------------------------------------------------------------------
+
+void InstallWhipForFlatCoop(VAddr base, u64 size) {
+    g_coop_only = true;
+    InstallWhip(base, size);
+}
+
+void WhipCoopPublishBones(s32 variation, s32 part, s32 first, s32 n, const B::QsTransform* bones) {
+    if (bones == nullptr || n < 1 || n > VR::Coop::BonesMax || part < 0 || part > 3) {
+        return;
+    }
+    CoopOwnBones own{};
+    own.ns = NowNs();
+    own.variation = variation;
+    own.part = part;
+    own.first = first;
+    own.n = n;
+    std::copy_n(bones, n, own.b.begin());
+    g_coop_own_bones.Store(own);
+}
+
+void WhipCoopSend(s64 now_ns) {
+    if (CoopOwnBones ob{}; g_coop_own_bones.Load(ob) && now_ns - ob.ns <= 100 * Ms && ob.n >= 1) {
+        static u8 bseq = 0;
+        VR::Coop::Bones bones{};
+        bones.seq = ++bseq;
+        bones.variation = ob.variation;
+        bones.first = ob.first;
+        bones.part = ob.part;
+        bones.n = std::min<int>(ob.n, VR::Coop::BonesMax);
+        for (int i = 0; i < bones.n; ++i) {
+            const B::QsTransform& x = ob.b[static_cast<size_t>(i)];
+            bones.b[static_cast<size_t>(i)] = {{x.t.x, x.t.y, x.t.z}, {x.q.x, x.q.y, x.q.z, x.q.w},
+                                               {x.s.x, x.s.y, x.s.z}};
+        }
+        std::array<u8, VR::Coop::BonesMaxWire> wire{};
+        if (const size_t size = VR::Coop::EncodeBones(bones, wire.data(), wire.size()); size != 0) {
+            const int reached = Libraries::Net::P2PSideSend(wire.data(), static_cast<u32>(size));
+            static bool told = false;
+            if (reached > 0 && !told) {
+                told = true;
+                LOG_INFO(Core, "VR coop: sending our weapon part's bones to the other player(s) ({} bones, {} bytes)",
+                         bones.n, size);
+            }
+        }
+    }
+    for (int hand = 0; hand < 2; ++hand) {
+        CoopOwnKos ok{};
+        if (!g_coop_own_kos[static_cast<size_t>(hand)].Load(ok) || now_ns - ok.ns > 100 * Ms) {
+            continue;
+        }
+        static std::array<u8, 2> kseq{};
+        VR::Coop::Tendrils t{};
+        t.seq = ++kseq[static_cast<size_t>(hand)];
+        t.hand = hand;
+        for (size_t i = 0; i < 3; ++i) {
+            t.n[i] = std::clamp(ok.n[i], 0, VR::Coop::TendrilMaxPoints);
+            for (int k = 0; k < t.n[i]; ++k) {
+                const B::Vec3& v = ok.p[i][static_cast<size_t>(k)];
+                t.p[i][static_cast<size_t>(k)] = {v.x, v.y, v.z};
+            }
+        }
+        std::array<u8, VR::Coop::TendrilsMaxWire> wire{};
+        if (const size_t size = VR::Coop::EncodeTendrils(t, wire.data(), wire.size()); size != 0) {
+            const int reached = Libraries::Net::P2PSideSend(wire.data(), static_cast<u32>(size));
+            static std::array<bool, 2> told{};
+            if (reached > 0 && !told[static_cast<size_t>(hand)]) {
+                told[static_cast<size_t>(hand)] = true;
+                LOG_INFO(Core, "VR coop: sending our {} hand's tendrils to the other player(s) ({} bytes)",
+                         hand == 0 ? "right" : "left", size);
+            }
+        }
+    }
+    CoopOwn own{};
+    if (!g_coop_own.Load(own) || now_ns - own.ns > 100 * Ms || own.n < 3) {
+        return;
+    }
+    static u8 seq = 0;
+    VR::Coop::Chain c{};
+    c.seq = ++seq;
+    c.variation = own.variation;
+    c.n = std::min<int>(own.n, VR::Coop::ChainMaxPoints);
+    for (int i = 0; i < c.n; ++i) {
+        const auto& v = own.p[static_cast<size_t>(i)];
+        c.p[static_cast<size_t>(i)] = {v[0], v[1], v[2]};
+    }
+    std::array<u8, VR::Coop::ChainMaxWire> wire{};
+    const size_t size = VR::Coop::EncodeChain(c, wire.data(), wire.size());
+    if (size == 0) {
+        return;
+    }
+    const int reached = Libraries::Net::P2PSideSend(wire.data(), static_cast<u32>(size));
+    static bool logged = false;
+    if (reached > 0 && !logged) {
+        logged = true;
+        LOG_INFO(Core, "VR coop: sending our whip's chain to the other player(s) ({} points, {} bytes)",
+                 c.n, size);
+    }
+}
+
+bool WhipCoopPacket(u32 addr, u16 port, const u8* data, size_t size) {
+    if (size < 2 || data[0] != 'B' || (data[1] != 'W' && data[1] != 'P' && data[1] != 'T')) {
+        return false;
+    }
+    const bool is_bones = data[1] == 'P';
+    const bool is_kos = data[1] == 'T';
+    VR::Coop::Chain chain{};
+    VR::Coop::Bones bones{};
+    VR::Coop::Tendrils kos{};
+    if (is_kos     ? !VR::Coop::DecodeTendrils(data, size, kos)
+        : is_bones ? !VR::Coop::DecodeBones(data, size, bones)
+                   : !VR::Coop::DecodeChain(data, size, chain)) {
+        return true; // ours by its magic, not readable: dropped
+    }
+    const s64 now = NowNs();
+    std::lock_guard lock(g_coop_mutex);
+    CoopChainSlot* slot = nullptr;
+    for (auto& c : g_coop_slots) {
+        if (c.have && c.addr == addr && c.port == port) {
+            slot = &c;
+            break;
+        }
+    }
+    if (slot == nullptr) {
+        slot = &g_coop_slots[0];
+        for (auto& c : g_coop_slots) {
+            if (!c.have || c.seen_ns < slot->seen_ns) {
+                slot = &c;
+            }
+        }
+        const size_t at = static_cast<size_t>(slot - g_coop_slots.data());
+        g_coop_node_cmp[at] = g_coop_node_cmp[4 + 2 * at] = g_coop_node_cmp[5 + 2 * at] = 0;
+        *slot = {};
+        slot->addr = addr;
+        slot->port = port;
+    } else if (is_kos) {
+        const CoopKosHand& k = slot->kos[static_cast<size_t>(kos.hand)];
+        if (k.ns != 0 && !VR::Coop::Newer(kos.seq, k.pkt.seq) && now - k.ns < 1'000 * Ms) {
+            return true;
+        }
+    } else if (is_bones ? !VR::Coop::Newer(bones.seq, slot->bones.seq) && now - slot->bones_ns < 1'000 * Ms
+                        : !VR::Coop::Newer(chain.seq, slot->chain.seq) && now - slot->at_ns < 1'000 * Ms) {
+        return true;
+    }
+    slot->seen_ns = now;
+    if (is_kos) {
+        CoopKosHand& k = slot->kos[static_cast<size_t>(kos.hand)];
+        if (k.ns == 0) {
+            LOG_INFO(Core, "VR coop: the first {} hand tendrils from another player ({} {} {} points)",
+                     kos.hand == 0 ? "right" : "left", kos.n[0], kos.n[1], kos.n[2]);
+        }
+        k.pkt = kos;
+        k.ns = now;
+    } else if (is_bones) {
+        if (slot->bones_ns == 0) {
+            LOG_INFO(Core, "VR coop: the first weapon part bones from another player (variation {}, {} bones from {})",
+                     bones.variation, bones.n, bones.first);
+        }
+        slot->bones = bones;
+        slot->bones_ns = now;
+    } else {
+        slot->chain = chain;
+        slot->at_ns = now;
+    }
+    slot->have = true;
+    return true;
+}
+
+// The pose tick of another player (under the mutex): his two tendril parts for the stub while his
+// packets come.
+void CoopKosRemoteTick(CoopChainSlot& c, size_t slot, u8* chr, s64 now) {
+    u8* const parts = Read<u8*>(chr + OffsetChrAsm);
+    for (int hand = 0; hand < 2; ++hand) {
+        CoopKosHand& k = c.kos[static_cast<size_t>(hand)];
+        volatile u64& cmp = g_coop_node_cmp[4 + 2 * slot + static_cast<size_t>(hand)];
+        if (k.ns == 0 || now - k.ns > 1'000 * Ms) {
+            cmp = 0;
+            k.rig_ok = false;
+            continue;
+        }
+        u8* node = nullptr;
+        u8* state = nullptr;
+        u8* const part =
+            Plausible(parts) ? Read<u8*>(parts + OffsetAsmParts + 8 * KosBundleSlot[hand]) : nullptr;
+        if (Plausible(part) && Read<u8*>(part) == g_base + WeaponPartVtableRva) {
+            u8* const anim = Read<u8*>(part + OffsetPartAnim);
+            state = Plausible(anim) ? Read<u8*>(anim) : nullptr;
+            u8* const player = Plausible(state) ? Read<u8*>(state + OffsetStatePlayer) : nullptr;
+            node = Plausible(player) ? Read<u8*>(player + OffsetPlayerNode) : nullptr;
+            if (!Plausible(node)) {
+                node = nullptr;
+            }
+        }
+        if (node == nullptr) {
+            cmp = 0;
+            k.rig_ok = false;
+            continue;
+        }
+        if ((!k.rig_ok || k.node != node) && node != k.failed) {
+            k.rig_ok = false;
+            KosBundleRig rig{};
+            std::string err;
+            const u8* const skel = Read<u8*>(node + OffsetNodePose + OffsetPoseSkeleton);
+            if (Plausible(skel) && ResolveBundle(skel, hand, rig, err)) {
+                k.node = node;
+                k.count = rig.count[static_cast<size_t>(hand)];
+                k.parents = rig.parents[static_cast<size_t>(hand)];
+                k.bones = rig.bones[static_cast<size_t>(hand)];
+                k.n = rig.n[static_cast<size_t>(hand)];
+                k.rig_ok = true;
+                LOG_INFO(Core, "VR coop: another player's {} hand tendril part is found here",
+                         hand == 0 ? "right" : "left");
+            } else {
+                k.failed = node;
+                LOG_INFO(Core, "VR coop: another player's {} hand tendril part does not fit here ({})",
+                         hand == 0 ? "right" : "left", err);
+            }
+        }
+        k.state = state;
+        cmp = k.rig_ok && k.node == node ? reinterpret_cast<u64>(node) : 0;
+    }
+}
+
+void WhipCoopRemoteTick(u8* chr, u32 addr, u16 port) {
+    if (!g_hooked || chr == nullptr) {
+        return;
+    }
+    const s64 now = NowNs();
+    std::lock_guard lock(g_coop_mutex);
+    for (size_t i = 0; i < g_coop_slots.size(); ++i) {
+        CoopChainSlot& c = g_coop_slots[i];
+        if (!c.have || c.addr != addr || c.port != port) {
+            continue;
+        }
+        CoopKosRemoteTick(c, i, chr, now);
+        // Stale for a second (and so blended out): the stub stops looking for his part.
+        if (now - std::max(c.at_ns, c.bones_ns) > 1'000 * Ms) {
+            g_coop_node_cmp[i] = 0;
+            c.rig_ok = false;
+            return;
+        }
+        u8* node = nullptr;
+        u8* part = nullptr;
+        u8* state = nullptr;
+        // His packets say which part: a whip's chain is the trick form's (slot 13), a part's bones
+        // name their own (the bow is whichever hand holds it).
+        const bool by_bones = c.bones_ns != 0 && now - c.bones_ns <= 1'000 * Ms && c.bones_ns >= c.at_ns;
+        const s32 part_slot = by_bones ? 11 + std::clamp(c.bones.part, 0, 3) : WhipPartSlot;
+        if (u8* const parts = Read<u8*>(chr + OffsetChrAsm); Plausible(parts)) {
+            part = Read<u8*>(parts + OffsetAsmParts + 8 * part_slot);
+            if (Plausible(part) && Read<u8*>(part) == g_base + WeaponPartVtableRva) {
+                u8* const anim = Read<u8*>(part + OffsetPartAnim);
+                state = Plausible(anim) ? Read<u8*>(anim) : nullptr;
+                u8* const player = Plausible(state) ? Read<u8*>(state + OffsetStatePlayer) : nullptr;
+                node = Plausible(player) ? Read<u8*>(player + OffsetPlayerNode) : nullptr;
+                if (!Plausible(node)) {
+                    node = nullptr;
+                }
+            }
+        }
+        if (node == nullptr) {
+            static s64 told_ns = 0;
+            static const bool coop_log = std::getenv("VR_COOP_LOG") != nullptr;
+            if (coop_log && now - told_ns > 3'000 * Ms) {
+                told_ns = now;
+                LOG_INFO(Core, "VR coop: his whip part is not found here (variation {}, style {})",
+                         Variation(chr), Style(chr));
+            }
+            g_coop_node_cmp[i] = 0;
+            c.rig_ok = false;
+            return;
+        }
+        if (!c.rig_ok || c.rig.node != node || c.rig.chr != chr) {
+            c.rig = {};
+            c.rig.variation = Variation(chr); // (before the chain is looked up: the Arm's is its own)
+            c.rig_ok = false;
+            u8* const skel = Read<u8*>(node + OffsetNodePose + OffsetPoseSkeleton);
+            std::string err;
+            c.bones_only = false;
+            if (Plausible(skel) && ResolveChain(skel, c.rig, err)) {
+                c.rig_ok = true;
+                c.rig.chr = chr;
+                c.rig.part = part;
+                c.rig.state = state;
+                c.rig.node = node;
+            } else if (by_bones && Plausible(skel)) {
+                // No whip chain in it (the bow): its bones alone, by the pose's own count.
+                const s32 count = Read<s32>(node + OffsetNodePose + OffsetPoseLocalSize);
+                const u8* const parents = Read<const u8*>(skel + OffsetSkelParents);
+                if (count >= 1 && count <= MaxBones && Plausible(parents, 2)) {
+                    c.rig = {};
+                    c.rig.variation = Variation(chr);
+                    c.rig.count = count;
+                    bool ordered = true;
+                    for (s32 k = 0; k < count; ++k) {
+                        c.rig.parents[k] = Read<s16>(parents + 2 * k);
+                        ordered = ordered && c.rig.parents[k] < k;
+                    }
+                    if (ordered) {
+                        c.rig_ok = true;
+                        c.bones_only = true;
+                        c.rig.chr = chr;
+                        c.rig.part = part;
+                        c.rig.state = state;
+                        c.rig.node = node;
+                    }
+                }
+            }
+        }
+        c.rig.variation = Variation(chr); // his weapon as OUR game has it: the packet's must agree
+        const bool chain_fits = c.rig.n == c.chain.n && now - c.at_ns <= 1'000 * Ms &&
+                                c.rig.variation / 100 == c.chain.variation / 100;
+        const bool bones_fit = c.bones_ns != 0 && now - c.bones_ns <= 1'000 * Ms &&
+                               c.rig.variation / 100 == c.bones.variation / 100 &&
+                               c.bones.first + c.bones.n <= c.rig.count;
+        g_coop_node_cmp[i] = c.rig_ok && (chain_fits || bones_fit) ? reinterpret_cast<u64>(node) : 0;
+        static s64 told_ns = 0;
+        static const bool coop_log = std::getenv("VR_COOP_LOG") != nullptr;
+        if (coop_log && c.bones_ns != 0 && !bones_fit && now - told_ns > 3'000 * Ms) {
+            told_ns = now;
+            LOG_INFO(Core, "VR coop: his part's bones do not fit here (rig {} n {} count {} variation {}; packet variation {} bones {}+{}, {} ms old)",
+                     c.rig_ok, c.rig.n, c.rig.count, c.rig.variation, c.bones.variation, c.bones.first,
+                     c.bones.n, (now - c.bones_ns) / Ms);
+        }
+        return;
+    }
 }
 
 } // namespace VR::Bloodborne

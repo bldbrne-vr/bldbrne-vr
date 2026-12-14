@@ -31,6 +31,7 @@
 #include <optional>
 #include <set>
 #include <thread>
+#include <utility>
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_filesystem.h>
 
@@ -39,14 +40,19 @@
 #include "common/stb.h"
 #include "common/thread.h"
 #include "core/vr/bloodborne_assets.h"
+#include "core/vr/bloodborne_seamless.h"
 #include "core/vr/body_settings.h"
 #include "core/vr/quick_settings.h"
 #include "core/vr/melee_settings.h"
 #include "core/vr/blade_sounds.h"
 #include "core/vr/trick_weapons.h"
 #include "core/vr/two_hand_settings.h"
+#include "core/libraries/np/friends/friends_coop.h"
+#include "core/libraries/np/friends/friends_password.h"
 #include "core/vr/controls_render.h"
 #include "core/vr/controls_session.h"
+#include "core/vr/keyboard_channel.h"
+#include "core/vr/keyboard_view.h"
 #include "core/vr/vr_page.h"
 #include "core/vr/vr_page_runtime.h"
 #include "core/vr/vr_session.h"
@@ -134,6 +140,8 @@ std::string ValueIn(const Settings &s, const Body::BodySettings &b, const Quick:
         return "1";
     if (key == "physical_summon_bell")
         return "1";
+    if (key == "coop_allow_joins")
+        return "0";
     if (key == "physical_levers")
         return "1"; // code default; live Get handles the atomic setting separately
     if (key == "weighted_weapons")
@@ -357,6 +365,9 @@ public:
         return ControlsView::NameOf(controller_parts, physical);
     }
     std::string Get(const std::string& key) override {
+        // Co-op with friends (the Co-op tab): vr.ini's, with this run's changes.
+        if (key.starts_with("friends_"))
+            return Libraries::Np::Friends::PageValue(key);
         // Left-handed play: this session's, fixed at its start (VR::MirrorWorld, which also needs
         // motion controls, first person and stereo eyes): the page's names and words follow it
         // (vr_page.h PageMirror).
@@ -392,6 +403,8 @@ public:
             return Bool(Lamps::Enabled());
         if (key == "physical_summon_bell")
             return Bool(SummonBell::enabled.load());
+        if (key == "coop_allow_joins")
+            return Bool(GetSettings().coop_allow_joins);
         if (key == "physical_levers")
             return Bool(Lever::Enabled());
         if (key == "empty_vial_refill")
@@ -425,9 +438,19 @@ public:
                        Melee::GetMeleeSettings(), Tricks::GetTrickSettings(), key);
     }
     void Set(const std::string& key, const std::string& value) override {
+        if (key.starts_with("friends_")) {
+            // Password and opt-in are independent settings.
+            notice = Libraries::Np::Friends::SetPageValue(key, value);
+            SaveSetting(key, value);
+            return;
+        }
         if (ApplySetting(key, value)) {
             SaveSetting(key, value);
         }
+    }
+    // What the last friends_ change asks the help line to say (taken once).
+    std::string TakeNotice() {
+        return std::exchange(notice, {});
     }
     void SetChoice(const Row& row, const Option& option) override {
         if (std::string_view(row.id) == "new_shadows") {
@@ -450,6 +473,11 @@ public:
         RemoveSetting(row.keys[1]);
     }
     void Remove(const std::string& key) override {
+        if (key.starts_with("friends_")) {
+            // (Defaults on the Co-op tab: on, no password; the file keeps the empty keys.)
+            Set(key, key == "friends_coop" ? "1" : "");
+            return;
+        }
         if (key == "weighted_weapons") {
             Set(key, "1"); // the default: on
             return;
@@ -474,6 +502,7 @@ public:
     }
 
 private:
+    std::string notice;
     static const Settings& DefaultSettings() {
         static const Settings defaults = [] {
             Settings settings{};
@@ -517,11 +546,12 @@ private:
     std::map<std::string, std::string> edits;
 };
 
-// One image of the dump: a page's view, or Show VR controls'.
+// One image of the dump: a page's view, Show VR controls', or the headset keyboard's.
 struct DumpPage {
     std::string name;
     std::optional<View> page;
     std::optional<ControlsView::View> controls;
+    std::optional<Keyboard::View> keyboard{};
 };
 
 // A tab's name as a file name ("HUD & feedback" -> "hud_feedback").
@@ -549,8 +579,9 @@ void DrawDump(const Assets& assets, const std::filesystem::path& dir,
     size_t written = 0;
     for (const DumpPage& d : pages) {
         Image page, glow;
-        const bool ok = d.controls ? ControlsView::Render(assets, *d.controls, page, glow)
-                                   : d.page && Render(assets, *d.page, page, glow);
+        const bool ok = d.keyboard   ? Keyboard::Render(assets, *d.keyboard, page, glow)
+                        : d.controls ? ControlsView::Render(assets, *d.controls, page, glow)
+                                     : d.page && Render(assets, *d.page, page, glow);
         const size_t n = static_cast<size_t>(std::max(page.width, 0)) *
                          static_cast<size_t>(std::max(page.height, 0)) * 4;
         if (!ok || n == 0 || page.rgba.size() != n || glow.rgba.size() != n) {
@@ -608,6 +639,13 @@ struct Runtime::Impl {
     std::vector<HitBox> boxes;
     bool trigger_down{false};
 
+    // The headset keyboard (core/vr/keyboard_view.h): over the page for a text row (serial 0),
+    // or alone for the game's glyph box (its serial, keyboard_channel.h).
+    std::optional<Keyboard::Model> keyboard;
+    u64 keyboard_serial{0};
+    std::optional<Keyboard::Offer> keyboard_pending; // taken, shown when the page opens
+    std::optional<Keyboard::View> keyboard_view;
+
     // Show VR controls (core/vr/controls_view.h), over the page while it is up.
     ControlsView::Model controls;
     bool controls_open{false};
@@ -624,6 +662,7 @@ struct Runtime::Impl {
     std::condition_variable cv;
     std::optional<View> wanted;
     std::optional<ControlsView::View> wanted_controls; // drawn instead of the page when set
+    std::optional<Keyboard::View> wanted_keyboard;     // ... the same
     std::shared_ptr<const Image> page_image;
     std::shared_ptr<const Image> glow_image;
     u64 serial{0};
@@ -766,6 +805,18 @@ struct Runtime::Impl {
                 }
             }
         }
+        // The headset keyboard: the glyph box half typed, the password's (Make one selected).
+        {
+            Keyboard::Model k;
+            k.Open(Keyboard::Purpose::Glyph, "gxjq", Keyboard::GlyphLength);
+            k.Move(Dir::Down);
+            pages.push_back({"keyboard_glyph", std::nullopt, std::nullopt,
+                             Keyboard::MakeView(k, glyphs)});
+            k.Open(Keyboard::Purpose::Password, "raven chapel salt 4821", Keyboard::PasswordMax);
+            k.Click(k.IndexOf(Keyboard::KeyKind::Make));
+            pages.push_back({"keyboard_password", std::nullopt, std::nullopt,
+                             Keyboard::MakeView(k, glyphs)});
+        }
         add("lamp", Lamps::MakePage(Lamps::Model{}, glyphs));
         add("death", SoftSave::DeathPage(0, glyphs));
         add("death_soft_save", SoftSave::DeathPage(1, glyphs, {}, "Sep 30 2025, 12:59 PM"));
@@ -789,6 +840,18 @@ struct Runtime::Impl {
         if (!worker.joinable()) {
             worker = std::thread([this] { Run(); });
         }
+        if (keyboard) {
+            keyboard_view = Keyboard::MakeView(*keyboard, glyphs);
+            {
+                std::scoped_lock lk{mutex};
+                wanted_keyboard = *keyboard_view;
+                wanted_lamp_revision = 0;
+                wanted.reset();
+                wanted_controls.reset();
+            }
+            cv.notify_all();
+            return;
+        }
         if (controls_open) {
             controls_view = ControlsView::MakeView(controls, glyphs);
             controls_view.hover_tab = controls_hover_tab;
@@ -798,6 +861,7 @@ struct Runtime::Impl {
                 wanted_controls = controls_view;
                 wanted_lamp_revision = 0;
                 wanted.reset(); // never a stale page drawn after it
+                wanted_keyboard.reset();
             }
             cv.notify_all();
             return;
@@ -810,6 +874,7 @@ struct Runtime::Impl {
             wanted = view;
             wanted_lamp_revision = lamp_revision;
             wanted_controls.reset();
+            wanted_keyboard.reset();
         }
         cv.notify_all();
     }
@@ -821,18 +886,21 @@ struct Runtime::Impl {
             View v;
             u64 lamp_revision{};
             std::optional<ControlsView::View> cview; // Show VR controls instead of the page
+            std::optional<Keyboard::View> kview;     // the headset keyboard instead of the page
             bool have_view = false;                  // else woken by the dump alone
             {
                 std::unique_lock lk{mutex};
                 cv.wait(lk, [this] {
                     return stop || wanted.has_value() || wanted_controls.has_value() ||
-                           !dump.empty();
+                           wanted_keyboard.has_value() || !dump.empty();
                 });
                 if (stop) {
                     return;
                 }
                 lamp_revision = wanted_lamp_revision;
-                if (wanted_controls.has_value()) {
+                if (wanted_keyboard.has_value()) {
+                    kview = *wanted_keyboard;
+                } else if (wanted_controls.has_value()) {
                     cview = *wanted_controls;
                 } else if (wanted.has_value()) {
                     v = *wanted;
@@ -879,14 +947,15 @@ struct Runtime::Impl {
                     DrawDump(assets, dir, dump_now);
                 }
             }
-            if (!cview && !have_view) {
+            if (!cview && !kview && !have_view) {
                 continue;
             }
             const auto start = std::chrono::steady_clock::now();
             auto page = std::make_shared<Image>();
             auto glow = std::make_shared<Image>();
-            const bool ok = cview ? ControlsView::Render(assets, *cview, *page, *glow)
-                                  : Render(assets, v, *page, *glow);
+            const bool ok = kview   ? Keyboard::Render(assets, *kview, *page, *glow)
+                            : cview ? ControlsView::Render(assets, *cview, *page, *glow)
+                                    : Render(assets, v, *page, *glow);
             if (ok) {
                 // The compositor blends in linear light: the alpha the game's look needs there
                 // (vr_page_render.h ToCompositorAlpha).
@@ -907,7 +976,9 @@ struct Runtime::Impl {
                 ++stats.renders;
                 stats.render_ms_sum += ms;
                 stats.render_ms_max = std::max(stats.render_ms_max, ms);
-                if (cview) {
+                if (kview) {
+                    LOG_DEBUG(Core, "VR keyboard: drawn ({:.1f} ms)", ms);
+                } else if (cview) {
                     // Show VR controls: every draw counted, the first ones and the slow ones
                     // logged (a light shows a draw later).
                     ++stats.controls_renders;
@@ -932,7 +1003,11 @@ struct Runtime::Impl {
                 }
             }
             // A newer view asked for meanwhile is drawn next; this one is done.
-            if (cview) {
+            if (kview) {
+                if (wanted_keyboard.has_value() && *wanted_keyboard == *kview) {
+                    wanted_keyboard.reset();
+                }
+            } else if (cview) {
                 if (wanted_controls.has_value() && SameControls(*wanted_controls, *cview)) {
                     wanted_controls.reset();
                 }
@@ -996,6 +1071,101 @@ struct Runtime::Impl {
             }
         }
         return a.glyphs == b.glyphs;
+    }
+
+    // ---- The headset keyboard ----
+
+    // Opens the keys: for the game's glyph box (`serial`), or the selected text row (0).
+    void OpenKeyboard(Keyboard::Purpose purpose, const std::string& text, int max_len, u64 serial) {
+        keyboard.emplace();
+        keyboard->Open(purpose, text, max_len);
+        keyboard_serial = serial;
+        LOG_INFO(Core, "VR keyboard: opened ({}{})",
+                 purpose == Keyboard::Purpose::Glyph ? "the game's Chalice Glyph box"
+                                                     : "the co-op password",
+                 text.empty() ? std::string{} : fmt::format(", {} characters in it", text.size()));
+    }
+
+    // Ends the keys: the glyph box gets its answer; a text row returns to the page.
+    void CloseKeyboard(bool ok, const char* why) {
+        if (!keyboard) {
+            return;
+        }
+        const std::string text = keyboard->Text();
+        const Keyboard::Purpose purpose = keyboard->GetPurpose();
+        if (keyboard_serial != 0) {
+            Keyboard::Mailbox().Reply(keyboard_serial, ok, ok ? text : std::string{});
+        } else if (ok) {
+            if (const Row* row = model.TextRow()) {
+                model.SetText(*row, text);
+                const std::string note = store.TakeNotice();
+                if (!note.empty()) {
+                    model.SetNotice(note);
+                }
+            }
+        }
+        LOG_INFO(Core, "VR keyboard: {} ({}){}", ok ? "Done" : "closed", why,
+                 ok && purpose == Keyboard::Purpose::Glyph ? fmt::format(": \"{}\"", text)
+                                                           : std::string{});
+        keyboard.reset();
+        keyboard_serial = 0;
+        keyboard_view.reset();
+        boxes.clear(); // the page's boxes are made again with its next view
+    }
+
+    // The keys' input: the pointer types the key it is on, the stick walks the keys, A types the
+    // selected one, B deletes (with nothing typed: closes), the grips too (left: delete).
+    Event HandleKeyboard(const Input& in, bool& closed_box) {
+        Keyboard::Model& k = *keyboard;
+        Event event = Event::None;
+        Keyboard::Result result = Keyboard::Result::None;
+        const int hover = in.ray_on_page ? k.HitTest(in.ray_x, in.ray_y) : -1;
+        k.SetHover(hover);
+        const auto typed = [&] { event = Event::Clicked; };
+        if (in.ray_on_page && in.trigger_pressed && hover >= 0) {
+            result = k.Click(hover);
+            typed();
+        }
+        if (in.up)
+            k.Move(Dir::Up);
+        if (in.down)
+            k.Move(Dir::Down);
+        if (in.left)
+            k.Move(Dir::Left);
+        if (in.right)
+            k.Move(Dir::Right);
+        if (in.confirm && result == Keyboard::Result::None) {
+            result = k.Press();
+            typed();
+        }
+        if ((in.back || in.tab_prev) && result == Keyboard::Result::None) {
+            result = in.back ? k.Back() : (k.Delete(), Keyboard::Result::None);
+            typed();
+        }
+        switch (result) {
+        case Keyboard::Result::Done:
+            closed_box = keyboard_serial != 0;
+            CloseKeyboard(true, "Done");
+            Redraw();
+            return Event::Clicked;
+        case Keyboard::Result::Cancel:
+            closed_box = keyboard_serial != 0;
+            CloseKeyboard(false, "Cancel");
+            Redraw();
+            return Event::Clicked;
+        case Keyboard::Result::Make:
+            k.SetText(Libraries::Np::Friends::MakePassword());
+            break;
+        case Keyboard::Result::None:
+            break;
+        }
+        if (k.TakeDirty()) {
+            Redraw();
+            if (event == Event::None && (in.up || in.down || in.left || in.right)) {
+                event = Event::Clicked;
+            }
+        }
+        return event;
     }
 
     // ---- Show VR controls ----
@@ -1195,6 +1365,14 @@ bool Runtime::PollOpen() {
                                    .count();
         RequestOpen();
     }
+    // The game's Chalice Glyph box (keyboard_channel.h): the keys alone, over whatever is up.
+    if (auto offer = Keyboard::Mailbox().TakeOffer()) {
+        if (impl->open) {
+            Close("the game's text box opened");
+        }
+        impl->keyboard_pending = *offer;
+        RequestOpen();
+    }
     if (auto offer = Lamps::Mailbox().TakeOffer()) {
         if (impl->open) {
             Lamps::Mailbox().Cancel(offer->serial);
@@ -1225,7 +1403,18 @@ bool Runtime::PollOpen() {
     impl->slide = SlidePx;
     impl->pulse_t = 0.0f;
     impl->trigger_down = false;
+    // The Co-op tab only while the game plays online (the user, 2026-12-13).
+    g_tab_shown = [](const Tab& tab) {
+        return std::string_view(tab.name) != "Co-op" || VR::Bloodborne::GameOnlineMode();
+    };
     impl->model.Reset();
+    if (impl->keyboard_pending) {
+        const Keyboard::Offer offer = *impl->keyboard_pending;
+        impl->keyboard_pending.reset();
+        if (Keyboard::Mailbox().Active(offer.serial)) {
+            impl->OpenKeyboard(offer.purpose, offer.text, offer.max_len, offer.serial);
+        }
+    }
     // VR_PAGE_TEST_OPEN=<tab>[,<page>] (tests: the mock's view of each tab): the page opens on that
     // tab (its name as in Tabs()) and page (0 = the first).
     if (const char* test = std::getenv("VR_PAGE_TEST_OPEN"); test != nullptr && test[0] != '\0') {
@@ -1250,7 +1439,11 @@ bool Runtime::PollOpen() {
         std::scoped_lock lk{impl->mutex};
         ++impl->stats.opens;
     }
-    LOG_INFO(Core, "VR page: opened ({}; vr.ini {})", Tabs()[0].name, SettingsFilePath());
+    if (impl->keyboard) {
+        LOG_INFO(Core, "VR page: opened for the headset keyboard");
+    } else {
+        LOG_INFO(Core, "VR page: opened ({}; vr.ini {})", Tabs()[0].name, SettingsFilePath());
+    }
     return true;
 }
 
@@ -1272,6 +1465,9 @@ void Runtime::Close(const char* why) {
     }
     impl->open = false;
     impl->closing = true;
+    if (impl->keyboard) {
+        impl->CloseKeyboard(false, why); // (a glyph box answered Cancel)
+    }
     if (impl->controls_open) {
         impl->CloseControls(why);
     }
@@ -1377,6 +1573,23 @@ Event Runtime::HandleInput(const Input& in) {
             impl->Redraw();
         return Event::None;
     }
+    if (impl->keyboard) {
+        // The glyph box gone (finished on the desktop keyboard, or closed by the game): the
+        // keys go too.
+        if (impl->keyboard_serial != 0 && !Keyboard::Mailbox().Active(impl->keyboard_serial)) {
+            impl->keyboard_serial = 0;
+            Close("the game's text box closed");
+            return Event::Closed;
+        }
+        bool closed_box = false;
+        const Event e = impl->HandleKeyboard(in, closed_box);
+        if (closed_box) {
+            // The glyph box's keys were the page's only view: it closes with them.
+            Close("the headset keyboard answered");
+            return Event::Closed;
+        }
+        return e;
+    }
     if (impl->controls_open) {
         return impl->HandleControls(in);
     }
@@ -1473,6 +1686,14 @@ Event Runtime::HandleInput(const Input& in) {
         // Show VR controls (core/vr/controls_view.h): over the page until B.
         impl->OpenControls(in);
         impl->Redraw();
+        return Event::Clicked;
+    case Action::EditText:
+        // A text row (the co-op password): the headset keyboard over the page until Done.
+        if (const Row* row = m.TextRow()) {
+            impl->OpenKeyboard(Keyboard::Purpose::Password, m.GetStore().Get(row->keys[0]),
+                               Keyboard::PasswordMax, 0);
+            impl->Redraw();
+        }
         return Event::Clicked;
     default:
         break;

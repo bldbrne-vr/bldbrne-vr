@@ -24,7 +24,10 @@
 #include "core/file_sys/fs.h"
 #include "core/ipc/ipc.h"
 #include "core/user_settings.h"
+#include "core/vr/bloodborne_frame_rate.h"
 #include "core/vr/vr_session.h"
+#include "shader_recompiler/ir/passes/fog_grid.h"
+#include "shader_recompiler/ir/passes/light_shadow.h"
 #include "emulator.h"
 #include "imgui/big_picture/big_picture.h"
 #include "video_core/renderer_vulkan/openxr_presenter.h"
@@ -97,6 +100,9 @@ int main(int argc, char* argv[]) {
     app.add_option("--benchmark-headset", benchmark_headset, "Write connected headset dimensions as JSON and exit without starting the game");
     app.add_flag("--vr-sim", vrSim,
                  "Debug: drive the VR camera bridge with a synthetic head (no headset)");
+    bool flatGraphics = false;
+    app.add_flag("--flat-graphics", flatGraphics,
+                 "The flat screen with the VR build's lighting, shadows and fog (vr.ini is read)");
 
     app.add_option("--override-root", overrideRoot)->check(CLI::ExistingDirectory);
 
@@ -246,6 +252,16 @@ int main(int argc, char* argv[]) {
         VR::LoadSettings();
         VR::SetEnabled(true);
         VR::SetSimulatedHead(vrSim && !openXr);
+    }
+    if (flatGraphics && !openXr && !vrSim) {
+        VR::SetFlatGraphics(true); // before the settings: its defaults differ (shadows High)
+        VR::LoadSettings();
+        Shader::Optimization::FogGrid::flat_large.store(VR::FlatFineFog());
+        Shader::Optimization::LightShadow::SceneMaps::flat_mask.store(true); // (the flat mask)
+        VR::Bloodborne::SetGameFrameRate(VR::FlatFps()); // (the frame hooks' cap: 60 until asked)
+        if (VR::GetSettings().flat_fps_counter) {
+            EmulatorSettings.SetShowFpsCounter(true); // (the launcher's FPS counter; F10 toggles it)
+        }
     }
     if (openXr) {
 #ifdef ENABLE_OPENXR

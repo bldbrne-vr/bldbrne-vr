@@ -5,7 +5,7 @@
 // LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR, offer your
 // changes under the same licence, and release any model trained on this file as it requires.
     static std::string SearchText(const Setting &row, const ControlsGuide::RowText &words) {
-        std::string t = std::string(row.category) + " " + (row.group ? row.group : "") + " " +
+        std::string t = std::string(SectionTitle(row.category)) + " " + (row.group ? row.group : "") + " " +
                         words.label + " " + words.help + " " + row.details + " " + row.words;
         for (const auto &o : row.options)
             t += std::string(" ") + o.label;
@@ -195,6 +195,13 @@
                 for (const auto &key : row.keys)
                     if (!VR::PlayStyle::IsForced(PlayStyleNow(), key))
                         Edit(key, std::nullopt);
+        if (name == "Online") { // (its rows are the tab's own: ui_online.inl)
+            Edit("coop_boss_hp_pct", std::nullopt);
+            Edit("coop_enemy_hp_pct", std::nullopt);
+            Edit("coop_seamless", std::nullopt);
+            Edit("friends_glyphs", std::nullopt);
+            Edit("friends_coop", std::nullopt); // (on; the password stays)
+        }
         if (name == "Graphics") {
             // Output scale back to the headset's panel (0 when it is not known), the upscaler off
             // and DLSS 5's own fields at their defaults.

@@ -520,10 +520,13 @@ void PS4_SYSV_ABI IframesHook(u8* player, u8* /*saved_ymm*/) {
     lean_in.request = lean_request & LeanDurationMask;
     lean_in.bonus_ms = (lean_request >> LeanBonusShift) & 127;
     lean_in.blade_hit = (lean_request >> LeanHitShift) & LeanHitMask;
-    if ((lean_request & LeanOrdinaryFullBit) && lean_in.request > DualBlades::LeanExtraMs) {
-        lean_in.fallback_ms = lean_in.request - DualBlades::LeanExtraMs;
+    // An earned lean that is also an ordinary one, should its hit not be claimed: the split
+    // blades' lean without the hit, and its long lean (core/vr/dual_blade_lean.h).
+    if ((lean_request & LeanOrdinaryFullBit) && lean_in.request > DualBlades::LeanOverSplitMs) {
+        lean_in.fallback_ms = lean_in.request - DualBlades::LeanOverSplitMs;
     }
-    lean_in.ordinary_bonus_ms = (lean_request & LeanOrdinaryExtraBit) ? VR::Lean::ExtraMs : 0;
+    lean_in.ordinary_bonus_ms =
+        (lean_request & LeanOrdinaryExtraBit) ? DualBlades::SplitLongBonusMs : 0;
     if (lean_in.request) {
         h.lean_gesture = (lean_request >> LeanGestureShift) & LeanGestureMask;
         h.duck_gesture = (lean_request & LeanDuckBit) != 0;

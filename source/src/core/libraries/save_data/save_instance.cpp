@@ -10,6 +10,7 @@
 #include "common/singleton.h"
 #include "core/emulator_settings.h"
 #include "core/file_sys/fs.h"
+#include "core/vr/soft_save.h"
 #include "save_backup.h"
 #include "save_instance.h"
 
@@ -187,7 +188,12 @@ void SaveInstance::SetupAndMount(bool read_only, bool copy_icon, bool ignore_cor
 
     max_blocks = static_cast<int>(GetMaxBlockFromSFO(param_sfo));
 
+    // File opens take this same lock before resolving /savedata0. Publish the
+    // mount and its identity together, using the instance's own copy of the IDs.
+    auto soft_save_io = VR::SoftSave::LockIo(mount_point);
     g_mnt->Mount(save_path, mount_point, read_only);
+    if (slot_num == 0)
+        VR::SoftSave::NoteMount(user_id, game_serial, dir_name);
     mounted = true;
     this->read_only = read_only;
 }

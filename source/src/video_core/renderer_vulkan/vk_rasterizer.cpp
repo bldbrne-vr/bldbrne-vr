@@ -5483,7 +5483,7 @@ void Rasterizer::VrBodyMapsBeforeDraw(const GraphicsPipeline* pipeline) {
     namespace LightTune = Shader::Optimization::LightShadow;
     // (Its fragment stage's buffers: a bit worked out once a pipeline, not a scan every draw.)
     if (!(pipeline->VrFsBuffers() & Pipeline::VrFsBodyMaps) || !Body::Enabled() ||
-        !Body::MapsEnabled() || !vr_body_maps || !VrLampShadowsOn() || !VR::IsEnabled() || VrInMirrorPass()) {
+        !Body::MapsEnabled() || !vr_body_maps || !VrLampShadowsOn() || !VR::GraphicsOn() || VrInMirrorPass()) {
         return;
     }
     const VR::CameraRecord rec = VR::DrawFrameRecord();
@@ -5744,7 +5744,7 @@ bool Rasterizer::VrCameraFillKept() const {
 // empty) once, outside a render pass, before the first lamp draw whose program declares it.
 void Rasterizer::VrShadowGridBeforeDraw(const GraphicsPipeline* pipeline) {
     namespace Grid = Shader::Optimization::LightShadow::Grid;
-    if (vr_grid_ready || !Grid::Enabled() || !VrLampShadowsOn() || !VR::IsEnabled()) {
+    if (vr_grid_ready || !Grid::Enabled() || !VrLampShadowsOn() || !VR::GraphicsOn()) {
         return;
     }
     const auto* fs = pipeline->GetStages()[u32(Shader::LogicalStage::Fragment)];
@@ -5781,7 +5781,7 @@ u32 Rasterizer::VrBodyUpload(std::span<u32> out, u64 pgm_hash) {
     if (!opt_cpu) {
         std::ranges::fill(out, 0u);
     }
-    if (!Body::Enabled() || VrInMirrorPass() || !VR::IsEnabled()) {
+    if (!Body::Enabled() || VrInMirrorPass() || !VR::GraphicsOn()) {
         if (opt_cpu) {
             std::ranges::fill(out, 0u);
         }
@@ -7167,6 +7167,14 @@ void UpdateBusyShadows() {
 }
 } // namespace
 
+// The flat screen with our graphics (--flat-graphics: no headset, no vr_warp): the new graphics'
+// per-draw upkeep below runs there too (the user, 2026-12-14). Fixed for the session; the headset
+// never asks (vr_warp is tested first).
+static bool FlatNewGraphics() {
+    static const bool on = VR::GraphicsOn() && !VR::IsEnabled();
+    return on;
+}
+
 // The scene shadow maps (light_shadow.h SceneMaps): made at the first draw that declares them;
 // the frame's first draw that writes them (the AO pass) clears them outside its pass, the frame's
 // first that reads them (a lamp draw) waits for those writes.
@@ -7174,7 +7182,7 @@ void Rasterizer::VrSceneMapsBeforeDraw(const GraphicsPipeline* pipeline) {
     namespace Scene = Shader::Optimization::LightShadow::SceneMaps;
     // (Neither the maps nor a mask it reads first: a bit worked out once a pipeline, no scan.)
     if (!(pipeline->VrFsBuffers() & (Pipeline::VrFsSceneMaps | Pipeline::VrFsShadowMaskRead)) ||
-        !VrSceneMapsOn() || !VR::IsEnabled() || VrInMirrorPass()) {
+        !VrSceneMapsOn() || !VR::GraphicsOn() || VrInMirrorPass()) {
         return;
     }
     const auto* fs = pipeline->GetStages()[u32(Shader::LogicalStage::Fragment)];
@@ -7262,7 +7270,7 @@ void Rasterizer::VrPyramidBeforeDraw(const GraphicsPipeline* pipeline) {
     namespace Scene = Shader::Optimization::LightShadow::SceneMaps;
     // (Its fragment stage's buffers: a bit worked out once a pipeline, not a scan every draw.)
     if (!(pipeline->VrFsBuffers() & Pipeline::VrFsDepthPyramid) || !vr_pyramid ||
-        !Scene::Pyramid() || !VrSceneMaskOn() || !VR::IsEnabled() || VrInMirrorPass()) {
+        !Scene::Pyramid() || !VrSceneMaskOn() || !VR::GraphicsOn() || VrInMirrorPass()) {
         return;
     }
     const auto* fs = pipeline->GetStages()[u32(Shader::LogicalStage::Fragment)];
@@ -7317,7 +7325,7 @@ void Rasterizer::VrEdgesBeforeDraw(const GraphicsPipeline* pipeline) {
     namespace Scene = LS::SceneMaps;
     namespace Body = Shader::Optimization::BodyShadow;
     if (!(pipeline->VrFsBuffers() & Pipeline::VrFsShadowEdges) || !vr_edges || !Scene::EdgePass() ||
-        !VrSceneMaskOn() || !VR::IsEnabled() || VrInMirrorPass()) {
+        !VrSceneMaskOn() || !VR::GraphicsOn() || VrInMirrorPass()) {
         return;
     }
     const auto* fs = pipeline->GetStages()[u32(Shader::LogicalStage::Fragment)];
@@ -8174,7 +8182,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, bool is_indexed, u
                 bind_memo.Prefetch(prepared.key, prepared.key_hash);
         }
     }
-    if (vr_warp && pipeline->VrFsBuffers() != 0) {
+    if ((vr_warp || FlatNewGraphics()) && pipeline->VrFsBuffers() != 0) {
         VrBodyMapsBeforeDraw(pipeline);
         VrShadowGridBeforeDraw(pipeline);
         VrSceneMapsBeforeDraw(pipeline);
@@ -8772,7 +8780,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     EyeSpecVariants::g_draw_mask.pipeline = nullptr; // VR_EYE_SPEC: only this draw's own binding
     recording_view_mask = pipeline->GetGraphicsKey().probe_view_mask;
     AssertRecordingOwner();
-    if (vr_warp) {
+    if (vr_warp || FlatNewGraphics()) {
         VrBodyMapsBeforeDraw(pipeline);
         VrShadowGridBeforeDraw(pipeline);
         VrSceneMapsBeforeDraw(pipeline);
@@ -12105,6 +12113,21 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                          : reinterpret_cast<const float*>(vsharp.base_address),
                 u32(size), alignment, VR::DrawFrameRecord(), native_camera, mirror_light,
                 i == 0 ? &light_view_scale : nullptr));
+        // The flat screen with our graphics: the light pass's own camera for the lamp shadows'
+        // edge pass (native_stereo.h PublishFlatLightInverse); the headset's comes from the remap
+        // above. (Never in VR: FlatNewGraphics is false there.)
+        // (vr_warp first: with a headset this test ends at once, the user, 2026-12-14: "I do not
+        // want ANY perf hit in VR".)
+        if (!vr_warp && FlatNewGraphics() && !lighting && light_size &&
+            stage.l_stage == Shader::LogicalStage::Fragment && !desc.IsSpecial() &&
+            !desc.is_written && !mirror_light &&
+            (constant || !buffer_cache.IsRegionGpuModified(vsharp.base_address, size))) [[unlikely]] {
+            NativeStereo::PublishFlatLightInverse(
+                constant ? reinterpret_cast<const float*>(constant_ring->mapped_data.data() +
+                                                          constant->raw.offset)
+                         : reinterpret_cast<const float*>(vsharp.base_address),
+                u32(size), VR::DrawFrameRecord().id);
+        }
         if (lighting && ring_light) {
             ++constant_pair_hits;
             native_camera = constant->left;
@@ -12262,9 +12285,9 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                 const u64 offset = vk_buffer.Copy(stage.FlatUserData().data(), ubo_size, alignment);
                 buffer_infos.emplace_back(vk_buffer.Handle(), offset, ubo_size);
             } else if (desc.buffer_type == Shader::BufferType::VrGrade) {
-                const float strength = VR::IsEnabled() ? VR::Tune::Get("lighting.grade", 0.01f * VR::GetSettings().cinematic_look) : 0.0f;
+                const float strength = VR::GraphicsOn() ? VR::Tune::Get("lighting.grade", 0.01f * VR::GetSettings().cinematic_look) : 0.0f;
                 // Float 15: the tone map's filmic highlights (cinematic_look.h FilmicShare).
-                const float filmic = VR::IsEnabled() ? VR::Tune::Get("lighting.filmic", VR::GetSettings().filmic_highlights ? Shader::Optimization::CinematicLook::FilmicShare : 0.0f) : 0.0f;
+                const float filmic = VR::GraphicsOn() ? VR::Tune::Get("lighting.filmic", VR::GetSettings().filmic_highlights ? Shader::Optimization::CinematicLook::FilmicShare : 0.0f) : 0.0f;
                 // Floats 16..20: eye adaptation (cinematic_look.h), its followers' shares from this
                 // frame's time (once a frame: the grade and the tone map both bind this buffer).
                 namespace Look = Shader::Optimization::CinematicLook;
@@ -12280,7 +12303,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                     adapt_id = frame_id;
                 }
                 Look::Adaptation adapt{};
-                adapt.strength = VR::IsEnabled() && VR::GetSettings().eye_adaptation
+                adapt.strength = VR::GraphicsOn() && VR::GetSettings().eye_adaptation
                                      ? VR::Tune::Get("lighting.adapt", Look::AdaptStrength)
                                      : 0.0f;
                 adapt.fast = 1.0f - std::exp(-adapt_dt / Look::FastS);
@@ -12326,7 +12349,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                 // (The Forbidden Woods a little darker of their own: cinematic_look.h WoodsAmbient.)
                 const bool in_woods = VR::GameArea::Slot().load(std::memory_order_relaxed) >> 16 == 0x1B00u;
                 grade[Look::AmbientFloat] =
-                    VR::IsEnabled() ? std::clamp(VR::Tune::Get("lighting.ambient", in_woods ? Look::WoodsAmbientNow() : 1.0f),
+                    VR::GraphicsOn() ? std::clamp(VR::Tune::Get("lighting.ambient", in_woods ? Look::WoodsAmbientNow() : 1.0f),
                                                  0.0f, 2.0f)
                                     : 1.0f;
                 auto& vk_buffer = buffer_cache.GetUtilityBuffer(VideoCore::MemoryUsage::Stream);

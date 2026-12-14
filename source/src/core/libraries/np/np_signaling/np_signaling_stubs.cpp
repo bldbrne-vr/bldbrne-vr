@@ -1,55 +1,62 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
+
 #include "core/libraries/np/np_signaling/np_signaling_stubs.h"
 
 namespace Libraries::Np::NpSignaling::Stubs {
 
 namespace {
-TransportHooks g_transport{};
-PeerResolver g_peer_resolver = nullptr;
-bool g_matching2_enabled = false;
-u32 g_mm_server_addr = 0;
-u16 g_mm_server_udp_port = 0;
+constexpr TransportHooks EmptyHooks{};
+std::atomic<const TransportHooks*> g_transport{&EmptyHooks};
+std::atomic<PeerResolver> g_peer_resolver{};
+std::atomic<bool> g_matching2_enabled{};
+std::atomic<u64> g_server_endpoint{};
 } // namespace
 
-void SetTransportHooks(const TransportHooks& hooks) {
-    g_transport = hooks;
+void SetTransportHooks(const TransportHooks* hooks) {
+    g_transport.store(hooks ? hooks : &EmptyHooks);
 }
 
 int SignalingSendTo(const void* data, u32 len, u32 dest_addr, u16 dest_port) {
-    return g_transport.signaling_send ? g_transport.signaling_send(data, len, dest_addr, dest_port)
-                                      : -1;
+    const auto& hooks = *g_transport.load();
+    return hooks.signaling_send ? hooks.signaling_send(data, len, dest_addr, dest_port) : -1;
 }
 
 int SignalingRecvFrom(void* buf, u32 len, u32* from_addr, u16* from_port) {
-    return g_transport.signaling_recv ? g_transport.signaling_recv(buf, len, from_addr, from_port)
-                                      : -1;
+    const auto& hooks = *g_transport.load();
+    return hooks.signaling_recv ? hooks.signaling_recv(buf, len, from_addr, from_port) : -1;
 }
 
 int ControlSendTo(const void* data, u32 len, u32 dest_addr, u16 dest_port) {
-    return g_transport.control_send ? g_transport.control_send(data, len, dest_addr, dest_port)
-                                    : -1;
+    const auto& hooks = *g_transport.load();
+    return hooks.control_send ? hooks.control_send(data, len, dest_addr, dest_port) : -1;
 }
 
 int ControlRecvFrom(void* buf, u32 len, u32* from_addr, u16* from_port) {
-    return g_transport.control_recv ? g_transport.control_recv(buf, len, from_addr, from_port) : -1;
+    const auto& hooks = *g_transport.load();
+    return hooks.control_recv ? hooks.control_recv(buf, len, from_addr, from_port) : -1;
 }
 
 bool TransportIsReady() {
-    return g_transport.transport_ready ? g_transport.transport_ready() : false;
+    const auto& hooks = *g_transport.load();
+    return hooks.transport_ready ? hooks.transport_ready() : false;
 }
 
 u16 ConfiguredPort() {
-    return g_transport.configured_port ? g_transport.configured_port() : 0;
+    const auto& hooks = *g_transport.load();
+    return hooks.configured_port ? hooks.configured_port() : 0;
 }
 
 u32 AdvertisedAddr() {
-    return g_transport.advertised_addr ? g_transport.advertised_addr() : 0;
+    const auto& hooks = *g_transport.load();
+    return hooks.advertised_addr ? hooks.advertised_addr() : 0;
 }
 
 bool EnsureTransport() {
-    return g_transport.ensure_transport ? g_transport.ensure_transport() : TransportIsReady();
+    const auto& hooks = *g_transport.load();
+    return hooks.ensure_transport ? hooks.ensure_transport() : (hooks.transport_ready && hooks.transport_ready());
 }
 
 void SetPeerResolver(PeerResolver fn) {
@@ -61,24 +68,21 @@ void SetMatching2Enabled(bool enabled) {
 }
 
 void SetMmServerEndpoint(u32 addr, u16 udp_port) {
-    g_mm_server_addr = addr;
-    g_mm_server_udp_port = udp_port;
+    g_server_endpoint.store((static_cast<u64>(addr) << 16) | udp_port);
 }
 
 bool ResolvePeer(std::string_view online_id, u32* out_addr, u16* out_port) {
-    return g_peer_resolver ? g_peer_resolver(online_id, out_addr, out_port) : false;
+    const auto resolve = g_peer_resolver.load();
+    return resolve ? resolve(online_id, out_addr, out_port) : false;
 }
 
 bool Matching2Enabled() {
     return g_matching2_enabled;
 }
 
-u32 MmServerAddr() {
-    return g_mm_server_addr;
-}
-
-u16 MmServerUdpPort() {
-    return g_mm_server_udp_port;
+ServerEndpoint MmServerEndpoint() {
+    const u64 value = g_server_endpoint.load();
+    return {static_cast<u32>(value >> 16), static_cast<u16>(value)};
 }
 
 } // namespace Libraries::Np::NpSignaling::Stubs

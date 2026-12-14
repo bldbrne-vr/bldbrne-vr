@@ -892,6 +892,7 @@ private:
     // The air pass (vk_rasterizer_air.cpp, shader_recompiler/ir/passes/air_light.h): the pictures
     // its two hosts read (the moon's shadow pass's, the light composite's; this frame's), the
     // half-size cells of the moonlight in the air, and the moon's colour from the probe.
+    enum class AirViewSource { Missing, Previous, Scene, Reflections };
     struct VrAirState {
         u64 shadow_target{}, scene_target{};
         u64 shadow_frame{~0ull}, scene_frame{~0ull};
@@ -915,6 +916,7 @@ private:
         // 12, the mist's 16, the high haze's 1, the distance haze's 3).
         std::array<u32, 32> mist_carry{};
         u64 mist_carry_frame{~0ull};
+        AirViewSource mist_view{}; // rotation available when the compute host ran
         // The hunter's place of that frame (his feet, 1.6 m up): what the fog's own things are
         // centred on. mist_carry's view is the frame's camera, where the fog is seen from.
         std::array<float, 3> mist_place{};
@@ -977,6 +979,7 @@ private:
     void VrAirSourceList(u32 count, const VrFogCandidate* const* order); // (the same)
     void VrAirCapture(const Shader::Info& stage);
     void VrAirCaptureView(const float* source, u32 size, bool guest);
+    AirViewSource VrAirView(u64 frame, std::array<float, 12>& view);
     void VrAirFrame(u64 frame);
     void VrAirMoon(std::span<u32> moon, u64 pgm_hash);
     void VrAirWiden(std::span<u32> fog, u64 pgm_hash);

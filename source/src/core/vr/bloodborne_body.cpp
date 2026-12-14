@@ -49,9 +49,26 @@
 #include "core/vr/chikage.h"
 #include "core/vr/weapon_voice.h"
 #include "core/vr/bloodborne_weapon_shape.h"
+#include "core/vr/bloodborne_whip.h"
 #include "core/vr/holsters.h"
 #include "core/vr/quick_channel.h"
 #include "core/vr/combat_channel.h"
+#include <fstream>
+#include <thread>
+#include "common/singleton.h"
+#include "core/libraries/np/np_matching2/room_authority.h"
+#include "core/libraries/network/sockets.h"
+#include "core/libraries/pad/pad.h"
+#include "input/controller.h"
+#include "core/vr/bloodborne_coop.h"
+#include "core/vr/bloodborne_seamless.h"
+#include "core/vr/bloodborne_tuning.h"
+#include "core/vr/bloodborne_push.h"
+#include "core/vr/ragdoll_kill.h"
+#include "core/vr/bloodborne_stagger.h"
+#include "core/vr/bloodborne_ragdoll.h"
+#include "core/vr/coop_pose.h"
+#include "core/vr/coop_enemy_inbox.h"
 #include "core/vr/bloodborne_gun.h"
 #include "core/vr/bloodborne_held.h"
 #include "core/vr/blood_draw_channel.h"
@@ -63,6 +80,7 @@
 #include "core/vr/bloodborne_melee.h"
 #include "core/vr/pick_hook.h"
 #include "core/vr/bloodborne_transform.h"
+#include "core/vr/fog_impulse.h"
 #include "core/vr/bloodborne_motion.h"
 #include "core/vr/bloodborne_skeleton.h"
 #include "core/vr/body_channel.h"
@@ -4772,6 +4790,1395 @@ void UndoLateFix(const u8* main) {
     }
 }
 
+// ---- Co-op: the VR player's arms on the other players' screens (TRIAL) ---------------------------
+// The game's netcode sends where a hunter stands and which animation plays; his arms as his hands
+// drive them go beside it (core/vr/coop_pose.h, the P2P side channel). Sender: our own arm targets
+// after the solve, in his model space. Receiver: the newest frame on the other PlayerIns whose
+// place matches it, through an arm solver of its own (the same IK, no torso, nothing hidden).
+// coop_arms=0 / VR_COOP_ARMS=0: neither sends nor shows.
+// One slot per other player (the address his frames come from): up to four.
+struct CoopPeer {
+    u32 addr{0};
+    u16 port{0};
+    VR::Coop::Frame frame{};
+    VR::Coop::HandTrack track{}; // his hands frame by frame, drawn 50 ms back between two of them
+    VR::Coop::SessionHello hello{};
+    s64 hello_ns{}, peer_since{};
+    u32 hunter_handle{};
+    bool confirmed_hunter{};
+    s64 at_ns{0};
+    bool have{false};
+    const u8* chr{nullptr}; // the one hunter these frames are drawn on (game thread, under the mutex)
+    s64 chr_seen_ns{0};     // his last pose copy here (he is alive in this game: the held item's draw)
+    // The Chikage's scabbard bone (B_Weapon_Case_spine's local) as his build carries it.
+    B::QsTransform scabbard{};
+    u8 scabbard_seq{0};
+    s64 scabbard_ns{0};
+    B::QsTransform scabbard_shown{};
+    bool scabbard_have_shown{false};
+    s64 scabbard_shown_ns{0};
+};
+struct CoopRemote {
+    std::mutex mutex;
+    std::array<CoopPeer, 4> peer{};
+    u64 received{0};
+    int active_peers{};
+    VR::Coop::HunterObservations observations;
+};
+CoopRemote g_coop_remote;
+std::atomic<bool> g_coop_plain{false};
+std::atomic<bool> g_coop_all_ours{false}; // a partner is here and every one of them sends frames
+std::atomic<bool> g_coop_in_session{false}; // the game is sending to another player now
+std::atomic<s64> g_coop_newest_ns{0}; // the last frame from anyone (the hot path's only look)
+
+// Every build that can draw a VR player's arms says so with its frames (a flat one sends empty
+// ones): more players the game is sending to than frames coming back for 4 s = one who cannot.
+bool CoopNotePeers(s64 now, const u8* chr) {
+    // A peer of the game for PlainAfterNs with no frame of his in the last 3 s cannot draw our
+    // arms (a build without the feature). The wait covers his join and loading, when his build
+    // sends nothing yet.
+    constexpr s64 PlainAfterNs = 15'000'000'000;
+    std::array<Libraries::Net::P2PSidePeerInfo, 8> peers{};
+    const int n = Libraries::Net::P2PSidePeerList(peers.data(), static_cast<int>(peers.size()));
+    static s64 hp_next_ns = 0;
+    static VR::Coop::HpReconnectGrace hp_grace;
+    const bool hp_due = now >= hp_next_ns;
+    using namespace Libraries::Np::NpMatching2;
+    static constexpr RoomRoster empty_room{};
+    const auto snapshot = hp_due && (n || hp_grace.room) ? std::optional{CurrentRoomAuthority()}
+                                                         : std::nullopt;
+    const RoomRoster& room = snapshot ? *snapshot : empty_room;
+    int capable = 0;
+    VR::Coop::SessionHello host{};
+    bool plain = false;
+    int with = 0;
+    if (n > 0) {
+        std::lock_guard lock(g_coop_remote.mutex);
+        g_coop_remote.active_peers = n;
+        for (int i = 0; i < n; ++i) {
+            bool has = false;
+            for (const auto& p : g_coop_remote.peer) {
+                const auto& peer = peers[static_cast<size_t>(i)];
+                if (p.have && p.addr == peer.addr_nbo && p.port == peer.port_nbo &&
+                    p.at_ns >= peer.first_ns) {
+                    has = true;
+                    if (hp_due && room.room && p.hello.room == room.room &&
+                        p.hello_ns >= peer.first_ns && now - p.hello_ns < 3'000'000'000 &&
+                        room.AcceptsHello(p.addr, p.port, p.hello_ns)) {
+                        ++capable;
+                        if (p.addr == room.addr && p.port == room.port) {
+                            host = p.hello;
+                        }
+                    }
+                    break;
+                }
+            }
+            with += has;
+            plain |= !has && now - peers[static_cast<size_t>(i)].first_ns > PlainAfterNs;
+        }
+    }
+    g_coop_all_ours.store(n > 0 && with == n, std::memory_order_relaxed);
+    SeamlessNotePeers(now, peers.data(), n); // (a boss kill keeps the session: bloodborne_seamless.cpp)
+    // (Held 5 s past the last sight of a peer: the list drops a player this game has not sent to for
+    // 3 s, a load, and a visceral's slowed world must not come on in that gap.)
+    static s64 peers_seen_ns = 0;
+    if (n > 0) {
+        peers_seen_ns = now;
+    }
+    const bool in_session = n > 0 || (peers_seen_ns != 0 && now - peers_seen_ns < 5'000'000'000) ||
+                            SeamlessKept(); // (a kept session through his load)
+    if (g_coop_in_session.exchange(in_session, std::memory_order_relaxed) != in_session) {
+        LOG_INFO(Core, "VR coop: {}", in_session ? "another player is in this game: a visceral no longer slows the rest of the world"
+                                            : "alone again: a visceral slows the world as before");
+    }
+    // The enemies' health with a partner (core/vr/bloodborne_tuning.h), twice a second.
+    if (hp_due) {
+        hp_next_ns = now + 500'000'000;
+        const auto local = LocalCoopHpPolicy();
+        const bool supported = CanApplyCoopHp();
+        const bool ready = supported && room.owner_member &&
+                           VR::Coop::AllHpPeersReady(room.partner_count, n, capable);
+        if (room.room && n && supported) {
+            static u8 seq = 0;
+            const VR::Coop::SessionHello hello{room.room, local, ++seq, Read<s32>(chr + 0x78) == 0,
+                                               room.local_owner && ready};
+            const auto wire = VR::Coop::EncodeHello(hello);
+            Libraries::Net::P2PSideSend(wire.data(), static_cast<u32>(wire.size()));
+        }
+        const auto* policy = VR::Coop::SessionHp(room.room, room.local_owner, ready, local, host);
+        const bool owner_off = room.local_owner ? !local.boss && !local.enemy :
+            host.room == room.room && !host.hp.boss && !host.hp.enemy && host.room != 0;
+        if (!supported || !room.owner_member || room.partner_count == 0 || owner_off) {
+            hp_grace.room = 0;
+            CoopEnemyHpTick(nullptr);
+        } else {
+            std::array<u64, 8> endpoints;
+            for (int i = 0; i < n; ++i) {
+                endpoints[i] = (static_cast<u64>(peers[i].addr_nbo) << 16) | peers[i].port_nbo;
+            }
+            CoopEnemyHpTick(hp_grace.Select(now, room.room, room.revision, room.partner_count, policy,
+                std::span(endpoints).first(static_cast<size_t>(n))));
+        }
+    }
+    if (g_coop_plain.exchange(plain) != plain) {
+        LOG_INFO(Core, "VR coop: {} ({} player(s), {} with arm frames)",
+                 plain ? "a player here cannot see our arms: swings press R1 / R2 for him"
+                       : "every player here sees our arms",
+                 n, with);
+    }
+    return n > 0;
+}
+
+std::atomic<u64> g_coop_sent{0}, g_coop_shown{0};
+
+bool CoopArmsOn() {
+    static const bool on = [] {
+        const char* v = std::getenv("VR_COOP_ARMS");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+bool CoopEnemyPacket(u32 addr, u16 port, s64 peer_since, const u8* data, size_t size);
+void CoopSideHandler(u32 addr, u16 port, s64 peer_since, const u8* data, size_t size) {
+    if (size >= 2 && data[0] == 'B' && data[1] == 'H') {
+        VR::Coop::SessionHello h{};
+        if (VR::Coop::DecodeHello(data, size, h)) {
+            const auto now = B::SteadyNowNs();
+            std::lock_guard lock(g_coop_remote.mutex);
+            for (auto& p : g_coop_remote.peer) {
+                if (p.have && p.at_ns >= peer_since && p.addr == addr && p.port == port &&
+                    (p.hello.room != h.room || now - p.hello_ns >= 3'000'000'000 ||
+                     VR::Coop::Newer(h.seq, p.hello.seq))) {
+                    p.hello = h;
+                    p.hello_ns = now;
+                    break;
+                }
+            }
+        }
+        return;
+    }
+    if (SeamlessPacket(addr, port, data, size)) {
+        return; // "I keep the session through a boss kill" (bloodborne_seamless.cpp)
+    }
+    if (CoopLaunchPacket(addr, port, peer_since, data, size)) {
+        return; // a throw (bloodborne_quickitems.cpp)
+    }
+    if (size >= 7 && data[0] == 'B' && data[1] == 'P' && (data[6] & 0x40) != 0) {
+        // A bone of his own skeleton: the Chikage's scabbard as he carries it.
+        VR::Coop::Bones bones{};
+        if (VR::Coop::DecodeBones(data, size, bones) && bones.n == 1 && bones.first == C::B_Weapon_Case_spine) {
+            const s64 at = B::SteadyNowNs();
+            std::lock_guard lock(g_coop_remote.mutex);
+            for (CoopPeer& p : g_coop_remote.peer) {
+                if (p.have && p.addr == addr && p.port == port &&
+                    (p.scabbard_ns == 0 || VR::Coop::Newer(bones.seq, p.scabbard_seq) || at - p.scabbard_ns > 1'000'000'000)) {
+                    const auto& b = bones.b[0];
+                    if (p.scabbard_ns == 0) {
+                        LOG_INFO(Core, "VR coop: the first scabbard bone from another player");
+                    }
+                    p.scabbard = {{b.t.x, b.t.y, b.t.z}, {b.q.x, b.q.y, b.q.z, b.q.w}, {1.0f, 1.0f, 1.0f}};
+                    p.scabbard_seq = bones.seq;
+                    p.scabbard_ns = at;
+                }
+            }
+        }
+        return;
+    }
+    if (WhipCoopPacket(addr, port, data, size)) {
+        return; // a whip's chain (bloodborne_whip.cpp)
+    }
+    if (CoopEnemyPacket(addr, port, peer_since, data, size)) {
+        return; // an enemy's health one of his features wrote
+    }
+    if (TransformCoopPacket(addr, port, data, size)) {
+        return; // the weapon parts' clip (bloodborne_transform.cpp)
+    }
+    VR::Coop::Frame f{};
+    if (!VR::Coop::Decode(data, size, f)) {
+        return;
+    }
+    const s64 now = B::SteadyNowNs();
+    std::lock_guard lock(g_coop_remote.mutex);
+    // His own slot, else a free or the stalest one.
+    CoopPeer* slot = nullptr;
+    for (auto& p : g_coop_remote.peer) {
+        if (p.have && p.addr == addr && p.port == port) {
+            slot = &p;
+            break;
+        }
+    }
+    if (slot == nullptr) {
+        slot = &g_coop_remote.peer[0];
+        for (auto& p : g_coop_remote.peer) {
+            if (!p.have || p.at_ns < slot->at_ns) {
+                slot = &p;
+            }
+        }
+        *slot = {};
+        slot->addr = addr;
+        slot->port = port;
+    } else if (slot->at_ns < peer_since) {
+        *slot = {};
+        slot->addr = addr;
+        slot->port = port;
+    } else if (!VR::Coop::Newer(f.seq, slot->frame.seq) && now - slot->at_ns < 1'000'000'000) {
+        return;
+    }
+    {
+        // TEST (VR_COOP_NET_LOG=1): how his arm frames arrive, every 5 s: frames a second, the
+        // longest gap, how many gaps were over 100 ms (a visible hitch of his arms) and over 500 ms
+        // (his arms fall back to the game's animation).
+        static const bool net_log = std::getenv("VR_COOP_NET_LOG") != nullptr;
+        static s64 since_ns = 0, max_gap_ns = 0;
+        static int frames = 0, over100 = 0, over500 = 0;
+        if (net_log && slot->have && slot->at_ns != 0 && (f.flags & VR::Coop::Driving) != 0) {
+            const s64 gap = now - slot->at_ns;
+            ++frames;
+            max_gap_ns = std::max(max_gap_ns, gap);
+            over100 += gap > 100'000'000;
+            over500 += gap > 500'000'000;
+            if (since_ns == 0) {
+                since_ns = now;
+            }
+            if (now - since_ns >= 5'000'000'000) {
+                LOG_INFO(Core, "VR coop NET: his arm frames: {:.1f} a second, longest gap {} ms, {} gaps over 100 ms, {} over 500 ms",
+                         static_cast<double>(frames) / (static_cast<double>(now - since_ns) * 1e-9), max_gap_ns / 1'000'000,
+                         over100, over500);
+                since_ns = now;
+                max_gap_ns = 0;
+                frames = over100 = over500 = 0;
+            }
+        }
+    }
+    slot->peer_since = peer_since;
+    slot->frame = f;
+    slot->track.Push(f.clock, now, f.left, (f.flags & VR::Coop::LeftValid) != 0, f.right,
+                     (f.flags & VR::Coop::RightValid) != 0);
+    slot->at_ns = now;
+    slot->have = true;
+    g_coop_newest_ns.store(now, std::memory_order_relaxed);
+    if (g_coop_remote.received++ == 0) {
+        LOG_INFO(Core, "VR coop: the first arm frame from another player (flags {:#x})", f.flags);
+    }
+}
+
+// TEST (VR_COOP_HP_LOG=1): every living character's health every 5 s, to read the game's own
+// co-op scaling off a log (a character's handle, health / most health (its base)).
+void CoopHpProbe(s64 now) {
+    static const bool on = std::getenv("VR_COOP_HP_LOG") != nullptr;
+    static s64 next_ns = 0;
+    if (!on || now < next_ns) {
+        return;
+    }
+    next_ns = now + 5'000'000'000;
+    u8* const mgr = Read<u8*>(g_base + WorldChrManRva);
+    u8* const blocks = Plausible(mgr) ? Read<u8*>(mgr + 0x08) : nullptr;
+    if (!Plausible(blocks)) {
+        return;
+    }
+    const s32 block_count = std::clamp(Read<s32>(blocks + 0x18), 0, 62);
+    std::string text;
+    int listed = 0;
+    for (s32 block = 0; block < block_count + 2 && listed < 60; ++block) {
+        u8* const set = Read<u8*>(mgr + 0x850 + 8 * block);
+        if (!Plausible(set)) {
+            continue;
+        }
+        const s32 count = Read<s32>(set);
+        u8* const entries = Read<u8*>(set + 0x08);
+        if (count <= 0 || count > 0x4000 || !Plausible(entries)) {
+            continue;
+        }
+        for (s32 slot = 0; slot < count && listed < 60; ++slot) {
+            u8* const chr = Read<u8*>(entries + 0x38 * slot);
+            if (!Plausible(chr)) {
+                continue;
+            }
+            u8* const mods = Read<u8*>(chr + OffsetChrModules);
+            u8* const data = Plausible(mods) ? Read<u8*>(mods + 0x20) : nullptr;
+            if (!Plausible(data) || Read<s32>(data + 0xF8) <= 0) {
+                continue;
+            }
+            text += fmt::format(" {:x}:{}/{}({})", Read<u32>(chr + 0x08), Read<s32>(data + 0xF8),
+                                Read<s32>(data + 0xFC), Read<s32>(data + 0x100));
+            ++listed;
+        }
+    }
+    LOG_INFO(Core, "VR coop HP: {} alive:{}", listed, text);
+}
+
+// ---- Co-op: an enemy's health written by one of our features, on every game --------------------
+std::mutex g_coop_enemy_mutex;
+VR::Coop::EnemyInbox g_coop_enemy_queue;
+std::atomic<bool> g_coop_enemy_pending{false};
+
+void CoopEnemyHealthDownSend(u32 handle, s32 amount) {
+    if (handle == 0 || amount <= 0) {
+        return;
+    }
+    static u8 seq = 0;
+    VR::Coop::EnemyEvent e{};
+    e.seq = ++seq;
+    e.kind = VR::Coop::EnemyHealthDown;
+    e.handle = handle;
+    e.amount = static_cast<u16>(std::min(amount, 65535));
+    std::array<u8, VR::Coop::EnemyEventWire> wire{};
+    // (The size the encoder gives, 11: the whole buffer, 15, is a throw's and was refused as a
+    // health change; a review, 2026-12-09.)
+    const size_t size = VR::Coop::EncodeEnemyEvent(e, wire.data(), wire.size());
+    if (size == 0) {
+        return;
+    }
+    const int reached = Libraries::Net::P2PSideSend(wire.data(), static_cast<u32>(size));
+    Libraries::Net::P2PSideSend(wire.data(), static_cast<u32>(size)); // (again: a lost one)
+    if (reached > 0) {
+        LOG_INFO(Core, "VR coop: an enemy's health ({:x}, down {}) sent to the other player(s)", handle, amount);
+    }
+}
+
+void CoopEnemyThrownSend(u32 handle, B::Vec3 offset, B::Vec3 velocity) {
+    if (handle == 0) {
+        return;
+    }
+    static u8 seq = 100;
+    VR::Coop::EnemyEvent e{};
+    e.seq = ++seq;
+    e.kind = VR::Coop::EnemyThrown;
+    e.handle = handle;
+    e.offset = {offset.x, offset.y, offset.z};
+    e.velocity = {velocity.x, velocity.y, velocity.z};
+    std::array<u8, VR::Coop::EnemyEventWire> wire{};
+    const size_t size = VR::Coop::EncodeEnemyEvent(e, wire.data(), wire.size());
+    if (size == 0) {
+        return;
+    }
+    const int reached = Libraries::Net::P2PSideSend(wire.data(), static_cast<u32>(size));
+    Libraries::Net::P2PSideSend(wire.data(), static_cast<u32>(size)); // (again: a lost one)
+    if (reached > 0) {
+        LOG_INFO(Core, "VR coop: an enemy's throw into its ragdoll ({:x}, {:.1f} m/s) sent to the other player(s)", handle,
+                 B::Length(velocity));
+    }
+}
+
+// ---- Co-op: an enemy one of our features holds still or slows, on every game -------------------
+// The detour that scales a character's frame time (bloodborne_stagger.cpp) notes the rate each
+// update it is not 1. It goes out when it starts, when it changes and every 150 ms while it lasts,
+// each good for half a second; when the notes stop, its own time goes out at once (twice).
+// VR_COOP_RATE_SEND=0 (tests): nothing is sent, as before this.
+struct CoopRateOut {
+    std::mutex mutex;
+    struct Slot {
+        u32 handle{0};
+        float rate{1.0f};
+        s64 noted_ns{0};
+        s64 sent_ns{0};
+    };
+    std::array<Slot, 4> slots{};
+};
+CoopRateOut g_coop_rate_out;
+std::atomic<int> g_coop_rate_active{0};
+
+void CoopEnemyRateSend(u32 handle, float rate, float hold_s, bool twice) {
+    static std::atomic<u8> seq{0};
+    VR::Coop::EnemyEvent e{};
+    e.seq = ++seq;
+    e.kind = VR::Coop::EnemyRate;
+    e.handle = handle;
+    e.rate = rate;
+    e.hold_s = hold_s;
+    std::array<u8, VR::Coop::EnemyEventWire> wire{};
+    const size_t size = VR::Coop::EncodeEnemyEvent(e, wire.data(), wire.size());
+    if (size == 0) {
+        return;
+    }
+    Libraries::Net::P2PSideSend(wire.data(), static_cast<u32>(size));
+    if (twice) {
+        Libraries::Net::P2PSideSend(wire.data(), static_cast<u32>(size)); // (again: a lost one)
+    }
+}
+
+void CoopEnemyRateNoteImpl(u8* chr, float rate) {
+    static const bool send_on = [] {
+        const char* v = std::getenv("VR_COOP_RATE_SEND");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+    if (!send_on || !g_coop_in_session.load(std::memory_order_relaxed) || g_base == nullptr ||
+        !Plausible(chr) || Read<u8*>(chr) != g_base + 0x538EBC0 || !std::isfinite(rate)) {
+        return; // (alone, or no enemy: a hunter's time is never asked of another game)
+    }
+    const u32 handle = Read<u32>(chr + 0x08);
+    const s64 now = B::SteadyNowNs();
+    bool send = false, first = false;
+    {
+        std::lock_guard lock(g_coop_rate_out.mutex);
+        CoopRateOut::Slot* slot = nullptr;
+        for (auto& s : g_coop_rate_out.slots) {
+            if (s.handle == handle) {
+                slot = &s;
+                break;
+            }
+            if (slot == nullptr && s.handle == 0) {
+                slot = &s;
+            }
+        }
+        if (slot == nullptr || handle == 0) {
+            return; // four at once already
+        }
+        first = slot->handle == 0;
+        send = first || std::fabs(rate - slot->rate) > 0.02f || now - slot->sent_ns >= 150'000'000;
+        slot->handle = handle;
+        slot->noted_ns = now;
+        if (send) {
+            slot->rate = rate;
+            slot->sent_ns = now;
+        }
+        if (first) {
+            g_coop_rate_active.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    if (send) {
+        CoopEnemyRateSend(handle, rate, 0.5f, first);
+        if (first) {
+            LOG_INFO(Core, "VR coop: an enemy's time ({:x}, x{:.2f}) goes to the other player(s) while it lasts", handle,
+                     rate);
+        }
+    }
+}
+
+// The game thread, 30 times a second: one whose notes stopped has its own time again everywhere.
+void CoopEnemyRateTick(s64 now) {
+    if (g_coop_rate_active.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+    std::array<u32, 4> ended{};
+    int n = 0;
+    {
+        std::lock_guard lock(g_coop_rate_out.mutex);
+        for (auto& s : g_coop_rate_out.slots) {
+            if (s.handle != 0 && now - s.noted_ns > 100'000'000) {
+                ended[static_cast<size_t>(n++)] = s.handle;
+                s = {};
+                g_coop_rate_active.fetch_sub(1, std::memory_order_relaxed);
+            }
+        }
+    }
+    for (int i = 0; i < n; ++i) {
+        CoopEnemyRateSend(ended[static_cast<size_t>(i)], 1.0f, 0.0f, true);
+        LOG_INFO(Core, "VR coop: an enemy's time ({:x}) is its own again, said to the other player(s)",
+                 ended[static_cast<size_t>(i)]);
+    }
+}
+
+void CoopEnemyTetherSend(u32 handle, const CoopTether& t) {
+    if (handle == 0 || !g_coop_in_session.load(std::memory_order_relaxed)) {
+        return;
+    }
+    static std::atomic<u8> seq{0};
+    static std::atomic<u32> logged{0};
+    VR::Coop::EnemyEvent e{};
+    e.seq = ++seq;
+    e.kind = VR::Coop::EnemyTether;
+    e.handle = handle;
+    e.begin = t.begin;
+    e.held = t.held;
+    e.clear = t.clear;
+    e.grip = {t.grip[0], t.grip[1], t.grip[2]};
+    e.velocity = {t.velocity[0], t.velocity[1], t.velocity[2]};
+    e.lever = {t.lever[0], t.lever[1], t.lever[2]};
+    e.offset = {t.contact[0], t.contact[1], t.contact[2]};
+    e.launch = {t.launch[0], t.launch[1], t.launch[2]};
+    e.pelvis = {t.pelvis[0], t.pelvis[1], t.pelvis[2]};
+    e.scale = t.scale;
+    e.rope = t.rope;
+    e.power = t.power;
+    e.strength = static_cast<u8>(std::clamp(t.strength, 0, 99));
+    std::array<u8, VR::Coop::EnemyEventWire> wire{};
+    const size_t size = VR::Coop::EncodeEnemyEvent(e, wire.data(), wire.size());
+    if (size == 0) {
+        return;
+    }
+    Libraries::Net::P2PSideSend(wire.data(), static_cast<u32>(size));
+    if (!t.held || t.begin) {
+        Libraries::Net::P2PSideSend(wire.data(), static_cast<u32>(size)); // (again: a lost one)
+    }
+    if (!t.held) {
+        if (logged.exchange(0, std::memory_order_relaxed) != 0) {
+            LOG_INFO(Core, "VR coop: the tether on {:x} let go, said to the other player(s)", handle);
+        }
+    } else if (logged.exchange(handle, std::memory_order_relaxed) != handle) {
+        LOG_INFO(Core, "VR coop: {:x} limp on our tether: the hand goes to the other player(s) while it holds", handle);
+    }
+}
+
+bool CoopEnemyPacket(u32 addr, u16 port, s64 peer_since, const u8* data, size_t size) {
+    if (size < 2 || data[0] != 'B' || data[1] != 'E') {
+        return false;
+    }
+    VR::Coop::EnemyEvent e{};
+    if (!VR::Coop::DecodeEnemyEvent(data, size, e)) {
+        return true;
+    }
+    const u64 who = (static_cast<u64>(addr) << 16) | port;
+    std::lock_guard lock(g_coop_enemy_mutex);
+    if (g_coop_enemy_queue.Push(who, peer_since, e)) {
+        g_coop_enemy_pending.store(true, std::memory_order_release);
+    }
+    return true;
+}
+
+u8* CoopChrByHandle(u32 handle);
+
+// The game thread: what the others' games asked for, written here.
+void CoopEnemyEventsApply() {
+    if (!g_coop_enemy_pending.load(std::memory_order_acquire)) {
+        return;
+    }
+    VR::Coop::EnemyInbox::Batch items;
+    size_t n;
+    {
+        std::lock_guard lock(g_coop_enemy_mutex);
+        n = g_coop_enemy_queue.Drain(items);
+        g_coop_enemy_pending.store(false, std::memory_order_release);
+    }
+    for (size_t i = 0; i < n; ++i) {
+        const auto& e = items[i];
+        u8* const chr = CoopChrByHandle(e.handle);
+        // An enemy only (never a hunter), alive; never a kill from a packet: 1 at the least.
+        if (chr == nullptr || Read<u8*>(chr) != g_base + 0x538EBC0) {
+            continue;
+        }
+        if (e.kind == VR::Coop::EnemyPlace) {
+            CoopRemotePlace(chr, {e.place.x, e.place.y, e.place.z});
+            continue;
+        }
+        if (e.kind == VR::Coop::EnemyKilled) {
+            CoopKill k{};
+            k.blade = (e.kill_flags & VR::Coop::KillBlade) != 0;
+            k.stake_blast = (e.kill_flags & VR::Coop::KillStake) != 0;
+            k.spear_shot = (e.kill_flags & VR::Coop::KillSpear) != 0;
+            k.charged = (e.kill_flags & VR::Coop::KillCharged) != 0;
+            k.swing = (e.kill_flags & VR::Coop::KillSwing) != 0;
+            k.push = e.push;
+            const VR::Coop::Vec3 from[3] = {e.offset, e.killer, e.velocity};
+            float* const to[3] = {k.hit, k.killer, k.blade_vel};
+            for (int j = 0; j < 3; ++j) {
+                to[j][0] = from[j].x, to[j][1] = from[j].y, to[j][2] = from[j].z;
+            }
+            k.hit_speed = e.hit_speed;
+            k.tip_speed = e.tip_speed;
+            const bool ok = CoopRemoteKill(chr, k);
+            LOG_INFO(Core, "VR coop: {:x} killed and thrown limp on another player's game: {}", e.handle,
+                     ok ? "armed here too (limp once it has died here)" : "not armed here (no ragdoll of its own, or four pending)");
+            continue;
+        }
+        if (e.kind == VR::Coop::EnemyTether) {
+            CoopTether t{};
+            t.begin = e.begin, t.held = e.held, t.clear = e.clear;
+            const VR::Coop::Vec3 from[6] = {e.grip, e.velocity, e.lever, e.offset, e.launch, e.pelvis};
+            float* const to[6] = {t.grip, t.velocity, t.lever, t.contact, t.launch, t.pelvis};
+            for (int k = 0; k < 6; ++k) {
+                to[k][0] = from[k].x, to[k][1] = from[k].y, to[k][2] = from[k].z;
+            }
+            t.scale = e.scale, t.rope = e.rope, t.power = e.power, t.strength = e.strength;
+            CoopRemoteTether(chr, t);
+            continue;
+        }
+        if (e.kind == VR::Coop::EnemyRate) {
+            // (Bounded by its bytes: x0 to x2.5, 1.5 s at most; it runs out when they stop.)
+            const bool ok = StaggerRemoteRate(chr, e.rate, e.hold_s);
+            static u32 logged_handle = 0;
+            static float logged_rate = 1.0f;
+            if (logged_handle != e.handle || logged_rate != e.rate) {
+                logged_handle = e.handle;
+                logged_rate = e.rate;
+                LOG_INFO(Core, "VR coop: an enemy's time as another player's game runs it ({:x}, x{:.2f}): {}", e.handle,
+                         e.rate, ok ? (e.rate == 1.0f ? "its own again here" : "run so here too") : "not run here (four held, or no detour)");
+            }
+            continue;
+        }
+        if (e.kind == VR::Coop::EnemyThrown) {
+            // (A throw from a packet: bounded, 12 m/s at most by its bytes.)
+            const bool ok = CoopRemoteThrow(chr, {e.offset.x, e.offset.y, e.offset.z},
+                                            {e.velocity.x, e.velocity.y, e.velocity.z});
+            LOG_INFO(Core, "VR coop: an enemy thrown into its ragdoll as another player's game asked ({:x}): {}", e.handle,
+                     ok ? "thrown here too" : "not played here (no ragdoll on this copy, or it is busy)");
+            continue;
+        }
+        u8* const mods = Read<u8*>(chr + OffsetChrModules);
+        u8* const data = Plausible(mods) ? Read<u8*>(mods + 0x20) : nullptr;
+        if (!Plausible(data)) {
+            continue;
+        }
+        const s32 before = Read<s32>(data + 0xF8);
+        if (before <= 1) {
+            continue;
+        }
+        const s32 after = std::max(1, before - static_cast<s32>(e.amount));
+        std::memcpy(data + 0xF8, &after, sizeof(after));
+        LOG_INFO(Core, "VR coop: an enemy's health written as another player's game asked ({:x}: {} -> {})", e.handle,
+                 before, after);
+    }
+}
+
+// TEST (co-op experiments on what the game itself carries of an enemy):
+// VR_COOP_WATCH=<handle hex>: that character's place, health and animation here, 4 times a second.
+// VR_COOP_TEST_PUSH=<handle hex>:<seconds>: that long after every player here first runs this
+// build, a 2 m push on that enemy from this copy (the push module's own, as a weapon's would).
+u8* CoopChrByHandle(u32 handle) {
+    u8* const mgr = Read<u8*>(g_base + WorldChrManRva);
+    if (!Plausible(mgr)) {
+        return nullptr;
+    }
+    const u32 block = (handle >> 14) & 0x3f, slot = handle & 0x3fff;
+    // (A handle off the wire: its block within the blocks there are, as the other walks check.)
+    u8* const blocks = Read<u8*>(mgr + 0x08);
+    if (!Plausible(blocks) || block >= static_cast<u32>(std::clamp(Read<s32>(blocks + 0x18), 0, 62)) + 2) {
+        return nullptr;
+    }
+    u8* const set = Read<u8*>(mgr + 0x850 + 8 * block);
+    if (!Plausible(set)) {
+        return nullptr;
+    }
+    const s32 count = Read<s32>(set);
+    u8* const entries = Read<u8*>(set + 0x08);
+    if (count <= 0 || count > 0x4000 || slot >= static_cast<u32>(count) || !Plausible(entries)) {
+        return nullptr;
+    }
+    u8* const chr = Read<u8*>(entries + 0x38 * slot);
+    return Plausible(chr) && Read<u32>(chr + 0x08) == handle ? chr : nullptr;
+}
+
+void CoopExperimentTick(s64 now) {
+    // ("near" for either: the living enemy nearest our own hunter 5 s after t = 0.)
+    static u32 watch = [] {
+        const char* v = std::getenv("VR_COOP_WATCH");
+        return v == nullptr ? 0u : std::strcmp(v, "near") == 0 ? 0xFFFFFFFFu : static_cast<u32>(std::strtoul(v, nullptr, 16));
+    }();
+    static u32 push_handle = 0;
+    static double push_after_s = -1.0;
+    static bool parsed = false;
+    if (!parsed) {
+        parsed = true;
+        if (const char* v = std::getenv("VR_COOP_TEST_PUSH"); v != nullptr) {
+            char* end = nullptr;
+            if (std::strncmp(v, "near", 4) == 0) {
+                push_handle = 0xFFFFFFFFu;
+                end = const_cast<char*>(v) + 4;
+            } else {
+                push_handle = static_cast<u32>(std::strtoul(v, &end, 16));
+            }
+            push_after_s = end != nullptr && *end == ':' ? std::atof(end + 1) : 20.0;
+        }
+    }
+    if (watch == 0 && push_handle == 0) {
+        return;
+    }
+    static s64 next_ns = 0, ours_since_ns = 0;
+    static bool pushed = false;
+    if (g_coop_all_ours.load(std::memory_order_relaxed)) {
+        if (ours_since_ns == 0) {
+            ours_since_ns = now;
+            LOG_INFO(Core, "VR coop TEST: every player here runs this build (t = 0)");
+        }
+    }
+    if ((watch == 0xFFFFFFFFu || push_handle == 0xFFFFFFFFu) && ours_since_ns != 0 &&
+        now - ours_since_ns >= 5'000'000'000) {
+        u32 best = 0;
+        float best_d2 = 1e30f;
+        u8* const mgr = Read<u8*>(g_base + WorldChrManRva);
+        u8* const me = Plausible(mgr) ? Read<u8*>(mgr + OffsetMainPlayer) : nullptr;
+        std::array<float, 12> mine{}, his{};
+        u8* const blocks = Plausible(mgr) ? Read<u8*>(mgr + 0x08) : nullptr;
+        if (Plausible(me) && ReadWorld(me, mine) && Plausible(blocks)) {
+            const s32 block_count = std::clamp(Read<s32>(blocks + 0x18), 0, 62);
+            for (s32 block = 0; block < block_count + 2; ++block) {
+                u8* const set = Read<u8*>(mgr + 0x850 + 8 * block);
+                const s32 count = Plausible(set) ? Read<s32>(set) : 0;
+                u8* const entries = Plausible(set) ? Read<u8*>(set + 0x08) : nullptr;
+                for (s32 slot = 0; Plausible(entries) && slot < count && count <= 0x4000; ++slot) {
+                    u8* const chr = Read<u8*>(entries + 0x38 * slot);
+                    if (!Plausible(chr) || Read<u8*>(chr) != g_base + 0x538EBC0 || !ReadWorld(chr, his)) {
+                        continue; // (EnemyIns only)
+                    }
+                    u8* const mods = Read<u8*>(chr + OffsetChrModules);
+                    u8* const data = Plausible(mods) ? Read<u8*>(mods + 0x20) : nullptr;
+                    if (!Plausible(data) || Read<s32>(data + 0xF8) <= 0) {
+                        continue;
+                    }
+                    if (std::getenv("VR_COOP_TEST_RAGDOLL") != nullptr &&
+                        !VR::Ragdoll::ChrCanRagdoll(Read<s32>(chr + 0x74))) {
+                        continue; // (a ragdoll test: one that has a ragdoll)
+                    }
+                    const float dx = his[3] - mine[3], dy = his[7] - mine[7], dz = his[11] - mine[11];
+                    if (const float d2 = dx * dx + dy * dy + dz * dz; d2 < best_d2) {
+                        best_d2 = d2;
+                        best = Read<u32>(chr + 0x08);
+                    }
+                }
+            }
+        }
+        LOG_INFO(Core, "VR coop TEST: the nearest living enemy is {:x}, {:.1f} m from our hunter at ({:.1f}, {:.1f}, {:.1f})",
+                 best, std::sqrt(best_d2), mine[3], mine[7], mine[11]);
+        if (watch == 0xFFFFFFFFu) watch = best;
+        if (push_handle == 0xFFFFFFFFu) push_handle = best;
+    }
+    if (push_handle != 0 && push_handle != 0xFFFFFFFFu && !pushed && ours_since_ns != 0 &&
+        static_cast<double>(now - ours_since_ns) * 1e-9 >= push_after_s) {
+        pushed = true;
+        u8* const chr = CoopChrByHandle(push_handle);
+        const bool ok = chr != nullptr && PushInstalled() && PushChr(chr, 1.0f, 0.0f, 2.0f, 0.4f);
+        LOG_INFO(Core, "VR coop TEST: push on {:x} from this copy: {}", push_handle,
+                 ok ? "asked" : chr == nullptr ? "not found here" : "refused (no push module?)");
+    }
+    // VR_COOP_TEST_RAGDOLL=<seconds>: the watched enemy thrown into its living ragdoll from this copy
+    // (the Arm's recovery test; needs VR_AMYGDALA_HOOK_TEST=1). VR_COOP_TEST_SLOW=<seconds>:<for>:
+    // its time at 5% on this copy for that long (a hold, an open visceral).
+    static bool ragdoll_done = false, slow_on = false, slow_done = false;
+    if (const char* v = std::getenv("VR_COOP_TEST_RAGDOLL");
+        v != nullptr && !ragdoll_done && watch != 0 && watch != 0xFFFFFFFFu && ours_since_ns != 0 &&
+        static_cast<double>(now - ours_since_ns) * 1e-9 >= std::atof(v)) {
+        ragdoll_done = true;
+        u8* const chr = CoopChrByHandle(watch);
+        // (As a hammer's knockdown: a throw from chest height; through the same start, which sends it.)
+        const bool own = std::strcmp(v, "") != 0 && std::getenv("VR_COOP_TEST_RAGDOLL_HERE") != nullptr;
+        bool ok = false;
+        if (chr != nullptr && own) {
+            ok = CoopRemoteThrow(chr, {0.0f, 1.0f, 0.0f}, {2.0f, 1.2f, 0.5f});
+            if (ok) {
+                CoopEnemyThrownSend(watch, {0.0f, 1.0f, 0.0f}, {2.0f, 1.2f, 0.5f});
+            }
+        }
+        LOG_INFO(Core, "VR coop TEST: living ragdoll on {:x} (c{}) from this copy: {}", watch,
+                 chr != nullptr ? Read<s32>(chr + 0x74) : -1,
+                 !own ? "not this copy's to start" : ok ? "started" : "refused");
+    }
+    if (const char* v = std::getenv("VR_COOP_TEST_SLOW");
+        v != nullptr && !slow_done && watch != 0 && watch != 0xFFFFFFFFu && ours_since_ns != 0) {
+        char* end = nullptr;
+        const double at_s = std::strtod(v, &end);
+        const double for_s = end != nullptr && *end == ':' ? std::atof(end + 1) : 6.0;
+        const double t = static_cast<double>(now - ours_since_ns) * 1e-9;
+        if (!slow_on && t >= at_s) {
+            slow_on = true;
+            StaggerTestSlow(CoopChrByHandle(watch), 0.05f);
+            LOG_INFO(Core, "VR coop TEST: time of {:x} at 5% on this copy for {:.0f} s", watch, for_s);
+        } else if (slow_on && t >= at_s + for_s) {
+            slow_done = true;
+            StaggerTestSlow(nullptr, 1.0f);
+            LOG_INFO(Core, "VR coop TEST: time of {:x} back to normal", watch);
+        }
+    }
+    // VR_COOP_TEST_HP=<seconds>:<amount>: that long after t = 0, the watched enemy's health down
+    // by that much from this copy, written straight into it (as the Amygdalan Arm's latch does).
+    static const char* const hp_env = std::getenv("VR_COOP_TEST_HP");
+    static bool hp_done = false;
+    if (hp_env != nullptr && !hp_done && watch != 0 && watch != 0xFFFFFFFFu && ours_since_ns != 0) {
+        char* end = nullptr;
+        const double at_s = std::strtod(hp_env, &end);
+        const s32 amount = end != nullptr && *end == ':' ? std::atoi(end + 1) : 50;
+        if (static_cast<double>(now - ours_since_ns) * 1e-9 >= at_s) {
+            hp_done = true;
+            u8* const chr = CoopChrByHandle(watch);
+            u8* const mods = chr != nullptr ? Read<u8*>(chr + OffsetChrModules) : nullptr;
+            u8* const data = Plausible(mods) ? Read<u8*>(mods + 0x20) : nullptr;
+            if (Plausible(data)) {
+                const s32 before = Read<s32>(data + 0xF8);
+                const s32 after = std::max(1, before - amount);
+                std::memcpy(data + 0xF8, &after, sizeof(after));
+                LOG_INFO(Core, "VR coop TEST: health of {:x} written {} -> {} from this copy", watch, before, after);
+                if (std::getenv("VR_COOP_TEST_HP_SHARE") != nullptr) {
+                    CoopEnemyHealthDownSend(watch, before - after); // (as the Arm's latch does now)
+                }
+            }
+        }
+    }
+    if (watch != 0 && watch != 0xFFFFFFFFu && now >= next_ns) {
+        next_ns = now + 250'000'000;
+        u8* const chr = CoopChrByHandle(watch);
+        std::array<float, 12> rows{};
+        u8* const mods = chr != nullptr ? Read<u8*>(chr + OffsetChrModules) : nullptr;
+        u8* const data = Plausible(mods) ? Read<u8*>(mods + 0x20) : nullptr;
+        if (chr != nullptr && ReadWorld(chr, rows) && Plausible(data)) {
+            s32 anim = -1;
+            if (u8* const timeact = Read<u8*>(mods + 0x18); Plausible(timeact)) {
+                const s32 write = Read<s32>(timeact + 0xC0);
+                anim = Read<s32>(timeact + 0x20 + 16 * static_cast<u32>(((write % 10) + 9) % 10));
+            }
+            // (dt: the frame time its last update ran with, chr+0xE0; a hold shows as 0.)
+            LOG_INFO(Core, "VR coop TEST: watch {:x} t {:.2f} pos ({:.3f}, {:.3f}, {:.3f}) hp {}/{} anim {} dt {:.4f}", watch,
+                     ours_since_ns != 0 ? static_cast<double>(now - ours_since_ns) * 1e-9 : -1.0, rows[3], rows[7],
+                     rows[11], Read<s32>(data + 0xF8), Read<s32>(data + 0xFC), anim, Read<float>(chr + 0xE0));
+        }
+    }
+}
+
+// Our own hunter's arm targets to the other players, at most 30 times a second.
+void CoopSendPose(const u8* chr, const PoseSide& s, bool driven, s64 now) {
+    static s64 next_ns = 0;
+    static u16 seq = 0;
+    static bool installed = false;
+    if (!CoopArmsOn() || now < next_ns) {
+        return;
+    }
+    next_ns = now + 33'000'000;
+    if (!installed) {
+        installed = true;
+        Libraries::Net::P2PSetSideHandler(&CoopSideHandler);
+    }
+    const bool has_peer = CoopNotePeers(now, chr);
+    CoopHpProbe(now);
+    CoopExperimentTick(now);
+    CoopEnemyEventsApply();
+    CoopEnemyRateTick(now);
+    CoopRemoteTetherTick();
+    if (!has_peer || !s.frame.valid) {
+        return;
+    }
+    VR::Coop::Frame f{};
+    f.seq = ++seq;
+    f.clock = VR::Coop::ClockOf(B::SteadyNowNs()); // (when on our clock: his game plays it in time)
+    f.feet = {s.frame.t.x, s.frame.t.y, s.frame.t.z};
+    f.yaw = B::ChrYaw(s.frame);
+    for (int side = 0; side < 2; ++side) {
+        if (!driven || s.arm_weight[static_cast<size_t>(side)] < 0.5f) {
+            continue;
+        }
+        const B::ModelTarget& t = s.target[static_cast<size_t>(side)];
+        VR::Coop::Pose& pose = side == C::Left ? f.left : f.right;
+        pose.pos = {t.p.x, t.p.y, t.p.z};
+        pose.rot = {t.q.x, t.q.y, t.q.z, t.q.w};
+        f.flags |= side == C::Left ? VR::Coop::LeftValid : VR::Coop::RightValid;
+        const B::FingerCurl& c = s.used.fingers[static_cast<size_t>(side)];
+        if (c.weight > 0.0f && now - s.used.steady_ns < 250'000'000) {
+            f.fingers[static_cast<size_t>(side)] = VR::Coop::PackFingers(c.thumb, c.index, c.grip);
+        }
+    }
+    if ((f.flags & (VR::Coop::LeftValid | VR::Coop::RightValid)) != 0) {
+        f.flags |= VR::Coop::Driving;
+    }
+    if (HeldVialInHand(now)) {
+        f.flags |= VR::Coop::VialInHand;
+    }
+    {
+        // Our weapon parts hidden this update (the form override bytes our own features write: a
+        // held item puts the gun away, the music box the right weapon): the others hide theirs of
+        // us. (The game takes and clears the bytes each update: a sight of them holds 150 ms.)
+        static std::array<u8, 2> code{};
+        static std::array<s64, 2> seen_ns{};
+        u8* const world = Read<u8*>(g_base + WorldChrManRva);
+        u8* const me = Plausible(world) ? Read<u8*>(world + OffsetMainPlayer) : nullptr;
+        u8* const chr_asm = Plausible(me) ? Read<u8*>(me + 0x4D0) : nullptr;
+        if (Plausible(chr_asm)) {
+            for (size_t side = 0; side < 2; ++side) {
+                const u8* const b = chr_asm + 0x268 + 4 * side;
+                const bool h0 = b[0] == 0xFF, h1 = b[1] == 0xFF, h2 = b[2] == 0xFF, h3 = b[3] == 0xFF;
+                const u8 c = h0 && h1 && h2 && h3 ? 1 : h1 && !h0 && !h2 && !h3 ? 2 : h0 && !h1 && !h2 && !h3 ? 3 : 0;
+                if (c != 0) {
+                    code[side] = c;
+                    seen_ns[side] = now;
+                } else if (now - seen_ns[side] > 150'000'000) {
+                    code[side] = 0;
+                }
+                f.hide[side] = code[side];
+            }
+            static std::array<u8, 2> told{};
+            if (f.hide != told) {
+                told = f.hide;
+                LOG_INFO(Core, "VR coop: our hidden weapon parts as sent: left {}, right {} (0 none, 1 all, 2 part 1, 3 part 0)",
+                         f.hide[0], f.hide[1]);
+            }
+        }
+    }
+    if (driven && s.have_inputs) {
+        // Where the headset is over his feet (what our own body solve leans and ducks to).
+        const B::Vec3 eye = s.last_eye_m - s.last_ahead_m;
+        if (B::IsFinite(eye) && eye.y > 0.2f) {
+            f.eye_valid = true;
+            f.eye = {eye.x, eye.y, eye.z};
+        }
+    }
+    {
+        // The quick item in the left hand (a Molotov, a bell...): the others draw it in his fist.
+        std::int32_t goods = -1, ffx = -1;
+        VR::Quick::LatestHeldItem(goods, ffx);
+        if (driven && goods > 0 && goods < 65536 && (f.flags & VR::Coop::LeftValid) != 0) {
+            f.held = static_cast<u16>(goods);
+        }
+    }
+    // Where the headset looks, from his body's forward (model space: +z forward, +y up, +x his
+    // left: the first test read forward as 180 degrees with -z).
+    if (driven && s.have_used && s.used.head_valid && now - s.used.steady_ns < 250'000'000) {
+        const B::Vec3 world = B::Rotate(B::TrackingToWorldRotation(s.used.head_q, s.anchor.base_yaw), {0.0f, 0.0f, -1.0f});
+        const B::Vec3 m = B::RotateToModel(s.frame, world);
+        if (std::isfinite(m.x) && std::isfinite(m.y) && std::isfinite(m.z)) {
+            f.head_valid = true;
+            f.head_yaw = std::atan2(m.x, m.z);
+            f.head_pitch = std::asin(std::clamp(m.y, -1.0f, 1.0f));
+            static s64 told_ns = 0;
+            static const bool coop_log = std::getenv("VR_COOP_LOG") != nullptr;
+            if (coop_log && now - told_ns > 3'000'000'000) {
+                told_ns = now;
+                LOG_INFO(Core, "VR coop: our head, from the body's forward: {:.0f} degrees to the left, {:.0f} up",
+                         f.head_yaw * 57.2958f, f.head_pitch * 57.2958f);
+            }
+        }
+    }
+    // Still (nothing moved since the frame last sent): one every 100 ms (150 until 2026-12-09: with a
+    // quarter of the packets lost, four in a row went missing often enough for the receiver's
+    // 0.5 s to run out and his arms to fall back to the animation; at 100 ms it takes five).
+    static VR::Coop::Frame sent{};
+    static s64 sent_ns = 0;
+    WhipCoopSend(now); // the whip's chain beside it, while it is driven
+    TransformCoopSend(now); // ... and the weapon parts' clip while a transform or a spin plays
+    if (driven && s.out.written.test(C::B_Weapon_Case_spine)) {
+        // The Chikage's scabbard as our pose carries it (in the hand, along the blade): its bone's
+        // local, 20 bytes, when it moved or every 150 ms.
+        static B::QsTransform last{};
+        static s64 last_ns = 0;
+        static u8 scab_seq = 0;
+        const B::QsTransform& x = s.locals[C::B_Weapon_Case_spine];
+        const float dq = std::fabs(B::Dot(B::Normalize(x.q), B::Normalize(last.q)));
+        if (B::IsFinite(x) && (now - last_ns > 150'000'000 || B::Length(x.t - last.t) > 0.002f || dq < 0.9999f)) {
+            last = x;
+            last_ns = now;
+            VR::Coop::Bones bones{};
+            bones.seq = ++scab_seq;
+            bones.first = C::B_Weapon_Case_spine;
+            bones.n = 1;
+            bones.body = true;
+            bones.b[0] = {{x.t.x, x.t.y, x.t.z}, {x.q.x, x.q.y, x.q.z, x.q.w}, {1.0f, 1.0f, 1.0f}};
+            std::array<u8, VR::Coop::BonesMaxWire> wire{};
+            if (const size_t size = VR::Coop::EncodeBones(bones, wire.data(), wire.size()); size != 0) {
+                const int reached = Libraries::Net::P2PSideSend(wire.data(), static_cast<u32>(size));
+                static bool told = false;
+                if (reached > 0 && !told) {
+                    told = true;
+                    LOG_INFO(Core, "VR coop: sending our scabbard's bone to the other player(s) ({} bytes)", size);
+                }
+            }
+        }
+    }
+    if (sent_ns != 0 && now - sent_ns < 100'000'000 && !VR::Coop::Moved(f, sent)) {
+        --seq;
+        return;
+    }
+    sent = f;
+    sent_ns = now;
+    const auto wire = VR::Coop::Encode(f);
+    const int reached = Libraries::Net::P2PSideSend(wire.data(), static_cast<u32>(wire.size()));
+    if (reached > 0 &&
+        g_coop_sent.fetch_add(1, std::memory_order_relaxed) == 0) {
+        LOG_INFO(Core, "VR coop: sending our arm frames to the other player(s)");
+    }
+}
+
+// Another PlayerIns right after its pose copy: his arms from his own hands, when a fresh frame of
+// his is here. Anything missing: the game's animation stays as it is.
+void CoopRemotePoseWritten(u8* chr) {
+    if (!CoopArmsOn()) {
+        return;
+    }
+    // VR_COOP_ARMS_SHOW=0 (tests): what a build without this feature shows of a VR player.
+    static const bool show = [] {
+        const char* v = std::getenv("VR_COOP_ARMS_SHOW");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+
+    // Nobody's frames lately (single player, or nobody in VR): one load and a compare.
+    if (B::SteadyNowNs() - g_coop_newest_ns.load(std::memory_order_relaxed) >
+        static_cast<s64>(VR::Coop::StaleS * 1e9)) {
+        return;
+    }
+    std::array<float, 12> rows{};
+    B::ChrFrame frame{};
+    if (!ReadWorld(chr, rows) || !B::ChrFrameFromRows(rows, frame)) {
+        return;
+    }
+    // Whose frame is this hunter's: the fresh one that says he stands nearest to where the game
+    // has this hunter, within 4 m (the netcode lags and smooths).
+    VR::Coop::Frame f{};
+    int who = -1;
+    u32 whip_addr = 0;
+    B::QsTransform scabbard{};
+    bool scabbard_on = false;
+    u16 whip_port = 0;
+    {
+        const s64 now = B::SteadyNowNs();
+        const s64 fresh = now - static_cast<s64>(VR::Coop::StaleS * 1e9);
+        std::lock_guard lock(g_coop_remote.mutex);
+        const auto dist2 = [&frame](const CoopPeer& p) {
+            const float dx = frame.t.x - p.frame.feet.x, dy = frame.t.y - p.frame.feet.y,
+                        dz = frame.t.z - p.frame.feet.z;
+            return dx * dx + dy * dy + dz * dz;
+        };
+        const u32 handle = Read<u32>(chr + 0x08);
+        const bool world_host = Read<s32>(chr + 0x78) == 0;
+        const VR::Coop::HunterObservations::Sample observed{handle, world_host,
+                                                           {frame.t.x, frame.t.y, frame.t.z}, now};
+        g_coop_remote.observations.Observe(observed);
+        const bool complete = g_coop_all_ours.load(std::memory_order_relaxed);
+        float best = 16.0f, second = 1e9f;
+        int candidate = -1;
+        for (size_t i = 0; i < g_coop_remote.peer.size(); ++i) {
+            auto& p = g_coop_remote.peer[i];
+            const bool same_actor = p.chr == chr;
+            // Distance to this actor says nothing about a different actor's binding.
+            if (!p.have || p.at_ns < fresh - 1'000'000'000 || now - p.chr_seen_ns > 1'500'000'000 ||
+                (p.chr && !p.confirmed_hunter && complete) ||
+                (same_actor && (dist2(p) > 64.0f || p.hunter_handle != handle ||
+                                (p.hello_ns && p.hello.world_host != world_host)))) {
+                p.chr = nullptr;
+                p.hunter_handle = 0;
+                p.confirmed_hunter = false;
+            }
+            if (!p.have || p.at_ns < fresh || (p.hello_ns && p.hello.world_host != world_host)) {
+                continue;
+            }
+            if (p.chr == chr) {
+                who = static_cast<int>(i);
+                break;
+            }
+            if (!p.chr) {
+                const float d = dist2(p);
+                if (d < best) {
+                    second = candidate >= 0 ? best : second;
+                    best = d;
+                    candidate = static_cast<int>(i);
+                } else {
+                    second = std::min(second, d);
+                }
+            }
+        }
+        // Wait for separation when two unbound hunters stand together. Once identified,
+        // the binding follows the native actor and survives crossings.
+        if (who < 0 && candidate >= 0 && second > best + 1.0f) {
+            auto& p = g_coop_remote.peer[static_cast<size_t>(candidate)];
+            const bool exclusive = complete && g_coop_remote.observations.Exclusive(
+                observed, p.frame.feet, best, p.hello_ns != 0, g_coop_remote.active_peers);
+            if (exclusive || !complete) {
+                who = candidate;
+                p.chr = chr;
+                p.hunter_handle = handle;
+                p.confirmed_hunter = exclusive;
+            }
+        }
+        if (who >= 0) {
+            g_coop_remote.peer[static_cast<size_t>(who)].chr_seen_ns = now;
+            f = g_coop_remote.peer[static_cast<size_t>(who)].frame;
+            // His hands 50 ms back, between the two frames around that moment (HandTrack): they
+            // move evenly however the network spaces his frames.
+            std::array<VR::Coop::Pose, 2> hands{};
+            std::array<bool, 2> hands_valid{};
+            if (g_coop_remote.peer[static_cast<size_t>(who)].track.Hands(now, hands, hands_valid)) {
+                // TEST (VR_COOP_NET_LOG=1): how his drawn left hand moves from one drawn frame to
+                // the next, every 5 s: the largest step and the mean (an even sweep: the two close).
+                static const bool hand_log = std::getenv("VR_COOP_NET_LOG") != nullptr;
+                if (hand_log && hands_valid[0]) {
+                    static VR::Coop::Vec3 was{};
+                    static s64 since = 0, was_ns = 0;
+                    static float most = 0.0f, sum = 0.0f, fastest = 0.0f;
+                    static int draws = 0;
+                    const float dx = hands[0].pos.x - was.x, dy = hands[0].pos.y - was.y,
+                                dz = hands[0].pos.z - was.z;
+                    const float step = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    const float dt = was_ns != 0 ? static_cast<float>(now - was_ns) * 1e-9f : 0.0f;
+                    was = hands[0].pos;
+                    was_ns = now;
+                    if (since != 0 && step < 0.5f) {
+                        most = std::max(most, step);
+                        sum += step;
+                        ++draws;
+                        if (dt > 0.002f) {
+                            fastest = std::max(fastest, step / dt);
+                        }
+                    }
+                    if (since == 0) {
+                        since = now;
+                    } else if (now - since > 5'000'000'000 && draws > 0) {
+                        auto& tr = g_coop_remote.peer[static_cast<size_t>(who)].track;
+                        LOG_INFO(Core, "VR coop TEST: his drawn hand: {} draws, step largest {:.1f} mm, mean {:.1f} mm; "
+                                       "fastest drawn {:.2f} m/s, fastest sent {:.2f} m/s; past his newest frame {} "
+                                       "draws; the mapping's largest drop {:.1f} ms; delay {:.0f} ms",
+                                 draws, most * 1000.0f, sum / static_cast<float>(draws) * 1000.0f, fastest,
+                                 tr.sent_fastest, tr.carried, static_cast<double>(tr.drop_most) * 1e-6,
+                                 static_cast<double>(tr.delay) * 1e-6);
+                        tr.carried = 0;
+                        tr.drop_most = 0;
+                        tr.sent_fastest = 0.0f;
+                        fastest = 0.0f;
+                        since = now;
+                        most = sum = 0.0f;
+                        draws = 0;
+                    }
+                }
+                f.left = hands[0];
+                f.right = hands[1];
+                f.flags = static_cast<u8>((f.flags & ~(VR::Coop::LeftValid | VR::Coop::RightValid)) |
+                                          (hands_valid[0] ? VR::Coop::LeftValid : 0) |
+                                          (hands_valid[1] ? VR::Coop::RightValid : 0));
+            }
+            whip_addr = g_coop_remote.peer[static_cast<size_t>(who)].addr;
+            whip_port = g_coop_remote.peer[static_cast<size_t>(who)].port;
+            CoopPeer& sp = g_coop_remote.peer[static_cast<size_t>(who)];
+            if (sp.scabbard_ns != 0 && B::SteadyNowNs() - sp.scabbard_ns < 500'000'000) {
+                // Eased toward the newest (his packets come 30 a second at most).
+                if (!sp.scabbard_have_shown) {
+                    sp.scabbard_shown = sp.scabbard;
+                    sp.scabbard_have_shown = true;
+                } else {
+                    // (By the time passed, 45 ms: the same at any frame rate.)
+                    const float dt = std::clamp(static_cast<float>(B::SteadyNowNs() - sp.scabbard_shown_ns) * 1e-9f, 0.0f, 0.2f);
+                    const float k = 1.0f - std::exp(-dt / 0.045f);
+                    sp.scabbard_shown.t = sp.scabbard_shown.t + (sp.scabbard.t - sp.scabbard_shown.t) * k;
+                    sp.scabbard_shown.q = B::Slerp(sp.scabbard_shown.q, sp.scabbard.q, k);
+                }
+                sp.scabbard_shown_ns = B::SteadyNowNs();
+                scabbard = sp.scabbard_shown;
+                scabbard_on = true;
+            } else {
+                sp.scabbard_have_shown = false;
+            }
+        }
+    }
+    if (!show || !C::Active()) {
+        return;
+    }
+    if (who >= 0) {
+        WhipCoopRemoteTick(chr, whip_addr, whip_port); // his whip's chain, when he sends one
+        TransformCoopRemoteTick(chr, whip_addr, whip_port); // his weapon parts' clip
+    }
+    static std::array<std::array<u8, 2>, 4> hide_was{}; // (the game thread only)
+    if (who >= 0 && ((f.hide[0] | f.hide[1]) != 0 || hide_was[static_cast<size_t>(who)] != f.hide)) {
+        // His weapon parts as his own game hides them: the same form override bytes, asked every
+        // update (the game takes and clears them, as on his side).
+        if (u8* const chr_asm = Read<u8*>(chr + 0x4D0); Plausible(chr_asm)) {
+            for (size_t side = 0; side < 2; ++side) {
+                u8* const b = chr_asm + 0x268 + 4 * side;
+                // A hide that just ended: the bytes back to the game's own "no change" once, in
+                // case its reset does not run for another player's hunter (a review's point).
+                if (const u8 was = hide_was[static_cast<size_t>(who)][side]; was != 0 && f.hide[side] != was) {
+                    for (int k = 0; k < 4; ++k) {
+                        if (b[k] == 0xFF) {
+                            b[k] = 0xFE;
+                        }
+                    }
+                }
+                switch (f.hide[side]) {
+                case 1:
+                    std::memset(b, 0xFF, 4);
+                    break;
+                case 2:
+                    // Part 1 alone: on his side the Chikage's scabbard, which his own build draws
+                    // itself where his hand carries it. Not drawn for him here yet: the game's
+                    // scabbard stays on his hip rather than none at all.
+                    break;
+                case 3:
+                    b[0] = 0xFF;
+                    break;
+                default:
+                    break;
+                }
+            }
+            hide_was[static_cast<size_t>(who)] = f.hide;
+            static std::array<u8, 2> told{};
+            if (f.hide != told) {
+                told = f.hide;
+                LOG_INFO(Core, "VR coop: the other player's weapon parts are hidden as on his side: left {}, right {}",
+                         f.hide[0], f.hide[1]);
+            }
+        }
+    }
+    // A flat copy: his quick item with the game's own held effect (a VR copy draws our model of it).
+    // VR_COOP_TEST_HELD=<goods> (tests: the rig's guest can only hold its bell): shown as if he held that.
+    static const s32 test_held = [] {
+        const char* v = std::getenv("VR_COOP_TEST_HELD");
+        return v != nullptr ? std::atoi(v) : 0;
+    }();
+    if (test_held > 0 && who >= 0) {
+        f.held = static_cast<u16>(test_held);
+        f.flags |= VR::Coop::Driving;
+    }
+    if (who >= 0 && !VR::IsEnabled() && f.held != 0 && (f.flags & VR::Coop::Driving) != 0 &&
+        (f.flags & VR::Coop::VialInHand) == 0) {
+        const s32 ffx = CoopHeldFfx(static_cast<s32>(f.held));
+        HeldRemoteEffect(chr, who, ffx);
+        static s32 told = -1;
+        if (told != static_cast<s32>(f.held)) {
+            told = static_cast<s32>(f.held);
+            LOG_INFO(Core, "VR coop: the other player's quick item {} is shown in his hand: {}", f.held,
+                     ffx >= 0 ? fmt::format("the game's effect {}", ffx) : std::string{"no effect of the game's for it"});
+        }
+    }
+    if (who >= 0 && (f.flags & VR::Coop::VialInHand) != 0) {
+        HeldRemoteVial(chr, who); // asked every update while he holds it
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            LOG_INFO(Core, "VR coop: the other player's Blood Vial is shown in his hand");
+        }
+    }
+    if (who < 0 || (f.flags & VR::Coop::Driving) == 0) {
+        return;
+    }
+    const char* why = nullptr;
+    u8* const pose = FreshPose(chr, why);
+    if (pose == nullptr || Read<s32>(pose + 0x10) != C::BoneCount) {
+        return;
+    }
+    B::HkQsTransform* const local = Read<B::HkQsTransform*>(pose + 0x08);
+    if (!Plausible(reinterpret_cast<const u8*>(local))) {
+        return;
+    }
+    static std::array<B::QsTransform, C::BoneCount> locals;
+    static std::array<B::BodySolver, 4> solvers;
+    static std::array<s64, 4> last{};
+    B::BodySolver& solver = solvers[static_cast<size_t>(who)];
+    s64& last_ns = last[static_cast<size_t>(who)];
+    const s64 now = B::SteadyNowNs();
+    for (int i = 0; i < C::BoneCount; ++i) {
+        locals[static_cast<size_t>(i)] = B::FromHavok(local[i]);
+    }
+    B::BodyInput in{};
+    in.dt = last_ns != 0 && now - last_ns < 200'000'000 ? static_cast<float>(now - last_ns) * 1e-9f : 0.0f;
+    last_ns = now;
+    in.chr_yaw = B::ChrYaw(frame);
+    in.head_yaw = in.chr_yaw;
+    in.eye_m = {0.0f, 1.6f, 0.0f};
+    in.body_weight = 0.0f;
+    in.hide = false;
+    // His posture: his eye over his feet as his headset has it (eased, 80 ms): the same solve that
+    // leans and ducks our own hunter under our camera leans and ducks him, and turns his trunk
+    // toward where he looks. No eye in his frame (a flat build's hello): the game's own posture.
+    static std::array<B::Vec3, 4> eye_now{};
+    static std::array<bool, 4> eye_have{};
+    bool posture = false;
+    if (f.eye_valid) {
+        B::Vec3& e = eye_now[static_cast<size_t>(who)];
+        const B::Vec3 want{f.eye.x, f.eye.y, f.eye.z};
+        const float k = eye_have[static_cast<size_t>(who)] && in.dt > 0.0f ? 1.0f - std::exp(-in.dt / 0.08f) : 1.0f;
+        e = e + (want - e) * k;
+        eye_have[static_cast<size_t>(who)] = true;
+        in.eye_m = e;
+        in.body_weight = 1.0f;
+        in.head_yaw = in.chr_yaw + (f.head_valid ? std::clamp(f.head_yaw, -1.31f, 1.31f) : 0.0f);
+        posture = true;
+    } else {
+        eye_have[static_cast<size_t>(who)] = false;
+    }
+    // (His hands come smoothed already: HandTrack plays them 50 ms back between two frames, so the
+    // arm moves every drawn frame and his cloth is not jerked in steps; the user, 2026-12-08:
+    // "computed locally based on the values we receive + smoothing", and 2026-12-12.)
+    if ((f.flags & VR::Coop::LeftValid) != 0) {
+        in.target[C::Left] = B::ModelTarget{{f.left.pos.x, f.left.pos.y, f.left.pos.z},
+                                            {f.left.rot.x, f.left.rot.y, f.left.rot.z, f.left.rot.w}};
+        in.arm_weight[C::Left] = 1.0f;
+    }
+    if ((f.flags & VR::Coop::RightValid) != 0) {
+        in.target[C::Right] = B::ModelTarget{{f.right.pos.x, f.right.pos.y, f.right.pos.z},
+                                             {f.right.rot.x, f.right.rot.y, f.right.rot.z, f.right.rot.w}};
+        in.arm_weight[C::Right] = 1.0f;
+    }
+    B::BodyParams params{};
+    params.torso_follow = posture;
+    params.align = posture;
+    const B::BodyOutput out = solver.Solve(locals.data(), in, params);
+    if (posture) {
+        static bool told = false;
+        if (!told && out.ok && (std::fabs(out.lean_fwd) > 0.15f || out.duck > 0.3f || std::fabs(out.shift.y) > 0.1f)) {
+            told = true;
+            LOG_INFO(Core, "VR coop: the other player's body follows his headset (lean {:.0f} deg, duck {:.2f}, shift {:.2f} m down)",
+                     out.lean_fwd * 57.2958f, out.duck, -out.shift.y);
+        }
+    }
+    if (!out.ok) {
+        static int logged = 0;
+        if (logged++ < 4) {
+            LOG_INFO(Core, "VR coop: the other player's arms not solved ({})", out.fail ? out.fail : "?");
+        }
+        return;
+    }
+    for (int i = 0; i < C::BoneCount; ++i) {
+        if (out.written.test(static_cast<size_t>(i))) {
+            B::ToHavok(locals[static_cast<size_t>(i)], local[i]);
+        }
+    }
+    // His head: turned from where the animation has it by where his headset looks (eased, at most
+    // 75 degrees to a side and 45 up or down: a neck's reach), about the model's up and his right.
+    static std::array<std::array<float, 2>, 4> look{};
+    {
+        auto& l = look[static_cast<size_t>(who)];
+        const float want_yaw = f.head_valid ? std::clamp(f.head_yaw, -1.31f, 1.31f) : 0.0f;
+        const float want_pitch = f.head_valid ? std::clamp(f.head_pitch, -0.79f, 0.79f) : 0.0f;
+        const float k = in.dt > 0.0f ? 1.0f - std::exp(-in.dt / 0.08f) : 1.0f;
+        l[0] += (want_yaw - out.torso_delta - l[0]) * k; // (his trunk already turned that much)
+        l[1] += (want_pitch - l[1]) * k;
+        if (std::fabs(l[0]) > 0.01f || std::fabs(l[1]) > 0.01f) {
+            static std::array<B::QsTransform, C::BoneCount> model;
+            for (int i = 0; i < C::BoneCount; ++i) {
+                locals[static_cast<size_t>(i)] = B::FromHavok(local[i]);
+            }
+            if (B::LocalToModel(locals.data(), C::Parents.data(), C::BoneCount, model.data())) {
+                const B::Quat turn = B::Normalize(B::AxisAngle({0.0f, 1.0f, 0.0f}, l[0]) * B::AxisAngle({1.0f, 0.0f, 0.0f}, -l[1]));
+                const B::Quat parent = model[static_cast<size_t>(C::Parents[C::Head])].q;
+                B::QsTransform x = locals[C::Head];
+                x.q = B::Normalize(B::Conjugate(parent) * turn * model[C::Head].q);
+                B::ToHavok(x, local[C::Head]);
+                static std::array<bool, 2> told{};
+                const size_t side = l[0] > 0.0f ? 0 : 1;
+                if (std::fabs(l[0]) > 0.5f && !told[side]) {
+                    told[side] = true;
+                    LOG_INFO(Core, "VR coop: the other player's head is turned {:.0f} degrees to his left, {:.0f} up",
+                             l[0] * 57.2958f, l[1] * 57.2958f);
+                }
+            }
+        }
+    }
+    // His fingers: each bit a curled finger, eased so a bit's flip is a quick close, not a snap.
+    static std::array<std::array<std::array<float, 3>, 2>, 4> curl{};
+    for (int h = 0; h < 2; ++h) {
+        const u8 bits = f.fingers[static_cast<size_t>(h)];
+        const bool arm = (f.flags & (h == C::Left ? VR::Coop::LeftValid : VR::Coop::RightValid)) != 0;
+        if (!arm || (bits & VR::Coop::FingersValid) == 0) {
+            continue;
+        }
+        auto& c = curl[static_cast<size_t>(who)][static_cast<size_t>(h)];
+        const std::array<float, 3> want = {(bits & VR::Coop::Thumb) ? 1.0f : 0.0f, (bits & VR::Coop::Index) ? 1.0f : 0.0f,
+                                           (((bits & VR::Coop::Middle) ? 1.0f : 0.0f) + ((bits & VR::Coop::RingPinky) ? 1.0f : 0.0f)) * 0.5f};
+        const float step = in.dt > 0.0f ? std::min(in.dt * 14.0f, 1.0f) : 1.0f;
+        for (size_t k = 0; k < 3; ++k) {
+            c[k] += (want[k] - c[k]) * step;
+        }
+        const auto side = static_cast<C::Side>(h);
+        const auto& bones = side == C::Right ? G::RightFingers : G::LeftFingers;
+        const G::Shape shape = VR::Body::Rig::ShapeOf({c[0], c[1], c[2]});
+        for (int fi = 0; fi < 5; ++fi) {
+            for (int j = 0; j < 3; ++j) {
+                const int bone = bones[static_cast<size_t>(fi)][static_cast<size_t>(j)];
+                B::QsTransform x = B::FromHavok(local[bone]);
+                x.q = G::ShapeLocal(shape, fi, j, 1.0f, 1.0f, C::Ref(), side);
+                B::ToHavok(x, local[bone]);
+            }
+        }
+    }
+    if (scabbard_on && B::IsFinite(scabbard) && B::Length(scabbard.t) < 3.0f) {
+        // His scabbard where his own build carries it: the game hangs its scabbard on this bone.
+        B::QsTransform x = B::FromHavok(local[C::B_Weapon_Case_spine]);
+        x.t = scabbard.t;
+        x.q = B::Normalize(scabbard.q);
+        B::ToHavok(x, local[C::B_Weapon_Case_spine]);
+        static bool told = false;
+        if (!told) {
+            told = true;
+            LOG_INFO(Core, "VR coop: the other player's scabbard is carried as on his side");
+        }
+    }
+    if (g_coop_shown.fetch_add(1, std::memory_order_relaxed) == 0) {
+        LOG_INFO(Core, "VR coop: the other player's arms are drawn from his own hands ({} bones)",
+                 out.written.count());
+    }
+}
+
 void PS4_SYSV_ABI OnPoseWritten(u8* chr) {
     if (chr == nullptr) {
         return;
@@ -4779,6 +6186,7 @@ void PS4_SYSV_ABI OnPoseWritten(u8* chr) {
     u8* const world = Read<u8*>(g_base + WorldChrManRva);
     if (!Plausible(world) || Read<u8*>(world + OffsetMainPlayer) != chr) {
         g_other_calls.fetch_add(1, std::memory_order_relaxed);
+        CoopRemotePoseWritten(chr);
         return;
     }
     UndoLateFix(chr); // a throttled frame (no copy) keeps no render shift into its refresh and solve
@@ -4827,6 +6235,9 @@ void PS4_SYSV_ABI OnPoseWritten(u8* chr) {
                         body && g.ik[C::Right] && g.attack_ok[C::Right] &&
                             s.arm_weight[C::Right] >= 0.5f,
                         g.reason});
+    CoopTick(chr);
+    CoopLaunchTick();
+    CoopSendPose(chr, s, body && s.inactive == nullptr && !DryRun(), B::SteadyNowNs());
     g_busy.clear(std::memory_order_release);
 }
 
@@ -5596,8 +7007,338 @@ void BodyEbootLoaded(VAddr base, u64 size) {
     }
 }
 
+// The flat screen with our graphics: his place, and his two weapon bones from the game's own pose
+// (read only) as offsets from it (as the camera records' bones are): the fog's wake and swing stir.
+void FlatPoseTick(const u8* chr, const B::ChrFrame& at) {
+    VR::SetSwingSize(VR::FogImpulse::SwingSizeOf(HunterRightWeapon(chr))); // (the fog's swing split)
+    const VR::Vec3 hunter{at.t.x, at.t.y, at.t.z};
+    const auto place_only = [&] { VR::SetFlatPose(hunter, nullptr, nullptr); };
+    const char* why = "";
+    const u8* const pose = PoseNode(chr, why);
+    if (pose == nullptr || Read<s32>(pose + 0x20) != C::BoneCount) {
+        return place_only();
+    }
+    const auto* const local = Read<const B::HkQsTransform*>(pose + OffsetPoseLocal);
+    if (!Plausible(reinterpret_cast<const u8*>(local), 16)) {
+        return place_only();
+    }
+    // Only the two weapon bones' parent chains (some 20 of the 108 bones; ModelOf reads no other).
+    std::array<B::QsTransform, C::BoneCount> locals;
+    std::array<bool, C::BoneCount> converted{};
+    for (const int bone : {static_cast<int>(C::R_Weapon), static_cast<int>(C::L_Weapon)}) {
+        for (int b = bone; b >= 0 && !converted[static_cast<size_t>(b)];) {
+            locals[static_cast<size_t>(b)] = B::FromHavok(local[b]);
+            converted[static_cast<size_t>(b)] = true;
+            const int parent = static_cast<int>(C::Parents[static_cast<size_t>(b)]);
+            if (parent >= b) {
+                break; // (ModelOf refuses such a chain)
+            }
+            b = parent;
+        }
+    }
+    const auto r = B::ModelOf(locals.data(), C::Parents.data(), C::BoneCount, C::R_Weapon);
+    const auto l = B::ModelOf(locals.data(), C::Parents.data(), C::BoneCount, C::L_Weapon);
+    if (!r || !l) {
+        return place_only();
+    }
+    const B::Vec3 rw = B::RotateToWorld(at, r->t);
+    const B::Vec3 lw = B::RotateToWorld(at, l->t);
+    for (const float f : {rw.x, rw.y, rw.z, lw.x, lw.y, lw.z}) {
+        if (!std::isfinite(f) || std::abs(f) > 5.0f) {
+            return place_only(); // (a bone over 5 m from his place: not a pose we can read)
+        }
+    }
+    const VR::Vec3 right{rw.x, rw.y, rw.z}, left{lw.x, lw.y, lw.z};
+    const VR::Vec3 right_model{r->t.x, r->t.y, r->t.z}, left_model{l->t.x, l->t.y, l->t.z};
+    VR::SetFlatPose(hunter, &right, &left, &right_model, &left_model);
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        LOG_INFO(Core, "VR fog (flat): his weapon bones for the swing stir: right ({:.2f},{:.2f},{:.2f}) left ({:.2f},{:.2f},{:.2f})",
+                 rw.x, rw.y, rw.z, lw.x, lw.y, lw.z);
+    }
+}
+
+// Co-op with VR off (a flat player): only the other players' arms. The same two PlayerIns slots,
+// a wrapper that reads the reference skeleton from our own hunter once and draws the others'
+// arms from their frames; nothing of our own hunter is touched and nothing is sent.
+void PS4_SYSV_ABI OnPoseWrittenFlat(u8* chr) {
+    if (chr == nullptr) {
+        return;
+    }
+    u8* const world = Read<u8*>(g_base + WorldChrManRva);
+    if (!Plausible(world)) {
+        return;
+    }
+    if (Read<u8*>(world + OffsetMainPlayer) != chr) {
+        CoopRemotePoseWritten(chr);
+        return;
+    }
+    if (!C::Active()) {
+        const char* why = "";
+        if (u8* const pose = PoseNode(chr, why); pose != nullptr) {
+            EnsureSkeleton(Read<u8*>(pose + OffsetPoseSkeleton));
+        }
+    }
+    if (VR::GraphicsOn()) {
+        // The flat screen with our graphics: the area he is in, the moon's state and the fog's
+        // (the headset's camera hook does this; there is none here).
+        VR::GameArea::Publish(Read<u32>(chr + VR::GameArea::PlayerMapOffset));
+        StrangeMoonTick();
+        // (The frame's camera record: bloodborne_camera.cpp FlatRenderCameraHook.)
+        std::array<float, 12> rows{};
+        B::ChrFrame at{};
+        if (ReadWorld(chr, rows) && B::ChrFrameFromRows(rows, at)) {
+            VR::GameArea::PublishHunter(at.t.x, at.t.y, at.t.z);
+            FogLampReachTick(at.t.x, at.t.y, at.t.z);
+            FlatPoseTick(chr, at); // the fog's wake and swing stir (vk_rasterizer_fog_grid.cpp)
+        }
+        FogStateFrame();
+    }
+    CoopExperimentTick(B::SteadyNowNs()); // (tests: VR_COOP_WATCH)
+    CoopEnemyEventsApply();
+    CoopRemoteTetherTick();
+    CoopSetOurHandle(Read<u32>(chr + 0x08)); // (the launch hook tells our projectiles from the others')
+    CoopLaunchTick();
+    // "I draw your arms": an empty frame twice a second (VR_COOP_ARMS_HELLO=0, tests: silent, as
+    // a build without the feature is).
+    static const bool hello = [] {
+        const char* v = std::getenv("VR_COOP_ARMS_HELLO");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+    static s64 next_ns = 0;
+    static u16 seq = 0;
+    const s64 now = B::SteadyNowNs();
+    if (now >= next_ns) {
+        next_ns = now + 500'000'000;
+        const bool has_peer = CoopNotePeers(now, chr);
+        CoopHpProbe(now);
+        if (!hello || !has_peer) {
+            return;
+        }
+        VR::Coop::Frame f{};
+        f.seq = ++seq;
+        f.clock = VR::Coop::ClockOf(B::SteadyNowNs());
+        std::array<float, 12> rows{};
+        B::ChrFrame frame{};
+        if (ReadWorld(chr, rows) && B::ChrFrameFromRows(rows, frame)) {
+            f.feet = {frame.t.x, frame.t.y, frame.t.z}; // so his slot binds to him, not to a neighbour
+        }
+        const auto wire = VR::Coop::Encode(f);
+        Libraries::Net::P2PSideSend(wire.data(), static_cast<u32>(wire.size()));
+    }
+}
+
+Coop::HunterRoutes CoopHunterRoutes(s64 now) {
+    Coop::HunterRoutes routes{};
+    size_t n = 0;
+    std::lock_guard lock(g_coop_remote.mutex);
+    for (const auto& p : g_coop_remote.peer) {
+        if (p.confirmed_hunter && p.chr && now - p.chr_seen_ns < 1'500'000'000 &&
+            now - p.at_ns < 1'500'000'000) {
+            routes.entries[n++] = {p.hunter_handle, {(static_cast<u64>(p.addr) << 16) | p.port, p.peer_since}};
+        }
+    }
+    return routes;
+}
+
+int CoopRemoteHeld(CoopHeldItem* out, int max) {
+    // (Nobody's frames lately: one load and a compare.)
+    const s64 now = B::SteadyNowNs();
+    if (now - g_coop_newest_ns.load(std::memory_order_relaxed) > static_cast<s64>(VR::Coop::StaleS * 1e9)) {
+        return 0;
+    }
+    int n = 0;
+    std::lock_guard lock(g_coop_remote.mutex);
+    for (const CoopPeer& p : g_coop_remote.peer) {
+        // His frame fresh, his hunter posed here within the last 0.2 s (still in this world).
+        if (n < max && p.have && p.chr != nullptr && p.frame.held != 0 &&
+            (p.frame.flags & VR::Coop::Driving) != 0 &&
+            now - p.at_ns < static_cast<s64>(VR::Coop::StaleS * 1e9) && now - p.chr_seen_ns < 200'000'000) {
+            out[n++] = {const_cast<u8*>(p.chr), static_cast<s32>(p.frame.held)};
+        }
+    }
+    return n;
+}
+
+void CoopEnemyHealthDown(u32 handle, s32 amount) {
+    CoopEnemyHealthDownSend(handle, amount);
+}
+
+void CoopEnemyThrown(u32 handle, float ox, float oy, float oz, float vx, float vy, float vz) {
+    CoopEnemyThrownSend(handle, {ox, oy, oz}, {vx, vy, vz});
+}
+
+void CoopEnemyRateNote(u8* chr, float rate) {
+    CoopEnemyRateNoteImpl(chr, rate);
+}
+
+void CoopEnemyTether(u32 handle, const CoopTether& tether) {
+    CoopEnemyTetherSend(handle, tether);
+}
+
+void CoopEnemyKilled(u32 handle, const CoopKill& k) {
+    if (handle == 0 || !g_coop_in_session.load(std::memory_order_relaxed)) {
+        return;
+    }
+    static std::atomic<u8> seq{0};
+    VR::Coop::EnemyEvent e{};
+    e.seq = ++seq;
+    e.kind = VR::Coop::EnemyKilled;
+    e.handle = handle;
+    e.kill_flags = static_cast<u8>((k.blade ? VR::Coop::KillBlade : 0) | (k.stake_blast ? VR::Coop::KillStake : 0) |
+                                   (k.spear_shot ? VR::Coop::KillSpear : 0) | (k.charged ? VR::Coop::KillCharged : 0) |
+                                   (k.swing ? VR::Coop::KillSwing : 0));
+    e.push = static_cast<u8>(std::clamp(k.push, 0, 4));
+    e.offset = {k.hit[0], k.hit[1], k.hit[2]};
+    e.killer = {k.killer[0], k.killer[1], k.killer[2]};
+    e.velocity = {k.blade_vel[0], k.blade_vel[1], k.blade_vel[2]};
+    e.hit_speed = k.hit_speed;
+    e.tip_speed = k.tip_speed;
+    std::array<u8, VR::Coop::EnemyEventWire> wire{};
+    if (const size_t size = VR::Coop::EncodeEnemyEvent(e, wire.data(), wire.size()); size != 0) {
+        const int reached = Libraries::Net::P2PSideSend(wire.data(), static_cast<u32>(size));
+        Libraries::Net::P2PSideSend(wire.data(), static_cast<u32>(size)); // (again: a lost one)
+        if (reached > 0) {
+            LOG_INFO(Core, "VR coop: {:x} killed and thrown limp here: sent to the other player(s)", handle);
+        }
+    }
+}
+
+void CoopEnemyPlace(u32 handle, float x, float y, float z) {
+    if (handle == 0 || !g_coop_in_session.load(std::memory_order_relaxed)) {
+        return;
+    }
+    static std::atomic<u8> seq{0};
+    VR::Coop::EnemyEvent e{};
+    e.seq = ++seq;
+    e.kind = VR::Coop::EnemyPlace;
+    e.handle = handle;
+    e.place = {x, y, z};
+    std::array<u8, VR::Coop::EnemyEventWire> wire{};
+    if (const size_t size = VR::Coop::EncodeEnemyEvent(e, wire.data(), wire.size()); size != 0) {
+        Libraries::Net::P2PSideSend(wire.data(), static_cast<u32>(size));
+    }
+}
+
+bool CoopInSession() {
+    return g_coop_in_session.load(std::memory_order_relaxed);
+}
+
+bool CoopPlainPeer() {
+    return g_coop_plain.load(std::memory_order_relaxed);
+}
+
+void InstallFlatCoop(u8* module, u64 size) {
+    static bool tried = false;
+    // (Also for the flat screen's new graphics: its pose hook publishes the hunter and his area.)
+    if (tried || !(CoopArmsOn() || VR::GraphicsOn())) {
+        return;
+    }
+    tried = true;
+    if (size < PoseCopySlotRvas[1] + sizeof(u64) || size < WorldChrManRva + sizeof(u64) ||
+        std::memcmp(module + PoseCopyRva, PoseCopySig.data(), PoseCopySig.size()) != 0) {
+        return; // another game or version
+    }
+    const u64 original = reinterpret_cast<u64>(module + PoseCopyRva);
+    for (const u64 rva : PoseCopySlotRvas) {
+        if (Read<u64>(module + rva) != original) {
+            return;
+        }
+    }
+    g_base = module;
+    g_size = size;
+    try {
+        g_code = std::make_unique<Xbyak::CodeGenerator>(256);
+        const u64 replacement = reinterpret_cast<u64>(Hook::EmitPostCallWrapper(
+            *g_code, original, reinterpret_cast<void*>(&OnPoseWrittenFlat)));
+        u64 found = 0;
+        if (!Hook::SwapVtableSlot(module + PoseCopySlotRvas[0], original, replacement, found)) {
+            return;
+        }
+        if (!Hook::SwapVtableSlot(module + PoseCopySlotRvas[1], original, replacement, found)) {
+            Hook::SwapVtableSlot(module + PoseCopySlotRvas[0], replacement, original, found);
+            return;
+        }
+    } catch (const Xbyak::Error& e) {
+        LOG_ERROR(Core, "VR coop: flat arm hook not installed ({})", e.what());
+        return;
+    }
+    Libraries::Net::P2PSetSideHandler(&CoopSideHandler);
+    InstallFlatCoopLaunch(reinterpret_cast<u64>(module), size);
+    InstallWhipForFlatCoop(reinterpret_cast<VAddr>(module), size);
+    InstallTransformForFlatCoop(reinterpret_cast<VAddr>(module), size);
+    InstallCoopEnemyHp(reinterpret_cast<VAddr>(module), size);
+    // (Full parity with a VR partner: his living ragdolls play here, his enemy's place lands.)
+    InstallRagdollForFlatCoop(reinterpret_cast<VAddr>(module), size);
+    InstallHeldForFlatCoop(reinterpret_cast<VAddr>(module), size);
+    InstallPush(reinterpret_cast<VAddr>(module), size);
+    InstallStaggerForFlatCoop(reinterpret_cast<VAddr>(module), size);
+    InstallSeamless(reinterpret_cast<u64>(module), size);
+    LOG_INFO(Core, "VR coop: VR is off: the other players' arms are still drawn from their frames");
+    // VR_COOP_PAD_FILE=<file> (tests of a flat copy, which has no mock headset to press buttons):
+    // lines "wait <s>" or "<button> <s>" (cross circle square triangle up down left right options
+    // l1 r1), pressed on the game's pad; the file is deleted once read.
+    if (const char* file = std::getenv("VR_COOP_PAD_FILE"); file != nullptr && *file != 0) {
+        std::thread([path = std::string(file)] {
+            using Pad = Libraries::Pad::OrbisPadButtonDataOffset;
+            const std::pair<const char*, Pad> names[] = {
+                {"cross", Pad::Cross},   {"circle", Pad::Circle}, {"square", Pad::Square},
+                {"triangle", Pad::Triangle}, {"up", Pad::Up},     {"down", Pad::Down},
+                {"left", Pad::Left},     {"right", Pad::Right},   {"options", Pad::Options},
+                {"l1", Pad::L1},         {"r1", Pad::R1},         {"l2", Pad::L2},
+                {"r2", Pad::R2}};
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                std::ifstream in(path);
+                if (!in) {
+                    continue;
+                }
+                std::vector<std::pair<std::string, double>> steps;
+                std::string word;
+                double seconds = 0.0;
+                while (in >> word >> seconds) {
+                    steps.emplace_back(word, seconds);
+                }
+                in.close();
+                std::remove(path.c_str());
+                auto* controller = (*Common::Singleton<Input::GameControllers>::Instance())[0];
+                for (const auto& [name, s] : steps) {
+                    const auto wait = std::chrono::milliseconds(static_cast<int>(s * 1000.0));
+                    bool pressed = false;
+                    for (const auto& [n, button] : names) {
+                        if (name == n && controller != nullptr) {
+                            controller->InjectButton(button, true);
+                            std::this_thread::sleep_for(wait);
+                            controller->InjectButton(button, false);
+                            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                            pressed = true;
+                        }
+                    }
+                    // ("walk" / "walkslow" / "back": the left stick held forward or back.)
+                    if (!pressed && controller != nullptr &&
+                        (name == "walk" || name == "walkslow" || name == "back")) {
+                        const int y = name == "walk" ? 0 : name == "walkslow" ? 70 : 255;
+                        controller->InjectAxis(Input::Axis::LeftY, y);
+                        std::this_thread::sleep_for(wait);
+                        controller->InjectAxis(Input::Axis::LeftY, 128);
+                        pressed = true;
+                    }
+                    if (!pressed) {
+                        std::this_thread::sleep_for(wait);
+                    }
+                    LOG_INFO(Core, "VR coop: TEST pad '{}' {:.2f} s", name, s);
+                }
+            }
+        }).detach();
+    }
+}
+
 void OnEbootRelocated(VAddr base, u64 size) {
     g_relocated = true;
+    if (!VR::IsEnabled() && base != 0) {
+        InstallFlatCoop(reinterpret_cast<u8*>(base), size);
+    }
     if (!VR::IsEnabled() || base == 0) {
         return;
     }
@@ -5863,6 +7604,7 @@ void BodyRenderTick(const VR::CameraOverride* result, const float* position, boo
         // ... and the map he stands in (game_area.h: looks that belong to one area).
         if (const u8* const hunter = MainPlayer(); hunter != nullptr) {
             VR::GameArea::Publish(Read<u32>(hunter + VR::GameArea::PlayerMapOffset));
+            VR::SetSwingSize(VR::FogImpulse::SwingSizeOf(HunterRightWeapon(hunter))); // (the fog's swing split)
             StrangeMoonTick(); // (... and whether the blood moon is up: bloodborne_frame_rate.h)
         }
         VR::GameArea::PublishHunter(frame.t.x, frame.t.y, frame.t.z);

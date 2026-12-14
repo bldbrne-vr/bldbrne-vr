@@ -70,6 +70,16 @@ struct MeleeSettings {
     // melee_budget=0, the swing cadence (down to 0.5: no more than the game's own damage per
     // second from flailing); 0 = the row's.
     bool speed_damage{true};
+    // A weak arm (core/vr/melee_window.h WeakArm; the user, 2026-12-13: "penalize flicking
+    // wrist... to make the game feel more fair", "build it with 3.0"): every one-handed hit of a
+    // rigid weapon whose hand peaked under this (m/s; a wrist flick), whatever the attack (light,
+    // heavy, charged, the Chikage's draw, a transform attack, a plunge that adds nothing), loses
+    // damage down to the slow swing's 0.90, all of it at 2.2 m/s and below (the user, the same
+    // day: "if we don't swing a lot, then we get penalized simple as that"); a light one also
+    // never staggers (its hit reaction and knock-back off: the enemy's own move carries on).
+    // Two-handed swings and whips keep theirs; the split blades' left hand has it too.
+    // 0 = off (needs melee_speed_damage).
+    float weak_arm_speed{3.0f};
     // The game's attack capsule radius x this (its 0.3-0.5 m hit 40 cm from the visible blade).
     float radius_scale{0.7f};
     // ... and never more than the blade's own reach off the capsule axis (from the weapon's model)
@@ -108,6 +118,32 @@ struct MeleeSettings {
     int stamina_pct{80};
     bool regen_pause{true}; // no stamina regen just after a swing (as the game's own attack;
                             // full-cost light attacks and all heavy/charged attacks)
+    // melee_light_regen_pause_s: the short regen pause after a light swing that pays a share of
+    // the game's cost (melee_stamina_pct 1 .. 99; core/vr/melee_window.h RegenPauseSeconds).
+    // 0 .. 1 s; 0 = none (as before 2026-12-08). Off with melee_regen_pause=0.
+    // That one is a small weapon's; melee_light_regen_pause_medium_s and
+    // melee_light_regen_pause_large_s: a medium and a large weapon's (LightRegenPauseFor).
+    // 350 / 440 / 790 ms (the user, 2026-12-13: "big heavy weapons (eg kirkhammer transformed,
+    // ludwig's holy blade transformed etc) add +80ms of stamina regen pause"; 350 / 440 / 710 earlier
+    // that day: "up stamina pause regen for all weapons by 20ms
+    // more (and for large/heavy weapons by 50ms more?)"; 330 / 420 / 660 from 2026-12-10: "lower
+    // it by 10ms across the board", then "660ms for large please"; 340 / 430 / 680 from
+    // 2026-12-08). regen_10ms_seen: a vr.ini written before 12-10 carries the first three, moved
+    // once (vr_session.cpp); large_660_seen: one written by the 670 ms build (6c5ddf04b) carries
+    // 0.67 for large, moved once too; regen_1213_seen: one written between carries 0.33 / 0.42 /
+    // 0.66, moved once; large_790_seen: one written by the 710 ms builds carries 0.71 for large,
+    // moved once. Values someone chose stay.
+    static constexpr float OldLightRegenPauseS[3] = {0.34f, 0.43f, 0.68f};
+    static constexpr float OldLargeRegenPause670S = 0.67f;
+    static constexpr float OldLightRegenPause1210S[3] = {0.33f, 0.42f, 0.66f};
+    static constexpr float OldLargeRegenPause710S = 0.71f;
+    float light_regen_pause_s{0.35f};
+    float light_regen_pause_medium_s{0.44f};
+    float light_regen_pause_large_s{0.79f};
+    bool regen_10ms_seen{false};
+    bool large_660_seen{false};
+    bool regen_1213_seen{false};
+    bool large_790_seen{false};
     // Which swings the enemies may read (core/vr/melee_window.h TelegraphTracker): 1 = heavy (a
     // wind-up, a heavy, charged, long or wide swing sends the game's own "the target attacks"
     // notice to the AIs, as a vanilla attack does; a quick light flick never does), 2 = all (every
@@ -126,6 +162,20 @@ struct MeleeSettings {
     float budget_scale{1.0f};
     // The tester's -20 (2026-10-05), -50 (10-06), then 60 ms shorter than -20: -80 (10-07).
     float budget_offset_ms{-80.0f};
+    // A chain of swings (core/vr/melee_window.h BudgetConfig::chain_pct; the user, 2026-12-13:
+    // "exponentially extends it if the hunter keeps attacking in between or right once it ends",
+    // "build it with +15% and 1s reset", then "12% for now - we can revisit it later"): each
+    // counted swing within budget_chain_rest_s of the previous counted swing extends its
+    // own refill (compounding, at most x3). A rest resets the chain even with charges out. 0 = off.
+    float budget_chain_pct{12.0f};
+    float budget_chain_rest_s{1.0f};
+    // ... the chain's first this many swings at x1 ("make the chain start after the 3rd swing").
+    int budget_chain_free{3};
+    // Every swing's charges come back this much later too (ms; the user, 2026-12-13: "add 20ms
+    // delay for the swing budget for all weapons? (and 30ms for the big ones)"), a large weapon's
+    // (core/vr/melee_window.h BudgetExtraMs: light recovery 0.90 s or more) the second instead.
+    float budget_extra_ms{20.0f};
+    float budget_extra_large_ms{30.0f};
     // Quick weapons (a light recovery of budget_quick_s or less in the form): this many charges,
     // the third a moment later and slower back (core/vr/melee_window.h BudgetConfig; the tester,
     // 2026-10-15). 2: off.

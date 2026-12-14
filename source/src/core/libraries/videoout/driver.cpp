@@ -393,8 +393,10 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
 }
 
 void VideoOutDriver::PresentThread(std::stop_token token) {
-    const std::chrono::nanoseconds vblank_period(1000000000 /
-                                                 EmulatorSettings.GetVblankFrequency());
+    // (--flat-graphics: twice its own frame rate cap, vr.ini flat_fps, so the game's pacer alone
+    // sets the rate: two timers at the same 120 Hz beat against each other, 109 fps measured.)
+    const u32 vblank_hz = std::max<u32>(EmulatorSettings.GetVblankFrequency(), std::min<u32>(2 * static_cast<u32>(VR::FlatFps()), 480));
+    const std::chrono::nanoseconds vblank_period(1000000000 / vblank_hz);
 
     Common::SetCurrentThreadName("shadPS4:PresentThread");
     if (ScratchPacing::Enabled())

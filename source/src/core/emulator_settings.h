@@ -584,6 +584,11 @@ private:
     // Runtime-only override: when true, IsShadNetEnabled() reports false for the
     // rest of this run regardless of the persisted setting
     std::atomic<bool> m_shadnet_session_disabled{false};
+    // Runtime-only: co-op with friends (a password in the launcher's Online tab) is online for
+    // this run whatever the saved online switches say.
+    std::atomic<bool> m_friends_session{false};
+    mutable std::mutex m_webapi_session_mutex;
+    std::string m_webapi_session_override;
 
     bool m_loaded{false};
 
@@ -670,8 +675,15 @@ public:
     SETTING_FORWARD(m_general, ExtraDmemInMBytes, extra_dmem_in_mbytes)
     SETTING_FORWARD(m_general, ExtraFmemInMBytes, extra_fmem_in_mbytes)
     bool IsShadNetEnabled() const {
-        return m_general.shad_net_enabled.get(m_configMode) &&
+        return (m_general.shad_net_enabled.get(m_configMode) ||
+                m_friends_session.load(std::memory_order_relaxed)) &&
                !m_shadnet_session_disabled.load(std::memory_order_relaxed);
+    }
+    void SetFriendsSession(bool v) {
+        m_friends_session.store(v, std::memory_order_relaxed);
+    }
+    bool IsFriendsSession() const {
+        return m_friends_session.load(std::memory_order_relaxed);
     }
     void SetShadNetEnabled(bool v, bool specific = false) {
         m_general.shad_net_enabled.set(v, specific);
@@ -689,13 +701,35 @@ public:
     SETTING_FORWARD(m_general, TrophyNotificationDuration, trophy_notification_duration)
     SETTING_FORWARD(m_general, TrophyNotificationSide, trophy_notification_side)
     SETTING_FORWARD_BOOL(m_general, ShowSplash, show_splash)
-    SETTING_FORWARD_BOOL(m_general, ConnectedToNetwork, connected_to_network)
+    bool IsConnectedToNetwork() const {
+        return m_general.connected_to_network.get(m_configMode) ||
+               m_friends_session.load(std::memory_order_relaxed);
+    }
+    void SetConnectedToNetwork(bool v, bool specific = false) {
+        m_general.connected_to_network.set(v, specific);
+    }
     SETTING_FORWARD_BOOL(m_general, DiscordRPCEnabled, discord_rpc_enabled)
     SETTING_FORWARD_BOOL(m_general, ShowFpsCounter, show_fps_counter)
     SETTING_FORWARD(m_general, ConsoleLanguage, console_language)
     SETTING_FORWARD(m_general, BigPictureScale, big_picture_scale)
     SETTING_FORWARD(m_general, ShadNetServer, shadnet_server)
-    SETTING_FORWARD(m_general, ShadNetWebApiServer, shadnet_webapi_server)
+    std::string GetShadNetWebApiServer() const {
+        {
+            std::lock_guard lock(m_webapi_session_mutex);
+            if (!m_webapi_session_override.empty()) {
+                return m_webapi_session_override; // (friends co-op: the emulator's own service)
+            }
+        }
+        return m_general.shadnet_webapi_server.get(m_configMode);
+    }
+    void SetShadNetWebApiServer(const std::string& v, bool specific = false) {
+        m_general.shadnet_webapi_server.set(v, specific);
+    }
+    // Runtime-only (never saved): the web API is answered by the emulator itself this run.
+    void SetShadNetWebApiSessionOverride(const std::string& v) {
+        std::lock_guard lock(m_webapi_session_mutex);
+        m_webapi_session_override = v;
+    }
     SETTING_FORWARD(m_general, SignalingInfo, signaling_info)
     SETTING_FORWARD_BOOL(m_general, UPnPEnabled, enable_upnp)
 

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
 // SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 #pragma once
+#include "core/vr/soft_save_paths.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -22,33 +23,13 @@
 #endif
 
 namespace VR::SoftSave {
-// A save home's own archive (snapshots, recovery backups, the restore journal), beside it
-// (2026-10-31 review: homes side by side, Saves/homeA and Saves/homeB, shared Saves/soft_save and
-// loaded and recovered each other's saves): "soft_save" beside a home named "home" (the launcher's
-// and the trial's), else "soft_save_<its name>". Folders side by side never share a name, so never
-// an archive. Empty for a home with no name or one named like an archive (it could be another
-// home's): no soft save there.
-inline std::filesystem::path Archive(const std::filesystem::path& home) {
-    const auto name = home.filename();
-    auto lower = name.native();
-    for (auto& c : lower)
-        if (c >= 'A' && c <= 'Z')
-            c = static_cast<std::filesystem::path::value_type>(c - 'A' + 'a');
-    if (name.empty() || lower.starts_with(std::filesystem::path("soft_save").native()))
-        return {};
-    auto archive = home.parent_path() / "soft_save";
-    if (name != "home") {
-        archive += "_";
-        archive += name.native();
-    }
-    return archive;
-}
-
 // Storage has no game pointers. The caller must exclude ALL guest save opens/mutations
 // and have observed an idle save manager before calling Capture or Restore.
 class Storage {
     std::filesystem::path live, root;
     int slot{};
+    std::string save_key;
+    std::string pending;
     static std::string Id() {
         static std::atomic<unsigned long long> serial{};
         return std::to_string(std::chrono::system_clock::now().time_since_epoch().count()) + "_" +
@@ -57,6 +38,15 @@ class Storage {
     static void Require(bool value, const char* why) {
         if (!value)
             throw std::runtime_error(why);
+    }
+    // A partner can join while the copies are being verified. Cancel only before
+    // publication or the restore journal, and discard only our new staging tree.
+    static void CheckCommit(bool (*allowed)(), const std::filesystem::path& staged) {
+        if (allowed && !allowed()) {
+            std::error_code cleanup;
+            std::filesystem::remove_all(staged, cleanup);
+            throw std::runtime_error("Soft saves require solo play.");
+        }
     }
     static void PlainDirectory(const std::filesystem::path& path) {
         Require(std::filesystem::canonical(path) == path, "Redirected save path");
@@ -135,8 +125,9 @@ class Storage {
         return {Character(), "userdata0010", "backup0000", "backup0010"};
     }
     // `manifest` with each of `names` taken from `from` (a line per file; absent there: none).
+    template <std::size_t N>
     static std::string WithFiles(const std::string& manifest, const std::string& from,
-                                 const std::array<std::string, 4>& names) {
+                                 const std::array<std::string, N>& names) {
         const auto named = [&](const std::string& line) {
             const auto tab = line.find('\t');
             return std::find(names.begin(), names.end(), line.substr(0, tab)) != names.end();
@@ -237,6 +228,7 @@ class Storage {
     // never fails the operation that called it.
     static constexpr size_t KeepSnapshots = 3;
     static constexpr size_t KeepBackups = 3;
+    static constexpr size_t KeepDisplaced = 1;
     void Prune(const std::filesystem::path& made = {}) noexcept {
         try {
             if (std::filesystem::exists(root / "restore_pending"))
@@ -245,7 +237,7 @@ class Storage {
             const std::string selected = Selected();
             using Entry = std::pair<std::pair<unsigned long long, unsigned long long>,
                                     std::filesystem::path>;
-            std::vector<Entry> snapshots, backups;
+            std::vector<Entry> snapshots, backups, displaced, staging;
             for (const auto& entry : std::filesystem::directory_iterator(root)) {
                 if (entry.symlink_status().type() != std::filesystem::file_type::directory)
                     continue;
@@ -256,6 +248,10 @@ class Storage {
                     snapshots.push_back({*o, entry.path()});
                 else if (const auto b = Order(name, "before_load_"))
                     backups.push_back({*b, entry.path()});
+                else if (const auto d = Order(name, "interrupted_"))
+                    displaced.push_back({*d, entry.path()});
+                else if (const auto r = Order(name, "recovery_"))
+                    staging.push_back({*r, entry.path()});
             }
             const auto drop = [](std::vector<Entry>& list, size_t keep, bool manifest) {
                 std::sort(list.begin(), list.end(),
@@ -278,6 +274,11 @@ class Storage {
             keep_snapshots -= made_snapshot && keep_snapshots > 0 ? 1 : 0;
             drop(snapshots, keep_snapshots, false);
             drop(backups, made_backup ? KeepBackups - 1 : KeepBackups, true);
+            // A rollback's leftovers (Recover): the save it moved aside (the newest one stays, in
+            // case it held progress) and a staged copy whose final rename failed (its backup is
+            // still a before_load_ folder). Nothing is pending here, so neither is in use.
+            drop(displaced, KeepDisplaced, false);
+            drop(staging, 0, false);
         } catch (...) {
         }
     }
@@ -293,8 +294,18 @@ public:
         return std::chrono::system_clock::time_point{std::chrono::system_clock::duration{
             static_cast<std::chrono::system_clock::rep>(order->first)}};
     }
-    // Before guest startup, roll back a directory swap interrupted by a process crash.
-    static bool Recover(const std::filesystem::path& live, const std::filesystem::path& root) {
+    // Legacy records have no suffix. Never accept one as a different user's or title's.
+    static bool MatchesKey(std::istream& record, const std::string& expected) {
+        std::string key;
+        if (!expected.empty() && (!(record >> key) || key != expected))
+            return false;
+        return !(record >> key);
+    }
+
+    // Before guest startup, or with guest IO quiescent after a failed load. The journal
+    // covers both the directory swap and the subsequent native character load.
+    static bool Recover(const std::filesystem::path& live, const std::filesystem::path& root,
+                        const std::string& key = {}) {
         if (!std::filesystem::exists(root / "restore_pending"))
             return false;
         // Retained generations are not part of this operation. Validate their contents
@@ -305,7 +316,8 @@ public:
         std::istringstream journal(ReadMetadata(root / "restore_pending", 128));
         std::string name;
         int slot = -1;
-        Require(bool(journal >> name >> slot), "Invalid restore journal");
+        Require(bool(journal >> name >> slot) && MatchesKey(journal, key),
+                "Invalid or mismatched restore journal");
         Require(name.starts_with("before_load_") && name.size() < 100 &&
                     name.find_first_not_of("before_load_0123456789") == std::string::npos &&
                     slot >= 0 && slot <= 9,
@@ -337,8 +349,10 @@ public:
         std::filesystem::remove(root / "restore_pending");
         return true;
     }
-    Storage(std::filesystem::path live_path, std::filesystem::path storage_path, int character_slot)
-        : live(std::move(live_path)), root(std::move(storage_path)), slot(character_slot) {
+    Storage(std::filesystem::path live_path, std::filesystem::path storage_path, int character_slot,
+            std::string key = {})
+        : live(std::move(live_path)), root(std::move(storage_path)), slot(character_slot),
+          save_key(std::move(key)) {
         Require(slot >= 0 && slot <= 9, "Invalid character slot");
         Require(live.is_absolute() && root.is_absolute(), "Save paths must be absolute");
         Validate(live);
@@ -350,7 +364,14 @@ public:
         // only when they are selected, copied or recovered.
         PlainDirectory(root);
     }
-    std::filesystem::path Current() const {
+private:
+    // Valid only for this operation under the save IO lock. Never cache a selection
+    // across callbacks or allow a caller to supply an unchecked snapshot.
+    struct Selection {
+        std::filesystem::path path;
+        std::string manifest;
+    };
+    Selection VerifyCurrent() const {
         // A new trial normally has no pointer yet; do not use an exception for that state.
         std::error_code ec;
         if (!std::filesystem::exists(root / "current", ec) || ec)
@@ -366,17 +387,22 @@ public:
                 return {};
             const auto path = root / name;
             Validate(path);
-            std::istringstream meta(ReadMetadata(path / "soft_save_slot", 16));
+            std::istringstream meta(ReadMetadata(path / "soft_save_slot", 64));
             int saved_slot = -1;
-            if (!(meta >> saved_slot) || saved_slot != slot)
+            if (!(meta >> saved_slot) || saved_slot != slot || !MatchesKey(meta, save_key))
                 return {};
-            const auto expected = ReadMetadata(path / "soft_save_manifest", 1024 * 1024);
+            auto expected = ReadMetadata(path / "soft_save_manifest", 1024 * 1024);
             if (expected.empty() || expected != Manifest(path))
                 return {};
-            return path;
+            return {path, std::move(expected)};
         } catch (...) {
             return {};
         }
+    }
+
+public:
+    std::filesystem::path Current() const {
+        return VerifyCurrent().path;
     }
     using Position = std::array<float, 3>;
     static std::optional<Position> SnapshotPosition(const std::filesystem::path& snapshot) {
@@ -391,19 +417,20 @@ public:
         Require(in.eof(), "Invalid saved position suffix");
         return position;
     }
-    std::filesystem::path Capture(std::optional<Position> position = {}) {
+    std::filesystem::path Capture(std::optional<Position> position = {},
+                                  bool (*allowed)() = nullptr) {
         CheckPaths();
         const auto name = "snapshot_" + Id();
         const auto pending = root / (name + ".tmp");
         const auto source_manifest = Manifest(live); // Bound count/size before copying anything.
         Copy(live, pending);
         Validate(pending);
-        Require(Manifest(pending) == source_manifest && Manifest(live) == source_manifest,
-                "Snapshot copy verification failed");
         {
             std::ofstream meta(pending / "soft_save_slot");
             meta.exceptions(std::ios::badbit | std::ios::failbit);
             meta << slot << '\n';
+            if (!save_key.empty())
+                meta << save_key << '\n';
             meta.close();
         }
         if (position) {
@@ -417,13 +444,20 @@ public:
             out.close();
         }
         {
+            // Hash the finished copy once. Its on-disk manifest covers the metadata
+            // too, but only the game files should match the live save.
             const auto manifest = Manifest(pending);
+            const std::array<std::string, 2> metadata{"soft_save_slot", "soft_save_position"};
+            Require(WithFiles(manifest, {}, metadata) == source_manifest &&
+                        Manifest(live) == source_manifest,
+                    "Snapshot copy verification failed");
             std::ofstream out(pending / "soft_save_manifest", std::ios::binary);
             out.exceptions(std::ios::badbit | std::ios::failbit);
             out << manifest;
             out.close();
         }
         const auto complete = root / name;
+        CheckCommit(allowed, pending);
         std::filesystem::rename(pending, complete);
         Publish(name); // Previous complete snapshot remains selected until this succeeds.
         Prune(complete);
@@ -436,12 +470,19 @@ public:
         PlainDirectory(root);
         Publish("none"); // Retain recovery data; no recursive deletion.
     }
-    std::filesystem::path Restore() {
+    struct RestoreResult {
+        std::filesystem::path backup, snapshot;
+        std::optional<Position> position;
+    };
+    // Use one verified selection for staging, the read lease and position checks.
+    // The caller must confirm the native load before committing.
+    RestoreResult RestoreSelected(bool (*allowed)() = nullptr) {
         CheckPaths();
-        const auto snapshot = Current();
+        auto [snapshot, snapshot_manifest] = VerifyCurrent();
         Require(!snapshot.empty(), "No valid soft save for this slot");
+        const auto position = SnapshotPosition(snapshot);
         const auto id = Id();
-        const auto backup = root / ("before_load_" + id);
+        auto backup = root / ("before_load_" + id);
         const auto backup_manifest = Manifest(live); // Reject oversized input before copying.
         Copy(live, backup);
         Validate(backup);
@@ -460,33 +501,56 @@ public:
                 std::filesystem::copy_file(snapshot / name, staged / name);
             }
         }
-        Require(Manifest(staged) == WithFiles(backup_manifest, Manifest(snapshot), Restored()),
+        Require(Manifest(staged) == WithFiles(backup_manifest, snapshot_manifest, Restored()),
                 "Restore staging verification failed");
         Validate(staged);
         const auto displaced = root / ("displaced_" + id);
-        WriteAtomic("restore_pending", backup.filename().string() + "\n" + std::to_string(slot));
-        std::filesystem::rename(live, displaced);
+        CheckCommit(allowed, staged);
+        auto journal = backup.filename().string() + "\n" + std::to_string(slot);
+        if (!save_key.empty())
+            journal += "\n" + save_key;
+        WriteAtomic("restore_pending", journal);
+        pending.swap(journal);
+        bool moved = false;
         try {
+            std::filesystem::rename(live, displaced);
+            moved = true;
             std::filesystem::rename(staged, live);
         } catch (...) {
             std::error_code rollback;
-            std::filesystem::rename(displaced, live, rollback);
+            if (moved)
+                std::filesystem::rename(displaced, live, rollback);
             if (rollback)
                 throw std::runtime_error("Restore and rollback failed; recovery copy: " +
                                          backup.string());
             std::filesystem::remove(root / "restore_pending");
+            pending.clear();
             throw;
         }
-        std::filesystem::remove(root / "restore_pending");
         // The moved-aside original is byte-identical to the independently verified backup.
-        // Retire that duplicate only after the swap and recovery journal have completed;
-        // a failed cleanup merely leaves extra recovery data, never fails the restore.
         std::error_code cleanup;
         std::filesystem::remove_all(displaced, cleanup);
-        // The verified pre-restore backup remains recoverable after lantern invalidation (the
-        // newest KeepBackups of them, and always this one).
+        return {std::move(backup), std::move(snapshot), position};
+    }
+    std::filesystem::path Restore(bool (*allowed)() = nullptr) {
+        return RestoreSelected(allowed).backup;
+    }
+    bool RestorePending() const {
+        return !pending.empty();
+    }
+    enum class Outcome { Confirmed, Rollback };
+    void FinishRestore(Outcome outcome) {
+        Require(RestorePending() && ReadMetadata(root / "restore_pending", 128) == pending,
+                "Missing or changed restore journal");
+        const auto backup = root / pending.substr(0, pending.find('\n'));
+        if (outcome == Outcome::Confirmed) {
+            Require(std::filesystem::remove(root / "restore_pending"),
+                    "Cannot complete soft save restore");
+        } else {
+            Require(Recover(live, root, save_key), "Cannot roll back soft save restore");
+        }
+        pending.clear();
         Prune(backup);
-        return backup;
     }
 };
 } // namespace VR::SoftSave

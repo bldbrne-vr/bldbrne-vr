@@ -136,7 +136,7 @@ const FogPlan& Fog() {
         if (p.live) {
             env = "1";
         }
-        if (!VR::IsEnabled()) {
+        if (!VR::GraphicsOn()) { // (the headset, or the flat screen with our graphics)
             return p;
         }
         // Only with the fog grid drawing this session and the moonlight in the air (on with the
@@ -963,8 +963,8 @@ void WoodsShadowsEbootLoaded() {
     }
     done = true;
     const char* const env = std::getenv("VR_WOODS_SHADOWS");
-    const bool woods = VR::IsEnabled() && !(env != nullptr && env[0] == '0');
-    if (VR::IsEnabled()) {
+    const bool woods = VR::GraphicsOn() && !(env != nullptr && env[0] == '0');
+    if (VR::GraphicsOn()) {
         MapObjectsEbootLoaded();
     }
     FogEmittersEbootLoaded(!woods);

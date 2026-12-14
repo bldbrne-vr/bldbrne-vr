@@ -73,7 +73,37 @@ void ShadNetClient::Start(const std::string& host, u16 port, const std::string& 
     m_thread_connect = std::thread(&ShadNetClient::ConnectThread, this);
 }
 
+void ShadNetClient::StartLocal(const std::string& npid, u64 account_id, LocalHandler local) {
+    m_npid = npid;
+    m_user_id = account_id;
+    m_local = std::move(local);
+    m_terminate = false;
+    m_matching2_enabled = true;
+    m_server_features_received = true;
+    {
+        std::lock_guard lock(m_mutex_bearer);
+        m_bearer_token = "friends-local";
+    }
+    {
+        std::lock_guard lock(m_mutex_connected);
+        m_connected = true;
+    }
+    {
+        std::lock_guard lock(m_mutex_authenticated);
+        m_authenticated = true;
+    }
+    m_state = ShadNetState::Ok;
+    m_sem_connected.release();
+    m_sem_authenticated.release();
+}
+
 void ShadNetClient::Stop() {
+    if (m_local) {
+        m_terminate = true;
+        m_connected = false;
+        m_authenticated = false;
+        return; // (no socket, no threads)
+    }
     m_terminate = true;
     try {
         m_sem_connected.release();
@@ -485,6 +515,10 @@ std::vector<u8> ShadNetClient::BuildPacket(CommandType cmd, u64 id,
 
 u64 ShadNetClient::SubmitRequest(CommandType cmd, const std::vector<u8>& payload) {
     const u64 pkt_id = m_pkt_counter.fetch_add(1);
+    if (m_local) {
+        m_local(*this, cmd, pkt_id, payload); // (answered later, on its own thread)
+        return pkt_id;
+    }
     auto pkt = BuildPacket(cmd, pkt_id, payload);
     {
         std::lock_guard lock(m_mutex_send_queue);

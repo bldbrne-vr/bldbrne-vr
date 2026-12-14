@@ -158,6 +158,30 @@ void Rasterizer::VrAirCapture(const Shader::Info& stage) {
     }
 }
 
+// The scene has a flip counter, reflections have a camera record ID. Compare each
+// with its own clock. A previous reflection may fill a gap, never beat a current scene.
+Rasterizer::AirViewSource Rasterizer::VrAirView(u64 frame, std::array<float, 12>& view) {
+    bool scene, current;
+    {
+        std::scoped_lock lock{vr_fog.mutex};
+        view = vr_fog.view;
+        scene = vr_fog.view_frame != 0;
+        current = scene && vr_fog.view_frame == vr_fog.frame;
+    }
+    if (Air::FrameNear(vr_air.view_frame, frame, 1) &&
+        (vr_air.view_frame == frame || (!current && vr_air.view_frame < frame))) {
+        // Reflections supply rotation only. Preserve the scene's translation.
+        for (u32 r = 0; r < 3; ++r) {
+            std::copy_n(vr_air.view.begin() + 4 * r, 3, view.begin() + 4 * r);
+        }
+        return vr_air.view_frame == frame ? AirViewSource::Reflections : AirViewSource::Previous;
+    }
+    if (current) {
+        return AirViewSource::Scene;
+    }
+    return scene ? AirViewSource::Previous : AirViewSource::Missing;
+}
+
 // The reflections pass's buffer (ssr320): its rows 32..43, the frame's view to world as the light
 // pass's light208 has them (compared in the first frames: the log says how far apart they are).
 void Rasterizer::VrAirCaptureView(const float* source, u32 size, bool guest) {
@@ -168,6 +192,13 @@ void Rasterizer::VrAirCaptureView(const float* source, u32 size, bool guest) {
     std::memcpy(values.data(), guest ? ScratchDraw::MemorySource(source, 320) : source, 320);
     for (u32 d = 32; d < 44; ++d) {
         if (!std::isfinite(values[d])) {
+            return;
+        }
+    }
+    // Validate once, before publishing the rotation to the mist and moon passes.
+    for (u32 r = 0; r < 3; ++r) {
+        const float x = values[32 + r], y = values[36 + r], z = values[40 + r];
+        if (std::abs(x * x + y * y + z * z - 1.0f) >= 0.01f) {
             return;
         }
     }
@@ -345,7 +376,7 @@ u32 Rasterizer::VrAirUpload(std::span<u32> out, const Shader::Info& stage) {
     put(7, 1.0f);
     put(12, 1.0f);
     const bool compute_host = Air::IsComputeProgram(stage.pgm_hash) || Air::IsHalfProgram(stage.pgm_hash);
-    if (!Air::Pass() || !VR::IsEnabled() || VrInMirrorPass()) {
+    if (!Air::Pass() || !VR::GraphicsOn() || VrInMirrorPass()) {
         g_air_diag.mirror += compute_host && VrInMirrorPass();
         return bytes;
     }
@@ -451,35 +482,11 @@ u32 Rasterizer::VrAirUpload(std::span<u32> out, const Shader::Info& stage) {
             vr_air.cells_h = ch;
             vr_air.cells_frame = frame;
         }
-        // The mist (air_light.h Mist): this frame's view to world (the reflections pass's when it
-        // is this frame's and holds a rotation; else the lamp memory's, a frame old), the eye's
-        // height over the ground (the hunter's feet, eased), the time, the knobs.
         if (Air::Mist::Enabled()) {
             namespace Mist = Air::Mist;
             std::array<float, 12> view;
-            bool view_ok = false;
-            {
-                std::scoped_lock lock{vr_fog.mutex};
-                view = vr_fog.view;
-                view_ok = vr_fog.view_frame != 0;
-            }
-            if (Air::FrameNear(vr_air.view_frame, frame, 1)) {
-                // (Its rotation only when it is one: the camera's place from the light pass's.)
-                float worst = 0.0f;
-                for (u32 r = 0; r < 3; ++r) {
-                    const float len = vr_air.view[4 * r] * vr_air.view[4 * r] + vr_air.view[4 * r + 1] * vr_air.view[4 * r + 1] +
-                                      vr_air.view[4 * r + 2] * vr_air.view[4 * r + 2];
-                    worst = std::max(worst, std::abs(len - 1.0f));
-                }
-                if (worst < 0.01f) {
-                    for (u32 r = 0; r < 3; ++r) {
-                        for (u32 c = 0; c < 3; ++c) {
-                            view[4 * r + c] = vr_air.view[4 * r + c];
-                        }
-                    }
-                    view_ok = true;
-                }
-            }
+            vr_air.mist_view = VrAirView(frame, view);
+            const bool view_ok = vr_air.mist_view != AirViewSource::Missing;
             // The camera's place: the hunter's own (his feet, every frame) with the eye 1.6 m up.
             // (The lamp memory's camera is only as new as the last light drawn: looking at the sky
             // or walking where no lamp is in view it stood still, and the mist's banks with it,
@@ -713,19 +720,7 @@ u32 Rasterizer::VrAirUpload(std::span<u32> out, const Shader::Info& stage) {
         // The moon's place: this frame's camera, for the word read back later.
         flags |= Air::FlagMoonAim;
         auto& camera = vr_air_aim.cameras[vr_air.probe_counter % Air::ProbeSlots];
-        {
-            // The frame's view to world (the lamp memory's: the light pass's camera).
-            std::scoped_lock lock{vr_fog.mutex};
-            camera.valid = vr_fog.view_frame != 0;
-            camera.view = vr_fog.view;
-        }
-        // ... this frame's own where the reflections pass gave it: the lamp memory's is only as
-        // new as the last light drawn (looking up at the moon none is: its rows were the last
-        // level look's, and the moon came out 19 degrees up where it stands near 65).
-        if (Air::FrameNear(vr_air.view_frame, frame, 1)) {
-            camera.view = vr_air.view;
-            camera.valid = true;
-        }
+        camera.valid = VrAirView(frame, camera.view) != AirViewSource::Missing;
         camera.inverse = inverse[0];
         camera.ndc = {1.0f / vp.xscale, 1.0f / vp.yscale, -vp.xoffset / vp.xscale, -vp.yoffset / vp.yscale};
     }
@@ -887,7 +882,7 @@ void Rasterizer::VrAirSourceVotes() {
 // The scene's copy reads the cells the blur wrote earlier in the frame: the frame's first such
 // draw waits for those writes (as the lamp draws for the shadow mask's, VrSceneMapsBeforeDraw).
 void Rasterizer::VrAirBeforeDraw(const GraphicsPipeline* pipeline) {
-    if (!Air::Pass() || !vr_air.cells || !VR::IsEnabled()) {
+    if (!Air::Pass() || !vr_air.cells || !VR::GraphicsOn()) {
         return;
     }
     const auto* fs = pipeline->GetStages()[u32(Shader::LogicalStage::Fragment)];

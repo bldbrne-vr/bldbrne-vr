@@ -28,5 +28,16 @@ namespace VR::Bloodborne {
 void InstallStaggerSpeed(VAddr base, u64 size);
 
 [[nodiscard]] bool IsStaggerSpeedInstalled();
+// TEST (co-op experiments): one character's time at `rate` on this copy (nullptr: none), sent to
+// the other players as a feature's hold is.
+void StaggerTestSlow(u8* chr, float rate);
+// The detour runs a living ragdoll's enemy (its time stopped while limp): the Arm's and the
+// hammer's on a VR copy, the other players' on a flat one.
+[[nodiscard]] bool StaggerHoldsRagdolls();
+// A flat copy (VR off): the same detour for the other players' holds alone.
+void InstallStaggerForFlatCoop(VAddr base, u64 size);
+// Co-op, the game thread: this character's time at `rate` for `hold_s` from now, as another
+// player's game runs it (1: its own again). False: not installed, or four are held already.
+bool StaggerRemoteRate(u8* chr, float rate, float hold_s);
 
 } // namespace VR::Bloodborne

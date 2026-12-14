@@ -6,7 +6,7 @@
 // changes under the same licence, and release any model trained on this file as it requires.
     void SettingsHeader() {
         Title("P R E F E R E N C E S", "Your way through the night.");
-        Hint("The in-game VR menu's tabs, then Graphics and Extras. Applies next launch.");
+        Hint("Changes take effect next launch. Search across all tabs below.");
         PageStatus();
         ImGui::Dummy({0, S(2)});
         const auto &categories = Categories();
@@ -17,6 +17,9 @@
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {S(6), S(7)});
         float x = 0;
         for (int i = 0; i < int(categories.size()); ++i) {
+            if (SameText(categories[i], "Picture"))
+                continue;
+            const bool graphics = SameText(categories[i], "Graphics");
             const float width =
                 ImGui::CalcTextSize(categories[i]).x + ImGui::GetStyle().FramePadding.x * 2;
             if (i && x + ImGui::GetStyle().ItemSpacing.x + width <= available) {
@@ -24,9 +27,10 @@
                 x += ImGui::GetStyle().ItemSpacing.x + width;
             } else
                 x = width;
-            const bool active = i == category && search.empty();
+            const bool picture = SameText(categories[category], "Picture");
+            const bool active = (i == category || (graphics && picture)) && search.empty();
             if (Button(categories[i],{},HunterTheme::ButtonFace::Utility,active))
-                OpenTab(categories[i]);
+                OpenTab(graphics && picture ? "Picture" : categories[i]);
         }
         ImGui::PopStyleVar(2);
     }

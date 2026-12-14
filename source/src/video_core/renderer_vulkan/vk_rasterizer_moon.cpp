@@ -547,21 +547,8 @@ u32 Rasterizer::VrMoonUpload(std::span<u32> out, bool for_grid) {
         // shadow light's direction where no moon is held (another area), never jumps.
         if (moon_aim) {
             std::array<float, 12> view;
-            bool view_ok;
-            {
-                std::scoped_lock fog_lock{vr_fog.mutex};
-                view = vr_fog.view;
-                view_ok = vr_fog.view_frame != 0;
-            }
-            // This frame's own rotation where the reflections pass gave it (air_light.h Mist: the
-            // lamp memory's camera can be frames behind the cascades in a turn; with it the shadow
-            // light seemed to swing in the world and the moon was dropped as "another area").
             const u64 frame_id = VR::DrawFrameRecord().id;
-            // (Or the frame before's: the blur binds this buffer before the reflections pass.)
-            if (Shader::Optimization::AirLight::FrameNear(vr_air.view_frame, frame_id, 1)) {
-                view = vr_air.view;
-                view_ok = true;
-            }
+            const bool view_ok = VrAirView(frame_id, view) != AirViewSource::Missing;
             auto& aim = vr_air_aim;
             if (view_ok) {
                 namespace Air = Shader::Optimization::AirLight;
@@ -750,7 +737,7 @@ void Rasterizer::VrMoonEndFrame() {
     vr_moon.density = knobs.density;
     vr_moon.steps = Moon::QualitySteps[quality];
     // The session's rule as the pipeline cache's.
-    vr_moon.on = Moon::Enabled(VR::IsEnabled(), VR::MoonGlowOn(),
+    vr_moon.on = Moon::Enabled(VR::GraphicsOn(), VR::MoonGlowOn(),
                                knobs.shafts);
 }
 

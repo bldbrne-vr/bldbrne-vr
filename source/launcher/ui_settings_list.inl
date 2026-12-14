@@ -8,27 +8,44 @@
     void SettingsList() {
         SettingsHeader();
         const auto& categories=Categories();
-        needle = Lower(search);
-        if (needle.find_first_not_of(' ') == std::string::npos)
-            needle.clear();
-        ImGui::SetNextItemWidth(needle.empty() ? -1 : -S(150));
+        const bool show_search_tools = !search.empty();
+        ImGui::SetNextItemWidth(show_search_tools ? -S(150) : -1);
         if (TextField("##search", search,
                 "Search all settings: a name, a choice, or a word like boss, fps, vial, turn...")) {
             linked_setting = nullptr;
             scroll_to_linked_setting = false;
+            reset_settings_scroll = true;
         }
-        if (!needle.empty()) {
+        if (show_search_tools) {
             ImGui::SameLine();
             const std::string count = found_last == 1 ? "1 found" : std::to_string(found_last) + " found";
             ImGui::TextDisabled("%s", count.c_str());
             ImGui::SameLine();
-            if (Button("Clear", {}, HunterTheme::ButtonFace::Utility))
+            if (Button("Clear", {}, HunterTheme::ButtonFace::Utility)) {
                 search.clear();
+                reset_settings_scroll = true;
+            }
+        }
+        needle = Lower(search);
+        if (needle.find_first_not_of(' ') == std::string::npos)
+            needle.clear();
+        const auto* selected_tab = categories[category];
+        if (needle.empty() && (SameText(selected_tab, "Graphics") || SameText(selected_tab, "Picture"))) {
+            const bool picture = SameText(selected_tab, "Picture");
+            if (Button("Resolution & FPS", {}, HunterTheme::ButtonFace::Utility, !picture))
+                OpenTab("Graphics");
+            ImGui::SameLine();
+            if (Button("Picture & effects", {}, HunterTheme::ButtonFace::Utility, picture))
+                OpenTab("Picture");
         }
         const bool settings_locked = running || Busy();
         InsetList("settings-list",-S(100),theme_art);
         // The child creates its scrollbar on entry. Disable the controls inside it.
         ImGui::BeginDisabled(settings_locked);
+        if (reset_settings_scroll) {
+            if (!scroll_to_linked_setting) ImGui::SetScrollY(0.f);
+            reset_settings_scroll = false;
+        }
         if (preview_scroll >= 0)
             ImGui::SetScrollY(preview_scroll);
         found = 0;
@@ -44,6 +61,8 @@
                 GraphicsTab();
             else if (tab == "Extras")
                 ExtrasTab();
+            else if (tab == "Online")
+                OnlineTab();
             for (const auto &row : Settings()) {
                 if (tab != row.category)
                     continue;

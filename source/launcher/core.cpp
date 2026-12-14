@@ -17,6 +17,7 @@
 #include "core/vr/mirror_world.h"
 #include "core/vr/native_views.h"
 #include "core/vr/quick_settings.h"
+#include "core/vr/soft_save_paths.h"
 #include "core/vr/trick_weapons.h"
 #include "core/vr/two_hand_grip.h"
 #include "core/vr/vr_page.h"
@@ -450,6 +451,7 @@ Profile Profile::Load(const Paths &paths) {
         out.follow_headset=json.value("follow_headset",false);
         out.intel_sfx_workaround = json.value("intel_sfx_workaround", true);
         out.non_aggro = json.value("non_aggro", false);
+        out.flat_screen = json.value("flat_screen", false);
         out.free_camera = json.value("free_camera", false);
         out.headset = json.value("headset", "");
         if(!ValidGameRefreshHz(out.refresh_hz))out.refresh_hz=90;
@@ -492,6 +494,7 @@ void Profile::Save(const Paths &paths) const {
     Write(paths.Profile(), Json{{"game", game},{"dlc",dlc},{"refresh_hz",refresh_hz},{"follow_headset",follow_headset},
                                 {"intel_sfx_workaround", intel_sfx_workaround},
                                 {"non_aggro", non_aggro},
+                                {"flat_screen", flat_screen},
                                 {"free_camera", free_camera},
                                 {"headset", headset},
                                 {"stereo", stereo == StereoChoice::Dibr ? "dibr"
@@ -741,34 +744,80 @@ void RestoreSaves(const Paths &paths, const fs::path &home, const fs::path &back
     if (saves.empty())
         throw std::runtime_error("That backup holds no saves.");
     // Stage the copy first: backing up the current saves may retire the oldest backup.
-    std::vector<std::pair<fs::path, fs::path>> staged;
+    struct StagedSave {
+        fs::path stage, target, journal;
+    };
+    std::vector<StagedSave> staged;
     for (const auto &save : saves) {
         const auto target = home / save;
         const auto stage = fs::path(target.native() + L".restoring");
         fs::remove_all(stage);
         fs::create_directories(stage.parent_path());
         fs::copy(backup / save, stage, fs::copy_options::recursive);
-        staged.push_back({stage, target});
+        auto title = save.filename().string();
+        for (auto &c : title)
+            if (c >= 'a' && c <= 'z')
+                c = static_cast<char>(c - 'a' + 'A');
+        const VR::SoftSave::SaveLocation location{save.parent_path().parent_path().string(), title};
+        staged.push_back({stage, target, VR::SoftSave::ManualRestoreJournal(home, location, stage)});
     }
+    // Finish unrelated titles before superseding any pending recovery.
+    std::stable_partition(staged.begin(), staged.end(),
+                          [](const StagedSave &save) { return save.journal.empty(); });
     BackupSaves(paths, home);
-    for (const auto &[stage, target] : staged) {
-        const auto replaced = fs::path(target.native() + L".replaced");
-        std::error_code error;
-        fs::remove_all(replaced, error);
-        const bool had = fs::exists(target);
-        if (had)
-            fs::rename(target, replaced);
-        try {
-            fs::rename(stage, target);
-        } catch (const std::exception &) {
-            // Put the current saves back; they are also in the newest backup.
+    // All or nothing (12-14 review): every save goes in first, and only then are the recovery
+    // journals they supersede set aside. Any failure puts back every save already installed and
+    // every journal already set aside, so no title is left half restored.
+    struct Installed {
+        fs::path stage, target, replaced;
+        bool had;
+    };
+    std::vector<Installed> installed;
+    std::vector<std::pair<fs::path, fs::path>> retired; // journal, its set-aside name
+    std::error_code error;
+    try {
+        for (const auto &[stage, target, journal] : staged) {
+            const auto replaced = fs::path(target.native() + L".replaced");
+            fs::remove_all(replaced, error);
+            const bool had = fs::exists(target);
             if (had)
-                fs::rename(replaced, target, error);
-            throw std::runtime_error("Could not restore the saves (a file may be in use). Your "
-                                     "current saves were kept.");
+                fs::rename(target, replaced);
+            try {
+                fs::rename(stage, target);
+            } catch (...) {
+                if (had)
+                    fs::rename(replaced, target, error);
+                throw;
+            }
+            installed.push_back({stage, target, replaced, had});
         }
-        fs::remove_all(replaced, error);
+        for (const auto &save : staged) {
+            if (save.journal.empty())
+                continue;
+            if (!fs::exists(save.journal))
+                throw std::runtime_error("Missing recovery journal.");
+            const auto aside = fs::path(save.journal.native() + L".retired");
+            fs::remove(aside, error);
+            fs::rename(save.journal, aside);
+            retired.push_back({save.journal, aside});
+        }
+    } catch (const std::exception &) {
+        // Put the current saves and their pending recoveries back; the saves are also in the
+        // newest backup.
+        for (auto it = retired.rbegin(); it != retired.rend(); ++it)
+            fs::rename(it->second, it->first, error);
+        for (auto it = installed.rbegin(); it != installed.rend(); ++it) {
+            fs::rename(it->target, it->stage, error);
+            if (it->had)
+                fs::rename(it->replaced, it->target, error);
+        }
+        throw std::runtime_error("Could not restore the saves (a file may be in use). Your "
+                                 "current saves were kept.");
     }
+    for (const auto &[journal, aside] : retired)
+        fs::remove(aside, error);
+    for (const auto &save : installed)
+        fs::remove_all(save.replaced, error);
 }
 bool DlssIncluded(const fs::path &runtime) {
     const auto folder = runtime.parent_path() / "dlss";
@@ -804,6 +853,8 @@ DWORD RestartedProcess(DWORD pid) {
 }
 std::string ExitReason(DWORD code) {
     switch (code) {
+    case VR::SoftSave::RecoveryExitCode:
+        return "an interrupted soft-save recovery";
     case 0:
         return {};
     case 1:
@@ -1324,11 +1375,11 @@ bool RepairDesktopShortcut(const fs::path &folder) {
 LaunchPlan Prepare(const Profile &profile, const Paths &paths) {
     return Prepare(profile, paths, profile.SelectedStereo(ReadSystem()));
 }
-LaunchPlan Prepare(const Profile &profile, const Paths &paths, StereoPreset preset) {
+LaunchPlan Prepare(const Profile &profile, const Paths &paths, StereoPreset preset, bool bypass_mods) {
     ValidateSetup(profile);
     const auto game = GameExecutable(Path(profile.game));
     const auto runtime = Path(profile.runtime);
-    Mods::CheckForLaunch(Mods::GameRoot(game), runtime);
+    Mods::CheckForLaunch(Mods::GameRoot(game), runtime, bypass_mods);
     const auto home = NormalizeSaveHome(Path(profile.saves));
     const auto patch = PatchFile(runtime);
     const auto version = CheckGameBuild(game);
@@ -1337,6 +1388,8 @@ LaunchPlan Prepare(const Profile &profile, const Paths &paths, StereoPreset pres
     // Free camera brings its own non-aggro while it is on (bloodborne_camera.cpp): the patch is
     // only the player's own Non-aggro mode, so Y in a free camera launch gives aggro back.
     launch_patch = PatchNonAggro(launch_patch, profile.non_aggro);
+    // (A flat start leaves the headset's resolution patch as it is: the game itself leaves it out
+    // or retargets it to vr.ini flat_res, src/common/memory_patcher.cpp ApplyFlatResolution.)
     if(profile.refresh_hz!=90)launch_patch=PatchFrameRate(launch_patch,profile.refresh_hz);
     const auto runtime_argument = ArgumentPath(runtime);
     const auto game_argument = ArgumentPath(game);
@@ -1376,9 +1429,12 @@ LaunchPlan Prepare(const Profile &profile, const Paths &paths, StereoPreset pres
     // argv[0] too: a graphics restart relaunches the game from it.
     // Fullscreen goes with the wide mirror (the user, 2026-11-30: no fullscreen box, the full
     // FPS + both eyes view starts fullscreen); the light 30 fps view stays in a window.
-    plan.command = Quote(runtime_argument) + L" --openxr --fullscreen " +
-                   (profile.stream_mirror ? L"true" : L"false") + L" -p bbvr_patch.xml --game " +
-                   Quote(game_argument);
+    // The flat screen: no headset session, the VR build's graphics, the game in its own fullscreen.
+    plan.command = Quote(runtime_argument) +
+                   (profile.flat_screen ? L" --flat-graphics --fullscreen true"
+                                        : std::wstring(L" --openxr --fullscreen ") +
+                                              (profile.stream_mirror ? L"true" : L"false")) +
+                   L" -p bbvr_patch.xml --game " + Quote(game_argument);
     wchar_t *environment = GetEnvironmentStringsW();
     if (!environment)
         WinError("Cannot read process environment");
@@ -1392,6 +1448,10 @@ LaunchPlan Prepare(const Profile &profile, const Paths &paths, StereoPreset pres
     }
     FreeEnvironmentStringsW(environment);
     entries.push_back(L"VR_INI=" + ArgumentPath(paths.Ini()));
+    if (bypass_mods) {
+        entries.emplace_back(L"VR_SKIP_MANAGED_MODS=1");
+        plan.game_support_info += "Imported mods skipped for this launch\n";
+    }
     if (profile.stream_mirror && profile.mirror_stabilization)
         entries.emplace_back(L"VR_MIRROR_STABILIZE=1");
     const auto dynamic_resolution = VR::Ini::ValueOf(ini, "dynamic_resolution");

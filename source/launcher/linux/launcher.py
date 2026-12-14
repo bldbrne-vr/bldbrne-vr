@@ -114,7 +114,7 @@ def run_game(runtime, args, env):
     return status
 
 
-def play(options, style=None, fullscreen=None):
+def play(options, style=None, fullscreen=None, bypass_mods=False):
     game = Path(options["game"]).expanduser().resolve()
     if not (game / "eboot.bin").is_file():
         raise ValueError("Select the extracted Bloodborne folder containing eboot.bin.")
@@ -141,7 +141,7 @@ def play(options, style=None, fullscreen=None):
         stereo = options["stereo"]
         if stereo == "Auto":
             stereo = hardware(dict(action="hardware"), detected)["auto_stereo"]
-        req = dict(game=str(game), user=str(user), config=read(user / "config.json", ""),
+        req = dict(game=str(game), bypass_mods=bypass_mods, user=str(user), config=read(user / "config.json", ""),
                    ini=read(user / "vr.ini", ""), patch=(PACKAGE / "bbvr_patch.xml").read_text(),
                    hz=hz, follow=auto, native=stereo == "Native stereo",
                    mirror=options["mirror"], mirror_stabilization=options["mirror_stabilization"],
@@ -167,8 +167,13 @@ def play(options, style=None, fullscreen=None):
             env["VR_SOFT_SAVE_LAUNCHER_BACKUP"] = str(snapshot)
         print("The Old Hunters:", "found" if plan["dlc_found"] else "not detected", flush=True)
         window_fullscreen = options["mirror"] if fullscreen is None else fullscreen
-        return run_game(runtime, ["--openxr", "--fullscreen", str(window_fullscreen).lower(),
-                                  "-p", "bbvr_patch.xml", "--game", str(game / "eboot.bin")], env)
+        result = run_game(runtime, ["--openxr", "--fullscreen", str(window_fullscreen).lower(),
+                                    "-p", "bbvr_patch.xml", "--game", str(game / "eboot.bin")], env)
+        if result == 86:  # VR::SoftSave::RecoveryExitCode
+            raise ValueError("Soft-save recovery was interrupted. The game closed to protect "
+                             "your saves. Restart to retry recovery. If this continues, keep "
+                             "your backups and use Save backups or contact support.")
+        return result
 
 
 def gui(options, first_graphics=None, fullscreen=None):
@@ -217,6 +222,8 @@ def gui(options, first_graphics=None, fullscreen=None):
                                   dlc=fields["dlc"].get(), user=str(DATA / "user"),
                                   config=read(DATA / "user/config.json", "")))
             dlc_found=values["dlc_found"]
+            if native is not None:
+                native.state["enabled_mods"] = values.get("enabled_mods", -1)
             verified=True
             info.set(f"{values['title']} · Supported game · The Old Hunters "
                      + ("found" if values["dlc_found"] else "not found"))
@@ -235,13 +242,14 @@ def gui(options, first_graphics=None, fullscreen=None):
         fields[key].trace_add("write", schedule_inspection)
     schedule_inspection()
 
-    def launch():
+    def launch(bypass_mods=False):
         nonlocal running
         if running: return
         values = dict(options, **{k: v.get() for k, v in fields.items()})
         # Keep headset discovery and the game process off the GUI event loop.
         errors = tempfile.TemporaryFile()
         window_args = [] if fullscreen is None else ["--fullscreen" if fullscreen else "--no-fullscreen"]
+        if bypass_mods: window_args.append("--without-imported-mods")
         try:
             child = subprocess.Popen([sys.executable, __file__, "--play", values["game"],
                                       "--dlc", values["dlc"], "--hz", values["hz"],
@@ -497,6 +505,7 @@ def main():
     action.add_argument("--headset", action="store_true")
     parser.add_argument("--stereo", choices=("Auto", "Native stereo", "DIBR"))
     parser.add_argument("--dlc")
+    parser.add_argument("--without-imported-mods", action="store_true", help="Skip launcher-managed mods for one --play session")
     parser.add_argument("--hz", type=refresh_rate)
     parser.add_argument("--mirror", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--style", choices=("motion", "gamepad_first", "gamepad_third"))
@@ -537,7 +546,7 @@ def main():
     options.update({key: value for key, value in vars(args).items() if key in options and value is not None})
     if args.play:
         options["game"] = args.play
-        return play(options, args.style, args.fullscreen)
+        return play(options, args.style, args.fullscreen, args.without_imported_mods)
     if args.style is not None:
         with (DATA/"play.lock").open("a") as lock:
             fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)

@@ -346,9 +346,9 @@ struct LeanOutput {
 
 class LeanGrant {
 public:
-    // Per request: lean_iframes_ms at its most (300) and the long lean's 80 more
-    // (core/vr/lean_dodge.h ExtraMs; 300 until 2026-11-29).
-    static constexpr u32 MaxMs = 380;
+    // The split blades' earned long lean caps at 280 + 90 + 35 ms. Ordinary leans
+    // cap at 300 + 80 ms in DualBlades::LongBonusMs.
+    static constexpr u32 MaxMs = 405;
     static constexpr u32 MaxUpdates = 64; // per grant, whatever dt says
     static constexpr u32 MaxWaits = 3;    // updates in a row without the reset
 

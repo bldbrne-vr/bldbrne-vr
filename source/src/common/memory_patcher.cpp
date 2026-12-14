@@ -220,11 +220,82 @@ static bool DibrProviderCanStart(const VR::Graphics::Config& config) {
     return installed;
 }
 
+// The flat screen's render size (--flat-graphics): vr.ini flat_res=<width>x<height> (or, for
+// tests, VR_FLAT_RES) retargets the audited VR resolution template (its aspect, UI canvas and
+// light grid follow the size). With no size the template is left out in memory, so the game
+// renders its own 1920x1080 whatever the patch file has enabled (the launcher need not edit it).
+static bool ApplyFlatResolution(pugi::xml_document& doc, std::string_view version) {
+    if (!VR::GraphicsOn() || VR::IsEnabled() || (version != "01.00" && version != "01.09"))
+        return false;
+    unsigned w = 0, h = 0;
+    bool sized = VR::FlatRes(w, h);
+    if (const char* env = std::getenv("VR_FLAT_RES"); env != nullptr) {
+        unsigned ew = 0, eh = 0;
+        if (std::sscanf(env, "%ux%u", &ew, &eh) == 2 && ew >= 1280 && ew <= 5120 && eh >= 720 && eh <= 2880 &&
+            (ew % 8) == 0 && (eh % 8) == 0) {
+            w = ew;
+            h = eh;
+            sized = true;
+        }
+    }
+    if (!sized) {
+        for (auto metadata : doc.child("Patch").children("Metadata")) {
+            const std::string_view name = metadata.attribute("Name").value();
+            if (std::string_view(metadata.attribute("Title").value()) == "Bloodborne" &&
+                metadata.attribute("isEnabled").as_bool() &&
+                ((name.starts_with("Resolution Patch ") && name.ends_with(" VR")) ||
+                 name.starts_with("VR Light Grid "))) {
+                metadata.attribute("isEnabled").set_value("false");
+                LOG_BENCHMARK_INFO(Loader, "Flat resolution: patch \"{}\" left out (the game's own 1920x1080)", name);
+            }
+        }
+        return true;
+    }
+    const VR::Graphics::Extent target{w, h};
+    std::vector<std::pair<pugi::xml_node, std::string>> edits;
+    std::set<uint32_t> addresses;
+    bool invalid = false;
+    for (auto metadata : doc.child("Patch").children("Metadata")) {
+        const std::string_view name = metadata.attribute("Name").value();
+        if (std::string_view(metadata.attribute("Title").value()) != "Bloodborne" ||
+            std::string_view(metadata.attribute("AppVer").value()) != version ||
+            !metadata.attribute("isEnabled").as_bool() ||
+            !((name.starts_with("Resolution Patch ") && name.ends_with(" VR")) ||
+              name.starts_with("VR Light Grid "))) continue;
+        for (auto line : metadata.child("PatchList").children("Line")) {
+            const std::string address = line.attribute("Address").value();
+            uint32_t offset{};
+            if (!address.starts_with("0x") ||
+                std::from_chars(address.data() + 2, address.data() + address.size(), offset, 16).ec != std::errc{}) {
+                invalid = true;
+                continue;
+            }
+            const auto value = VR::Graphics::ResolutionPatchValue(offset, line.attribute("Value").value(), target);
+            if (!value) continue;
+            const std::string_view type = line.attribute("Type").value();
+            if (type != (value->starts_with("0x") ? "bytes32" : "bytes") || !addresses.insert(offset).second) {
+                invalid = true;
+                continue;
+            }
+            edits.emplace_back(line, *value);
+        }
+    }
+    if (invalid || edits.size() != 20) {
+        LOG_WARNING(Loader, "Flat resolution: the VR resolution template is not complete in the patch file "
+                    "({} of 20 values); the game keeps its own size", edits.size());
+        return true;
+    }
+    for (auto& [line, value] : edits) line.attribute("Value").set_value(value.c_str());
+    LOG_BENCHMARK_INFO(Loader, "Flat resolution: the game renders {}x{} (vr.ini flat_res)", w, h);
+    return true;
+}
+
 // Adapt only the complete, enabled Kyo-derived VR allocation template in memory.
 // The XML on disk is never modified. Guest code is patched before its first instruction.
 // APP_VER 01.00 or 01.09: the same 1.09 executable (the launcher checks it and gives the launch
 // copy of the patch file the game's own APP_VER).
 static void ApplyHeadsetResolution(pugi::xml_document& doc, std::string_view version) {
+    if (ApplyFlatResolution(doc, version)) return;
     const bool dibr = VR::IsEnabled() && !std::getenv("VR_NATIVE_STEREO");
     if ((!NativeStereo::AsymmetricProjection() && !dibr) ||
         (version != "01.00" && version != "01.09"))

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <utility>
@@ -12,6 +13,7 @@
 #include "core/libraries/np/np_common.h"
 #include "core/libraries/np/np_error.h"
 #include "core/libraries/np/np_matching2/np_matching2_internal.h"
+#include "core/libraries/np/np_matching2/room_authority.h"
 #include "shadnet.pb.h"
 
 namespace Libraries::Np::NpMatching2 {
@@ -19,6 +21,26 @@ namespace Libraries::Np::NpMatching2 {
 NpMatching2State g_state;
 
 namespace {
+
+std::mutex authority_mutex;
+std::array<RoomAuthorityState, ContextManager::kMaxContexts + 1> authorities{};
+std::atomic<bool> has_partner{false};
+
+// Under authority_mutex, only when membership can change. Readers need just the
+// boolean, never the underlying maps or a lock on the game thread.
+void PublishPresenceLocked() {
+    has_partner.store(std::any_of(authorities.begin(), authorities.end(),
+                                  [](const auto& room) { return room.HasPartner(); }),
+                      std::memory_order_relaxed);
+}
+
+void PublishAuthority(u16 ctx, RoomAuthorityState value) {
+    std::lock_guard lock(authority_mutex);
+    if (ctx < authorities.size()) {
+        authorities[ctx].Replace(std::move(value));
+        PublishPresenceLocked();
+    }
+}
 
 CallbackPayload& RequestPayload(ContextObject& ctx) {
     return ctx.request_payload_override ? *ctx.request_payload_override : ctx.request_payload;
@@ -61,6 +83,88 @@ void ReserveExternalRoomPayloadStorage(CallbackPayload& p, const Reply& resp) {
 }
 
 } // namespace
+
+static s64 AuthorityNowNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+bool OwnerLookupCurrent(u16 ctx, u64 room, u64 revision) {
+    std::lock_guard lock(authority_mutex);
+    if (ctx >= authorities.size()) {
+        return false;
+    }
+    const auto& state = authorities[ctx];
+    return state.current.room == room && !state.current.owner_member && state.revision == revision;
+}
+
+bool AnyRoomHasPartner() {
+    return has_partner.load(std::memory_order_relaxed);
+}
+
+RoomRoster CurrentRoomAuthority() {
+    return CurrentRoomAuthority(nullptr);
+}
+
+RoomRoster CurrentRoomAuthority(std::array<u16, 8>* member_ids) {
+    std::lock_guard lock(authority_mutex);
+    RoomRoster result{};
+    for (const auto& entry : authorities) {
+        if (entry.current.room) {
+            if (result.room) {
+                return {}; // Ambiguous context.
+            }
+            result = entry.Snapshot(member_ids);
+        }
+    }
+    return result;
+}
+
+void InvalidateRoomAuthority(u16 ctx, u64 room) {
+    std::lock_guard lock(authority_mutex);
+    if (ctx < authorities.size() && authorities[ctx].current.room == room) {
+        authorities[ctx].Replace({});
+        PublishPresenceLocked();
+    }
+}
+
+u64 BeginOwnerRefresh(u16 ctx, u64 room, u16 departed) {
+    std::lock_guard lock(authority_mutex);
+    if (ctx >= authorities.size()) {
+        return 0;
+    }
+    const auto revision = authorities[ctx].OwnerMayHaveChanged(room, departed);
+    // Ordinary departures also remove a member, even when the owner stays.
+    if (departed) {
+        PublishPresenceLocked();
+    }
+    return revision;
+}
+
+void ConfirmRoomOwner(u16 ctx, u64 revision, u16 owner) {
+    std::lock_guard lock(authority_mutex);
+    if (ctx < authorities.size()) {
+        authorities[ctx].ConfirmOwner(revision, owner);
+    }
+}
+
+void AddAuthorityMember(u16 ctx, u64 room, u16 member, u32 addr, u16 port) {
+    std::lock_guard lock(authority_mutex);
+    if (room && member && ctx < authorities.size() && authorities[ctx].current.room == room) {
+        authorities[ctx].AddMember(member, addr, port, AuthorityNowNs());
+        PublishPresenceLocked();
+    }
+}
+
+void UpdateOwnerEndpoint(u16 ctx, u64 room, u16 member, u32 addr, u16 port) {
+    std::lock_guard lock(authority_mutex);
+    if (ctx < authorities.size()) {
+        auto& state = authorities[ctx];
+        if (state.current.room == room) {
+            state.ConfirmEndpoint(member, addr, port, AuthorityNowNs());
+        }
+    }
+}
 
 void BuildCreateJoinRoomPayloadCommon(ContextObject& ctx,
                                       const shadnet::CreateJoinRoomResponse& resp) {
@@ -194,6 +298,17 @@ void BuildCreateJoinRoomPayloadCommon(ContextObject& ctx,
             ctx.peers[mc.member_id] = peer;
         }
     }
+    RoomAuthorityState authority{};
+    authority.current.room = room.roomId;
+    authority.self = ctx.my_member_id;
+    const s64 joined_ns = AuthorityNowNs();
+    for (const auto& [id, member] : rc.members) {
+        authority.members.emplace(id, RoomPartner{member.addr, member.port, joined_ns});
+    }
+    if (const auto owner = authority.members.find(rc.signaling_main_member); owner != authority.members.end()) {
+        authority.current = {room.roomId, owner->second.addr, owner->second.port, owner->first, rc.owner};
+    }
+    PublishAuthority(ctx.ctx_id, std::move(authority));
 }
 
 OrbisNpMatching2RoomGroup* FindPayloadGroup(CallbackPayload& p, OrbisNpMatching2RoomGroupId id) {
@@ -333,6 +448,7 @@ void* BuildLeaveRoomPayload(ContextObject& ctx, const shadnet::LeaveRoomReply& r
     p.leave_room_response->roomId = static_cast<OrbisNpMatching2RoomId>(resp.room_id());
 
     if (ctx.room_id == p.leave_room_response->roomId) {
+        InvalidateRoomAuthority(ctx.ctx_id, ctx.room_id);
         ctx.room_cache.erase(ctx.room_id);
         ctx.peers.clear();
         ctx.room_id = 0;
@@ -1177,6 +1293,7 @@ bool ContextManager::Destroy(OrbisNpMatching2ContextId ctx_id) {
         LOG_DEBUG(Lib_NpMatching2, "context destroy deferred until stop callback: id={}", ctx_id);
         return true;
     }
+    PublishAuthority(ctx_id, {});
     m_contexts[ctx_id].Reset();
     m_used[ctx_id] = false;
     LOG_DEBUG(Lib_NpMatching2, "context destroyed: id={}", ctx_id);
@@ -1193,6 +1310,7 @@ void ContextManager::CompleteStop(OrbisNpMatching2ContextId ctx_id) {
     if (!ctx->destroy_pending) {
         return;
     }
+    PublishAuthority(ctx_id, {});
     m_contexts[ctx_id].Reset();
     m_used[ctx_id] = false;
     LOG_DEBUG(Lib_NpMatching2, "context destroyed after stop callback: id={}", ctx_id);
@@ -1224,6 +1342,7 @@ s32 ContextManager::Stop(OrbisNpMatching2ContextId ctx_id) {
         return ORBIS_NP_MATCHING2_ERROR_CONTEXT_NOT_STARTED;
     }
     ctx->started = false;
+    PublishAuthority(ctx_id, {});
     ctx->stop_pending = true;
     LOG_DEBUG(Lib_NpMatching2, "context stopped: id={}", ctx_id);
     return ORBIS_OK;
@@ -1245,6 +1364,13 @@ void ContextManager::Reset() {
     std::lock_guard lock(m_mutex);
     for (auto& ctx : m_contexts) {
         ctx.Reset();
+    }
+    {
+        std::lock_guard authority_lock(authority_mutex);
+        for (auto& state : authorities) {
+            state.Replace({});
+        }
+        PublishPresenceLocked();
     }
     m_used = {};
     m_next_id = 1;

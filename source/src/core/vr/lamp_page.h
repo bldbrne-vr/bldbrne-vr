@@ -36,8 +36,11 @@ inline Page::View MakePage(const Model& m, const Page::Glyphs& glyphs = {},
             "Travel to a lit lamp. Blocked destinations are hidden.",
             "Return to the Hunter's Dream.", "Leave the lamp."};
         for (int i = 0; i < 4; ++i)
-            v.rows[i] = {true, labels[i], "", Widget::Action, 0, 0.f, m.focus == i};
+            v.rows[i] = {true, labels[i], "", Widget::Action, 0, 0.f, m.focus == i, m.Enabled(i)};
         v.help = help[m.focus];
+        // (The host of a co-op with friends: no Rest, see Offer::rest.)
+        if (!m.offer.rest && m.focus == 1)
+            v.help = "Travel to a lit lamp. Your partner comes too. No Rest in co-op.";
     }
     v.keys = {{KeyGlyph::DpadUD, "Select"}, {KeyGlyph::Confirm, "OK"}, {KeyGlyph::Back, "Return"}};
     return v;

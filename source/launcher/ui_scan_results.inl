@@ -98,7 +98,7 @@
             break;
         }
         ImGui::Text("Target cap: %d FPS | AA: %s", target_hz,
-                    upscaler ? "temporal upscaler (yours is bypassed)" : "yours, from the Picture tab");
+                    upscaler ? "temporal upscaler (yours is bypassed)" : "yours, from Graphics / Picture & effects");
         ImGui::Text("Slower repeat: %.1f FPS | GPU: %.2f ms | FPS reserve: %+.1f%%",
                     winner.fps, winner.gpu_ms, 100.0*(winner.fps/target_hz-1.0));
     }

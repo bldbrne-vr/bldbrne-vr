@@ -81,6 +81,7 @@ layout(std430, binding = 0) readonly buffer FogGridParams {
     uvec4 held;            // x: the banks the world-fixed volume holds, a bit a bank (fog_grid.h HeldVec4); z: Forbidden Woods; w: ground ribbons (1 Hemwick, 2 the Fishing Hamlet)
     vec4 lamp_soft;        // the lamps' light a ray gathers, softly limited (fog_grid.h Lamps::Soft*): the bare lamps' limit, the haloed lamps' (0: none), 0, 0
     vec4 blast[4 * MAX_BLASTS]; // (| its long way (x, z), the height (y) its fog has come back up to, 0) (| its ring: where (x), 1 / its width, how much thicker; the wisps' turn, a metre from its middle) a shot's or a swing's blast (core/vr/fog_impulse.h Blasts): its middle (x, z), 1 / r^2, the hole's depth | the wisps' carry (x, z; m), their shove outward (a metre from its middle), their churn
+    vec4 world_center;     // continuous centre of the volume fade (xyz), unused w
 } par;
 
 layout(std430, binding = 1) writeonly restrict buffer FogGrid {
@@ -129,8 +130,10 @@ const float BLAST_BEND_M = 0.25; // its outline bent by the wisps' waves, this f
 const float BLAST_FRONT_M = 1.2; // its fog comes back from the ground up, fading in over this height (core/vr/fog_impulse.h BlastFrontSoftM)
 const ivec3 WORLD_SIZE = ivec3(128, 128, 48);  // cubes along the world's x, z, y
 const vec3 WORLD_CUBE = vec3(0.5, 0.5, 0.25);  // a cube's size along x, z, y (m)
-const float WORLD_EDGE_M = 4.0;                // the box's last metres across: cross-faded with the grid's own
-const float WORLD_EDGE_Y_M = 1.0;
+// The filter margin now consumes part of the old 4 m / 1 m overlap.
+// Keep the inner boundary near its old position to avoid extra patch evaluations.
+const float WORLD_EDGE_M = 2.5;
+const float WORLD_EDGE_Y_M = 0.625;
 
 const uint HEADER_WORDS = 16u;
 const float MAX_LIGHT = 64.0;
@@ -855,14 +858,19 @@ void main() {
             const float swell = Gyroid(q * vec3(.58, 1.30, .79));
             const vec3 ribs = q * vec3(1.14, 3.12, 1.68) +
                               vec3(.78, -.56, .46) * swell + vec3(1.7, 4.1, 2.9);
-            const float filament = Gyroid(ribs);
+            // Fade high frequencies as a slice spans more of a wave. len includes
+            // the longer path at the edges of the view. Keep the broad swell intact.
+            const float width = len * par.mist1.z;
+            const float rib_weight = clamp(2.0 - 2.0 * width, 0.0, 1.0);
+            const float filament = rib_weight > 0.0 ? Gyroid(ribs) * rib_weight : 0.0;
             // Shape the whole low bank in world space. The previous fine noise is
             // averaged out when many misty cells are integrated along a ray.
             // Reuse both weather waves to vary the bank height and open gaps.
             if (t < 48.0 && height < 6.2) {
                 const float pocket = smoothstep(-.62, .78, swell + .24 * filament);
                 const float crest = .35 + 3.15 * pocket + .32 * filament;
-                const float footprint = min(.85, .10 + .5 * abs(world_ray.y) * (z1 - z0));
+                // Horizontal rays still cover a whole row in height.
+                const float footprint = min(.85, .10 + .5 * (abs(world_ray.y) * (z1 - z0) + zm * cell_tan.y));
                 const float bank = 1.0 - smoothstep(crest - footprint, crest + .55 + footprint, height);
                 // The Woods ease from subtle foreground wisps to stronger distant banks.
                 const float crest_strength = par.held.z != 0u ? mix(.28, .88, smoothstep(4.0, 12.0, t)) : .58;
@@ -872,8 +880,9 @@ void main() {
                 if (t > crest_near && t < crest_far && height < 3.5) {
                     // A short, folded crest crosses the ground. Fade its thickness over
                     // a froxel so the top cannot pop between rows as the head moves.
-                    const float fray = Gyroid(q * vec3(7.2, 2.6, 5.9) +
-                                              vec3(.84 * filament, -.68 * swell, .72 * filament));
+                    const float detail = clamp(2.0 - 5.0 * width, 0.0, 1.0);
+                    const vec3 fine = q * vec3(7.2, 2.6, 5.9) + vec3(.84 * filament, -.68 * swell, .72 * filament);
+                    const float fray = detail > 0.0 ? detail * Gyroid(fine) : 0.0;
                     const float roll = sin(q.x * 3.4 + q.z * 2.8 + 1.85 * swell + .77 * filament + 1.25 * fray);
                     const float ridge = smoothstep(-.59, .72, roll);
                     const float gap = smoothstep(-.70, .66, fray + .38 * filament);
@@ -988,12 +997,17 @@ void main() {
                 vec2 vol_fog = vec2(0.0);
                 if (par.world_vol.w > 0.5) {
                     const vec3 span = vec3(WORLD_SIZE) * WORLD_CUBE; // along x, z, y
-                    const vec3 inside = min(p - par.world_vol.xyz, par.world_vol.xyz + span.xzy - p);
+                    // Half a cube for snapping and half for linear filtering. The two outer
+                    // taps sit a third of a subinterval from p. Keep all three in bounds
+                    // even on a steep ray, without tying the fade to the snapped origin.
+                    const vec3 extent = 0.5 * span.xzy - WORLD_CUBE.xzy;
+                    const float tap = (z1 - z0) * (places_here == 1 ? 1.0 / 3.0 : 1.0 / 6.0);
+                    const vec3 inside = extent - abs(world_ray) * tap - abs(p - par.world_center.xyz);
                     vol = clamp(min(inside.x, inside.z) / WORLD_EDGE_M, 0.0, 1.0) * clamp(inside.y / WORLD_EDGE_Y_M, 0.0, 1.0);
                     if (vol > 0.0) {
-                        const float za = mix(z0, z1, float(s) / float(places_here)), zb = mix(z0, z1, float(s + 1) / float(places_here));
-                        for (int w = 0; w < 3; ++w) {
-                            const vec3 pw = origin + world_ray * mix(za, zb, (float(w) + 0.5) / 3.0);
+                        const vec3 offset = world_ray * tap;
+                        for (int w = -1; w <= 1; ++w) {
+                            const vec3 pw = p + float(w) * offset;
                             if (par.world_vol.w > 2.5) {
                                 // (A check, VR_FOG_VOLUME=3: the cube's rule here itself, no picture.)
                                 vol_fog += VolumeAt(pw, held_mask, patch_drift, wakes, vec3(0.0, 0.0, -1.0));

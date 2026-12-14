@@ -306,8 +306,12 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
     auto extensions = GetLayerExtensions(GetInstanceExtensions(window_type, true), layers);
     if (window_type != Frontend::WindowSystemType::Headless) {
         (void)VR::GetSettings(); // Load accepted vr.ini preferences before device creation.
+        // DLSS in the headset only: the flat screen has no upscaler (the user, 2026-12-09), and
+        // its driver address space is prepared only when VR is on (emulator.cpp), so asking for
+        // DLSS there made the GPU refuse the device and the game abort at boot (2026-12-13).
         VrDlssRuntime::Get().PrepareInstance(
-            extensions, VR::Graphics::Accepted().upscaler == VR::Graphics::Upscaler::Dlss);
+            extensions, VR::IsEnabled() &&
+                            VR::Graphics::Accepted().upscaler == VR::Graphics::Upscaler::Dlss);
     }
 
     const vk::ApplicationInfo application_info = {

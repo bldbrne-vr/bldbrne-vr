@@ -10,6 +10,10 @@
 // prelaunch backup, or the launcher's backup of the player's save (soft_save_backup.h). Never on a
 // save home it found by searching.
 namespace VR::SoftSave {
+// Independent of VR hooks and soft-save availability.
+bool RecoverBeforeStartup(const std::filesystem::path& home, int user, std::string_view title);
+void NoteMount(int user, std::string_view title, std::string_view directory);
+void RequestRecoveryExit();
 void EbootLoaded(VAddr address, u64 size);
 void Death();
 void LanternUsed();

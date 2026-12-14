@@ -185,6 +185,10 @@ struct Offer {
     std::uint64_t serial{};
     int current{};
     std::vector<TravelPage> pages;
+    // Off for the host of a co-op with friends (core/vr/bloodborne_seamless.cpp keeps the partner
+    // through the travel; the user, 2026-12-13): a Rest brings every enemy back, which the game
+    // never allows with a partner in the world. Travel, the Dream and Leave stay.
+    bool rest{true};
 };
 // No guest pointers cross threads.
 class Model {
@@ -192,17 +196,25 @@ class Model {
     Offer offer;
     bool travel{false};
     int page{0}, focus{0};
-    explicit Model(Offer value = {}) : offer(std::move(value)) {}
+    explicit Model(Offer value = {}) : offer(std::move(value)) {
+        if (!offer.rest)
+            focus = 1; // (Travel: the Rest row is greyed out)
+    }
     int Count() const {
         return travel
                    ? (offer.pages.empty() ? 0
                                           : static_cast<int>(offer.pages[page].destinations.size()))
                    : 4;
     }
+    // Every row but the Rest row with a partner in the world.
+    bool Enabled(int row) const { return travel || row != 0 || offer.rest; }
     void Move(int delta) {
         const int n = Count();
-        if (n)
-            focus = (focus + delta % n + n) % n;
+        if (!n)
+            return;
+        focus = (focus + delta % n + n) % n;
+        if (!Enabled(focus)) // (stepped over, the way the move went)
+            focus = (focus + (delta < 0 ? n - 1 : 1)) % n;
     }
     void Tab(int delta) {
         if (!travel || offer.pages.empty())
@@ -225,6 +237,8 @@ class Model {
                 return {};
             return Request{offer.serial, Action::Travel, offer.pages[page].destinations[focus]};
         }
+        if (!Enabled(focus))
+            return {};
         if (focus == 1) {
             travel = true;
             page = focus = 0;
@@ -243,7 +257,7 @@ inline bool ValidRequest(const Offer& offer, const Request& request) {
     if (request.action == Action::Dream || request.action == Action::Leave)
         return true;
     if (request.action == Action::Rest)
-        return request.destination == offer.current && ByReturnPoint(request.destination);
+        return offer.rest && request.destination == offer.current && ByReturnPoint(request.destination);
     if (request.action != Action::Travel)
         return false;
     for (const auto& page : offer.pages)

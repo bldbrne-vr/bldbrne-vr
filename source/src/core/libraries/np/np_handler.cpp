@@ -24,8 +24,12 @@
 #include "np_handler.h"
 #include "shadnet.pb.h"
 #include "shadnet/server_probe.h"
+#include "core/libraries/np/friends/friends_coop.h"
 
 namespace Libraries::Np {
+
+// The password service has one local identity. Finish its matching teardown before a new login.
+static std::mutex friends_login_mutex;
 
 NpHandler& NpHandler::GetInstance() {
     static NpHandler s_instance;
@@ -70,6 +74,14 @@ bool NpHandler::ConnectUserById(s32 user_id) {
     const User* u = UserManagement.GetUserByID(user_id);
     if (!u)
         return false;
+    if (Friends::Enabled()) {
+        // Co-op with a password and no server: player one signs in as the friends' name, with no
+        // credentials and whatever the user's own online switch says.
+        if (u->player_index != 1) {
+            return false;
+        }
+        return ConnectUser(u->user_id, "friends", 0, Friends::OnlineName(), {}, {});
+    }
     if (!u->shadnet_enabled) {
         LOG_DEBUG(NpHandler, "user_id={} ('{}') shadNet disabled,skipping", u->user_id,
                   u->user_name);
@@ -104,7 +116,16 @@ void NpHandler::Initialize() {
         return;
     }
 
-    {
+    if (Friends::Enabled()) {
+        Friends::Start();
+        EmulatorSettings.SetShadNetWebApiSessionOverride(Friends::ServiceBase());
+        // The sign-in waits for the friends' name (Friends::OnlineName: up to 4 s after the start):
+        // on its own thread, so the emulator's start goes on (the user, 2026-12-13: "can we make it
+        // not block the startup?"). The game hears it through its state callback (ConnectUser), as
+        // after a reconnect.
+        m_friends_signin = std::thread([this] { ConnectLoggedInUsers(); });
+        return;
+    } else {
         const auto [host, port] = ParseServerAddress();
         const ShadNet::ProbeInfo probe = ShadNet::ProbeServer(host, port);
         if (probe.result != ShadNet::ProbeResult::Ok) {
@@ -149,6 +170,10 @@ void NpHandler::Initialize() {
         }
     }
 
+    ConnectLoggedInUsers();
+}
+
+void NpHandler::ConnectLoggedInUsers() {
     const auto logged_in = UserManagement.GetLoggedInUsers(); // get all login users
     int connected_count = 0;
     for (int i = 0; i < Libraries::UserService::ORBIS_USER_SERVICE_MAX_LOGIN_USERS; ++i) {
@@ -172,6 +197,10 @@ void NpHandler::Shutdown() {
         return;
 
     m_worker_running = false;
+    // (A start's sign-in still waiting for the friends' name finishes first: then it is signed out
+    // with the rest.)
+    if (m_friends_signin.joinable())
+        m_friends_signin.join();
 
     // Stop any pending reconnect retries.
     {
@@ -200,6 +229,14 @@ bool NpHandler::ConnectUser(s32 user_id, const std::string& host, u16 port, cons
     LOG_INFO(NpHandler, "Connecting user_id={} npid='{}' to {}:{} (timeout {}s)", user_id, npid,
              host, port, ShadNet::SHAD_CONNECT_TIMEOUT_MS / 1000);
 
+    std::unique_lock transition(friends_login_mutex, std::defer_lock);
+    if (Friends::Enabled()) {
+        transition.lock();
+        std::lock_guard lock(m_mutex_clients);
+        if (!m_clients.empty()) {
+            return false;
+        }
+    }
     auto client = std::make_shared<ShadNet::ShadNetClient>();
 
     // Wire per-user notification callbacks
@@ -218,9 +255,9 @@ bool NpHandler::ConnectUser(s32 user_id, const std::string& host, u16 port, cons
     client->onWebApiPushEvent = [this, user_id](const ShadNet::NotifyWebApiPushEvent& n) {
         OnWebApiPushEvent(user_id, n);
     };
-    client->onAsyncReply = [this, user_id](ShadNet::CommandType cmd, u64 pkt_id,
+    client->onAsyncReply = [this, user_id, source = client.get()](ShadNet::CommandType cmd, u64 pkt_id,
                                            ShadNet::ErrorType err, const std::vector<u8>& body) {
-        OnAsyncReply(user_id, cmd, pkt_id, err, body);
+        OnAsyncReply(source, user_id, cmd, pkt_id, err, body);
     };
     client->onLoginResult = [this, user_id](const ShadNet::LoginResult& res) {
         OnLoginResult(user_id, res);
@@ -229,7 +266,11 @@ bool NpHandler::ConnectUser(s32 user_id, const std::string& host, u16 port, cons
     // Seed the current Appear-Offline preference so the login packet carries it (the send
     // is suppressed pre-auth; it just caches on the client).
     client->SetAppearOffline(m_appear_offline.load());
-    client->Start(host, port, npid, password, token);
+    if (Friends::Enabled()) {
+        Friends::SignIn(client);
+    } else {
+        client->Start(host, port, npid, password, token);
+    }
 
     // Shared handling for an incompatible-protocol failure (version mismatch or
     // corrupt/unparseable stream): tell the user and disable shadNet for this run,
@@ -297,6 +338,9 @@ bool NpHandler::ConnectUser(s32 user_id, const std::string& host, u16 port, cons
         m_clients[user_id] = std::move(client);
     }
 
+    if (transition.owns_lock()) {
+        transition.unlock();
+    }
     FireStateCallback(user_id, NpManager::OrbisNpState::SignedIn);
     return true;
 }
@@ -347,6 +391,10 @@ void NpHandler::FailPendingRequests(s32 user_id, s32 error_code) {
 }
 
 void NpHandler::DisconnectUser(s32 user_id) {
+    std::unique_lock transition(friends_login_mutex, std::defer_lock);
+    if (Friends::Enabled()) {
+        transition.lock();
+    }
     std::shared_ptr<ShadNet::ShadNetClient> client;
     {
         std::lock_guard lock(m_mutex_clients);
@@ -360,10 +408,17 @@ void NpHandler::DisconnectUser(s32 user_id) {
         std::lock_guard lock(m_mutex_friend_state);
         m_friend_state.erase(user_id);
     }
+    if (client->IsLocal()) {
+        Friends::SignOut(client);
+        NpMatching2::ClearMmShadNetClient();
+    }
     client->Stop();
     // The reader thread is joined, so no reply can race us: complete every
     // in-flight request now, or PollAsync spins and WaitAsync blocks forever.
     FailPendingRequests(user_id, ORBIS_NP_ERROR_SIGNED_OUT);
+    if (transition.owns_lock()) {
+        transition.unlock();
+    }
     FireStateCallback(user_id, NpManager::OrbisNpState::SignedOut);
     LOG_INFO(NpHandler, "user_id={} disconnected", user_id);
 }
@@ -2664,11 +2719,11 @@ s32 NpHandler::TusSetData(s32 user_id, s32 service_label, const std::string& own
     return ORBIS_OK;
 }
 
-void NpHandler::OnAsyncReply(s32 user_id, ShadNet::CommandType cmd, u64 pkt_id,
+void NpHandler::OnAsyncReply(ShadNet::ShadNetClient* source, s32 user_id, ShadNet::CommandType cmd, u64 pkt_id,
                              ShadNet::ErrorType error, const std::vector<u8>& body) {
     const auto cmd_val = static_cast<u16>(cmd);
     if (cmd_val >= 100 && cmd_val <= 200) {
-        NpMatching2::OnMatchingReply(cmd, pkt_id, error, body);
+        NpMatching2::OnMatchingReply(source, cmd, pkt_id, error, body);
     } else if (cmd_val >= 201 && cmd_val <= 300) {
         OnTusReply(user_id, cmd, pkt_id, error, body);
     } else {

@@ -1119,12 +1119,13 @@ bool Rasterizer::VrInjectInFrame(bool upscaled) {
     const auto item_projections = [&] {
         std::array<NativeProjection::Transform, 2> projections{};
         if (!stereo || !NativeStereo::AsymmetricProjection()) return projections;
+        // Items share the world's full eye projection even when the guest camera is narrower.
         const float tan_y = std::tan(rec.proj_vfov * 0.5f);
         for (u32 eye = 0; eye < 2; ++eye) {
             const auto fov = NativeStereo::SceneEyeFov(rec, eye);
             projections[eye] = NativeProjection::Make(
                 {fov.angle_left, fov.angle_right, fov.angle_up, fov.angle_down},
-                tan_y * aspect, tan_y);
+                tan_y * aspect, tan_y, /*require_coverage=*/false);
         }
         if (!projections[0].valid || !projections[1].valid) {
             projections = {}; // same all-or-neither fallback as the scene camera
@@ -2770,7 +2771,7 @@ void Rasterizer::VrEndFrame(bool used_layer_scene) {
         vr_fog.ready.clear();
         ++vr_fog.frame; // the lamp memory's frame (its camera, its once-a-frame update)
         vr_fog.density = density;
-        vr_fog.on = Fog::Enabled(VR::IsEnabled(), VR::GetSettings().fog_light,
+        vr_fog.on = Fog::Enabled(VR::GraphicsOn(), VR::GetSettings().fog_light,
                                  fog_override);
     }
     VrMoonEndFrame(); // the moonlight in the air's frame (vk_rasterizer_moon.cpp)

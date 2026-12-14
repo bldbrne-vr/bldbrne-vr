@@ -5,22 +5,19 @@
 // LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR, offer your
 // changes under the same licence, and release any model trained on this file as it requires.
 // Shared by the Windows and Linux ImGui launchers.
-    // Below setup and system details. Urgent resolution warnings have their own spot above.
-    void NewPlayerGraphicsNote(float top_gap) {
-        if ((new_player_upscaler.empty() && !new_player_shadows_reduced) ||
+    // Keep first-run guidance beside the game folder. A resolution warning takes precedence.
+    void NewPlayerGraphicsNote() {
+        if (game_folder_needed || profile.flat_screen || running || Working() ||
+            (new_player_upscaler.empty() && !new_player_shadows_reduced) ||
             (benchmark_report && benchmark_report->error.empty() && !benchmark_report->cancelled))
             return;
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + top_gap);
-        BeginBanner("new-player-graphics", gold, "GRAPHICS PICKED FOR YOUR CARD");
+        BeginBanner("new-player-graphics", gold, "TUNE PERFORMANCE");
         if (!new_player_upscaler.empty())
-            ImGui::TextWrapped("%s is on for your %s, for a clean, sharp image.",
+            ImGui::TextWrapped("Initial setup selected %s for your %s.",
                                new_player_upscaler.c_str(), system.gpu.c_str());
         if (new_player_shadows_reduced)
-            ImGui::TextWrapped("Far shadows are set to Reduced for your %s. "
-                               "Change this in Picture > Performance.", system.gpu.c_str());
-        ImGui::TextWrapped("Run a PERF SCAN to fit your settings to your PC: in 3-6 minutes it "
-                           "finds the smoothest settings, and nothing changes until you press "
-                           "Apply.");
+            ImGui::TextWrapped("Initial setup reduced distant shadows.");
+        ImGui::TextWrapped("Test settings for your headset in 3-6 minutes. Review the results before applying.");
         ImGui::Dummy({0, S(4)});
         if (AccentButton("RUN PERF SCAN"))
             open_perf_scan = true;
@@ -51,7 +48,8 @@
             ImGui::SameLine(right - ImGui::CalcTextSize(verified).x);
             ImGui::TextColored({.70f,.77f,.58f,1.f}, "%s", verified);
         }
-        ImGui::BeginDisabled(running || Busy());
+        const bool previewing = ModPreviewActive();
+        ImGui::BeginDisabled(running || Busy() || previewing);
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{S(12),S(7)});
         ImGui::SetNextItemWidth(field_width-S(98));
         const bool game_typed =
@@ -69,13 +67,32 @@
         ImGui::PopStyleVar();
         ImGui::EndDisabled();
         ImGui::PopFont();
+        RefreshPlayDlc();
         ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + field_width);
         if (game_folder_needed && !profile.game.empty())
             ImGui::TextColored(gold, "%s", setup_issue.c_str());
-        else
-            Hint(profile.game.empty()
-                ? "Choose the extracted Bloodborne 1.09 folder containing eboot.bin."
-                : "Saves and DLC can be changed under Optional Setup.");
+        else if (game_folder_needed)
+            Hint("Choose the extracted Bloodborne 1.09 folder containing eboot.bin.");
+        else {
+            // No imported mods: no mods part at all (the user, 2026-12-13: "0 imported mods enabled"
+            // should not show).
+            const int count = PlayModCount();
+            std::string line = PlayDlcFound() ? "The Old Hunters found" : "DLC not detected";
+            if (count < 0)
+                line += "   /   Check Mods";
+            else if (count > 0)
+                line += "   /   " + std::to_string(count) +
+                        (count == 1 ? " imported mod enabled" : " imported mods enabled");
+            line += std::string("   /   ") +
+                    (profile.flat_screen ? "Flat screen" : StereoLabel(profile.SelectedStereo(system)));
+            ImGui::TextUnformatted(line.c_str());
+        }
+        if (previewing) {
+            ImGui::TextColored(gold, "Launch uses saved mods. Apply or discard the preview to change game folders.");
+            if (game_folder_needed) {
+                if (SmallButton("Discard mod preview")) DiscardModPreview();
+            } else if (SmallButton("Review mod changes")) OpenModLibrary();
+        }
         ImGui::PopTextWrapPos();
         ImGui::PopStyleVar();
         const float bottom = ImGui::GetItemRectMax().y + S(14);
@@ -162,13 +179,14 @@
 #if BBVR_BRIDGE
         BridgeNotice();
 #endif
-        const bool resolution_warning = HighResolutionWarning();
+        const bool resolution_warning = !profile.flat_screen && HighResolutionWarning();
         if (resolution_warning)
             ImGui::SetCursorPosY(ImGui::GetCursorPosY() + section_gap);
-        RefreshPlayDlc();
+        else
+            NewPlayerGraphicsNote();
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + S(7));
         ImGui::BeginDisabled(running || Busy());
-        SimplifiedRenderingOption();
+        if (!profile.flat_screen) SimplifiedRenderingOption();
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + S(7));
         PlayStyleOption();
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + section_gap);
@@ -195,8 +213,6 @@
         section_heading("Texture upgrades");
         TextureUpgrades();
         ImGui::PopStyleVar();
-        if (!resolution_warning)
-            NewPlayerGraphicsNote(section_gap);
         ImGui::PopStyleVar();
     }
     void PlayButton(float height) {

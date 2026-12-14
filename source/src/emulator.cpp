@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <ctime>
@@ -47,10 +48,13 @@
 #include "core/libraries/libs.h"
 #include "core/libraries/np/np_trophy.h"
 #include "core/libraries/save_data/save_backup.h"
+#include "core/libraries/save_data/savedata.h"
 #include "core/linker.h"
 #include "core/memory.h"
 #include "core/user_settings.h"
 #include "core/vr/exit_sequence.h"
+#include "core/vr/soft_save.h"
+#include "core/vr/soft_save_paths.h"
 #include "core/vr/vr_session.h"
 #include "emulator.h"
 #include "core/vr/graphics_settings.h"
@@ -60,6 +64,7 @@
 #include "video_core/renderer_vulkan/openxr_presenter.h"
 #include "video_core/renderer_vulkan/vr_dlss_runtime.h"
 #include "video_core/renderer_vulkan/vr_overlay_guard.h"
+#include "core/libraries/np/friends/friends_coop.h"
 
 #ifdef _WIN32
 #include <WinSock2.h>
@@ -72,6 +77,15 @@
 #include <core/file_format/npbind.h>
 
 Frontend::WindowSDL* g_window = nullptr;
+
+static std::atomic_bool recovery_exit{false};
+
+void VR::SoftSave::RequestRecoveryExit() {
+    recovery_exit.store(true, std::memory_order_release);
+    SDL_Event event{};
+    event.type = SDL_EVENT_QUIT;
+    SDL_PushEvent(&event); // wake WaitEvent; the flag also covers a full event queue
+}
 
 namespace Libraries::Kernel {
 extern char const* g_environment[64];
@@ -586,6 +600,10 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
     }
 
     EmulatorSettings.Load(id);
+    // Co-op with friends (a password in the launcher's Online tab): online for this run.
+    if (Libraries::Np::Friends::Enabled()) {
+        EmulatorSettings.SetFriendsSession(true);
+    }
     // Windows static guest red-zone protection
     WindowsGuestRedZoneProtection::SetActiveMode(
         EmulatorSettings.GetWindowsGuestRedZoneProtectionMode());
@@ -848,6 +866,13 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
     // Initialize kernel and library facilities.
     Libraries::InitHLELibs(&linker->GetHLESymbols());
 
+    // A failed VR restore must be settled before either flat or VR play reads the save.
+    const auto* save_user = UserManagement.GetUserByPlayerIndex(1);
+    if (!VR::SoftSave::RecoverBeforeStartup(EmulatorSettings.GetHomeDir(),
+                                            save_user ? save_user->user_id : -1,
+                                            Libraries::SaveData::DefaultSaveTitle()))
+        std::quick_exit(VR::SoftSave::RecoveryExitCode);
+
     // Load the module with the linker.
     if (linker->LoadModule(guest_eboot_path) == -1) {
         LOG_CRITICAL(Loader, "Failed to load game's eboot.bin: {}", guest_eboot_path);
@@ -881,6 +906,8 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
     window->InitTimers();
     while (window->IsOpen()) {
         window->WaitEvent();
+        if (recovery_exit.load(std::memory_order_acquire))
+            break;
         if (VR::Graphics::restart_requested.exchange(false, std::memory_order_acquire)) {
             const auto refuse = [](const char* why) {
                 VR::Graphics::restart_failure.store(why, std::memory_order_release);
@@ -917,13 +944,15 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
 void Emulator::EndAfterClose(const std::string& serial) {
     using namespace std::chrono_literals;
     g_close_start = VR::Exit::Clock::now();
+    const int exit_code = recovery_exit.load(std::memory_order_acquire)
+                              ? VR::SoftSave::RecoveryExitCode : 0;
     const auto& vs = VR::GetSettings();
     const auto teardown_budget = std::chrono::milliseconds{std::lround(vs.xr_exit_teardown_ms)};
 #ifdef _WIN32
     // The whole close, generously (the play time, the shader cache, the teardown, a save, the
     // handlers: normally ~0.1 s); re-armed shorter before the handlers.
     if (vs.xr_exit_terminate) {
-        g_terminate_code = 0;
+        g_terminate_code = exit_code;
         ArmExitWatchdog(10000ms + teardown_budget + 2000ms);
     }
 #endif
@@ -961,7 +990,7 @@ void Emulator::EndAfterClose(const std::string& serial) {
         }
     }
 
-    if (graphics_restart) {
+    if (graphics_restart && !exit_code) {
         Libraries::SaveData::Backup::StopThread();
         Relaunch(VR::Graphics::RestartArguments(launch_arguments));
     }
@@ -988,7 +1017,7 @@ void Emulator::EndAfterClose(const std::string& serial) {
             std::this_thread::sleep_for(std::chrono::seconds{1});
         }
     }
-    std::quick_exit(0);
+    std::quick_exit(exit_code);
 }
 
 void Emulator::Restart(std::filesystem::path eboot_path,

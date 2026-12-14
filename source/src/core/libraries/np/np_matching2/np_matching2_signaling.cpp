@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-FileCopyrightText: 2026 Wozzardman (shadp2p)
+// SPDX-FileCopyrightText: 2026 BB-VR contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "core/libraries/np/np_matching2/room_authority.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -15,6 +18,7 @@
 #include "common/logging/log.h"
 #include "core/libraries/network/net.h"
 #include "core/libraries/network/sockets.h"
+#include "core/libraries/np/friends/friends_coop.h"
 #include "core/libraries/np/np_error.h"
 #include "core/libraries/np/np_matching2/np_matching2_internal.h"
 #include "core/libraries/np/np_matching2/np_matching2_mm.h"
@@ -122,23 +126,23 @@ bool ResolvePeerEndpoint(const MemberCache& member, PeerInfo& peer) {
 }
 
 void MarkMatching2PeerActive(ContextObject& ctx, OrbisNpMatching2RoomId room_id,
-                             OrbisNpMatching2RoomMemberId member_id, u32 addr, u16 port) {
+                             OrbisNpMatching2RoomMemberId member_id) {
     if (member_id == 0 || member_id == ctx.my_member_id) {
         return;
     }
 
     PeerInfo& peer = ctx.peers[member_id];
     peer.member_id = member_id;
-    if (addr != 0) {
-        peer.addr = addr;
-    }
-    if (port != 0) {
-        peer.port = port;
-    }
     const bool first_active = peer.status != kMatching2ConnActive;
     peer.status = kMatching2ConnActive;
     peer.handshake_started = true;
 
+    // Offer/Accept may already have changed PeerInfo. Compare the confirmed
+    // endpoint with the one published to the room, after Check or a valid Ack.
+    UpdateOwnerEndpoint(ctx.ctx_id, room_id, member_id, peer.addr, peer.port);
+    if (Friends::Enabled()) {
+        Friends::NoteDirectMember(room_id, member_id);
+    }
     if (first_active && !peer.sent_established) {
         peer.sent_established = true;
         QueueMatching2SignalingEvent(ctx, room_id, member_id,
@@ -232,8 +236,11 @@ void HandleMatching2HandshakePacket(u32 from_addr, u16 from_port,
 
     PeerInfo& peer = ctx->peers[member_id];
     peer.member_id = member_id;
-    peer.addr = pkt.mapped_addr != 0 ? pkt.mapped_addr : from_addr;
-    peer.port = pkt.mapped_port != 0 ? pkt.mapped_port : from_port;
+    // The UDP source endpoint is what this peer's NAT actually exposed to us.
+    // Prefer it over the self-reported mapping, because a NAT can translate
+    // the sender's local UDP port.
+    peer.addr = from_addr != 0 ? from_addr : pkt.mapped_addr;
+    peer.port = from_port != 0 ? from_port : pkt.mapped_port;
     peer.status =
         peer.status == kMatching2ConnActive ? kMatching2ConnActive : kMatching2ConnPending;
     peer.handshake_started = true;
@@ -253,7 +260,7 @@ void HandleMatching2HandshakePacket(u32 from_addr, u16 from_port,
     case Matching2HandshakeKind::Check:
         SendMatching2Handshake(*ctx, room_id, member_id, Matching2HandshakeKind::CheckAck,
                                pkt.nonce);
-        MarkMatching2PeerActive(*ctx, room_id, member_id, peer.addr, peer.port);
+        MarkMatching2PeerActive(*ctx, room_id, member_id);
         break;
     case Matching2HandshakeKind::CheckAck:
         if (pkt.nonce == 0 || pkt.nonce == peer.nonce) {
@@ -265,7 +272,7 @@ void HandleMatching2HandshakePacket(u32 from_addr, u16 from_port,
                                                    std::numeric_limits<u32>::max()));
                 peer.last_check_send = {};
             }
-            MarkMatching2PeerActive(*ctx, room_id, member_id, peer.addr, peer.port);
+            MarkMatching2PeerActive(*ctx, room_id, member_id);
         }
         break;
     default:
@@ -287,6 +294,9 @@ void Matching2HandshakeThreadMain() {
         const auto now = std::chrono::steady_clock::now();
         const bool should_stun_ping = last_stun_ping.time_since_epoch().count() == 0 ||
                                       now - last_stun_ping >= kMatching2StunPingInterval;
+        if (should_stun_ping) {
+            RetryRoomOwnerLookups(now);
+        }
         for (u32 id = 1; id <= ContextManager::kMaxContexts; ++id) {
             ContextObject* ctx =
                 ContextManager::Instance().Get(static_cast<OrbisNpMatching2ContextId>(id));
@@ -304,6 +314,13 @@ void Matching2HandshakeThreadMain() {
                 continue;
             }
             for (auto& [member_id, peer] : ctx->peers) {
+                // Keep the Friends room alive over its established game connection when
+                // discovery relays go offline. A verified check or ack renews the lease.
+                if (should_stun_ping && peer.status == kMatching2ConnActive && Friends::Enabled() &&
+                    now - peer.last_send >= std::chrono::seconds(30)) {
+                    SendMatching2Handshake(*ctx, ctx->room_id, member_id,
+                                           Matching2HandshakeKind::Check, peer.nonce);
+                }
                 if (peer.status != kMatching2ConnPending || !peer.handshake_started) {
                     continue;
                 }
@@ -345,8 +362,7 @@ bool SendMatching2StunPing(const ContextObject& ctx) {
         return false;
     }
 
-    const u32 server_addr = NpSignaling::Stubs::MmServerAddr();
-    const u16 server_udp = NpSignaling::Stubs::MmServerUdpPort();
+    const auto [server_addr, server_udp] = NpSignaling::Stubs::MmServerEndpoint();
     if (server_addr == 0 || server_udp == 0) {
         return false;
     }

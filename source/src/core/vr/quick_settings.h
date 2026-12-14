@@ -228,6 +228,10 @@ struct QuickSettings {
     float crush_hold_ms{150.0f};
     bool use_shake{true};
     bool shake_choir_bell{true};
+    // quick_bell_direct: the Beckoning, Small Resonant and Sinister Resonant Bells, once rung by
+    // the hand, are used at once: the hunter's own ringing clip does not play on top (the
+    // Silencing Blank keeps the game's use) (0: the game's clip, as before 2026-12-09).
+    bool bell_direct{true};
     int shake_strokes{3};
     float shake_window_ms{900.0f};
     float shake_wrist{5.0f};
@@ -327,22 +331,30 @@ struct QuickSettings {
     float throw_cap_knee{0.7f};
     // Locked on: the throw's yaw (only) is turned this share toward the target when it points
     // within throw_assist_deg of it (knives throw_assist_knife_deg), fading out toward the edge.
-    float throw_assist{0.35f};
+    // The three strengths 2 points up on 2026-12-13 (the user: "improve a bit the auto-aim we do
+    // for throwable items by 2% for everything across the board"), then locked on and not 2 more
+    // ("do for both locked on and not +2%"): 0.35 / 0.31 / 0.90 before.
+    float throw_assist{0.39f};
     float throw_assist_deg{9.0f};
     float throw_assist_knife_deg{15.0f};
     // Not locked on, every throw but the knives (Molotovs, oil, pebbles, ...): the same yaw-only
     // turn, this share, toward the game's lock-on candidate whose heading is nearest the throw's
     // (PickYawTarget: the knife assist's list), within throw_assist_deg; 0 = lock-on only.
-    float throw_assist_unlocked{0.31f};
+    float throw_assist_unlocked{0.35f};
     // Throwing and Poison Knives (KnifeAssist; 0 = the yaw assist above, lock-on only): the
     // throw's direction, yaw AND pitch, is turned this share of the way toward the direction that
     // drops onto the target's lock-on point at the throw's own speed (gravity compensated), at full
     // strength while it points within knife_assist_deg of that, fading to none at 4/3 of it. The
     // target: the lock-on target, else the game's lock-on candidate nearest the throw's line
     // (locked on or not). The speed is never changed.
-    float knife_assist{0.90f};
+    float knife_assist{0.92f};
     float knife_assist_deg{15.0f};
     bool throw_nudge_seen{false}; // upgrade the saved 0.9.7 defaults once
+    bool throw_assist_up2_seen{false}; // the saved 0.35 / 0.31 / 0.90 become the new ones once
+    // A boss fight (the game shows a boss bar, as lockon_follow_bosses_only): each of the three
+    // strengths above this much more, at most 1 (the user, 2026-12-13: "especially for bosses
+    // let's up it by 8% more (this new 8% boost only for bosses)"). 0 = the same as elsewhere.
+    float throw_assist_boss{0.08f};
     // ... plus the hunter's own horizontal velocity (1 = a throw while running carries his speed)
     float throw_inherit_motion{1.0f};
     bool throw_physics{true};    // real gravity and no speed clamps for the thrown item

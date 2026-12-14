@@ -92,6 +92,8 @@ bool ParseMeleeSetting(const std::string& key, const std::string& value) {
         s.visceral_pull_learned = value;
     } else if (key == "melee_speed_damage") {
         s.speed_damage = Flag(value);
+    } else if (key == "melee_weak_arm_speed") {
+        s.weak_arm_speed = std::clamp(f(), 0.0f, 6.0f);
     } else if (key == "melee_radius_scale") {
         s.radius_scale = std::clamp(f(), 0.3f, 1.0f);
     } else if (key == "melee_radius_fit") {
@@ -128,6 +130,20 @@ bool ParseMeleeSetting(const std::string& key, const std::string& value) {
         }
     } else if (key == "melee_regen_pause") {
         s.regen_pause = Flag(value);
+    } else if (key == "melee_light_regen_pause_s") {
+        s.light_regen_pause_s = std::clamp(std::stof(value), 0.0f, 1.0f);
+    } else if (key == "melee_light_regen_pause_medium_s") {
+        s.light_regen_pause_medium_s = std::clamp(std::stof(value), 0.0f, 1.0f);
+    } else if (key == "melee_light_regen_pause_large_s") {
+        s.light_regen_pause_large_s = std::clamp(std::stof(value), 0.0f, 1.0f);
+    } else if (key == "regen_10ms_seen") {
+        s.regen_10ms_seen = Flag(value);
+    } else if (key == "large_660_seen") {
+        s.large_660_seen = Flag(value);
+    } else if (key == "regen_1213_seen") {
+        s.regen_1213_seen = Flag(value);
+    } else if (key == "large_790_seen") {
+        s.large_790_seen = Flag(value);
     } else if (key == "melee_telegraph") {
         if (value != "heavy" && value != "all" && value != "off") {
             throw std::invalid_argument{"heavy, all or off expected"};
@@ -145,6 +161,16 @@ bool ParseMeleeSetting(const std::string& key, const std::string& value) {
         s.budget_scale = std::clamp(f(), 0.25f, 3.0f);
     } else if (key == "melee_budget_offset_ms") {
         s.budget_offset_ms = std::clamp(f(), -300.0f, 1000.0f);
+    } else if (key == "melee_budget_extra_ms") {
+        s.budget_extra_ms = std::clamp(f(), 0.0f, 300.0f);
+    } else if (key == "melee_budget_extra_large_ms") {
+        s.budget_extra_large_ms = std::clamp(f(), 0.0f, 300.0f);
+    } else if (key == "melee_budget_chain_pct") {
+        s.budget_chain_pct = std::clamp(f(), 0.0f, 100.0f);
+    } else if (key == "melee_budget_chain_rest_s") {
+        s.budget_chain_rest_s = std::clamp(f(), 0.0f, 5.0f);
+    } else if (key == "melee_budget_chain_free") {
+        s.budget_chain_free = std::clamp(std::stoi(value), 0, 32);
     } else if (key == "melee_budget_quick_charges") {
         s.budget_quick_charges = std::clamp(std::stoi(value), 1, 8);
     } else if (key == "melee_budget_quick_s") {
@@ -237,6 +263,10 @@ void WriteMeleeDefaults(std::ostream& out) {
         << "# damage x 0.75 .. 1.10 by the blade's speed (with melee_budget=0 also by the swing "
            "rate, down to\n# 0.5; 0 = the game's own damage)\n"
         << "melee_speed_damage=" << (d.speed_damage ? 1 : 0) << "\n"
+        << "# a one-handed hit whose hand peaked under this (m/s; a wrist flick) loses damage "
+           "down to x0.90\n# (all of it at 2.2 m/s), whatever the attack; a light one also never "
+           "staggers; 0 = off\n"
+        << "melee_weak_arm_speed=" << d.weak_arm_speed << "\n"
         << "# the game's hit capsule around the blade x this (0.3 .. 1; 1 = the game's own, "
            "which hits 40 cm\n# from the visible blade)\n"
         << "melee_radius_scale=" << d.radius_scale << "\n"
@@ -262,6 +292,17 @@ void WriteMeleeDefaults(std::ostream& out) {
         << "# no stamina regen just after full-cost light or strong attacks ("
            "game recovery)\n"
         << "melee_regen_pause=" << (d.regen_pause ? 1 : 0) << "\n"
+        << "# the short regen pause after a light swing that pays a share of the cost, in "
+           "seconds (0 = none): small weapons\n"
+        << "melee_light_regen_pause_s=" << d.light_regen_pause_s << "\n"
+        << "# the same for medium weapons\n"
+        << "melee_light_regen_pause_medium_s=" << d.light_regen_pause_medium_s << "\n"
+        << "# the same for large and heavy weapons\n"
+        << "melee_light_regen_pause_large_s=" << d.light_regen_pause_large_s << "\n"
+        << "regen_10ms_seen=1\n"
+        << "large_660_seen=1\n"
+        << "regen_1213_seen=1\n"
+        << "large_790_seen=1\n"
         << "# which swings the enemies can read and react to: heavy = a wind-up, a heavy, charged, "
            "long or wide\n# swing (a quick light flick never), all = every swing (as the game's "
            "own attacks), off = none\n"
@@ -284,6 +325,17 @@ void WriteMeleeDefaults(std::ostream& out) {
            "the third in a row a moment later and\n# slower back (no more than "
            "melee_budget_charges = off)\n"
         << "melee_budget_quick_charges=" << d.budget_quick_charges << "\n"
+        << "# a chain of swings: each swing made while a charge is still out, or within the "
+           "second value (s)\n# of the last one coming back, has its charges come back this % "
+           "slower than the one before\n# (compounding, at most x3); 0 = off\n"
+        << "# every swing's charges come back this much later too (ms), a large weapon's "
+           "(light recovery\n# 0.90 s or more) the second\n"
+        << "melee_budget_extra_ms=" << d.budget_extra_ms << "\n"
+        << "melee_budget_extra_large_ms=" << d.budget_extra_large_ms << "\n"
+        << "melee_budget_chain_pct=" << d.budget_chain_pct << "\n"
+        << "melee_budget_chain_rest_s=" << d.budget_chain_rest_s << "\n"
+        << "# ... a chain's first this many swings at x1 (it slows from the next)\n"
+        << "melee_budget_chain_free=" << d.budget_chain_free << "\n"
         << "melee_budget_quick_s=" << d.budget_quick_s << "\n"
         << "# 1 = a swing that hits nothing gives its charges back as it ends, so the next swing "
            "registers\n# (stamina and the trigger's charge stay spent); 0 = a miss uses them like "
@@ -327,7 +379,9 @@ std::string MeleeSettingsText() {
                        "melee_radius_scale={:.2f} melee_radius_fit={} melee_radius_margin_cm={:.0f} "
                        "melee_haptics={} melee_bite={} melee_whoosh={} "
                        "melee_trail={} melee_charge_s={:.2f} melee_stamina_pct={} "
-                       "melee_regen_pause={} "
+                       "melee_regen_pause={} melee_light_regen_pause_s={:.2f} "
+                       "melee_light_regen_pause_medium_s={:.2f} "
+                       "melee_light_regen_pause_large_s={:.2f} "
                        "melee_telegraph={} melee_telegraph_arc_deg={:.0f} "
                        "melee_telegraph_long_s={:.2f} melee_budget={} melee_budget_charges={} "
                        "melee_budget_scale={:.2f} melee_budget_offset_ms={:.0f} "
@@ -342,7 +396,8 @@ std::string MeleeSettingsText() {
                        s.visceral ? 1 : 0, s.speed_damage ? 1 : 0, s.radius_scale,
                        s.radius_fit ? 1 : 0, s.radius_margin_cm,
                        s.haptics ? 1 : 0, s.bite ? 1 : 0, s.whoosh ? 1 : 0, s.trail ? 1 : 0,
-                       s.charge_s, s.stamina_pct, s.regen_pause ? 1 : 0,
+                       s.charge_s, s.stamina_pct, s.regen_pause ? 1 : 0, s.light_regen_pause_s,
+                       s.light_regen_pause_medium_s, s.light_regen_pause_large_s,
                        TelegraphText(s.telegraph),
                        s.telegraph_arc_deg, s.telegraph_long_s, s.budget ? 1 : 0,
                        s.budget_charges, s.budget_scale, s.budget_offset_ms,

@@ -35,6 +35,7 @@
 #include "core/vr/bloodborne_held.h"
 #include "core/vr/bloodborne_iframes.h"
 #include "core/vr/bloodborne_layout.h"
+#include "core/vr/bloodborne_coop.h"
 #include "core/vr/bloodborne_melee.h"
 #include "core/vr/bloodborne_motion.h"
 #include "core/vr/bloodborne_ragdoll.h"
@@ -611,12 +612,13 @@ struct Attack {
     float heavy_speed{0.0f};          // m/s, the hand speed its weapon's heavy takes (0: no rule)
     float force_peak{0.0f};           // m/s, the hand's peak in its stroke so far (asked of that)
     bool armed{false};                // the right trigger chose its kind (M::HitIsLight)
-    bool heavy_hit{false};            // a hit of it was paid as a heavy
+    bool strong_contact{false};       // a strong contact, including one still being processed
     bool hit_light{false};            // its latest hit landed before the verdict without the
                                       // force: a light's (HitInfoOf: that hit's push, sever, kill)
     s32 cost{0};                      // the stamina it took
     M::SwingStamina stamina_rule{};    // frozen for this attack, including refreshes
-    int light_stamina_pct{50};
+    int light_stamina_pct{};
+    float light_pause_s{};
     float since_counted_s{10.0f};
     s64 created_ns{0};
     s64 ended_ns{0}; // 0 while alive
@@ -626,6 +628,7 @@ struct Attack {
     float damage{0.0f}; // dealt so far
     float tip{0.0f};    // the blade tip's speed the pose tick last saw (m/s)
     float hand_peak{-1.0f}; // its window's peak hand speed (m/s; -1 unknown): the bonus's arm
+    bool hand_tracking_lost{};
     float tip_peak{0.0f};   // its window's peak blade-tip speed (m/s; 0 unknown)
     float arc_peak{0.0f};   // rad: the widest its stroke swept (0 unknown)
     bool transform{false}; // the game's transform attack of a flick (core/vr/melee_moves.h)
@@ -822,7 +825,9 @@ struct TickState {
     s32 trail_tip{-1};
     bool trail_checked{false}; // the trail's dummies were found (or replaced by the defaults)
     B::Vec3 last_a{};
-    float regen_left{0.0f};
+    float regen_left{0.0f};         // a whip lash's pause
+    M::SwingRegenPause regen_r{};   // the right hand's swing's (given back with an aborted swing)
+    M::SwingRegenPause regen_l{};   // the left hand's
     FlickStroke flick{};
     // Logs.
     s32 logged_variation{-2};
@@ -1895,6 +1900,7 @@ Attack Finalize(u8* chr, TickState& t, const Combat::MeleeWindow* w, const char*
         Combat::PushMeleeEvent({Combat::MeleeEventKind::Ended, t.cur.serial, 0.0f, 0.0f, now, why});
     }
     Attack a{};
+    bool confirmed_light = false;
     {
         std::scoped_lock lock{g_attack_mutex};
         for (Attack& r : g_attacks) {
@@ -1907,6 +1913,9 @@ Attack Finalize(u8* chr, TickState& t, const Combat::MeleeWindow* w, const char*
                     r.verdict_known = true;
                     r.verdict_light = r.verdict_light || w->verdict == 0;
                 }
+                // Only an actual light verdict can shorten recovery. Keep the missing-window
+                // estimate below for the existing cost refund alone.
+                confirmed_light = r.verdict_known && r.verdict_light;
                 // The trigger's heavy whose window is gone with no verdict (a new swing took its
                 // place) and whose hand never had a real swing's speed: the light it was.
                 if (r.armed && !r.verdict_known && !r.transform && r.kind == M::MoveKind::Heavy &&
@@ -1925,21 +1934,26 @@ Attack Finalize(u8* chr, TickState& t, const Combat::MeleeWindow* w, const char*
     if (aborted) {
         g_stats.aborted.fetch_add(1, std::memory_order_relaxed);
     }
-    if (a.hits == 0 && replaced) {
+    const bool untouched = a.hits == 0 && !a.strong_contact;
+    if (untouched && replaced) {
         Refund(chr, a.cost, a.serial, "the stroke became the transform attack, nothing hit yet");
-    } else if (a.hits == 0 && aborted) {
+    } else if (untouched && aborted) {
         Refund(chr, a.cost, a.serial, "the swing never committed and hit nothing");
-    } else if (!a.transform && M::HeavyCostBack(a.kind, a.heavy_hit, a.verdict_light, a.hits) &&
+        t.regen_r.Abort(); // its regen pause with it (the hand only moved the weapon)
+    } else if (!a.transform && M::HeavyCostBack(a.kind, a.strong_contact, a.verdict_light, a.hits) &&
                a.light != nullptr && a.row != nullptr && a.row->stamina > 0) {
         // The heavy row's cost minus the light row's (the cost the game took, scaled): judged
         // light and it hit nothing, or every hit of it was paid as a light's (judged light before
         // it landed, or landed before the verdict without the weapon's heavy speed).
         Refund(chr, a.cost - M::PartialCost(a.cost * a.light->stamina / a.row->stamina,
-                                         a.light_stamina_pct), a.serial,
+                                           a.light_stamina_pct), a.serial,
                a.hits == 0        ? "a wound-up swing judged light, nothing hit"
                : a.verdict_light ? "a wound-up swing judged light, its hits were lights"
                                  : "a wound-up swing's hits all landed without its heavy's "
                                    "force: lights");
+        // Early light contacts alone qualify for the existing cost adjustment, but the
+        // 120 ms hit grace can still deliver a heavy unless the light verdict is latched.
+        t.regen_r.FinishDowngrade(a.kind, confirmed_light, a.strong_contact, a.light_pause_s);
     }
     LOG_INFO(Core,
              "VR melee: #{} {}{} ended after {:.0f} ms, {} frames ({}): {} hits {:.1f} damage, {} "
@@ -2005,7 +2019,12 @@ std::string BudgetText(const Combat::MeleeWindow& w, bool flick) {
     return fmt::format(" budget {}/{} (used {}{}, back in {:.2f} s{})", w.budget_left,
                        w.budget_cap, w.budget_used,
                        w.budget_downgraded ? " as a light, wound up with one left" : "",
-                       w.budget_refill_s, w.budget_late ? ", paid at the commit" : "");
+                       w.budget_refill_s,
+                       (w.budget_late ? std::string{", paid at the commit"} : std::string{}) +
+                           (w.budget_chain_step > 0
+                                ? fmt::format(", chain swing {} x{:.2f}", w.budget_chain_step + 1,
+                                              w.budget_chain_scale)
+                                : std::string{}));
 }
 
 s32 EquippedRightId(const u8* equip) {
@@ -2103,12 +2122,16 @@ bool OpenAttack(u8* chr, TickState& t, const Combat::MeleeWindow& w, float arm, 
     B::Vec3 dmy{}, grip{};
     const bool have_dmy = row != nullptr && DummyAt(chr, row->dmy1, dmy);
     const bool have_grip = DummyAt(chr, RightWeaponDummy, grip);
-    M::SwingStamina stamina_rule = SwingRule(kind, !transform && ArmWhipForm(t.variation, t.form_b));
+    const auto& ms = VR::Melee::GetMeleeSettings();
+    auto light_rule = SwingRule(M::MoveKind::Light, !transform && ArmWhipForm(t.variation, t.form_b));
     // (The Cane's and Cutter's whip lashes: their share, and the regen paused as for a full cost.)
     const bool whip_lash = !transform && WhipLashStamina(t.variation, t.form_b);
     if (whip_lash) {
-        stamina_rule.regen_pause = stamina_rule.charge && VR::Melee::GetMeleeSettings().regen_pause;
+        light_rule.regen_pause = light_rule.charge && ms.regen_pause;
     }
+    const auto stamina_rule = kind == M::MoveKind::Light
+                                  ? light_rule
+                                  : M::AttackStaminaOf(kind, light_rule.pct, ms.regen_pause);
     const char* refuse = nullptr;
     if (module == nullptr || data == nullptr) {
         refuse = "no behaviour module";
@@ -2224,6 +2247,7 @@ bool OpenAttack(u8* chr, TickState& t, const Combat::MeleeWindow& w, float arm, 
     a.light = light;
     a.transform = transform;
     a.powered = powered_stake;
+    a.hand_tracking_lost = w.hand_tracking_lost;
     a.chikage_draw = w.chikage_draw_weapon >= 0 && !transform;
     a.blood_blast = blood_blast;
     if (t.variation == RifleSpear::Variation && t.form_b && !transform && !w.unpaid) {
@@ -2241,7 +2265,14 @@ bool OpenAttack(u8* chr, TickState& t, const Combat::MeleeWindow& w, float arm, 
     }
     a.cost = std::max(stamina_before - stamina_after, 0);
     a.stamina_rule = stamina_rule;
-    a.light_stamina_pct = VR::Melee::GetMeleeSettings().stamina_pct;
+    // The active form and settings may change before Finalize. Use the same light terms
+    // whether we open as a light or the verdict arrives at the end of a heavy window.
+    a.light_stamina_pct = light_rule.pct;
+    if (ok != 0 && g_regen && (kind == M::MoveKind::Light ||
+                              (kind == M::MoveKind::Heavy && !transform && light != nullptr))) {
+        a.light_pause_s = M::RightLightPause(ms, light_rule, t.variation, t.form_b,
+                                            whip_lash ? VR::Whip::WhipRecover(t.variation, 0) : 0.0f);
+    }
     a.since_counted_s = since_s;
     a.created_ns = now;
     // A whip form's own move (whip=physical: its rows ride the chain): paced by the game's
@@ -2308,11 +2339,18 @@ bool OpenAttack(u8* chr, TickState& t, const Combat::MeleeWindow& w, float arm, 
     t.whoosh_done = false;
     t.last_a = {};
     SetSwingFx(t, *row);
-    if (stamina_rule.regen_pause && g_regen) {
-        // A full-cost light or strong attack; a whip lash for its own move's recovery.
+    if (ok == 0 || !g_regen) {
+        // Preserve any earlier recovery, including if a dry-run swing later aborts.
+        t.regen_r.Open(0.0f);
+    } else if (kind == M::MoveKind::Light) {
+        t.regen_r.Open(a.light_pause_s, stamina_rule.regen_pause);
+    } else if (stamina_rule.regen_pause) {
+        // Strong attack, including a whip lash with its own move's recovery.
         const float whip_recover =
             whip_lash ? VR::Whip::WhipRecover(t.variation, static_cast<std::size_t>(kind)) : 0.0f;
-        t.regen_left = whip_recover > 0.0f ? whip_recover : M::RecoverSeconds(kind);
+        t.regen_r.Open(whip_recover > 0.0f ? whip_recover : M::RecoverSeconds(kind), true);
+    } else {
+        t.regen_r.Open(0.0f);
     }
     if (ok == 0 && !g_dry_run) {
         t.latch.active = false;
@@ -2865,6 +2903,7 @@ void Refresh(u8* chr, TickState& t, const Combat::MeleeWindow& w, s64 now) {
                 if (w.serial == t.cur.serial) {
                     r.tip = w.tip_speed;
                     r.hand_peak = w.hand_peak; // a hit after the next window opened keeps it
+                    r.hand_tracking_lost = w.hand_tracking_lost;
                     r.verdict_known = r.verdict_known || w.verdict_known;
                     if (!r.transform) {
                         r.heavy_speed = w.heavy_speed;
@@ -3060,6 +3099,12 @@ u32 PS4_SYSV_ABI MeleeMapHit(u8* module, u8* /*map*/, u8* res, u32 /*soft*/) {
                                           claimed.kind, claimed.verdict_known, claimed.force_peak,
                                           claimed.heavy_speed, claimed.armed,
                                           static_cast<float>(now - claimed.created_ns) * 1e-9f));
+        // A lit hammer can already have earned its heavy explosion without an enemy hit.
+        if (report && claimed.row &&
+            VR::BoomBlast::Of(claimed.weapon_variation, claimed.form_b, claimed.row->judge,
+                              claimed.verdict_light, claimed.transform).Valid()) {
+            a->strong_contact = true;
+        }
     }
     if (report) {
         const B::Vec3 at{Read<float>(res + ResPosition), Read<float>(res + ResPosition + 4),
@@ -3500,7 +3545,10 @@ struct LeftTick {
     bool sure{false};
     s32 split_variation{}; // this attack's split weapon, captured under the hit lookup lock
     u32 bash_charged_serial{0}; // the shield bash that took the charge (all its hits charged)
-    float hand_peak{0.0f};      // a shield bash's: its window's peak hand speed (m/s, synced)
+    // A shield bash's or a split blade's: its window's peak hand speed (m/s, synced; the bash's
+    // force, the blade's weak arm).
+    float hand_peak{0.0f};
+    bool hand_tracking_lost{};
     s64 created_ns{0};
     s64 ended_ns{0};
     const char* logged_why{nullptr};
@@ -3609,6 +3657,7 @@ void LeftFinalize(u8* chr, LeftTick& l, bool refund, const char* why, s64 now) {
     }
     if (refund && hits == 0 && l.paid > 0) {
         Refund(chr, l.paid, l.serial, "a left swing that never came and hit nothing");
+        g_tick.regen_l.Abort(); // its regen pause with it
     }
     l.paid = 0;
 }
@@ -3659,6 +3708,13 @@ void LeftOpen(u8* chr, LeftTick& l, const Combat::MeleeWindow& w, s64 now) {
     }();
     const u32 handle = Read<u32>(module + OffsetAttackSlots + slot * 8);
     const s32 after = Read<s32>(data + OffsetStamina);
+    if (ok != 0 && g_regen) {
+        // The left hand's swing pauses the regen as the right hand's light does.
+        const auto& ms = VR::Melee::GetMeleeSettings();
+        g_tick.regen_l.Open(M::RegenPauseSeconds(rule, ms.regen_pause, M::MoveKind::Light,
+                                                 M::RecoverSeconds(M::MoveKind::Light),
+                                                 ms.light_regen_pause_s));
+    }
     {
         std::scoped_lock lock{g_attack_mutex};
         l.live = ok != 0;
@@ -3672,7 +3728,8 @@ void LeftOpen(u8* chr, LeftTick& l, const Combat::MeleeWindow& w, s64 now) {
         l.hits = 0;
         l.tip_peak = 0.0f;
         l.arc_peak = 0.0f;
-        l.hand_peak = 0.0f;
+        l.hand_peak = w.hand_peak;
+        l.hand_tracking_lost = w.hand_tracking_lost;
         l.sure = l.verified && !l.probing;
         l.split_variation = !l.gun && l.hand == HandRight && DualBlades::IsDualBlades(l.variation)
                                 ? l.variation : 0;
@@ -4120,7 +4177,10 @@ void LeftMeleeTick(u8* chr, const TickState& t, const MeleeBody& body, s64 now,
     // (... and a shield bash's hand: how hard it shoves, core/vr/shield_bash.h Force.)
     const bool bash = have && l.live && w.serial == l.serial && l.punch < 0 &&
                       w.hand_peak > l.hand_peak;
-    if (sure != l.sure || bash ||
+    // (... and a split blade's: its weak arm, melee_weak_arm_speed.)
+    const bool split_arm = have && l.live && w.serial == l.serial && l.split_variation != 0 &&
+                           (w.hand_peak > l.hand_peak || w.hand_tracking_lost != l.hand_tracking_lost);
+    if (sure != l.sure || bash || split_arm ||
         (swing && (w.tip_peak > l.tip_peak || w.tip_speed > l.tip_peak ||
                    w.arc_peak > l.arc_peak))) {
         std::scoped_lock lock{g_attack_mutex};
@@ -4129,8 +4189,9 @@ void LeftMeleeTick(u8* chr, const TickState& t, const MeleeBody& body, s64 now,
             l.tip_peak = std::max({l.tip_peak, w.tip_peak, w.tip_speed});
             l.arc_peak = std::max(l.arc_peak, w.arc_peak);
         }
-        if (bash) {
+        if (bash || split_arm) {
             l.hand_peak = w.hand_peak;
+            l.hand_tracking_lost = w.hand_tracking_lost;
         }
     }
     status.left_ok = why == nullptr;
@@ -4161,6 +4222,8 @@ bool LeftMeleeHit(u8* res, float& damage, s64 now, DualBlades::LeanHit& blade_hi
     bool gun = false;
     bool shield = false;
     bool charged = false;
+    bool split = false;
+    bool hand_tracking_lost = false;
     float hand_peak = 0.0f;
     float scale = 1.0f;
     t_bash = {};
@@ -4176,6 +4239,11 @@ bool LeftMeleeHit(u8* res, float& damage, s64 now, DualBlades::LeanHit& blade_hi
         scale = l.damage_scale;
         if (l.sure && l.split_variation) {
             blade_hit = {l.created_ns, l.split_variation, true};
+        }
+        split = l.split_variation != 0 && !l.gun;
+        if (split) {
+            hand_peak = l.hand_peak;
+            hand_tracking_lost = l.hand_tracking_lost;
         }
         ++l.hits;
         // A shield bash (core/vr/shield_bash.h): its first hit takes a waiting charge, and every
@@ -4211,13 +4279,33 @@ bool LeftMeleeHit(u8* res, float& damage, s64 now, DualBlades::LeanHit& blade_hi
     if (scale != 1.0f && std::isfinite(damage) && damage > 0.0f) {
         damage *= scale;
     }
+    // A split blade's weak arm (melee_weak_arm_speed: a wrist flick of the left hand), as the
+    // right hand's: less damage and no stagger.
+    const auto& ms = VR::Melee::GetMeleeSettings();
+    const M::DamageConfig weak_cfg = M::SwingDamageConfig(false, false, ms.weak_arm_speed);
+    const bool weak_arm = split && ms.speed_damage && !hand_tracking_lost &&
+                          M::WeakArm(hand_peak, weak_cfg);
+    s32 weak_level = 0;
+    if (weak_arm) {
+        if (std::isfinite(damage) && damage > 0.0f) {
+            damage *= M::WeakArmFactor(hand_peak, weak_cfg);
+        }
+        weak_level = Read<s32>(res + ResDamageLevel);
+        const s32 no_level = 0;
+        const float no_knock = 0.0f;
+        std::memcpy(res + ResDamageLevel, &no_level, sizeof(no_level));
+        std::memcpy(res + ResKnockback, &no_knock, sizeof(no_knock));
+    }
     Combat::PushMeleeEvent(
         {Combat::MeleeEventKind::LeftHit, serial, damage, 0.09f, now, "", scale});
     // A gun's punch: whose attack rating it hits with (the gun's, or the right weapon's?).
-    LOG_INFO(Core, "VR melee left: #{} HIT dmg {:.1f}{}{}", serial, damage,
+    LOG_INFO(Core, "VR melee left: #{} HIT dmg {:.1f}{}{}{}", serial, damage,
              gun ? " (a punch with the gun in the hand)" : "",
              scale != 1.0f ? fmt::format(" ({:.1f} x{:.2f}: split blades)", before, scale)
-                           : std::string{});
+                           : std::string{},
+             weak_arm ? fmt::format(", weak arm {:.1f} m/s: x{:.2f}, no stagger (reaction {} -> 0)",
+                                    hand_peak, M::WeakArmFactor(hand_peak, weak_cfg), weak_level)
+                      : std::string{});
     return true;
 }
 
@@ -6039,6 +6127,12 @@ static void AmygdalanHookProbe(u8* chr, const TickState& t, const MeleeBody& bod
             }
             return;
         }
+        // VR_AMYGDALA_HOOK_TRIAL_COOP=1 (co-op tests): the wait starts once another player is here.
+        static const bool coop_wait = std::getenv("VR_AMYGDALA_HOOK_TRIAL_COOP") != nullptr;
+        if (coop_wait && !CoopInSession() && !sent) {
+            first = 0;
+            return;
+        }
         if (!first)
             first = now;
         if (!sent && now - first > 20'000'000'000 && now >= next) {
@@ -6528,8 +6622,10 @@ static void AmygdalanHookProbe(u8* chr, const TickState& t, const MeleeBody& bod
         if (!g_dry_run) {
             const s32 hp = Read<s32>(data + L::OffsetHp);
             const s32 remaining = H::CatchHp(hp);
-            if (remaining != hp)
+            if (remaining != hp) {
                 std::memcpy(data + L::OffsetHp, &remaining, sizeof(remaining));
+                CoopEnemyHealthDown(handle, hp - remaining); // (co-op: the game does not carry it)
+            }
             VR::ItemAudio::Play(VR::ItemAudio::Splash, now, .72f, .92f);
             if (VR::Whip::GetWhipSettings().arm_latch_blood) {
                 H::StorePuncture(now, grip, contact); // its spurt of blood (AddArmGush)
@@ -6975,11 +7071,13 @@ void MeleePoseTick(u8* chr, const MeleeBody& body) {
                  body.right_ik ? "yours" : "game's", body.right_weight);
     }
     t.regen_left = std::max(t.regen_left - dt, 0.0f);
+    t.regen_r.Tick(dt);
+    t.regen_l.Tick(dt);
     // The Arm's whip form: no regen while its tentacle lashes (ArmWhipForm).
     const bool arm_lashing = ArmWhipForm(t.variation, t.form_b) &&
                              SwingRule(M::MoveKind::Light, true).regen_pause &&
                              ArmLashNow(now).lashing;
-    if (t.regen_left > 0.0f || arm_lashing) {
+    if (t.regen_left > 0.0f || t.regen_r.On() || t.regen_l.On() || arm_lashing) {
         PauseRegen(chr);
     }
     Combat::MeleeWindow w{};
@@ -8058,6 +8156,27 @@ static void TryFreeArmFling(u32 serial, u8* res, u8* target, u32 handle, s32 bid
     std::memcpy(res + ResKnockback, &no_knock, sizeof(no_knock));
 }
 
+// A cast reserves both flexible sections. On a swing the inner section deals
+// ordinary damage. Unknown capsules remain catch-only.
+static bool ArmCatchOnly(const ArmLashState& arm, u32 handle, s32 bid, s64 now) {
+    namespace H = AmygdalanHook;
+    if (VR::Whip::LatestSwingInput(now, H::MaxAgeNs).arm_trigger != VR::Whip::ArmTrigger::Held) {
+        return false;
+    }
+    const u8* const entry = g_stake_geometry ? HitEntry(handle, bid) : nullptr;
+    const s32 first = entry ? Read<s32>(entry + 0x188) : -1;
+    const s32 second = entry ? Read<s32>(entry + 0x18C) : -1;
+    const bool ordinary = arm.refused || now < H::recovery_until.load(std::memory_order_relaxed) ||
+                          H::ClubHit(first, second) ||
+                          (arm.lashing && !arm.casting &&
+                           H::Section(first, second) == H::LashSection::Inner);
+    if (g_log >= 1) {
+        LOG_INFO(Core, "VR Arm hook impact: {} (native dummies {} / {})",
+                 ordinary ? "ordinary damage" : "catch only", first, second);
+    }
+    return !ordinary;
+}
+
 bool MeleeDamage(u8* res, u8* target, float* damage, DualBlades::LeanHit& blade_hit) {
     if (!g_physical || res == nullptr || damage == nullptr) {
         return false;
@@ -8071,15 +8190,23 @@ bool MeleeDamage(u8* res, u8* target, float* damage, DualBlades::LeanHit& blade_
     const s64 now = NowNs();
     const s32 bid = Read<s32>(res + ResBid);
     const u32 handle = Read<u32>(res + ResHandle);
+    // The behavior id identifies the weapon, including upgrade levels.
+    const s32 attack_variation = bid >= 100000000 ? (bid - 100000000) / 1000 : -1;
+    ArmLashState arm{};
+    bool arm_range = false;
     Attack a{};
     {
         std::scoped_lock lock{g_attack_mutex};
         Attack* found = FindAttack(bid, handle, now);
         if (found == nullptr) {
             // A whip's row has four capsules down its chain (core/vr/whip_moves.h); a hit by one
-            // after the first comes with another handle: the attack is matched by its row.
+            // after the first comes with another handle: the attack is matched by its row. So is
+            // the Kirkhammer's hammer form: its head is an attack of its own with another handle
+            // (bloodborne_melee.h MeleeHitInfoByRowOf); unmatched, the head's hits had no impact
+            // buzz, none of the swing's damage rules and counted as a miss, its stamina refunded
+            // (the user's 2026-12-13 logs: 13 of 18 hammer hits).
             found = FindAttack(bid, 0, now);
-            if (found != nullptr && !IsWhipRow(found->row) &&
+            if (found != nullptr && !IsWhipRow(found->row) && !VR::Push::HammerAttackRow(bid) &&
                 !(found->weapon_variation == 2500 && found->form_b)) {
                 found = nullptr;
             }
@@ -8161,6 +8288,22 @@ bool MeleeDamage(u8* res, u8* target, float* damage, DualBlades::LeanHit& blade_
         }
         a = *found;
         a.verdict_light = a.verdict_light || early_light; // (this hit's own copy)
+        // A grab can touch an enemy without dealing a hit. Reject it before recording
+        // strong contact, using the same lash sample as the distance check below.
+        arm_range = !a.transform && ArmWhipForm(attack_variation, a.form_b);
+        const bool arm_attack = !a.transform && a.form_b && a.weapon_variation == 2500;
+        if (arm_range || arm_attack) {
+            arm = ArmLashNow(now);
+            if (arm_attack && ArmCatchOnly(arm, handle, bid, now)) {
+                *damage = 0.0f;
+                return true;
+            }
+        }
+        // Record strong contact under the same lock as the hit verdict. Finalize can
+        // run before the damage totals are published under the second lock below.
+        if (a.kind != M::MoveKind::Light && !a.verdict_light) {
+            found->strong_contact = true;
+        }
     }
     if (a.form_b && !a.transform && DualBlades::IsDualBlades(a.weapon_variation)) {
         blade_hit = {a.created_ns, a.weapon_variation, false};
@@ -8187,7 +8330,9 @@ bool MeleeDamage(u8* res, u8* target, float* damage, DualBlades::LeanHit& blade_
         a.two_hand, have_w ? std::clamp(w.two_hand, 0.5f, 2.0f) : 1.0f);
     // The speed scale of this kind of swing (melee_window.h SwingDamageConfig).
     const bool two_handed = a.two_handed || (have_w && w.two_handed);
-    M::DamageConfig cfg = M::SwingDamageConfig(IsWhipRow(a.row), two_handed);
+    const bool hand_tracking_lost = have_w ? w.hand_tracking_lost : a.hand_tracking_lost;
+    M::DamageConfig cfg = M::SwingDamageConfig(IsWhipRow(a.row), two_handed,
+                                               hand_tracking_lost ? 0.0f : ms.weak_arm_speed);
     cfg.speed =
         !a.saw && !a.powered && !a.blood_blast && ms.speed_damage &&
         (have_w || a.tip > 0.0f || (chain.applies && chain.tip > 0.0f));
@@ -8221,11 +8366,6 @@ bool MeleeDamage(u8* res, u8* target, float* damage, DualBlades::LeanHit& blade_
     float range_factor = 1.0f;
     // Use each enemy's actual collision point. Two enemies hit by the same sweep
     // can therefore take different damage, even with the tip fully extended.
-    // The attack's behavior id also identifies its weapon, including upgrade levels.
-    const s32 attack_variation = a.bid >= 100000000 ? (a.bid - 100000000) / 1000 : -1;
-    const bool arm_range = !a.transform && ArmWhipForm(attack_variation, a.form_b);
-    const bool arm_attack = !a.transform && a.form_b && a.weapon_variation == 2500;
-    const auto arm = (arm_range || arm_attack) ? ArmLashNow(now) : ArmLashState{};
     // The Beast Cutter's chain: 10 points a metre beyond 1.5 m. A heavy or charged hit of the
     // Cutter's or the Threaded Cane's whip: 20 points a metre, floor 40% (whip_damage.h; the
     // user, 2026-12-01: a whip's heavies come easily, so they pay more for reach; the 40% floor
@@ -8249,25 +8389,6 @@ bool MeleeDamage(u8* res, u8* target, float* damage, DualBlades::LeanHit& blade_
         if (arm.valid && B::IsFinite(contact)) {
             contact_distance = B::Length(contact - arm.grip);
             range_factor = VR::Whip::ContactDamageFactor(attack_variation, true, contact_distance);
-        }
-    }
-    // A cast reserves both flexible sections. On a swing the inner section deals
-    // ordinary damage. Unknown capsules remain catch-only.
-    if (arm_attack &&
-        VR::Whip::LatestSwingInput(now, AmygdalanHook::MaxAgeNs).arm_trigger ==
-            VR::Whip::ArmTrigger::Held) {
-        const u8* const entry = g_stake_geometry ? HitEntry(handle, bid) : nullptr;
-        const s32 first = entry ? Read<s32>(entry + 0x188) : -1;
-        const s32 second = entry ? Read<s32>(entry + 0x18C) : -1;
-        const bool ordinary = arm.refused || now < AmygdalanHook::recovery_until.load(std::memory_order_relaxed) || AmygdalanHook::ClubHit(first, second) ||
-            (arm.lashing && !arm.casting &&
-             AmygdalanHook::Section(first, second) == AmygdalanHook::LashSection::Inner);
-        if (g_log >= 1)
-            LOG_INFO(Core, "VR Arm hook impact: {} (native dummies {} / {})",
-                     ordinary ? "ordinary damage" : "catch only", first, second);
-        if (!ordinary) {
-            *damage = 0.0f;
-            return true; // no ordinary impact/hitstop from a catch-only section
         }
     }
     const float before = *damage;
@@ -8297,6 +8418,20 @@ bool MeleeDamage(u8* res, u8* target, float* damage, DualBlades::LeanHit& blade_
         }
         *damage = after;
     }
+    // A weak arm's light hit (melee_weak_arm_speed: a wrist flick, M::WeakArm) never staggers:
+    // its hit reaction and knock-back off, the enemy's own move carries on (as the wheel's grind,
+    // the Arm's fling and the spear's impale do). Its damage cut is in `factor` already.
+    const bool light_hit = a.kind == M::MoveKind::Light || a.verdict_light;
+    const bool weak_arm = cfg.speed && light_hit && !a.transform && !a.flick && !a.plunge &&
+                          M::WeakArm(hand_peak, cfg);
+    s32 weak_level = 0;
+    if (weak_arm) {
+        weak_level = Read<s32>(res + ResDamageLevel);
+        const s32 no_level = 0;
+        const float no_knock = 0.0f;
+        std::memcpy(res + ResDamageLevel, &no_level, sizeof(no_level));
+        std::memcpy(res + ResKnockback, &no_knock, sizeof(no_knock));
+    }
     const float hitstop = a.row != nullptr ? a.row->hitstop : 0.09f;
     {
         std::scoped_lock lock{g_attack_mutex};
@@ -8304,7 +8439,6 @@ bool MeleeDamage(u8* res, u8* target, float* damage, DualBlades::LeanHit& blade_
             if (r.serial == a.serial && r.created_ns == a.created_ns) {
                 ++r.hits;
                 r.damage += after;
-                r.heavy_hit = r.heavy_hit || (!a.verdict_light && a.kind != M::MoveKind::Light);
             }
         }
     }
@@ -8385,6 +8519,9 @@ bool MeleeDamage(u8* res, u8* target, float* damage, DualBlades::LeanHit& blade_
                       ? fmt::format(", contact {:.2f} m -> range x{:.2f}", contact_distance, range_factor)
                       : std::string{}) +
                  (whip_paced ? fmt::format(", whip pace x{:.2f}", whip_pace) : std::string{}) +
+                 (weak_arm ? fmt::format(", weak arm {:.1f} m/s: no stagger (reaction {} -> 0)",
+                                         hand_peak, weak_level)
+                           : std::string{}) +
                  (a.damage_scale != 1.0f
                       ? fmt::format(", split blades x{:.2f}", a.damage_scale)
                       : std::string{}) +
@@ -8512,8 +8649,10 @@ bool HitInfoOf(u8* res, MeleeHitInfo& out, bool by_row) {
         std::scoped_lock lock{g_attack_mutex};
         Attack* found = FindAttack(bid, handle, now);
         if (found == nullptr) {
-            found = FindAttack(bid, 0, now); // a whip's capsules down the chain (as MeleeDamage)
+            // A whip's capsules down the chain, the hammer's head (as MeleeDamage).
+            found = FindAttack(bid, 0, now);
             if (found != nullptr && !by_row && !IsWhipRow(found->row) &&
+                !VR::Push::HammerAttackRow(bid) &&
                 !(found->weapon_variation == 2500 && found->form_b)) {
                 found = nullptr;
             }
@@ -8776,6 +8915,10 @@ void MeleeBowPartPose(u8* node) {
         B::ToHavok(current, locals[r.bone]);
         written = current.t;
         edited = true;
+        if (g_tick.bow_part >= 0 && g_tick.bow_part <= 3) {
+            // Co-op: the drawn string on the other players' copy of the bow.
+            WhipCoopPublishBones(g_tick.variation, g_tick.bow_part, r.bone, 1, &current);
+        }
     }
     // Same local-authoritative state as hkaPose::setPoseLocalSpace. The original
     // hook tail calls syncModelSpace immediately after this callback.

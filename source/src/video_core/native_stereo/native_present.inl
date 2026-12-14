@@ -76,19 +76,17 @@ bool Presenter::RecordNativeStereo(vk::CommandBuffer cmd, Frame& frame, VideoCor
         }
     }
 
-    auto crops=openxr_presenter->EyeCropsFor(frame.vr_tag.record,world_size);
-    if (NativeStereo::AsymmetricProjection()) {
-        const auto& record = frame.vr_tag.record;
-        const float tan_y = std::tan(record.vfov*.5f);
-        const float tan_x = tan_y*record.aspect;
-        bool valid = true;
-        for (const auto& f : record.eye_fov)
-            valid &= NativeProjection::Make({f.angle_left,f.angle_right,f.angle_up,f.angle_down},
-                                            tan_x,tan_y).valid;
-        if (valid) {
-            for (u32 eye=0;eye<2;++eye)
-                crops[eye] = {record.eye_fov[eye], {{0,0},world_size}};
-        }
+    const auto& record = frame.vr_tag.record;
+    std::array<OpenXRPresenter::EyeCrop, 2> crops;
+    // DrawProjection returns positive scales for both eyes together. Even a narrow fixed
+    // guest camera renders full eye textures once remapped. Submit the headset FOV for each
+    // entire texture (also when the in-game Monocular magnifies the contents of one eye).
+    if (record.driven && NativeStereo::AsymmetricProjection() && NativeStereo::Ipd(record) != 0.f &&
+        NativeStereo::DrawProjection(record)[0][0] > 0.f) {
+        for (u32 eye = 0; eye < 2; ++eye)
+            crops[eye] = {record.eye_fov[eye], {{0, 0}, world_size}};
+    } else {
+        crops = openxr_presenter->EyeCropsFor(record, world_size);
     }
     // The most one eye image may be for this runtime ({} while not ready). Eyes larger than that
     // went MONO here until 2026-11 (the centre image to both eyes: one camera for both, strong

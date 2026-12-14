@@ -14,7 +14,9 @@
 #include "common/logging/log.h"
 #include "common/thread.h"
 #include "core/emulator_settings.h"
+#include "core/libraries/save_data/save_backup_lock.h"
 #include "core/vr/bloodborne_enemy_bars.h"
+#include "core/vr/bloodborne_solo.h"
 #include "core/vr/hook_util.h"
 #include "core/vr/soft_save.h"
 #include "core/vr/soft_save_backup.h"
@@ -103,7 +105,8 @@ enum class Phase {
     Continue,
     WaitPlayer,
     Release,
-    RecoverLoad
+    RecoverLoad,
+    RecoveryFailed
 };
 Phase phase{Phase::Idle};
 int test_delay{};
@@ -144,7 +147,7 @@ bool Flag(const char* name) {
 std::optional<Storage::Position> enemy_test_anchor;
 Clock::time_point enemy_test_resume{};
 void EnemyProbe(const char* event, bool kill = false) {
-    if (!Flag("VR_TEST_ENEMY_STATE") || !enemy_test_anchor)
+    if (!enemy_test_anchor || !Flag("VR_TEST_ENEMY_STATE"))
         return;
     auto* managers = Global(0x553b0a0);
     if (!Plausible(managers))
@@ -202,29 +205,12 @@ void EnemyProbe(const char* event, bool kill = false) {
     LOG_INFO(Core, "VR soft save probe: ENEMIES {} total={} nearby={} alive={} killed={} t={:.3f}",
              event, total, nearby, alive, killed, Seconds());
 }
-const fs::path SaveFolder = "1000/savedata/CUSA00207/SPRJ0005";
-
-// Before guest startup, an interrupted restore of the home the game was given is rolled back (its
-// journal), so the guest never creates a blank save over it. Whether soft save turns on or not
-// (2026-10-31 review: a crash between the swap's two renames leaves no save folder, so the
-// launcher has no save to back up and names no backup, and the journal was never read).
-void RecoverInterrupted() {
-    std::error_code ec;
-    const auto home = fs::canonical(EmulatorSettings.GetHomeDir(), ec);
-    const auto archive = ec ? fs::path{} : Archive(home);
-    if (!archive.empty() && fs::exists(archive / "restore_pending")) {
-        try {
-            Storage::Recover(home / SaveFolder, archive);
-        } catch (const std::exception& e) {
-            // Startup stops rather than let the game create a blank save over it (the crash
-            // record says why; the pre-load backup stays in the home's archive).
-            LOG_CRITICAL(Core, "VR soft save: an interrupted restore could not be recovered: {}",
-                         e.what());
-            throw;
-        }
-        LOG_WARNING(Core, "VR soft save: recovered an interrupted restore before game startup");
-    }
-}
+// Bound once before guest threads start. The mount check below is independent of
+// the game's executable ID: different releases can share a save-data title.
+SaveLocation location;
+fs::path save_folder, save_home, save_archive;
+int save_user{-1};
+std::atomic_bool matching_mount{false};
 
 // The portable trial: its run folder's user/home with the harness's prelaunch backup beside it.
 bool BackedUpTrial(const fs::path& home) {
@@ -243,7 +229,7 @@ bool BackedUpTrial(const fs::path& home) {
         !backup.filename().string().starts_with("prelaunch_home"))
         return false;
     for (const auto* file : {"userdata0000", "userdata0010"}) {
-        const auto rel = SaveFolder / file;
+        const auto rel = save_folder / file;
         if (fs::canonical(backup / rel, ec) != backup / rel || ec ||
             !fs::is_regular_file(backup / rel, ec) || ec)
             return false;
@@ -264,16 +250,16 @@ bool BackedUpByLauncher(const fs::path& home) {
     const char* named = std::getenv(LauncherBackupEnv);
     if (named == nullptr || *named == '\0')
         return false;
-    const auto backup = BackupFolder(home, fs::path(named), SaveFolder);
+    const auto backup = BackupFolder(home, fs::path(named), save_folder);
     if (backup.empty())
         return false;
-    // The launcher's own words for it (an ASCII-safe path, as VR_INI's), inherited unchanged.
-    const std::string token = named;
+    // A graphics restart may reuse verification only for this user and save title.
+    const std::string token = std::string(named) + "|" + location.user + "/" + location.title;
     if (const char* verified = std::getenv(LauncherVerifiedEnv);
         verified != nullptr && token == verified) {
-        return BackupHolds(backup, SaveFolder); // this session's, verified at its first start
+        return BackupHolds(backup, save_folder); // this session's, verified at its first start
     }
-    if (!BackupMatches(home, backup, SaveFolder))
+    if (!BackupMatches(home, backup, save_folder))
         return false;
 #ifdef _WIN32
     _putenv_s(LauncherVerifiedEnv, token.c_str()); // this process's getenv
@@ -288,9 +274,8 @@ bool BackedUpByLauncher(const fs::path& home) {
 // Never scan home directories or select the first save: the save home the game was given, with
 // a verified backup of it (the trial's or the launcher's). How, for the log; empty: none.
 const char* BackedUp() {
-    std::error_code ec;
-    const auto home = fs::canonical(EmulatorSettings.GetHomeDir(), ec);
-    if (ec || Archive(home).empty())
+    const auto& home = save_home;
+    if (save_folder.empty() || save_archive.empty() || home.empty())
         return nullptr;
     if (BackedUpTrial(home))
         return "the backed-up private trial";
@@ -298,20 +283,22 @@ const char* BackedUp() {
         return "the launcher's backup of this save";
     return nullptr;
 }
-bool Offline() {
-    auto* game = Global(GameMan);
-    auto* player = Player();
-    return Plausible(game) && Read<u8>(game + 0x1590) == 0 &&
-           (!Plausible(player) || Read<s32>(player + 0x78) == 0);
+const std::string WaitingForSave{"Waiting for the matching save folder."};
+const std::string SoloOnly{"Soft saves are available when playing alone, online or offline."};
+bool Solo() {
+    return matching_mount.load(std::memory_order_relaxed) && Plausible(Global(GameMan)) &&
+           Bloodborne::SoloHunter(Player());
 }
-const char* Block(u8* player, bool require_alive = true, bool require_offline = true) {
+const char* Block(u8* player, bool require_alive = true, bool require_solo = true) {
     auto* game = Global(GameMan);
     auto* data = Global(GameData);
     if (!Plausible(game) || !Plausible(data) || !Plausible(Global(LuaEventMan)) ||
         !Plausible(player) || Player() != player)
         return "No active hunter.";
-    if (require_offline && !Offline())
-        return "Soft save is available offline only.";
+    if (require_solo && !matching_mount.load(std::memory_order_relaxed))
+        return WaitingForSave.c_str();
+    if (require_solo && !Bloodborne::SoloHunter(player))
+        return SoloOnly.c_str();
     auto* modules = Read<u8*>(player + 0x3b0);
     auto* stats = Plausible(modules) ? Read<u8*>(modules + 0x20) : nullptr;
     if (!Plausible(stats) || (require_alive && Read<s32>(stats + 0xf8) <= 0))
@@ -324,8 +311,11 @@ const char* Block(u8* player, bool require_alive = true, bool require_offline = 
     return nullptr;
 }
 void Publish() {
-    Mailbox().Publish(Offline() && storage != nullptr, phase != Phase::Idle, has_snapshot, message,
-                      saved_at);
+    const bool solo = Solo();
+    const bool busy = phase != Phase::Idle;
+    const auto& unavailable = matching_mount.load(std::memory_order_relaxed) ? SoloOnly : WaitingForSave;
+    Mailbox().Publish(solo && storage != nullptr, busy, has_snapshot,
+                      !solo && !busy ? unavailable : message, saved_at);
 }
 std::tm LocalTime(std::chrono::system_clock::time_point t) {
     const std::time_t at = std::chrono::system_clock::to_time_t(t);
@@ -387,13 +377,44 @@ void ResumeReplacedDeath() {
     }
     replaced_death_request = replaced_dead_player = nullptr;
 }
+// Never hand control to a hunter whose next autosave could overwrite recovery data.
+// Leave the journal intact for startup and ask the main thread to close normally.
+void StopForRecovery() {
+    phase = Phase::RecoveryFailed;
+    message = "Save recovery interrupted. Restart the game to retry.";
+    Mailbox().Cancel();
+    Mailbox().Pad(true);
+    Publish();
+    RequestRecoveryExit();
+}
+
+// Under io_mutex, before submission or after the title and save IO have settled.
+// Never resume play with a journal that could roll back subsequent progress at startup.
+bool RollBackRestore() {
+    if (!storage || !storage->RestorePending())
+        return true;
+    // Never move the live folder under the emulator's own save backup (save_backup_lock.h).
+    std::scoped_lock backups{Libraries::SaveData::Backup::RunningMutex()};
+    try {
+        storage->FinishRestore(Storage::Outcome::Rollback);
+        restored = false;
+        return true;
+    } catch (const std::exception& e) {
+        StopForRecovery();
+        LOG_CRITICAL(Core, "VR soft save: rollback failed: {}", e.what());
+        return false;
+    }
+}
 void Abort(const std::string& reason) {
     std::scoped_lock lock(io_mutex);
     const bool cancelled = read_lease.Cancel();
+    if (cancelled && !RollBackRestore())
+        return;
     if (cancelled)
         ResumeReplacedDeath();
     message = reason;
     phase = cancelled ? Phase::Idle : Phase::RecoverLoad;
+    phase_since = Clock::now();
     recovery_title_requested = false;
     recovery_ready = false;
     stable_since = {};
@@ -446,6 +467,20 @@ void ClearSnapshot() {
     const auto now = Clock::now();
     if (title_callback)
         title_tick = now;
+    if (phase == Phase::RecoveryFailed) {
+        Mailbox().Pad(true);
+        return;
+    }
+    if (phase == Phase::RecoverLoad) {
+        Mailbox().Pad(true, false, true);
+        // Returning to title can itself stall. Bound recovery separately from the
+        // original load, without releasing the lease or swapping files under IO.
+        if (now - phase_since >= std::chrono::seconds(120)) { // (a first visit's shader builds can be slow)
+            LOG_CRITICAL(Core, "VR soft save: recovery timed out; closing for startup recovery");
+            StopForRecovery();
+            return;
+        }
+    }
     auto* game = Global(GameMan);
     if (!Plausible(game))
         return;
@@ -454,18 +489,27 @@ void ClearSnapshot() {
     const int active_slot = Read<s32>(game + 0x1490);
     if (phase == Phase::RecoverLoad) {
         std::scoped_lock lock(io_mutex);
-        Mailbox().Pad(true, false, true);
         if (lantern_pending.exchange(false, std::memory_order_acq_rel))
             clear_after_load = true;
         auto* menu = Global(0x5562878);
         const bool title_ready = !Plausible(player) && Plausible(menu) &&
                                  Read<s32>(menu + 0x804) == 3 &&
                                  now - title_tick < std::chrono::milliseconds(100);
-        // Recovery also works if going online was what aborted the restore. A healthy
-        // old player alone is not completion: the protected character read must finish.
-        const bool player_ready = Block(player, true, false) == nullptr &&
-                                  (active_slot != slot ||
-                                   snapshot_reads[slot] > snapshot_read_before);
+        // A loaded hunter could immediately autosave the rejected state over the rollback.
+        // With a pending disk transaction, only roll back after leaving the world.
+        const bool pending = storage && storage->RestorePending();
+        const bool alive = Block(player, true, false) == nullptr;
+        // The snapshot's own hunter is in the world (its slot read after the swap, alive, then
+        // settled below): keep that hunter and confirm the files it came from instead of sending
+        // the player to the title (12-14 review). The files on disk are the ones the game loaded,
+        // so a later autosave cannot overwrite anything; the backups stay.
+        const bool snapshot_hunter = pending && alive && active_slot == slot &&
+                                     reads[slot] > character_read_before &&
+                                     snapshot_reads[slot] > snapshot_read_before;
+        const bool player_ready =
+            snapshot_hunter ||
+            (!pending && alive &&
+             (active_slot != slot || snapshot_reads[slot] > snapshot_read_before));
         const bool ready = title_ready || player_ready;
         if (ready != recovery_ready) {
             recovery_ready = ready;
@@ -497,6 +541,31 @@ void ClearSnapshot() {
             }
             return;
         }
+        if (snapshot_hunter) {
+            try {
+                storage->FinishRestore(Storage::Outcome::Confirmed);
+            } catch (const std::exception& e) {
+                LOG_CRITICAL(Core, "VR soft save: could not confirm the loaded hunter: {}",
+                             e.what());
+                StopForRecovery();
+                return;
+            }
+            read_lease.Complete();
+            replaced_death_request = replaced_dead_player = nullptr;
+            respawn = Read<s32>(game + 0x1528);
+            phase = Phase::Idle;
+            Mailbox().Pad(false);
+            if (clear_after_load)
+                ClearSnapshot();
+            else {
+                message = "Soft save loaded (its last check was cut short). Backups kept.";
+                Publish();
+            }
+            LOG_WARNING(Core, "VR soft save: late abort settled with the snapshot's hunter: kept");
+            return;
+        }
+        if (!RollBackRestore())
+            return;
         read_lease.Complete();
         replaced_death_request = replaced_dead_player = nullptr;
         phase = Phase::Idle;
@@ -512,8 +581,10 @@ void ClearSnapshot() {
     }
     if (phase != Phase::Idle) {
         Mailbox().Pad(true, phase == Phase::Offline || phase == Phase::Continue);
-        if (!Offline()) {
-            Abort("Soft save stopped: online mode became active.");
+        if (!Solo()) {
+            Abort(matching_mount.load(std::memory_order_relaxed)
+                      ? "Soft save stopped: another player is in your world."
+                      : "Soft save stopped: save folder changed.");
             return;
         }
         if (active_slot != slot && active_slot != -1) {
@@ -550,9 +621,10 @@ void ClearSnapshot() {
             if (!Quiet(now, 1000) || Read<s32>(game + 0x1554) != 0)
                 return;
             try {
-                const auto home = fs::canonical(EmulatorSettings.GetHomeDir());
-                auto candidate =
-                    std::make_unique<Storage>(home / SaveFolder, Archive(home), active_slot);
+                // Storage checks its parent before creating a new regional archive.
+                fs::create_directory(Archive(save_home));
+                auto candidate = std::make_unique<Storage>(save_home / save_folder, save_archive,
+                                                           active_slot, location.Key());
                 storage = std::move(candidate);
                 slot = active_slot;
                 ReadSelected();
@@ -575,7 +647,8 @@ void ClearSnapshot() {
             Position("RECOVERED_LANTERN", player);
             test_abort_recovery = false;
         }
-        if (Flag("VR_TEST_ENEMY_STATE") && !blocked && !enemy_test_anchor &&
+        static const bool test_enemy_state = Flag("VR_TEST_ENEMY_STATE");
+        if (test_enemy_state && !blocked && !enemy_test_anchor &&
             first != Clock::time_point{} && now - first >= std::chrono::seconds(5)) {
             enemy_test_anchor = PlayerPosition(player);
             EnemyProbe("KILL", true);
@@ -612,7 +685,7 @@ void ClearSnapshot() {
             boss_guard.End();
         else if (Bloodborne::BossBarsShown() > 0)
             boss_guard.Bar(now_ms);
-        if (death_pending.exchange(false, std::memory_order_acq_rel) && has_snapshot && Offline())
+        if (death_pending.exchange(false, std::memory_order_acq_rel) && has_snapshot && Solo())
             Mailbox().Death();
         if (test_delay && !test_save_sent && !blocked) {
             if (first == Clock::time_point{})
@@ -665,7 +738,7 @@ void ClearSnapshot() {
             using Fn = void(PS4_SYSV_ABI*)();
             reinterpret_cast<Fn>(base + SaveRequest)();
         } else if (has_snapshot && storage && (active_slot == slot || active_slot == -1) &&
-                   Offline()) {
+                   Solo()) {
             started = now;
             restored = false;
             LOG_INFO(Core, "VR soft save probe: RESTORE_ACCEPTED t={:.3f}", Seconds());
@@ -698,7 +771,7 @@ void ClearSnapshot() {
             const auto saved_position = PlayerPosition(player);
             if (!saved_position)
                 throw std::runtime_error("Cannot read the saved position");
-            const auto path = storage->Capture(saved_position);
+            const auto path = storage->Capture(saved_position, Solo);
             has_snapshot = true;
             saved_at = TimeOf(path);
             test_saved = now;
@@ -755,8 +828,9 @@ void ClearSnapshot() {
         if (!use_title_reload &&
             (Read<u8>(game + 0x1547) || Read<u8>(game + 0x1548) || Read<s32>(game + 0x154c) != -1))
             return;
-        const auto snapshot = storage->Current();
-        if (snapshot.empty()) {
+        // Only the title route needs a separate preflight before leaving gameplay.
+        // It validates again after the transition. Direct loading validates below.
+        if (use_title_reload && storage->Current().empty()) {
             has_snapshot = false;
             saved_at.clear();
             Abort("The soft save is missing or damaged.");
@@ -767,14 +841,17 @@ void ClearSnapshot() {
             // Native load request. The main loop consumes +0x154c,
             // reads the character and deserializes it before requesting the map transition.
             try {
-                expected_position = Storage::SnapshotPosition(snapshot);
                 character_read_before = reads[slot];
-                const auto backup = storage->Restore();
+                const auto result = [] {
+                    std::scoped_lock backups{Libraries::SaveData::Backup::RunningMutex()};
+                    return storage->RestoreSelected(Solo);
+                }();
+                expected_position = result.position;
                 restored = true;
-                read_lease.Arm(snapshot, slot);
+                read_lease.Arm(result.snapshot, slot);
                 snapshot_read_before = snapshot_reads[slot];
                 LOG_INFO(Core, "VR soft save probe: RESTORED t={:.3f} backup={}", Seconds(),
-                         backup.string());
+                         result.backup.string());
                 if (replace_death) {
                     const s32 idle = 0;
                     std::memcpy(request + 8, &idle, sizeof(idle));
@@ -798,7 +875,8 @@ void ClearSnapshot() {
                 LOG_INFO(Core, "VR soft save probe: DIRECT_LOAD native request submitted slot={}",
                          slot);
             } catch (const std::exception& e) {
-                ReadSelected();
+                if (!storage->RestorePending())
+                    ReadSelected();
                 Abort(std::string("Direct restore failed: ") + e.what());
             }
             return;
@@ -825,18 +903,21 @@ void ClearSnapshot() {
         try {
             system_read_before = reads[10];
             character_read_before = reads[slot];
-            const auto snapshot = storage->Current();
-            expected_position = Storage::SnapshotPosition(snapshot);
-            const auto backup = storage->Restore();
+            const auto result = [] {
+                std::scoped_lock backups{Libraries::SaveData::Backup::RunningMutex()};
+                return storage->RestoreSelected(Solo);
+            }();
+            expected_position = result.position;
             restored = true;
-            read_lease.Arm(snapshot, slot);
+            read_lease.Arm(result.snapshot, slot);
             snapshot_read_before = snapshot_reads[slot];
             LOG_INFO(Core, "VR soft save probe: RESTORED t={:.3f} backup={}", Seconds(),
-                     backup.string());
+                     result.backup.string());
             read_lease.BeginLoad(); // Next starts the confirm pulse which can initiate native IO.
             Next(Phase::Offline, "Loading soft save...");
         } catch (const std::exception& e) {
-            ReadSelected();
+            if (!storage->RestorePending())
+                ReadSelected();
             Abort(std::string("Restore failed: ") + e.what());
         }
         return;
@@ -882,6 +963,14 @@ void ClearSnapshot() {
                     return;
                 }
             }
+            // Both native paths converge here after the protected slot read, stable player,
+            // quiet IO and position check. Only now should Continue keep the restored save.
+            try {
+                storage->FinishRestore(Storage::Outcome::Confirmed);
+            } catch (const std::exception& e) {
+                Abort(std::string("Could not confirm soft save: ") + e.what());
+                return;
+            }
             EnemyProbe("RESUMED");
             if (Flag("VR_TEST_ENEMY_STATE"))
                 enemy_test_resume = now;
@@ -907,11 +996,65 @@ void PS4_SYSV_ABI TitleTick(u8*, u8*) {
 }
 } // namespace
 
+// Run before guest startup, including flat play and launches without a verified
+// launcher backup. A crash between directory renames can leave no live save.
+bool RecoverBeforeStartup(const fs::path& requested_home, int user, std::string_view title) {
+    try {
+        matching_mount.store(false, std::memory_order_relaxed);
+        save_user = user;
+        location = {std::to_string(user), std::string(title)};
+        save_folder = location.Folder();
+        save_home.clear();
+        save_archive.clear();
+        std::error_code exists_ec;
+        if (save_folder.empty() || requested_home.empty() ||
+            (!fs::exists(requested_home, exists_ec) && !exists_ec))
+            return true; // no save home yet (an error here is checked below)
+        // A home whose real path cannot be resolved (missing, some RAM disks, FUSE-style mounts,
+        // network shares): no soft save there, and no reason to stop the game unless a restore
+        // is waiting beside it (12-14 review: every launch exited 86). An error that hides
+        // whether one waits still stops it (PendingBesideUnresolvedHome throws).
+        std::error_code ec;
+        auto home = fs::canonical(requested_home, ec);
+        if (ec) {
+            if (PendingBesideUnresolvedHome(requested_home, location)) {
+                LOG_CRITICAL(Core,
+                             "VR soft save: a restore is pending but the save home cannot be "
+                             "resolved: {}",
+                             ec.message());
+                return false;
+            }
+            if (ec != std::errc::no_such_file_or_directory)
+                LOG_WARNING(Core, "VR soft save: save home not resolved ({}): soft saves off",
+                            ec.message());
+            return true;
+        }
+        save_home = std::move(home);
+        save_archive = location.History(save_home);
+        if (!save_archive.empty() &&
+            Storage::Recover(save_home / save_folder, save_archive, location.Key())) {
+            LOG_WARNING(Core, "VR soft save: recovered an interrupted restore before game startup");
+        }
+        return true;
+    } catch (const std::exception& e) {
+        LOG_CRITICAL(Core, "VR soft save: interrupted restore recovery failed: {}", e.what());
+        return false;
+    }
+}
+
+// Remember the last successful /savedata0 mount across unmounts: the game closes
+// the mount before we can capture its files. Never redirect another mount's reads.
+void NoteMount(int user, std::string_view title, std::string_view directory) {
+    if (!enabled.load(std::memory_order_acquire))
+        return;
+    std::scoped_lock lock(io_mutex);
+    matching_mount.store(user == save_user && title == location.title && directory == "SPRJ0005",
+                         std::memory_order_relaxed);
+}
+
 void EbootLoaded(VAddr address, u64 size) {
     const char* backed_up = nullptr;
     if (size > 0x5580e40) {
-        // Refuse startup on an unrecoverable transaction, before the guest can create a blank save.
-        RecoverInterrupted();
         backed_up = BackedUp();
     }
     if (backed_up == nullptr) {
@@ -992,6 +1135,8 @@ std::filesystem::path ReadOverride(std::string_view path, bool read_only) {
     if (!enabled.load(std::memory_order_acquire) || !read_only || !path.starts_with("/savedata0/"))
         return {};
     std::scoped_lock lock(io_mutex);
+    if (!matching_mount.load(std::memory_order_relaxed))
+        return {};
     return read_lease.Resolve(path, read_only);
 }
 void NoteOpen(int fd, std::string_view path, bool write, bool snapshot_read) {
@@ -1006,6 +1151,8 @@ void NoteOpen(int fd, std::string_view path, bool write, bool snapshot_read) {
     }
     std::scoped_lock lock(io_mutex);
     last_io = Clock::now();
+    if (!matching_mount.load(std::memory_order_relaxed))
+        file_slot = -1;
     handles[fd] = {write, file_slot, snapshot_read};
     if (snapshot_read)
         LOG_INFO(Core, "VR soft save probe: READ_SNAPSHOT fd={} path={} t={:.3f}", fd, path,

@@ -229,6 +229,86 @@ inline std::optional<std::vector<u8>> AppendRow(std::span<const u8> p, s32 id,
     return out;
 }
 
+// cummmfpk uses the game's depth-eight Pthumeru configuration (6809).
+// The altar also looks up an inventory row by that ID. Use the existing
+// fixed Ihyll item's presentation without changing the dungeon's config.
+inline std::span<const u8> CheckedRow(std::span<const u8> param, const std::vector<Row>& rows,
+                                      s32 id, std::size_t size) {
+    const auto it = std::find_if(rows.begin(), rows.end(), [id](const auto& r) { return r.id == id; });
+    if (it == rows.end() || it->data > param.size() || size > param.size() - it->data) {
+        return {};
+    }
+    const auto end = it->data + size;
+    for (const auto& r : rows) {
+        // Both tables have fixed-size rows. Reject overlaps from either side.
+        if ((r.id != id && r.data < end && r.data + size > it->data) ||
+            (r.name >= it->data && r.name < end)) {
+            return {};
+        }
+    }
+    return param.subspan(it->data, size);
+}
+
+inline bool HasEchoConfig(std::span<const u8> grails) {
+    std::string why;
+    const auto rows = ParamRows(grails, why);
+    if (!rows) {
+        return false;
+    }
+    const auto config = CheckedRow(grails, *rows, 6809, 136);
+    // Depth, family and map base 809, as in the 1.09 HolygrailExParam.
+    return !config.empty() && config[0] == 8 && config[1] == 0 &&
+           config[2] == 0x29 && config[3] == 0x03;
+}
+
+inline bool IsChalice(std::span<const u8> row) {
+    return row.size() == RowSize && row[58] == 6; // EquipParamGoods.goodsType
+}
+
+inline std::span<const u8> ChaliceItem(std::span<const u8> param, const std::vector<Row>& rows,
+                                       s32 id) {
+    const auto row = CheckedRow(param, rows, id, RowSize);
+    if (!IsChalice(row)) {
+        return {};
+    }
+    return row;
+}
+
+// The stock table stores rows in increasing data-offset order, followed by
+// names. Prove separation once. Mods with interleaved names or reordered
+// offsets still get the full per-item overlap check.
+inline bool SeparateGoodsRows(std::span<const u8> param, const std::vector<Row>& rows) {
+    u64 end = 64 + rows.size() * 24;
+    u64 first_name = param.size();
+    for (const auto& row : rows) {
+        if (row.data < end || row.data > param.size() || RowSize > param.size() - row.data) {
+            return false;
+        }
+        end = row.data + RowSize;
+        if (row.name && row.name < first_name) {
+            first_name = row.name;
+        }
+    }
+    return end <= first_name;
+}
+
+inline bool AddEchoChalice(std::vector<u8>& goods, const std::vector<Row>& rows) {
+    if (HasRow(rows, 6809)) {
+        return false;
+    }
+    const auto source = ChaliceItem(goods, rows, 6509);
+    if (source.empty()) {
+        return false;
+    }
+    std::string why;
+    auto result = AppendRow(goods, 6809, source, why);
+    if (!result) {
+        return false;
+    }
+    goods = std::move(*result);
+    return true;
+}
+
 // ---- BND4 (headers of 0x24+ bytes: flags, -1, size, unpacked size, u32 offset, id, name) -------
 
 // The archive's entry `id`: its header's offset, data offset and size.

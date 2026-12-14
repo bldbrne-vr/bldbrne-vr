@@ -12,6 +12,17 @@
     bool scroll_to_linked_setting{};
     std::string needle; // the search, lower case
     int found{};        // rows shown this frame
+    bool reset_settings_scroll{};
+    // One launcher tab, two independent groups. Preserve the game's category names
+    // for linked controls, saved keys and the scope of each Defaults button.
+    static const char* SectionTitle(const char* name) {
+        if (SameText(name, "Graphics")) return "Graphics / Resolution & FPS";
+        if (SameText(name, "Picture")) return "Graphics / Picture & effects";
+        return name;
+    }
+    static std::string DefaultsLabel(const char* name) {
+        return std::string(SameText(name, "Graphics") ? "Output" : name) + " defaults";
+    }
     static bool SameText(const char *a, const char *b) {
         return a == b || (a && b && std::string_view(a) == b);
     }
@@ -30,13 +41,13 @@
             ImGui::Dummy({0, S(found ? 10 : 2)});
             ImGui::PushFont(brand_font);
             ImGui::PushStyleColor(ImGuiCol_Text, gold);
-            const std::string open = std::string(pending_tab) + "  >";
+            const std::string open = std::string(SectionTitle(pending_tab)) + "  >";
             if (ImGui::Selectable(open.c_str(), false, 0, ImGui::CalcTextSize(open.c_str())))
                 OpenTab(pending_tab);
             ImGui::PopStyleColor();
             ImGui::PopFont();
             if (HunterTheme::TooltipHovered()) {
-                const std::string tip = std::string("Open the ") + pending_tab + " tab.";
+                const std::string tip = std::string("Open ") + SectionTitle(pending_tab);
                 HunterTheme::Tooltip(S(1),tip.c_str());
             }
             pending_tab = nullptr;
@@ -57,6 +68,7 @@
             if (name == categories[i])
                 category = i;
         search.clear();
+        reset_settings_scroll = true;
         linked_setting = nullptr;
         scroll_to_linked_setting = false;
     }

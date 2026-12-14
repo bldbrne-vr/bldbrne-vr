@@ -70,7 +70,7 @@
             ImGui::PopTextWrapPos();
             // The setting that changes it: its tab and name, a click away.
             if (const Setting *setting = SettingOf(line.row)) {
-                const std::string where = std::string("Setting: ") + setting->category + " > " +
+                const std::string where = std::string("Setting: ") + SectionTitle(setting->category) + " > " +
                                           Words(*setting).label;
                 if (SmallButton(where.c_str())) {
                     page = 1;

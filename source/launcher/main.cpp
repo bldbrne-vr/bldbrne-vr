@@ -19,10 +19,12 @@
 #include "core/vr/graphics_resolution.h"
 #include "core/vr/headset_panels.h"
 #include "core/vr/mirror_world.h"
+#include "core/vr/soft_save_paths.h"
 #include <mutex>
 #include "resource.h"
 #include <Velopack.hpp>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <d3d11.h>
 #include <dwmapi.h>
@@ -338,6 +340,7 @@ struct App {
     struct PendingGameLaunch {
         Profile profile;
         std::string expected_ini, expected_profile;
+        bool bypass_mods{};
     };
     std::optional<PendingGameLaunch> pending_game_launch;
     fs::path mod_game;
@@ -349,6 +352,7 @@ struct App {
         std::optional<Mods::Package> selection;
         Mods::Report report;
         std::string note;
+        Mods::ZipPreview preview{};
     };
     std::future<ModResult> mod_task;
     bool mod_refresh = true;
@@ -712,7 +716,7 @@ struct App {
                     },
                     this);
                 r.downloaded = true;
-                r.message = "Update downloaded. Select Install & Restart when ready.";
+                r.message = "Update downloaded. Select Install now when ready.";
             } catch (const std::exception &ex) {
                 r.message = "Download failed. Nothing changed.";
                 r.error = ex.what();
@@ -728,11 +732,14 @@ struct App {
             confirm_mod_removal = false;
             Try([&] {
                 auto result = mod_task.get();
+                mod_zip = std::move(result.preview);
+                zip_choice = 0;
                 mod_report = std::move(result.report);
                 mod_selection = std::move(result.selection);
                 mod_note = std::move(result.note);
             });
             mod_refresh = true;
+            play_mod_count_dirty = true;
             repaint = 3;
         }
         if(benchmark_apply_task.valid() && benchmark_apply_task.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
@@ -746,7 +753,7 @@ struct App {
                 RequireStopped();
                 const auto& pending=*pending_benchmark_apply;
                 if (!edits.empty())
-                    throw std::runtime_error("VR settings changed during verification. Save or discard your edits and apply the scan again.");
+                    throw std::runtime_error("Settings changed during verification. Save or discard your edits and apply the scan again.");
                 if(profile_pending || Read(paths.Profile())!=pending.expected_profile)
                     throw std::runtime_error("Launcher settings changed during verification. Review and apply again.");
                 profile=Benchmark::ApplySettings(paths,profile,pending.candidate,pending.target_hz,pending.expected_ini);
@@ -793,7 +800,7 @@ struct App {
                         throw std::runtime_error("Settings changed during headset detection. Launch again.");
                     pending.profile.refresh_hz=GameRefreshRate(true,pending.profile.refresh_hz,
                         benchmark_headset ? benchmark_headset->refresh_hz : 0);
-                    LaunchGame(pending.profile);
+                    LaunchGame(pending.profile, pending.bypass_mods);
                 });
             }
             repaint=3;
@@ -871,6 +878,7 @@ struct App {
                 // The game's crash record names an out-of-memory stop (LogProblems puts its advice
                 // first): say that, not the generic check.
                 const bool out_of_memory =
+                    *last_exit != VR::SoftSave::RecoveryExitCode &&
                     std::any_of(problems.begin(), problems.end(), [](const std::string &line) {
                         return line.find("ran out of memory") != std::string::npos;
                     });
@@ -1040,10 +1048,29 @@ struct App {
         });
     }
 #include "ui_play.inl"
+    bool PlayDlcFound() const { return dlc_status.found; }
+    const char* ScannedHeadset() const {
+        return benchmark_headset ? benchmark_headset->name.c_str() : nullptr;
+    }
+    bool play_mod_count_dirty{true};
+    int play_mod_count{-1};
+    int PlayModCount() {
+        if (play_mod_count_dirty && !mod_task.valid()) {
+            play_mod_count_dirty = false;
+            play_mod_count = -1;
+            try {
+                play_mod_count = Mods::EnabledCount(Mods::GameRoot(build_checked));
+            } catch (const fs::filesystem_error&) {
+                // A missing folder or inaccessible patch must not block the Play page.
+            }
+        }
+        return play_mod_count;
+    }
     void RefreshPlayDlc() {
         // Discover only when a selection changes (including reselecting the same folder).
         // Launch always rechecks; there is no directory scan in the UI's steady-state loop.
         if (!dlc_checked || dlc_game != profile.game || dlc_path != profile.dlc) {
+            play_mod_count_dirty = true;
             dlc_game = profile.game; dlc_path = profile.dlc; dlc_checked = true;
             dlc_game_found = false;
             try {
@@ -1099,25 +1126,26 @@ struct App {
                    "The game uses the copies on its next launch. Remove restores the original textures.",
                    "Sharper weapons removed: the game uses its own weapon textures.");
     }
-    void StartGame() {
+    void StartGame(bool bypass_mods = false) {
+        if (preview) throw std::runtime_error("Open the regular launcher to play.");
         if(Working()) throw std::runtime_error("Wait for the current launcher operation to finish.");
         RequireStopped();
         SaveProfile();
         if (!edits.empty())
             SaveIni();
-        if(profile.follow_headset) {
-            PendingGameLaunch pending{profile,Read(paths.Ini()),Read(paths.Profile())};
+        if(profile.follow_headset && !profile.flat_screen) { // (flat: no headset to ask)
+            PendingGameLaunch pending{profile,Read(paths.Ini()),Read(paths.Profile()),bypass_mods};
             DetectBenchmarkHeadset();
             if(!headset_task.valid()) throw std::runtime_error("Headset detection could not start.");
             pending_game_launch=std::move(pending);
             status="Detecting headset refresh rate before launch...";
             return;
         }
-        LaunchGame(profile);
+        LaunchGame(profile, bypass_mods);
     }
-    void LaunchGame(const Profile& launch_profile) {
+    void LaunchGame(const Profile& launch_profile, bool bypass_mods) {
         dlc_checked = false; // Refresh the picker/status even if a removed DLC folder aborts launch.
-        auto plan = Prepare(launch_profile, paths);
+        auto plan = Prepare(launch_profile, paths, launch_profile.SelectedStereo(ReadSystem()), bypass_mods);
         Reload();
         game_process = Launch(plan);
         session_game_info = std::move(plan.game_support_info);
@@ -1263,7 +1291,11 @@ struct App {
         snprintf(code, sizeof(code), "0x%08lX", crash->code);
         ImGui::PushTextWrapPos(0);
         ImGui::TextWrapped("Bldbrne-VR closed because of %s (code %s).", crash->reason.c_str(), code);
-        Hint("Your saves were backed up. Copy the support info into a bug report.");
+        if (crash->code == VR::SoftSave::RecoveryExitCode)
+            Hint("The game closed to protect your saves. Restart to retry recovery. If this "
+                 "continues, keep your backups and use Save backups or contact support.");
+        else
+            Hint("Your saves were backed up. Copy the support info into a bug report.");
         ImGui::PopTextWrapPos();
         if (!crash->lines.empty()) {
             ImGui::TextColored(gold, "LAST PROBLEMS IN THE LOG");
@@ -1628,6 +1660,7 @@ struct App {
     // Extras: the launch options outside the game's VR page (Launcher Profile), then the
     // launcher's own vr.ini rows (Settings).
 #include "ui_extras.inl"
+#include "ui_online.inl"
     // Sharper skies and sharper weapons (sky_upscale.h): the game's sky, moon and cloud
     // textures, and its weapons' (2x), upscaled by the bundled Real-ESRGAN, once, from the
     // player's own game folder; the game uses them while sky_detail is on (its default), else and
@@ -1711,6 +1744,7 @@ struct App {
 #include "ui_setting_rows.inl"
     void OpenSearchPlace(int target) {
         if (target < 0) show_backups = true;
+        else if (target == 4) OpenModLibrary();
         else page = target;
     }
 #include "ui_settings_places.inl"
@@ -1750,7 +1784,7 @@ struct App {
                 RequireStopped();
                 if (!edits.empty())
                     throw std::runtime_error("Save or reload your edits before importing.");
-                if (auto file = PickPath(window_handle, false, L"Import VR settings", L"*.ini")) {
+                if (auto file = PickPath(window_handle, false, L"Import settings", L"*.ini")) {
                     auto incoming = Read(*file);
                     if (incoming.find('\0') != incoming.npos)
                         throw std::runtime_error("Choose a text vr.ini file.");
@@ -1762,16 +1796,17 @@ struct App {
         ImGui::SameLine();
         if (Button("Reset defaults"))
             ImGui::OpenPopup("Restore defaults?");
-        Details("Restore defaults for all VR settings.");
-        ImGui::SameLine();
-        const auto category_label = std::string(categories[category]) + " defaults";
-        if (Button(category_label.c_str()))
-            CategoryDefaults(categories[category]);
-        Details("Restore the game defaults for this tab. Save to apply. Launch options stay as they are.");
+        Details("Restore defaults for all settings.");
+        if (needle.empty()) {
+            ImGui::SameLine();
+            if (Button(DefaultsLabel(categories[category]).c_str()))
+                CategoryDefaults(categories[category]);
+            Details("Restore defaults for this section only. Save to apply. Launch options stay as they are.");
+        }
         ImGui::EndDisabled();
         Hint("Reset restores every VR option.");
         if (Modal("Discard changes?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-            ImGui::TextUnformatted("Discard unsaved VR settings and reload the file?");
+            ImGui::TextUnformatted("Discard unsaved settings and reload the file?");
             if (Button("Discard")) {
                 Try([&] { Reload(); });
                 ImGui::CloseCurrentPopup();
@@ -1836,8 +1871,8 @@ struct App {
         ImGui::SameLine();
         const bool installable = !Working() && available && downloaded && !running;
         ImGui::BeginDisabled(!installable);
-        const bool install = installable ? UpdateButton("Install & restart",{S(190),update_action.y})
-                                         : Button("Install & restart",{S(190),update_action.y});
+        const bool install = installable ? UpdateButton("Install now",{S(190),update_action.y})
+                                         : Button("Install now",{S(190),update_action.y});
         if (install && !preview)
             Try([&] {
                 RequireStopped();
@@ -1879,10 +1914,10 @@ struct App {
         if (HunterTheme::Link("View releases"))
             Try([&] { OpenPath(L"https://github.com/bldbrne-vr/bldbrne-vr/releases"); });
     }
-    static ModResult ReviewMod(const fs::path& game, const Mods::Package& pkg, std::string note = {}) {
+    static ModResult ReviewMod(const fs::path& game, const Mods::Package& pkg, std::string note = {}, Mods::Options options = {}) {
         ModResult result{pkg, {}, std::move(note)};
         // Keep Disable and Remove reachable even if the imported data cannot be scanned.
-        try { result.report = Mods::Scan(game, pkg); }
+        try { result.report = Mods::Scan(game, pkg, options); }
         catch (const std::exception& e) { result.report.conflicts.emplace_back(e.what()); }
         return result;
     }
@@ -1897,20 +1932,28 @@ struct App {
         mod_note = std::move(note);
         confirm_mod_removal = false;
     }
-    void ImportMod(const fs::path& zip) {
+    void ImportMod(fs::path zip, std::string token = {}, size_t folder = 0) {
         if (game_folder_needed || build_checked.empty())
-            throw std::runtime_error("On Play, choose your Bloodborne game folder, then open Mods to import the ZIP.");
+            throw std::runtime_error("On Play, choose your Bloodborne game folder, then open Mods to import the archive.");
         const auto game = Mods::GameRoot(build_checked);
-        StartModTask("Importing " + PathText(zip.filename()) + "...", [game, zip] {
-            return ReviewMod(game, Mods::Import(game, zip), "Imported and disabled. Review the files before enabling.");
+        StartModTask("Checking " + PathText(zip.filename()) + "...", [game, zip, token, folder] {
+            if (token.empty()) {
+                auto preview = Mods::PreviewZip(zip);
+                if (preview.NeedsChoice()) return ModResult{{}, {}, {}, std::move(preview)};
+            }
+            return ReviewMod(game, Mods::Import(game, zip, token, folder),
+                             "Imported and disabled. Review the files before enabling.");
         });
         mod_game = game;
+        mod_zip = {};
         mod_selection.reset();
     }
-    static constexpr const char* mod_import_hint = "Drop a mod ZIP here, or choose one to import. Imported mods start disabled.";
+    static constexpr const char* mod_import_hint = "Drop a ZIP or 7z here, or choose one to import. Imported mods start disabled.";
     void RefreshMods() {
         const auto game = Mods::GameRoot(build_checked);
         if (game != mod_game) {
+            mod_zip = {};
+            confirm_without_mods = false;
             mod_game = game;
             mod_refresh = true;
             mod_selection.reset();
@@ -1920,15 +1963,24 @@ struct App {
             mod_refresh = false;
             mods.clear();
             mod_list_ok = false;
-            Try([&] { mods = Mods::List(game); mod_list_ok = true; });
+            Try([&] { mods = Mods::List(game); PreviewModOrder(); mod_list_ok = true; });
+            play_mod_count = mod_list_ok ? int(std::count_if(mods.begin(), mods.end(),
+                [](const auto& pkg) { return pkg.enabled; })) : -1;
+            play_mod_count_dirty = false;
         }
     }
     void PickModZip() {
-        if (auto file = PickPath(window_handle, false, L"Bloodborne mod ZIP", L"*.zip")) ImportMod(*file);
+        if (auto file = PickPath(window_handle, false, L"Bloodborne mods (ZIP, 7z)", L"*.zip;*.7z")) ImportMod(*file);
     }
-    void CheckMod(const Mods::Package& pkg) {
+    void CheckMod(const Mods::Package& pkg, Mods::Options options = {}) {
         StartModTask("Checking " + PathText(pkg.path.stem()) + "...",
-                     [game=mod_game,pkg] { return ReviewMod(game,pkg); }, ModAccess::Read);
+                     [game=mod_game,pkg,options] { return ReviewMod(game,pkg,{},options); }, ModAccess::Read);
+    }
+    void ApplyMod(const Mods::Package& pkg) {
+        StartModTask("Applying mod priorities...", [game=mod_game,pkg,report=mod_report] {
+            Mods::Apply(game, pkg, report);
+            return ReviewMod(game, pkg, "Mod priorities saved for the next launch.");
+        });
     }
     void ToggleMod(const Mods::Package& pkg) {
         const auto title = PathText(pkg.path.stem());
@@ -1942,7 +1994,7 @@ struct App {
         const auto title = PathText(pkg.path.stem());
         StartModTask("Removing " + title + "...", [game=mod_game,pkg,title] {
             Mods::Remove(game, pkg);
-            return ModResult{{}, {}, "Removed the imported copy of " + title + ". Your ZIP was kept."};
+            return ModResult{{}, {}, "Removed the imported copy of " + title + ". Your archive was kept."};
         });
     }
 #include "ui_mods.inl"
@@ -1976,13 +2028,15 @@ struct App {
         if (invalid_mod_drop) {
             invalid_mod_drop = false;
             page = 4;
-            error = "Drop one mod ZIP at a time. You can also use Import ZIP.";
+            error = "Drop one archive at a time. You can also use Import mod.";
         }
         if (!dropped_mod.empty()) {
             const auto zip = std::move(dropped_mod);
             dropped_mod.clear();
             page = 4;
-            Try([&] { ImportMod(zip); });
+            if (ModPreviewActive())
+                error = "Apply or discard your mod changes before dropping another archive.";
+            else Try([&] { ImportMod(zip); });
         }
         theme_art.Load(device.Get());
         auto size = ImGui::GetIO().DisplaySize;
@@ -1995,8 +2049,8 @@ struct App {
         ImGui::BeginChild("sidebar", {S(205), 0});
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {S(10),S(7)});
         const float sidebar_center = DrawSidebar(size, !edits.empty(), bool(available), [&](int i) {
-            if (i == 4 && page != 4) { mod_refresh = true; mod_selection.reset(); }
-            page = i;
+            if (i == 4) OpenModLibrary();
+            else page = i;
         });
         const float utility_inset = sidebar_center-S(71);
         const ImVec2 utility_button{S(142),S(30)};
@@ -2134,18 +2188,18 @@ struct App {
                 quit = true;
             else {
                 close_edit_summary = CloseEditSummary();
-                ImGui::OpenPopup("Unsaved VR settings");
+                ImGui::OpenPopup("Unsaved settings");
                 close_requested = false;
             }
         }
-        if (ImGui::IsPopupOpen("Unsaved VR settings")) {
+        if (ImGui::IsPopupOpen("Unsaved settings")) {
             // The native window border follows the outer edge even as the text wraps or DPI changes.
             ImGui::SetNextWindowSize({S(424), 0});
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {S(20), S(16)});
             ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, S(1));
             ImGui::PushStyleColor(ImGuiCol_Border, {.42f, .36f, .28f, 1});
             ImGui::PushFont(brand_font);
-            const bool open = ImGui::BeginPopupModal("Unsaved VR settings", nullptr,
+            const bool open = ImGui::BeginPopupModal("Unsaved settings", nullptr,
                 ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings);
             ImGui::PopFont();
             ImGui::PopStyleColor();
@@ -2499,13 +2553,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                 break;
             }
             const bool waiting_for_tooltip = HunterTheme::tooltip_pending && !IsIconic(window_handle);
-            if (!preview)
-                MsgWaitForMultipleObjectsEx(0, nullptr,
-                                            repaint > 0  ? 16
-                                            : waiting_for_tooltip ? 24
-                                            : app.Working() ? 100
-                                                         : 1000,
-                                            QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            if (!preview) {
+                DWORD wait_ms = repaint > 0 ? 16 : waiting_for_tooltip ? 24 : app.Working() ? 100 : 1000;
+                if (app.password_copied_until) {
+                    const auto left = std::chrono::ceil<std::chrono::milliseconds>(
+                        *app.password_copied_until - std::chrono::steady_clock::now());
+                    wait_ms = static_cast<DWORD>(std::clamp<std::chrono::milliseconds::rep>(
+                        left.count(), 0, wait_ms));
+                }
+                MsgWaitForMultipleObjectsEx(0, nullptr, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                if (app.password_copied_until && std::chrono::steady_clock::now() >= *app.password_copied_until) {
+                    app.password_copied_until.reset();
+                    repaint = std::max(repaint, 1);
+                }
+            }
             MSG msg{};
             while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
                 TranslateMessage(&msg);
@@ -2559,7 +2620,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                 preview_step == 2 && preview_frames % 4 == 1) {
                 Capture(preview_dir / "update-available.png");
                 app.downloaded = true;
-                app.update_status = "Update downloaded. Select Install & Restart when ready.";
+                app.update_status = "Update downloaded. Select Install now when ready.";
             }
             if (preview && ++preview_frames % 4 == 0 && mods_preview) {
                 Capture(preview_dir / "mods.png");

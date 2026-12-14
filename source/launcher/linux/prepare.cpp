@@ -343,8 +343,20 @@ int main() try {
         Json reply = Json::array();
         const bool detailed = request.value("details",false);
         std::optional<Mods::Package> selection;
-        if (action == "import") selection=Mods::Import(root,request.at("zip").get<std::string>());
-        else if (action != "list") {
+        const Mods::Options options{request.value("mode", std::string{}), request.value("position", -1)};
+        if (action == "import" || action == "select-zip") {
+            const fs::path zip = request.at("zip").get<std::string>();
+            if (action == "import" && detailed) {
+                const auto preview = Mods::PreviewZip(zip);
+                if (preview.NeedsChoice()) {
+                    std::cout << Json{{"zip",zip.string()}, {"folders",preview.folders},
+                                      {"bbhost_folders",preview.bbhost_folders},
+                                      {"token",preview.token}, {"skipped",preview.skipped}}.dump();
+                    return 0;
+                }
+            }
+            selection=Mods::Import(root,zip,request.value("token",std::string{}),request.value("folder",size_t{}));
+        } else if (action != "list") {
             const fs::path path = request.at("package").get<std::string>();
             const auto packages = Mods::List(root);
             const auto it = std::find_if(packages.begin(), packages.end(),
@@ -352,23 +364,33 @@ int main() try {
             if (it == packages.end()) throw std::runtime_error("The mod list changed. Refresh it.");
             if (action == "remove") Mods::Remove(root, *it);
             else if (action == "review") selection=*it;
-            else if (action == "toggle") {
+            else if (action == "toggle" || action == "apply-order") {
                 Mods::Report report{};
                 report.overrides = request.at("overrides").get<std::vector<std::string>>();
                 report.has_file_list = request.at("has_file_list");
-                selection=Mods::Toggle(root,*it,report);
+                report.options = options;
+                report.reviewed = request.value("reviewed", std::string{});
+                if (action == "apply-order") {
+                    Mods::Apply(root, *it, report);
+                    selection = *it;
+                } else selection=Mods::Toggle(root,*it,report);
             } else throw std::runtime_error("Unknown mod operation.");
         }
         Json review;
         if (selection && (detailed || action=="review")) {
             Mods::Report report;
-            try { report=Mods::Scan(root,*selection); }
+            try { report=Mods::Scan(root,*selection,action=="review" ? options : Mods::Options{}); }
             catch(const std::exception& e) {
                 if(!detailed) throw;
                 report.conflicts.emplace_back(e.what());
             }
             review={{"files",report.files},{"shared",report.shared},{"conflicts",report.conflicts},
-                    {"overrides",report.overrides},{"has_file_list",report.has_file_list}};
+                    {"bbhost_extras",report.bbhost_extras},
+                    {"overrides",report.overrides},{"has_file_list",report.has_file_list},
+                    {"cautions",report.cautions},{"warnings",report.warnings},{"resolved",report.resolved},{"reviewed",report.reviewed},
+                    {"mode",report.options.mode},{"position",report.options.position},
+                    {"positions",report.positions},{"pending",report.pending},
+                    {"priority_changed",report.priority_changed}};
             if(!detailed) { std::cout << review.dump(); return 0; }
         }
         for (const auto& package : Mods::List(root))
@@ -404,10 +426,12 @@ int main() try {
         });
     if (action == "inspect") {
         std::cout << Json{{"title", title}, {"version", version}, {"dlc_found", found},
+                          {"enabled_mods", Mods::EnabledCount(root)},
                           {"addon_root", dlc.scan.entries.empty() ? std::string{} : dlc.root.string()}}.dump();
         return 0;
     }
-    Mods::CheckForLaunch(root, {});
+    const bool bypass_mods = request.value("bypass_mods", false);
+    Mods::CheckForLaunch(root, {}, bypass_mods);
     const int hz = request.at("hz");
     const bool native = request.at("native");
     auto patch = PatchIntelSfx(PatchForVersion(request.at("patch"), version), exe, request.value("sfx", true));
@@ -422,6 +446,7 @@ int main() try {
         ini = VR::Ini::ApplyEdits(ini, {{"play_style", style}});
     }
     Json env = Json::object();
+    if (bypass_mods) env["VR_SKIP_MANAGED_MODS"] = "1";
     const std::string views = request.value("views", std::string("auto"));
     if (views == "multiview" || views == "layers") env["VR_NATIVE_VIEWS"] = views;
     if (request.value("free_camera", false)) env["VR_FREE_CAMERA"] = "1";

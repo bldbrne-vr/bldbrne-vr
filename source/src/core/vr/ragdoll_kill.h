@@ -27,7 +27,7 @@
 //    hunter's (c0000) stays as the game plays it;
 //  - what to do on each of the enemy's updates after the kill (wait for its death animation, cut
 //    it, or keep it);
-//  - the chance (melee_ragdoll_vanilla_pct, 18% by default) that a kill which would go limp keeps
+//  - the chance (melee_ragdoll_vanilla_pct, 13% by default) that a kill which would go limp keeps
 //    the game's own death animation and ragdoll anyway: one roll per kill (never for a charged
 //    attack's kill nor the Stake Driver's blast: those always go limp where the death can);
 //  - the push: the blade's velocity at the hit, as momentum, spread over the ragdoll's bodies by
@@ -260,10 +260,11 @@ inline const char* StepName(Step s) {
 // this chance instead: its death animation plays to its end and the game's own ragdoll takes over
 // there (event 228), nothing switched, no push. One roll per kill: drawn the first time the kill
 // would go limp and kept for it (a second blow of a multi-hit attack on the same enemy, or another
-// of its updates, never rolls again). 0 = always at once, 100 = never. 18 by default (about one
-// kill in five or six; 15 from 2026-10-08, 22 from 2026-10-09, 18 since 2026-11-09). A charged
-// attack's kill and the Stake Driver's blast never roll (2026-11-09).
-constexpr std::int32_t DefaultVanillaPct = 18;
+// of its updates, never rolls again). 0 = always at once, 100 = never. 13 by default (about one
+// kill in eight; 15 from 2026-10-08, 22 from 2026-10-09, 18 from 2026-11-09, 13 since 2026-12-13:
+// the user, "can we change the 18% to be 14%?", then "change it from 14% to 13%"). A charged attack's kill and the Stake Driver's
+// blast never roll (the user, 2026-11-09).
+constexpr std::int32_t DefaultVanillaPct = 13;
 
 // splitmix64: small, fast, good enough for a die (every seed, 0 too, gives a full-period stream).
 // The game side seeds one once at install; the tests seed their own.

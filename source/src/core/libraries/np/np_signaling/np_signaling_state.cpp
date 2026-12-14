@@ -9,6 +9,7 @@
 #include <string_view>
 
 #include "common/logging/log.h"
+#include "common/render_diagnostic.h"
 #include "common/singleton.h"
 #include "core/libraries/error_codes.h"
 #include "core/libraries/kernel/kernel.h"
@@ -18,6 +19,24 @@
 #include "core/libraries/np/np_error.h"
 #include "core/libraries/np/np_signaling/np_signaling_state.h"
 #include "core/libraries/np/np_signaling/np_signaling_stubs.h"
+
+namespace {
+// log/coop.txt (every build): the direct link between two games, as the co-op notes need it when
+// two PCs do not connect (the user, 2026-12-13).
+std::string CoopAddr(u32 addr_nbo, u16 port_nbo) {
+    const auto* b = reinterpret_cast<const u8*>(&addr_nbo);
+    return fmt::format("{}.{}.{}.{}:{}", b[0], b[1], b[2], b[3],
+                       static_cast<u16>((port_nbo >> 8) | (port_nbo << 8)));
+}
+template <typename... Args>
+void CoopLink(fmt::format_string<Args...> f, Args&&... args) noexcept {
+    try {
+        Common::RenderDiagnostic::WriteCoop(
+            "direct link: " + fmt::format(f, std::forward<Args>(args)...));
+    } catch (...) {
+    }
+}
+} // namespace
 
 namespace Libraries::Np::NpSignaling {
 
@@ -712,6 +731,13 @@ void CloseConnectionAndDispatchDead(s32 conn_id, s32 error_code) {
         if (ci.state == ConnState::Inactive || ci.dead_fired) {
             return;
         }
+        CoopLink("'{}' at {} ended ({}); heard from them: {}", OnlineIdToString(ci.online_id),
+                 CoopAddr(ci.addr, ci.port),
+                 error_code == ORBIS_NP_SIGNALING_ERROR_TIMEOUT ? "timed out"
+                 : error_code == ORBIS_NP_SIGNALING_ERROR_TERMINATED_BY_PEER ? "closed by them"
+                 : error_code == ORBIS_NP_SIGNALING_ERROR_TERMINATED_BY_MYSELF ? "closed by us"
+                                                                            : "ended",
+                 ci.last_peer_rx_us != 0 ? "yes" : "NEVER (their packets did not reach us)");
         SetConnStateLocked(ci, ConnState::Inactive);
         ci.dead_fired = true;
         CancelAllCalloutsLocked(ci);
@@ -756,6 +782,7 @@ void EstablishConnection(s32 conn_id, bool peer_activated_hint) {
             ArmStepCalloutLocked(ci, kKeepaliveIntervalMs * 1000);
             ci.last_peer_rx_us = NowUs();
             first_establish = true;
+            CoopLink("'{}' at {} is UP", OnlineIdToString(ci.online_id), CoopAddr(ci.addr, ci.port));
 
             if (ci.addr != 0 && ci.port != 0) {
                 established_pkt = MakeControlLocked(ci, ControlKind::Established);
@@ -931,6 +958,7 @@ void ProcessPendingActivations() {
         if (!resolved) {
             LOG_WARNING(Lib_NpSignaling, "peer '{}' endpoint unresolved; connection {} 30s timeout",
                         act.peer_online_id, act.conn_id);
+            CoopLink("no address known for '{}'", act.peer_online_id);
             continue;
         }
 
@@ -944,6 +972,8 @@ void ProcessPendingActivations() {
             it->second.port = peer_port;
             SendActivationRequestLocked(it->second);
             already_established = it->second.state == ConnState::Established;
+            CoopLink("we start sending to '{}' at {}", act.peer_online_id,
+                     CoopAddr(peer_addr, peer_port));
             LOG_INFO(Lib_NpSignaling, "connection {} sent local activation to '{}' at {:#x}:{}{}",
                      act.conn_id, act.peer_online_id, peer_addr, sceNetNtohs(peer_port),
                      act.start_handshake ? "" : " (existing connection)");
@@ -1130,6 +1160,13 @@ static void PS4_SYSV_ABI StepCalloutHandler(u64 arg) {
                     pkt.nonce = static_cast<u64>(now_us);
                 }
                 SendHandshakeLocked(ci, pkt);
+                // The activation went once (ProcessPendingActivations); the peer's offers are
+                // dropped until it arrives (HandleHandshakePacket: no connection). Over the
+                // internet that one packet may meet a router not yet open to us (the user's
+                // two-PC test, 2026-12-13): it goes again with each retry until the peer answers.
+                if (ci.is_initiator && !ci.peer_activated) {
+                    SendActivationRequestLocked(ci);
+                }
             }
             ArmStepCalloutLocked(ci, kHandshakeRetransmitMs * 1000);
         }
@@ -1235,6 +1272,7 @@ void HandleControlPacket(u32 from_addr, u16 from_port, const SignalingControl& p
                 ci.npid.handle = ci.online_id;
                 g_connections[conn_id] = std::move(ci);
                 g_npid_to_conn[MakeCtxNpIdKey(ctx_id, g_connections[conn_id].npid)] = conn_id;
+                CoopLink("'{}' reached us first, from {}", from_id, CoopAddr(from_addr, from_port));
                 LOG_INFO(Lib_NpSignaling,
                          "Control: ActivationRequest from '{}' -> created answerer connection {}",
                          from_id, conn_id);
@@ -1323,8 +1361,7 @@ void SendStunPing(s32 ctx_id) {
         return;
     }
 
-    const u32 server_addr = Stubs::MmServerAddr();
-    const u16 server_udp = Stubs::MmServerUdpPort();
+    const auto [server_addr, server_udp] = Stubs::MmServerEndpoint();
 
     if (server_addr == 0 || server_udp == 0) {
         LOG_WARNING(Lib_NpSignaling, "ctxId={} skipped (server_addr={:#x} udp_port={})", ctx_id,

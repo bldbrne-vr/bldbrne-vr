@@ -39,6 +39,7 @@
 #include "core/vr/bow.h"
 #include "core/vr/call_beyond.h"
 #include "core/vr/muzzle_flash.h"
+#include "core/vr/bloodborne_coop.h"
 #include "core/vr/fog_impulse.h"
 #include "core/vr/game_area.h"
 #include "core/vr/bow_channel.h"
@@ -2525,6 +2526,91 @@ bool SpawnClipEffect(u8* chr, s32 ffx, s32 dummy) {
     return true;
 }
 
+// The flat screen with our graphics (no headset): the hunter's gunshot parts the fog as in VR
+// (fog_impulse.h Gun, published as GunEmitterHook does). Read only: the game's own emitter matrix,
+// the first bullet of a shot, our own gun launcher. Installed only with VR off (InstallFlatGunFog).
+namespace {
+constexpr float FlatGunRadiusScale = 1.35f;
+constexpr float FlatGunStrengthScale = 1.18f;
+std::unique_ptr<Xbyak::CodeGenerator> g_flat_fog_code;
+void PS4_SYSV_ABI FlatGunFogHook(u8* out, u8* /*saved_ymm*/, u8* launcher) {
+    if (out == nullptr || !Plausible(launcher) ||
+        Read<s32>(launcher + OffsetLauncherCategory) != CategoryGun) {
+        return;
+    }
+    const u32 ours = CoopOurHandle();
+    if (ours == 0 || Read<u32>(launcher + OffsetLauncherOwner) != ours) {
+        return; // not the hunter's gun (NPCs' shots never parted the fog in VR either)
+    }
+    const float index_f = Read<float>(out + ShotIndexFromOut);
+    if (!std::isfinite(index_f) || static_cast<s32>(index_f) != 0) {
+        return; // a fan's later bullets: one wake a shot
+    }
+    const G::GunInfo info = G::GunOfBehavior(Read<s32>(launcher + OffsetLauncherBid));
+    if (info.family == G::Family::None || info.family == G::Family::Sprayer) {
+        return; // a flame is no shot
+    }
+    const s64 now = NowNs();
+    if (!FogImpulse::combat.Ready(now)) {
+        return;
+    }
+    const auto* const rows = reinterpret_cast<const float*>(out);
+    const B::Vec3 dir = G::FlightOfRows(rows);
+    const std::array<float, 3> at{rows[3], rows[7], rows[11]};
+    if (!std::isfinite(at[0]) || !std::isfinite(at[1]) || !std::isfinite(at[2]) ||
+        !std::isfinite(dir.x) || !std::isfinite(dir.y) || !std::isfinite(dir.z)) {
+        return;
+    }
+    const bool cannon = info.family == G::Family::Cannon || info.family == G::Family::ChurchCannon;
+    // A little stronger than in VR (the user, 12-14, in flat: "a little stronger"): a wider
+    // split, and the shot's push up to full.
+    auto puff = FogImpulse::Gun(at, {dir.x, dir.y, dir.z}, cannon);
+    puff.radius *= FlatGunRadiusScale;
+    puff.strength = std::min(1.0f, puff.strength * FlatGunStrengthScale);
+    FogImpulse::combat.Publish(now, GameArea::Slot().load(std::memory_order_relaxed), puff);
+    static std::atomic<u32> logs{0};
+    if (logs.fetch_add(1, std::memory_order_relaxed) < 6) {
+        LOG_INFO(Core, "VR fog (flat): a gunshot parts the fog at ({:.2f},{:.2f},{:.2f}){}", at[0],
+                 at[1], at[2], cannon ? " (cannon)" : "");
+    }
+}
+} // namespace
+
+void InstallFlatGunFog(VAddr base, u64 size) {
+    static bool done = false;
+    if (done || VR::IsEnabled()) {
+        return;
+    }
+    done = true;
+    auto* const module = reinterpret_cast<u8*>(base);
+    if (size <= EmitSigRva + EmitSig.size() || !Matches(module, EmitSigRva, EmitSig)) {
+        LOG_WARNING(Core, "VR fog (flat): the emitter window differs; gunshots leave the fog alone");
+        return;
+    }
+    try {
+        using namespace Xbyak::util;
+        g_flat_fog_code = std::make_unique<Xbyak::CodeGenerator>(1024);
+        auto& c = *g_flat_fog_code;
+        void* const host = Hook::EmitHostCallStub(
+            c, reinterpret_cast<void*>(&FlatGunFogHook), EmitSig.data() + EmitLead, EmitLen,
+            reinterpret_cast<u64>(module + EmitResumeRva), rax, &rbx);
+        c.align(16);
+        auto* const entry = const_cast<u8*>(c.getCurr());
+        c.lea(rax, ptr[rbp + EmitOutSlot]);
+        c.jmp(host, Xbyak::CodeGenerator::T_NEAR);
+        c.ready();
+        u8* const at = module + EmitSiteRva;
+        if (!Hook::MakeWritable(at, EmitLen)) {
+            LOG_ERROR(Core, "VR fog (flat): could not make the emitter site writable");
+            return;
+        }
+        Hook::WriteJump(at, EmitLen, entry);
+        LOG_INFO(Core, "VR fog (flat): gunshots part the fog");
+    } catch (const Xbyak::Error& e) {
+        LOG_ERROR(Core, "VR fog (flat): gunshot hook not generated ({})", e.what());
+    }
+}
+
 void InstallGun(VAddr base, u64 size) {
     if (g_base != nullptr) {
         return;
@@ -3106,6 +3192,10 @@ std::array<bool, 5> g_bow_rows_made{};
 
 // The launch tail: an arrow of the hunter's Bowblade inside the window BowOverShot / BowOverTick
 // opened takes its private row.
+bool BowPierceArmedNow() {
+    return g_bow_row == BowRow::Pierce && NowNs() <= g_bow_row_until && !g_dry_run;
+}
+
 void BowOverLaunch(u8* p) {
     if (g_bow_row == BowRow::None || p == nullptr) {
         return;
@@ -4282,6 +4372,10 @@ const u8* GunWeaponParamRow(s32 weapon) {
     WeaponRowOut out{};
     g_weapon_row(&out, weapon);
     return Plausible(out.row, 2) ? out.row : nullptr;
+}
+
+bool GunBowPierceArmed() {
+    return BowPierceArmedNow();
 }
 
 } // namespace VR::Bloodborne

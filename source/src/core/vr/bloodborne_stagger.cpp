@@ -19,6 +19,7 @@
 
 #include "common/logging/log.h"
 #include "core/vr/amygdalan_hook.h"
+#include "core/vr/bloodborne_coop.h"
 #include "core/vr/bloodborne_layout.h"
 #include "core/vr/bloodborne_melee.h"
 #include "core/vr/bloodborne_ragdoll.h"
@@ -273,13 +274,55 @@ const char* EndName(S::Shortener::End e) {
     return "?";
 }
 
+// Co-op: an enemy's time as another player's game runs it (his hold, his visceral's slow motion:
+// core/vr/coop_pose.h EnemyRate), so it stands still on every game. Each lasts as long as his
+// packets say and runs out by itself. The last slot is the test's (bloodborne_body.cpp
+// VR_COOP_TEST_SLOW): a rate of this copy's own, sent to the others as a feature's is.
+struct RateSlot {
+    std::atomic<u64> chr{0};
+    std::atomic<float> rate{1.0f};
+    std::atomic<s64> until_ns{0};
+};
+constexpr size_t RemoteRates = 4;
+std::array<RateSlot, RemoteRates + 1> g_rate_slots;
+bool g_receive_only = false; // a flat copy: the others' holds alone
+bool g_ragdoll_admitted = false; // ... and their living ragdolls' enemy (the ragdoll hooks are in)
+
+// What the slots say of this character: `own` the test's, the return the other players'.
+float SlotRates(const u8* chr, float& own) {
+    const u64 key = reinterpret_cast<u64>(chr);
+    float remote = 1.0f;
+    for (size_t i = 0; i < g_rate_slots.size(); ++i) {
+        RateSlot& r = g_rate_slots[i];
+        if (r.chr.load(std::memory_order_relaxed) != key) {
+            continue;
+        }
+        if (NowNs() >= r.until_ns.load(std::memory_order_relaxed)) {
+            u64 expected = key;
+            r.chr.compare_exchange_strong(expected, 0); // ran out: its own time again
+            continue;
+        }
+        (i == RemoteRates ? own : remote) *= r.rate.load(std::memory_order_relaxed);
+    }
+    return remote;
+}
+
 void PS4_SYSV_ABI StaggerHook(u8* chr, u8* saved_ymm) {
     float dt{};
     std::memcpy(&dt, saved_ymm, sizeof(dt)); // xmm0: the frame time about to be stored
     const u8* const world = Read<const u8*>(g_base + WorldChrManRva);
-    if (!Plausible(world) || Read<u8*>(world + OffsetMainPlayer) != chr) {
+    if (g_receive_only || !Plausible(world) || Read<u8*>(world + OffsetMainPlayer) != chr) {
         // Compose the visceral's time scale with the Arm's standing hold or ragdoll recovery.
-        const float partner = VisceralPullPartnerRate(chr) * ArmHookAnimationRate(chr);
+        float partner = g_receive_only ? (g_ragdoll_admitted ? ArmHookAnimationRate(chr) : 1.0f)
+                                       : VisceralPullPartnerRate(chr) * ArmHookAnimationRate(chr);
+        const float remote = SlotRates(chr, partner);
+        if (partner != 1.0f) {
+            CoopEnemyRateNote(chr, partner); // (the other players' games hold it too)
+        } else {
+            // (Only where nothing of ours runs it: a throw another game sent plays here in our
+            // own ragdoll with our own rates, and his must not stack on them.)
+            partner = remote;
+        }
         if (partner != 1.0f && std::isfinite(dt)) {
             const float scaled = dt * partner;
             std::memcpy(saved_ymm, &scaled, sizeof(scaled));
@@ -345,12 +388,26 @@ void PS4_SYSV_ABI StaggerHook(u8* chr, u8* saved_ymm) {
 
 } // Anonymous namespace
 
+namespace {
+void InstallStagger(VAddr base, u64 size, bool receive_only);
+}
+
 void InstallStaggerSpeed(VAddr base, u64 size) {
+    InstallStagger(base, size, false);
+}
+
+void InstallStaggerForFlatCoop(VAddr base, u64 size) {
+    InstallStagger(base, size, true);
+}
+
+namespace {
+void InstallStagger(VAddr base, u64 size, bool receive_only) {
     if (g_code || g_installed) {
         return;
     }
     auto* const module = reinterpret_cast<u8*>(base);
     g_base = module;
+    g_receive_only = receive_only;
     g_log = std::getenv("VR_STAGGER_LOG") != nullptr;
     const float shorten = VR::GetSettings().stagger_shorten_ms;
     const bool pull = VisceralPullWanted(); // the interactive visceral rides on the same detour
@@ -359,9 +416,11 @@ void InstallStaggerSpeed(VAddr base, u64 size) {
                         VR::GetSettings().cinematic_ladder_skip_speed > 1.0f;
     const bool living_ragdoll = AmygdalanHook::Enabled() ||
                                 (MeleePhysicalWanted() && RagdollUpdateHooked());
-    if (!(shorten > 0.0f) && !pull && !ladder && !living_ragdoll && !MeleePhysicalWanted()) {
-        LOG_INFO(Core, "VR stagger: stagger_shorten_ms=0, the game's staggers (not installed)");
-        return;
+    if (!receive_only && !(shorten > 0.0f) && !pull && !ladder && !living_ragdoll &&
+        !MeleePhysicalWanted()) {
+        // (Nothing of our own rides on it: installed for the other players' holds alone.)
+        LOG_INFO(Core, "VR stagger: stagger_shorten_ms=0, the game's staggers");
+        g_receive_only = receive_only = true;
     }
     if (size <= WorldChrManRva + 8) {
         LOG_WARNING(Core, "VR stagger: eboot too small ({:#x}); not installed", size);
@@ -396,6 +455,21 @@ void InstallStaggerSpeed(VAddr base, u64 size) {
         c.align(16);
         auto* const entry = const_cast<u8*>(c.getCurr());
         Xbyak::Label skip, main_player, to_host;
+        // (Co-op: one another player's game holds, and the test's.)
+        for (RateSlot& slot : g_rate_slots) {
+            c.mov(rax, reinterpret_cast<u64>(&slot.chr));
+            c.cmp(r13, qword[rax]);
+            c.je(to_host, Xbyak::CodeGenerator::T_NEAR);
+        }
+        if (receive_only) {
+            if (RagdollUpdateHooked()) { // (a flat copy: the enemy of a ragdoll another game sent)
+                c.mov(rax, reinterpret_cast<u64>(ArmHookTargetSlot()));
+                c.cmp(r13, qword[rax]);
+                c.je(to_host, Xbyak::CodeGenerator::T_NEAR);
+                g_ragdoll_admitted = true;
+            }
+            c.jmp(skip, Xbyak::CodeGenerator::T_NEAR);
+        }
         c.mov(rax, reinterpret_cast<u64>(VisceralPullWorldSlot()));
         c.cmp(qword[rax], 0);
         c.jne(to_host, Xbyak::CodeGenerator::T_NEAR);
@@ -442,6 +516,11 @@ void InstallStaggerSpeed(VAddr base, u64 size) {
         LOG_ERROR(Core, "VR stagger: code emission failed ({}); not installed", error.what());
         return;
     }
+    if (receive_only) {
+        LOG_INFO(Core, "VR stagger: installed at {:#x} (ChrIns::Update frame time) for co-op alone: "
+                       "an enemy another player holds stands still here too", SiteRva);
+        return;
+    }
     LOG_INFO(Core,
              "VR stagger: installed at {:#x} (ChrIns::Update frame time): hit staggers "
              "(a000_020000-020399) end {:.0f} ms sooner (played up to x{:.2f} from their start){}",
@@ -449,9 +528,54 @@ void InstallStaggerSpeed(VAddr base, u64 size) {
              pull ? "; the interactive visceral's hold (visceral_pull; freehand: the world's too)"
                   : "");
 }
+} // Anonymous namespace
 
 bool IsStaggerSpeedInstalled() {
-    return g_installed;
+    return g_installed && !g_receive_only;
+}
+
+bool StaggerHoldsRagdolls() {
+    return g_installed && (!g_receive_only || g_ragdoll_admitted);
+}
+
+void StaggerTestSlow(u8* chr, float rate) {
+    RateSlot& r = g_rate_slots[RemoteRates];
+    r.rate.store(rate, std::memory_order_relaxed);
+    r.until_ns.store(chr != nullptr ? NowNs() + 3'600'000'000'000LL : 0, std::memory_order_relaxed);
+    r.chr.store(reinterpret_cast<u64>(chr), std::memory_order_release);
+}
+
+bool StaggerRemoteRate(u8* chr, float rate, float hold_s) {
+    if (!g_installed || chr == nullptr || !std::isfinite(rate) || !std::isfinite(hold_s)) {
+        return false;
+    }
+    const u64 key = reinterpret_cast<u64>(chr);
+    const s64 now = NowNs();
+    RateSlot* slot = nullptr;
+    for (size_t i = 0; i < RemoteRates; ++i) { // its own slot, else one that ran out
+        RateSlot& r = g_rate_slots[i];
+        const u64 held = r.chr.load(std::memory_order_relaxed);
+        if (held == key) {
+            slot = &r;
+            break;
+        }
+        if (slot == nullptr && (held == 0 || now >= r.until_ns.load(std::memory_order_relaxed))) {
+            slot = &r;
+        }
+    }
+    if (slot == nullptr) {
+        return false; // four held at once already
+    }
+    if (rate == 1.0f || hold_s <= 0.0f) {
+        if (slot->chr.load(std::memory_order_relaxed) == key) {
+            slot->chr.store(0, std::memory_order_release);
+        }
+        return true;
+    }
+    slot->rate.store(std::clamp(rate, 0.0f, 2.5f), std::memory_order_relaxed);
+    slot->until_ns.store(now + static_cast<s64>(std::min(hold_s, 1.5f) * 1e9f), std::memory_order_relaxed);
+    slot->chr.store(key, std::memory_order_release);
+    return true;
 }
 
 } // namespace VR::Bloodborne

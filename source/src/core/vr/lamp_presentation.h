@@ -43,7 +43,7 @@ class Presentation {
         return selection && *selection == Key(model) && revision && submitted == revision;
     }
     std::optional<Request> Confirm(Model& model, int row = -1) const {
-        if (!Ready(model) || row < -1 || row >= model.Count())
+        if (!Ready(model) || row < -1 || row >= model.Count() || (row >= 0 && !model.Enabled(row)))
             return {};
         if (row >= 0)
             model.focus = row;

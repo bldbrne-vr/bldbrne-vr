@@ -92,4 +92,17 @@ struct ArmLashState {
 // (do not fall back to an invisible grip-to-tip chord). Excludes the bare handle.
 bool WhipWipePoints(u8* chr, std::span<VR::Body::Vec3> points, int& count);
 
+// Co-op (TRIAL): the simulated chain on the other players' screens (core/vr/coop_pose.h Chain).
+// WhipCoopSend: our chain's points to the other players, while it is driven (the body's 30 Hz
+// send). WhipCoopPacket: a side-channel packet that is a chain (receive thread; false: not one).
+// WhipCoopRemoteTick: another player's hunter at his pose copy: finds his whip part for the
+// detour. InstallWhipForFlatCoop: VR is off: the detour alone, for the others' chains.
+void WhipCoopSend(s64 now_ns);
+// A weapon part posed bone by bone outside the whip code (the bowstring): those bones' locals as
+// just written, for the other players (`part`: 0..3 = the hunter's part slots 11..14).
+void WhipCoopPublishBones(s32 variation, s32 part, s32 first, s32 n, const VR::Body::QsTransform* bones);
+bool WhipCoopPacket(u32 addr, u16 port, const u8* data, size_t size);
+void WhipCoopRemoteTick(u8* chr, u32 addr, u16 port);
+void InstallWhipForFlatCoop(VAddr base, u64 size);
+
 } // namespace VR::Bloodborne

@@ -6,11 +6,13 @@
 // https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
 // and meet the conditions of the licence you choose.
 
+#include "core/vr/coop_pose.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -24,6 +26,7 @@
 #include "core/vr/bloodborne_headshot.h"
 #include "core/vr/bloodborne_push.h"
 #include "core/vr/bloodborne_ragdoll.h"
+#include "core/vr/bloodborne_seamless.h"
 #include "core/vr/bloodborne_tuning.h"
 #include "core/vr/bloodborne_visceral_pull.h"
 #include "core/vr/visceral_pull.h"
@@ -131,6 +134,31 @@ std::unique_ptr<Xbyak::CodeGenerator> g_code;
 
 // HP bonus (the stub reads g_hp_mult through its address).
 float g_hp_mult = 1.0f;
+
+// Co-op (TRIAL): while every player in the session runs this build, the enemies' most health is
+// raised through the same product (the user, 2026-12-08: bosses +66%, the others +44%). The stub
+// looks at g_coop_hp_on alone (0: nothing more); the table is the pose tick's (CoopEnemyHpTick).
+alignas(8) std::atomic<u32> g_coop_hp_on{0};
+constexpr size_t CoopHpMax = 1024;
+// Publish the guest address and its percentage together. A concurrent table refresh
+// cannot pair one enemy's address with a different entry's multiplier.
+constexpr u64 CoopAddressMask = (u64{1} << 48) - 1;
+std::array<std::atomic<u64>, CoopHpMax> g_coop_hp_entries{};
+std::atomic<u32> g_coop_hp_count{0};
+std::atomic<u64> g_coop_hp_calls{0}, g_coop_hp_asked{0};
+
+float PS4_SYSV_ABI CoopEnemyHpMult(u64 manager) {
+    g_coop_hp_asked.fetch_add(1, std::memory_order_relaxed);
+    const u32 n = std::min<u32>(g_coop_hp_count.load(std::memory_order_acquire), CoopHpMax);
+    for (u32 i = 0; i < n; ++i) {
+        const u64 entry = g_coop_hp_entries[i].load(std::memory_order_relaxed);
+        if ((entry & CoopAddressMask) == manager) {
+            g_coop_hp_calls.fetch_add(1, std::memory_order_relaxed);
+            return 1.0f + static_cast<float>(entry >> 48) / 100.0f;
+        }
+    }
+    return 1.0f;
+}
 std::atomic<u64> g_hp_calls{0};
 MaxHpRateFn g_max_hp_rate = nullptr; // trampoline into the original
 bool g_hp_installed = false;
@@ -513,7 +541,7 @@ bool InstallHpBonus(u8* module, u64 size, int pct, bool wcm_ok) {
     // Entry: call the original, then scale the product for the main player's manager only.
     c.align(16);
     auto* const entry = const_cast<u8*>(c.getCurr());
-    Xbyak::Label done;
+    Xbyak::Label done, other;
     c.push(rbx); // rsp is 16-byte aligned at the call below
     c.mov(rbx, rdi);
     c.mov(rax, reinterpret_cast<u64>(tramp));
@@ -526,12 +554,25 @@ bool InstallHpBonus(u8* module, u64 size, int pct, bool wcm_ok) {
     c.test(rax, rax);
     c.jz(done);
     c.cmp(rbx, ptr[rax + OffsetSpEffects]);
-    c.jne(done);
+    c.jne(other);
     c.mov(rax, reinterpret_cast<u64>(&g_hp_mult));
     c.vmulss(xmm0, xmm0, ptr[rax]);
     c.mov(rax, reinterpret_cast<u64>(&g_hp_calls));
     c.lock();
     c.inc(qword[rax]);
+    c.jmp(done);
+    c.L(other);
+    // Co-op: another character's manager, only while the enemies' boost is on.
+    c.mov(rax, reinterpret_cast<u64>(&g_coop_hp_on));
+    c.cmp(dword[rax], 0);
+    c.je(done);
+    c.sub(rsp, 16);
+    c.vmovss(ptr[rsp], xmm0);
+    c.mov(rdi, rbx);
+    c.mov(rax, reinterpret_cast<u64>(&CoopEnemyHpMult));
+    c.call(rax);
+    c.vmulss(xmm0, xmm0, ptr[rsp]);
+    c.add(rsp, 16);
     c.L(done);
     c.pop(rbx);
     c.ret();
@@ -802,6 +843,8 @@ void InstallTuning(VAddr base, u64 size) {
         LOG_ERROR(Core, "VR tuning: code emission failed ({}); nothing installed",
                   error.what());
     }
+    InstallCoopEnemyHp(base, size); // co-op (TRIAL): the enemies' health with a partner
+    InstallSeamless(base, size);    // co-op: a boss kill keeps the session
 }
 
 void TuningUpdate(u8* player) {
@@ -862,6 +905,198 @@ u32 PlayerDamageEvents(s64& last_steady_ns) {
 RangedHits PlayerRangedHits() {
     return {g_gun_hits.load(std::memory_order_acquire),
             g_thrown_hits.load(std::memory_order_acquire)};
+}
+
+// ---- Co-op: the enemies' health while a partner is here (TRIAL) ---------------------------------
+namespace {
+constexpr u64 CoopEnemyInsVtableRva = 0x538EBC0; // (as bloodborne_melee.cpp)
+constexpr u64 CoopBossMenuRva = 0x5562878;       // the three boss bars' handles (as the melee's)
+bool g_coop_boss_layout = false;
+Coop::HpPolicy g_local_policy{66, 44};
+
+void CoopHpSetup(u8* module, u64 size) {
+    static bool done = false;
+    if (done) {
+        return;
+    }
+    done = true;
+    constexpr u8 boss_load[] = {0x8b, 0x47, 0x08, 0xb9, 0x5c, 0x16, 0, 0, 0x48, 0x03, 0x0d, 0xa4, 0x3d, 0xb3, 0x03};
+    constexpr u8 boss_loop[] = {0x83, 0xfa, 2, 0x7f, 0x0f, 0xff, 0xc2, 0x39, 1, 0x48, 0x8d, 0x49, 0x14, 0x75, 0xf1};
+    g_coop_boss_layout = size >= CoopBossMenuRva + sizeof(void*) &&
+                         !std::memcmp(module + 0x1a2eac5, boss_load, sizeof(boss_load)) &&
+                         !std::memcmp(module + 0x1a2eae0, boss_loop, sizeof(boss_loop));
+    // vr.ini coop_boss_hp_pct / coop_enemy_hp_pct; VR_COOP_HP=<boss %>,<enemy %> for tests (0,0 = off).
+    int boss = VR::GetSettings().coop_boss_hp_pct, enemy = VR::GetSettings().coop_enemy_hp_pct;
+    if (const char* env = std::getenv("VR_COOP_HP")) {
+        int b, e;
+        if (std::sscanf(env, "%d,%d", &b, &e) == 2) {
+            boss = b;
+            enemy = e;
+        }
+    }
+    g_local_policy = {static_cast<u16>(std::clamp(boss, 0, 300)),
+                      static_cast<u16>(std::clamp(enemy, 0, 300))};
+}
+} // namespace
+
+bool CanApplyCoopHp() {
+    return g_hp_installed && g_coop_boss_layout;
+}
+
+Coop::HpPolicy LocalCoopHpPolicy() {
+    return g_local_policy;
+}
+
+void CoopEnemyHpTick(const Coop::HpPolicy* policy) {
+    static Coop::HpPolicy applied{};
+    // `prev_on`: the boost as the last pass left it; `after`: passes still to run once it went off
+    // (the healths brought back), then idle. (A review, 2026-12-09: the first form armed the
+    // countdown on every pass and never went idle.)
+    static bool prev_on = false;
+    static int after = 0;
+    if (!g_hp_installed || g_base == nullptr) {
+        return;
+    }
+    const bool on = policy && (policy->boss || policy->enemy);
+    if (!on && !prev_on && after <= 0) {
+        return; // (the idle path)
+    }
+    if (!on && prev_on) {
+        // A load may temporarily remove WorldChrMan. Stop consulting its old managers now;
+        // the restoration passes resume once the native enemy list exists again.
+        g_coop_hp_on.store(0, std::memory_order_release);
+    }
+    u8* const mgr = Read<u8*>(g_base + WorldChrManRva);
+    u8* const blocks = Plausible(mgr) ? Read<u8*>(mgr + 0x08) : nullptr;
+    if (!Plausible(blocks)) {
+        return;
+    }
+    const auto next = on ? *policy : applied;
+    const float boss_mult = 1.0f + next.boss / 100.0f, enemy_mult = 1.0f + next.enemy / 100.0f;
+    const float old_boss = 1.0f + applied.boss / 100.0f, old_enemy = 1.0f + applied.enemy / 100.0f;
+    std::array<u32, 3> boss{};
+    if (const u8* const menu = g_coop_boss_layout ? Read<const u8*>(g_base + CoopBossMenuRva) : nullptr;
+        Plausible(menu)) {
+        for (size_t i = 0; i < 3; ++i) {
+            boss[i] = Read<u32>(menu + 0x165c + i * 0x14);
+        }
+    }
+    u32 n = 0;
+    int bosses = 0, raised = 0, lowered = 0, odd = 0;
+    const s32 block_count = std::clamp(Read<s32>(blocks + 0x18), 0, 62);
+    for (s32 block = 0; block < block_count + 2; ++block) {
+        u8* const set = Read<u8*>(mgr + 0x850 + 8 * block);
+        if (!Plausible(set)) {
+            continue;
+        }
+        const s32 count = Read<s32>(set);
+        u8* const entries = Read<u8*>(set + 0x08);
+        if (count <= 0 || count > 0x4000 || !Plausible(entries)) {
+            continue;
+        }
+        for (s32 slot = 0; slot < count; ++slot) {
+            u8* const chr = Read<u8*>(entries + 0x38 * slot);
+            if (!Plausible(chr) || Read<u8*>(chr) != g_base + CoopEnemyInsVtableRva) {
+                continue;
+            }
+            u8* const data = DataModule(chr);
+            const u64 manager = Read<u64>(chr + OffsetSpEffects);
+            if (data == nullptr || manager == 0) {
+                continue;
+            }
+            const u32 handle = Read<u32>(chr + 0x08);
+            const s32 hp = Read<s32>(data + OffsetHp);
+            const s32 max = Read<s32>(data + OffsetMaxHp);
+            if (hp <= 0 || max <= 0) {
+                continue;
+            }
+            const bool is_boss = handle != 0 && (handle == boss[0] || handle == boss[1] || handle == boss[2]);
+            // The game works an enemy's most health out when it wakes, not every update: the same
+            // sum here (its base x the product), written only over a number that is that sum's.
+            const s32 base = Read<s32>(data + OffsetBaseMaxHp);
+            const float product = g_max_hp_rate(reinterpret_cast<void*>(manager), false);
+            if (base > 0 && std::isfinite(product) && product > 0.0f) {
+                const auto sum = [&](float m) {
+                    return std::max(1, static_cast<s32>(static_cast<float>(base) * (product * m)));
+                };
+                const s32 plain = std::max(1, static_cast<s32>(static_cast<float>(base) * product));
+                // (Either of ours counts as ours: a boss is a regular enemy until its bar is up.)
+                const s32 as_enemy = sum(enemy_mult), as_boss = sum(boss_mult);
+                const s32 want = on ? (is_boss ? as_boss : as_enemy) : plain;
+                if (max != want && (max == plain || max == as_enemy || max == as_boss ||
+                                    max == sum(old_boss) || max == sum(old_enemy))) {
+                    // Its health keeps its share of the most (full stays full, half stays half):
+                    // never a heal or a kill from the boost coming or going.
+                    const s32 scaled = hp >= max ? want
+                                                 : std::clamp(static_cast<s32>(std::llround(
+                                                                  static_cast<double>(hp) * want / max)),
+                                                              1, want);
+                    std::memcpy(data + OffsetMaxHp, &want, sizeof(want));
+                    std::memcpy(data + OffsetHp, &scaled, sizeof(scaled));
+                    ++(want > max ? raised : lowered);
+                } else if (max != want) {
+                    ++odd;
+                }
+            }
+            if (on && n < CoopHpMax && manager <= CoopAddressMask) {
+                bosses += is_boss;
+                const u64 pct = is_boss ? next.boss : next.enemy;
+                g_coop_hp_entries[n].store(manager | (pct << 48), std::memory_order_relaxed);
+                ++n;
+            }
+        }
+    }
+    g_coop_hp_count.store(on ? n : 0, std::memory_order_release);
+    g_coop_hp_on.store(on ? 1 : 0, std::memory_order_release);
+    static u32 told_n = ~0u;
+    static int told_bosses = -1;
+    static int ticks = 0;
+    static const bool hp_log = std::getenv("VR_COOP_HP_LOG") != nullptr;
+    if (on != prev_on || raised + lowered > 0 || (on && (n != told_n || bosses != told_bosses)) ||
+        (hp_log && on && ++ticks % 20 == 0)) {
+        told_n = n;
+        told_bosses = bosses;
+        LOG_INFO(Core, "VR coop HP: the boost is {}: {} enemies ({} of them bosses); most health raised on {}, "
+                       "brought back on {}, {} with a number that is not the game's sum (left alone); "
+                       "{} of {} lookups were enemies so far",
+                 on ? "on" : "off", n, bosses, raised, lowered, odd, g_coop_hp_calls.load(std::memory_order_relaxed),
+                 g_coop_hp_asked.load(std::memory_order_relaxed));
+    }
+    if (on) {
+        applied = next;
+        prev_on = true;
+        after = 0;
+        return;
+    }
+    // (A few more passes after it goes off, for enemies that wake late; then idle.)
+    if (prev_on) {
+        after = 6;
+    }
+    prev_on = false;
+    --after;
+}
+
+void InstallCoopEnemyHp(VAddr base, u64 size) {
+    auto* const module = reinterpret_cast<u8*>(base);
+    if (module == nullptr) {
+        return;
+    }
+    if (!g_hp_installed) {
+        // A flat copy (InstallTuning is the VR build's): the product's detour alone, no bonus.
+        const bool wcm_ok = size > WorldChrManRva + 8 && ProvesWorldChrMan(module);
+        g_base = module;
+        try {
+            if (!g_code) {
+                g_code = std::make_unique<Xbyak::CodeGenerator>(2048);
+            }
+            g_hp_installed = InstallHpBonus(module, size, 0, wcm_ok);
+        } catch (const Xbyak::Error& error) {
+            LOG_ERROR(Core, "VR coop HP: code emission failed ({})", error.what());
+        }
+    }
+    if (g_hp_installed) {
+        CoopHpSetup(module, size);
+    }
 }
 
 } // namespace VR::Bloodborne

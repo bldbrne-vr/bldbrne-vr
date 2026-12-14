@@ -1303,10 +1303,10 @@ struct Settings {
     bool evasion_feedback{true};       // haptics: a knock at a wall, a whoosh on a near miss
     s32 player_hp_bonus_pct{Assists::DefaultHpBonus}; // extra max HP for the hunter, %
     // Blood Vials the game's own refill (a death, a lamp) adds when it leaves none carried and
-    // none stored, 1..8 (core/vr/vial_refill.h; offline only).
+    // none stored, 1..8 (core/vr/vial_refill.h; solo, online or offline).
     s32 empty_vial_refill{Lamps::DefaultVialsWhenOut};
     // Quicksilver Bullets a refill (a death, a lamp) tops the carried ones up to when it leaves
-    // fewer carried and none stored, 0..20, 0 = none (core/vr/vial_refill.h; offline only).
+    // fewer carried and none stored, 0..20, 0 = none (core/vr/vial_refill.h; solo, online or offline).
     s32 low_bullet_refill{Lamps::DefaultBulletsWhenLow};
     // Weapon voice lines (core/vr/weapon_voice.h): a weapon's line the first time it comes to hand
     // (with the default motion controls, first person); its volume in % (0..200); the lines heard
@@ -1324,9 +1324,9 @@ struct Settings {
     float melee_ragdoll_impulse{1.0f};
     // The chance (%) that such a kill keeps the game's own death anyway (its death animation, the
     // game's ragdoll at its end, no push): one roll per kill (core/vr/ragdoll_kill.h RollVanilla).
-    // 18 by default (about one kill in six; 22 before 2026-11-09, 15 before 2026-10-09), 0 = always
+    // 13 by default (about one kill in eight), 0 = always
     // at once, 100 = never. Read at each kill; vr.ini only (no VR page row).
-    s32 melee_ragdoll_vanilla_pct{18};
+    s32 melee_ragdoll_vanilla_pct{13};
     s32 dodge_iframes_extra{Assists::DefaultDodgeFrames};
     // Lean i-frames (core/vr/bloodborne_iframes.h IframesLeanGrant): a quick sideways or backward
     // lean of the head (the lean_dodge_speed / _dist_m thresholds) makes the hunter invulnerable
@@ -1341,6 +1341,7 @@ struct Settings {
     bool lean_250_seen{false}; // the one-time lean_iframes_ms 180 / 200 -> 250 migration ran
     bool lean_118_seen{false}; // the one-time lean_dodge_speed 1.3 -> 1.18 migration ran
     bool ragdoll_18_seen{false}; // the one-time melee_ragdoll_vanilla_pct 22 -> 18 migration ran
+    bool ragdoll_13_seen{false}; // ... and 18 (or the short-lived 14) -> 13 (2026-12-13)
     bool lean_112_seen{false}; // the one-time 1.18 m/s, 0.15 m -> 1.12 m/s, 0.12 m migration ran
     // the one-time 1.12 m/s, 0.12 m, 250 ms -> 1.08 m/s, 0.11 m, 270 ms migration ran (0.9.4)
     bool lean_108_seen{false};
@@ -1351,6 +1352,7 @@ struct Settings {
     // the one-time lean_dodge_speed 1.00 -> 0.96 and lean_iframes_ms 270 -> 280 migration ran
     bool lean_096_seen{false};
     bool lean_0925_seen{false}; // migrated the previous 0.96 m/s default once
+    bool lean_0895_seen{false}; // migrated the previous 0.925 m/s default once
     // the one-time lean_iframes_cooldown_ms 480 -> 470 migration ran
     bool lean_cd_470_seen{false};
     bool heavy_130_seen{false}; // the one-time heavy_windup_deg 110 -> 130 migration ran
@@ -1464,6 +1466,36 @@ struct Settings {
     // core/vr/bloodborne_woods_shadows.cpp FogStateTick; a death reloads nothing); it was read at
     // start before.
     bool fog_banks{false};
+    // --flat-graphics only (vr.ini flat_fine_fog, default on): the fog grid at 240 x 136 x 96 cells
+    // (3.4 times the headset's): the flat screen has the whole card. 0: the headset's grid.
+    bool flat_fine_fog{true};
+    // --flat-graphics only (vr.ini flat_fps, default 120; the user, 2026-12-08: "the 16:9 session
+    // should run at 120fps"): the most frames a second on the flat screen (30..480).
+    int flat_fps{120};
+    // The flat screen's small FPS counter at the start (vr.ini flat_fps_counter; the user,
+    // 2026-12-13: "a tiny fps counter for flat"): the emulator's own (F10 shows or hides it).
+    bool flat_fps_counter{false};
+    // The new lamp shadows on the flat screen (vr.ini flat_light_shadows; the user, 2026-12-14:
+    // "can we turn off the new shadows for flat? ... so they do not take up any resources at
+    // all"): off by default; light_shadows stays the headset's. Off: their level is 0, so no mask,
+    // cubes, blocker grid or edge pass is made and the lamp shaders carry none of it.
+    bool flat_light_shadows{false};
+    // --flat-graphics only (vr.ini flat_res=<width>x<height>, e.g. 2560x1440; empty: the game's
+    // own 1920x1080): the size the game renders at on the flat screen (16:9, multiples of 8).
+    int flat_width{0};
+    int flat_height{0};
+    // Co-op (TRIAL; vr.ini coop_boss_hp_pct, coop_enemy_hp_pct; the user, 2026-12-08): with a
+    // partner who runs this build, bosses and the other enemies have this much more health
+    // (0..300; 0 and 0: off).
+    int coop_boss_hp_pct{66};
+    int coop_enemy_hp_pct{44};
+    // Seamless co-op (vr.ini coop_seamless; the user, 2026-12-11): a boss kill keeps the session
+    // while every player runs a build of ours with it on.
+    bool coop_seamless{true};
+    // Allow connections (vr.ini coop_allow_joins, the VR page's Co-op tab; the user, 2026-12-13):
+    // with co-op with friends and the game online, our Beckoning Bell rings by itself out in the
+    // world (no Insight), so a friend's Small Resonant Bell brings them in. Live.
+    bool coop_allow_joins{false};
     // The ground mist (shader_recompiler/ir/passes/air_light.h Mist): drifting fog low over the
     // ground where the area has it (Mist::AreaShare: the Forbidden Woods). It takes the moonlight's
     // colour, so it shows with moon_shafts on. Acts at once.
@@ -1649,6 +1681,16 @@ void LoadSettings();
 
 void SetEnabled(bool enabled);
 [[nodiscard]] bool IsEnabled();
+// The flat screen with our graphics (--flat-graphics: vr.ini is read, no headset, no VR camera, no
+// hands): GraphicsOn() is what the renderer's lighting, shadow and fog features ask instead of
+// IsEnabled(). Features that need two eyes or the headset keep asking IsEnabled().
+void SetFlatGraphics(bool on);
+[[nodiscard]] bool FlatFineFog();
+// The flat screen's frame rate cap with --flat-graphics (vr.ini flat_fps); 0 without it.
+[[nodiscard]] int FlatFps();
+// The flat screen's render size with --flat-graphics (vr.ini flat_res); false: the game's own.
+[[nodiscard]] bool FlatRes(unsigned& width, unsigned& height);
+[[nodiscard]] bool GraphicsOn();
 
 // The kind of game menu that is open, for the UI layer (FrameTag::ui_class).
 enum class UiClass : u8 {
@@ -1956,7 +1998,9 @@ CameraOverride OnCameraTick(float game_pitch, float game_yaw, float game_vfov, b
 // so the frames drawn from here are the game's own (native stereo keeps the game's projection,
 // the presenter shows the virtual screen). Leaves the driving state, the camera gap and its
 // timing as they are (no tick): VR comes back exactly as before, with the next OnCameraTick.
-void OnGameCamera(float game_vfov, float game_aspect);
+// (Returns the new record's id. The flat screen with our graphics makes one a frame from its pose
+// hook, bloodborne_body.cpp OnPoseWrittenFlat: the renderer's per-frame keys move on.)
+u64 OnGameCamera(float game_vfov, float game_aspect);
 // The render-camera hook's final position for camera record `id` (game units).
 void SetRecordRenderPosition(u64 id, const Vec3& position);
 // Presenter: eligibility plus consumption of a fresh camera-relative walking stick (x right,
@@ -1992,6 +2036,25 @@ void SetRecordPlayerBones(u64 id, const std::array<Vec3, PlayerBoneCount>& bones
 // Renderer: record `id`'s bones into `out` (false when they were not computed for it); asks for
 // the next ones either way.
 bool RecordPlayerBones(u64 id, std::array<Vec3, PlayerBoneCount>& out);
+// The flat screen with our graphics: his place and his two weapon bones (R_Weapon, L_Weapon, as
+// offsets from his place like the records' bones) from the game's own update of him
+// (bloodborne_body.cpp OnPoseWrittenFlat). Read back blended between the game's last two updates:
+// the screen draws faster than the game moves him, and his place read as it stands made the fog's
+// wake blink as he walked or swung (the user, 2026-12-14). Never set in VR.
+// right_model/left_model: the same bones in his own (model) space, so a hand's speed can be told
+// apart from his turning: turning on the spot swept the hands round him and read as a swing, a push
+// the fog then closed back over ("even if I just rotate the hunter", the user, 2026-12-14).
+// How big the right hand's weapon is for the fog's swing split (1 ordinary, more for the big ones:
+// fog_impulse.h SwingSizeOf), set from the game's tick; the fog grid widens and lengthens the
+// swing's blast by it (the user, 2026-12-14: "when I use a big weapon I want the fog to split
+// further ahead/more widely").
+void SetSwingSize(float size);
+float SwingSize();
+void SetFlatPose(const Vec3& hunter, const Vec3* right, const Vec3* left,
+                 const Vec3* right_model = nullptr, const Vec3* left_model = nullptr);
+// False: none in the last 250 ms. right/left may be null; they are left alone without bones.
+// hand_speed (2, may be null): each hand's speed along the ground in his own space (m/s), -1 unknown.
+bool FlatPoseNow(Vec3& hunter, Vec3* right, Vec3* left, float* hand_speed = nullptr);
 // The lamp shadows' other casters (light_shadow.h SceneMaps): live enemies' and NPCs' hurtbox
 // capsules near him (world, game units), grouped by body, nearest first. Only on request, like
 // his bones: the renderer asks (RecordShadowCasters), the render-camera hook gathers them.

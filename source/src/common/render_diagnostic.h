@@ -58,6 +58,11 @@ void Write(std::string_view message) noexcept;
 // render-diagnostics.txt by SetGame, and kept for the crash reports (Game: "Game: unknown" before).
 void SetGame(std::string line) noexcept;
 std::string Game();
+// log/coop.txt: what co-op with friends did this launch (the relays, the addresses STUN saw,
+// friends seen, summons, joins, the direct link between the games), kept in releases so a player
+// can send it when two PCs do not connect (the user, 2026-12-13). A new file each launch, the
+// last one's kept as coop.previous.txt; never the password. Independent of NO_LOGS.
+void WriteCoop(std::string_view message) noexcept;
 // log/headset.json: the size each eye's image the headset asks for, written at every start (the
 // launcher warns when it is too large to render). Replaces the previous launch's file.
 void WriteHeadset(std::string_view system, unsigned width0, unsigned height0, unsigned width1,

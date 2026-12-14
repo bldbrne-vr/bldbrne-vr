@@ -325,10 +325,8 @@ static void ReceiveThreadMain() {
             if (rtt_us < 0) {
                 rtt_us = 0;
             }
-            {
-                SignalingMutexGuard lock;
-                RecordRttSampleLocked(static_cast<s32>(pong.conn_id), rtt_us);
-            }
+            SignalingMutexGuard lock;
+            RecordRttSampleLocked(static_cast<s32>(pong.conn_id), rtt_us);
             continue;
         }
         if (nbytes == sizeof(SignalingHandshake) &&
@@ -391,8 +389,7 @@ static void PingThreadMain() {
         }
 
         if (Stubs::Matching2Enabled()) {
-            const u32 server_addr = Stubs::MmServerAddr();
-            const u16 server_port = Stubs::MmServerUdpPort();
+            const auto [server_addr, server_port] = Stubs::MmServerEndpoint();
 
             for (const auto& cs : contexts) {
                 if (server_addr == 0 || server_port == 0) {

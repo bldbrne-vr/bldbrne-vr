@@ -12,9 +12,12 @@
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <utility>
 #include "common/logging/log.h"
+#include "core/libraries/np/friends/friends_coop.h"
 #include "core/vr/bloodborne_lamps.h"
 #include "core/vr/bloodborne_menu.h"
+#include "core/vr/bloodborne_solo.h"
 #include "core/vr/hook_util.h"
 #include "core/vr/lamp_channel.h"
 #include "core/vr/soft_save.h"
@@ -112,6 +115,12 @@ bool Row(int id, ReturnRow& out) {
     Function<RowFn>(0x1f26b40)(&out, id);
     return Plausible(out.row, 2) && Read<s32>(out.row + 4) == id;
 }
+// Online: IsOnlineMode, registered at 0x134337e, reads GameMan+0x1590.
+bool Online() {
+    auto* game = Global(GameMan);
+    return Plausible(game) && Read<u8>(game + 0x1590) != 0;
+}
+bool SoloRefill();
 const char* PlayerBlock(u8* player) {
     if (!Globals() || !Plausible(player) || Read<u8*>(Global(WorldChr) + 0x60) != player)
         return "player or managers unavailable";
@@ -120,10 +129,13 @@ const char* PlayerBlock(u8* player) {
         return "player effect function changed";
     if (Read<s32>(player + 0x78) != 0)
         return "multiplayer guest";
-    // Conservative until the active-peer predicate is runtime-verified: IsOnlineMode, registered
-    // at 0x134337e, reads GameMan+0x1590. Never treat 'host' alone as single-player.
-    if (Read<u8>(Global(GameMan) + 0x1590) != 0)
-        return "online/multiplayer mode";
+    // Another player in the world never counts as single-player (online alone does: PartnerHere).
+    // The one exception is the host of a co-op with friends that stays together (the user,
+    // 2026-12-13: "Can we make this work too?"): a travel is a load the session is kept through,
+    // and the partner follows him (core/vr/bloodborne_seamless.cpp). Travel only: the offer has
+    // no Rest (Offer::rest).
+    if (PartnerHere() && !(SeamlessKept() && Libraries::Np::Friends::Enabled()))
+        return "another player in the world";
     u8* modules = Read<u8*>(player + 0x3b0);
     if (!Plausible(modules))
         return "player modules unavailable";
@@ -184,8 +196,7 @@ void GrantIfOut(u8* storage, int count) {
     if (!ready || refill_failed)
         return;
     u8* data = Global(GameData);
-    u8* game = Global(GameMan);
-    if (!Plausible(data) || !Plausible(game) || Read<u8>(game + 0x1590) != 0)
+    if (!Plausible(data) || !Plausible(Global(GameMan)) || PartnerHere())
         return;
     u8* pgd = Read<u8*>(data + 8);
     if (!Plausible(pgd) || !Plausible(storage) || Read<u8*>(pgd + 0x5b0) != storage)
@@ -203,6 +214,8 @@ void GrantIfOut(u8* storage, int count) {
                  carried.value_or(-1), stored.value_or(-1), room);
         return;
     }
+    if (!SoloRefill())
+        return;
     const int result = Function<AddItemFn>(0x14cdfd0)(egd, 0x40000000, 1000, grant, 1, 0, 1);
     const auto after = Count(egd, vial);
     const auto stock_after = CountInventory(storage, vial);
@@ -222,8 +235,7 @@ int GrantBulletsIfLow(u8* storage, int count) {
     if (!ready || bullet_refill_failed || count <= 0)
         return 0;
     u8* data = Global(GameData);
-    u8* game = Global(GameMan);
-    if (!Plausible(data) || !Plausible(game) || Read<u8>(game + 0x1590) != 0)
+    if (!Plausible(data) || !Plausible(Global(GameMan)) || PartnerHere())
         return 0;
     u8* pgd = Read<u8*>(data + 8);
     if (!Plausible(pgd) || !Plausible(storage) || Read<u8*>(pgd + 0x5b0) != storage)
@@ -243,6 +255,8 @@ int GrantBulletsIfLow(u8* storage, int count) {
                  carried.value_or(-1), stored.value_or(-1), room, count);
         return 0;
     }
+    if (!SoloRefill())
+        return 0;
     const int result = Function<AddItemFn>(0x14cdfd0)(egd, 0x40000000, 900, grant, 1, 0, 1);
     const auto after = Count(egd, bullet);
     LOG_INFO(Core,
@@ -293,11 +307,12 @@ void InstallVialRefill(u64 size) {
         refill_code = std::move(code);
         Hook::WriteJump(base + RefillEndRva, RefillEndBytes.size(), stub);
         LOG_INFO(Core, "VR vial refill: installed, grant {} (empty_vial_refill) only after native "
-                       "refill leaves carried and storage empty (offline)",
+                       "refill leaves carried and storage empty (offline, or online with nobody else in the "
+                       "world)",
                  VR::EmptyVialRefillCount());
         LOG_INFO(Core, "VR bullet refill: installed, Quicksilver Bullets up to {} "
                        "(low_bullet_refill) after a refill leaves fewer carried and none stored "
-                       "(offline)",
+                       "(offline, or online with nobody else in the world)",
                  VR::LowBulletRefillCount());
     } catch (const Xbyak::Error& e) {
         LOG_ERROR(Core, "VR vial refill: OFF, could not generate completion hook: {}", e.what());
@@ -305,6 +320,10 @@ void InstallVialRefill(u64 size) {
 }
 
 bool Warp(u8* player) {
+    if (request.action == P::Action::Rest && PartnerHere()) {
+        Refuse("no Rest with a partner in the world");
+        return false;
+    }
     const auto* dest = P::ByReturnPoint(request.destination);
     if (!dest || !P::Available(*dest, Flag)) {
         Refuse("destination no longer available");
@@ -344,7 +363,10 @@ bool Warp(u8* player) {
     const auto stock = CountInventory(storage, items[0]);
     // One count for the plan and the grant (the page could change it in between).
     const int vials_when_out = VR::EmptyVialRefillCount();
-    const auto plan = P::PlanVialRest(before[0], stock, room[0], !refill_failed, vials_when_out);
+    // (The free vials as GrantIfOut gives them: offline or alone online; a co-op host's travel with
+    // a partner here plans none.)
+    const auto plan =
+        P::PlanVialRest(before[0], stock, room[0], !refill_failed && !PartnerHere(), vials_when_out);
     if (!vial_transfer_ready || !plan) {
         Refuse("vial replenishment unavailable");
         return false;
@@ -381,8 +403,8 @@ bool Warp(u8* player) {
     // whatever was stored.
     const auto bullet_stock = CountInventory(storage, items[1]);
     const int bullets_when_low = VR::LowBulletRefillCount();
-    const auto bullets = P::PlanBulletRest(before[1], bullet_stock, room[1], !bullet_refill_failed,
-                                           bullets_when_low);
+    const auto bullets = P::PlanBulletRest(before[1], bullet_stock, room[1],
+                                           !bullet_refill_failed && !PartnerHere(), bullets_when_low);
     if (!bullets) {
         Refuse("bullet replenishment unavailable");
         return false;
@@ -458,6 +480,23 @@ template <class T> std::optional<T> SafeRead(const u8* address) {
     if (!Copy(address, &value, sizeof(value)))
         return {};
     return value;
+}
+
+// A native refill may happen outside PlayerBlock and during teardown. Probe
+// guest status only when a bonus is actually owed. A solo respawn can have
+// no hunter yet, but an unreadable hunter must never authorize a grant.
+bool SoloRefill() {
+    const auto* world = Global(WorldChr);
+    if (!world)
+        return !PartnerHere();
+    if (!Plausible(world))
+        return false;
+    const auto player = SafeRead<u8*>(world + 0x60);
+    if (!player)
+        return false;
+    if (*player && (!Plausible(*player) || SafeRead<s32>(*player + 0x78) != 0))
+        return false;
+    return !PartnerHere();
 }
 
 // The lamp object you stand at. Each map's event 7000 registers its lamps as objects with entity
@@ -578,7 +617,8 @@ void LampsEbootLoaded(VAddr address, u64 size) {
     }
     ready = true;
     InstallVialRefill(size);
-    LOG_INFO(Core, "VR lamp: signatures verified; lamp_travel={} (offline only; no save-file IO)",
+    LOG_INFO(Core, "VR lamp: signatures verified; lamp_travel={} (solo, or travel for the host "
+                   "of a co-op with friends that stays together; no save-file IO)",
              P::Enabled());
 }
 // VR_LAMP_TEST_REST=<seconds> (tests only, the mock): a Rest at the lamp last rested at, that
@@ -646,6 +686,43 @@ bool TestRest(u8* player, s64 now) {
     return true;
 }
 
+// VR_LAMP_TEST_TRAVEL=<seconds>:<return point> (tests only, the mock): the lamp page's Travel to that
+// lamp through Warp itself (refills from storage, the respawn setter, the warp effect), that long
+// after the hunter is first let through online: the host of a co-op with friends that stays
+// together (PlayerBlock). No box and no page: those are the same online as offline. Once a run.
+bool TestTravel(u8* player, s64 now) {
+    static const std::pair<s64, int> wanted = [] {
+        const char* const value = std::getenv("VR_LAMP_TEST_TRAVEL");
+        const char* const colon = value != nullptr ? std::strchr(value, ':') : nullptr;
+        const long long seconds = colon != nullptr ? std::atoll(value) : 0;
+        const int lamp = colon != nullptr ? std::atoi(colon + 1) : 0;
+        return seconds > 0 && P::ByReturnPoint(lamp)
+                   ? std::pair<s64, int>{std::min(seconds, 86'400LL) * 1'000'000'000, lamp}
+                   : std::pair<s64, int>{0, 0};
+    }();
+    static s64 first = 0;
+    static bool done = false;
+    if (wanted.first == 0 || done || !Online())
+        return false;
+    if (first == 0)
+        first = now;
+    if (now - first < wanted.first)
+        return false;
+    done = true;
+    request = {};
+    request.action = P::Action::Travel;
+    request.destination = wanted.second;
+    LOG_INFO(Core, "VR lamp: TEST (VR_LAMP_TEST_TRAVEL): the co-op host's Travel to {} through Warp",
+             request.destination);
+    const bool warped = Warp(player);
+    LOG_INFO(Core, "VR lamp: TEST travel {}", warped ? "warped" : "refused");
+    if (warped) {
+        warp_player = player;
+        VR::PublishLampWarp(false);
+    }
+    return true;
+}
+
 void LampsSiteA(u8* player) {
     if (cleanup_arrival.Update(reinterpret_cast<uintptr_t>(player), P::NowNs())) {
         VR::RequestTransitionTextureCleanup(true);
@@ -685,7 +762,7 @@ void LampsSiteA(u8* player) {
     const bool lamp_box =
         modal && MenuIsMessageBox(serial) && Plausible(dialog) && message == LampMessage;
     if (phase == Phase::Idle) {
-        if (TestRest(player, now))
+        if (TestRest(player, now) || TestTravel(player, now))
             return;
         if (serial == seen)
             return;
@@ -722,7 +799,7 @@ void LampsSiteA(u8* player) {
             Refuse("unrecognised dialog selection");
             return;
         }
-        offer = {serial, lamp->ReturnPoint(), P::TravelPages(Flag)};
+        offer = {serial, lamp->ReturnPoint(), P::TravelPages(Flag), !PartnerHere()};
         offered_serial = serial;
         offered_player = player;
         offered_dialog = dialog;
@@ -731,7 +808,12 @@ void LampsSiteA(u8* player) {
         VR::PublishLampBoxHidden(true);
         phase = Phase::Offering;
         started = phase_start = now;
-        LOG_INFO(Core, "VR lamp: offer {} ({} travel pages)", lamp->name, offer.pages.size());
+        std::string first_page;
+        for (const int id : offer.pages.empty() ? std::vector<int>{} : offer.pages[0].destinations)
+            first_page += (first_page.empty() ? "" : ",") + std::to_string(id);
+        LOG_INFO(Core, "VR lamp: offer {} ({} travel pages, the first {}{})", lamp->name,
+                 offer.pages.size(), first_page,
+                 offer.rest ? "" : "; the co-op host's: travel, no Rest");
         return;
     }
     if (player != offered_player) {
