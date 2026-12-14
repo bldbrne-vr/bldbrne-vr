@@ -245,6 +245,16 @@ Thanks to **[ID-Gamer](https://github.com/ID-Gamer)** for the third-person gamep
 
 ## Changelog
 
+### 0.9.86
+
+[Release notes and downloads](https://github.com/bldbrne-vr/bldbrne-vr/releases/tag/v0.9.86)
+
+- **Co-op over the internet should connect now**: both games knock through home routers, so friends on different networks can find each other.
+- **The Beckoning Bell rings anywhere, for free**: no Insight, and it works where you've already beaten the boss.
+- **Flat screen got the fog**, and no more crash at start with DLSS on.
+- **Big weapons part the fog wider**, and the distant mist no longer shimmers.
+- **Whips feel snappier**, safer soft saves, a fresh launcher, and fixes.
+
 ### 0.9.82
 
 [Release notes and downloads](https://github.com/bldbrne-vr/bldbrne-vr/releases/tag/v0.9.82)
