@@ -83,6 +83,17 @@ Bloodborne VR builds on the work of many people. Licences and notices are in
   while our rejoin bells ring. Written here again for our hooks; the sites were checked against
   the game file.
 
+## Chalice Dungeons
+
+- **Noxde**: the community Chalice Dungeon catalog ([Nexus Mods: Bloodborne mod 121](https://www.nexusmods.com/bloodborne/mods/121);
+  the list on [gist.github.com/Noxde](https://gist.github.com/Noxde/a29f699f4175bf315d9bd4baeebefb66)) that the
+  Community Chalice glyphs option downloads while the game runs (not included in the download;
+  `src/core/libraries/np/friends/friends_coop.cpp`).
+
+- **visy** ([github.com/visy/bloodborne_pc_windows_port](https://github.com/visy/bloodborne_pc_windows_port)):
+  the Chalice altar's slot layout as its `docs/party/chalice.md` documents it, which
+  `src/core/libraries/np/friends/community_glyphs.h` follows.
+
 ## VR body, hands and items: ideas and tuning
 
 These projects were inspiration only: the ideas and tuning below were studied and implemented
