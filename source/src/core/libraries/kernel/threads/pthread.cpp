@@ -301,6 +301,11 @@ static void* RunThread(void* arg) {
 int PS4_SYSV_ABI posix_pthread_create_name_np(PthreadT* thread, const PthreadAttrT* attr,
                                               PthreadEntryFunc start_routine, void* arg,
                                               const char* name) {
+    auto* memory = Core::Memory::Instance();
+    if (name && !memory->IsValidMapping(reinterpret_cast<VAddr>(name))) {
+        return POSIX_EFAULT;
+    }
+
     Pthread* curthread = g_curthread;
     auto* thread_state = ThrState::Instance();
     Pthread* new_thread = thread_state->Alloc(curthread);
@@ -349,7 +354,6 @@ int PS4_SYSV_ABI posix_pthread_create_name_np(PthreadT* thread, const PthreadAtt
     new_thread->cancel_enable = true;
     new_thread->cancel_async = false;
 
-    auto* memory = Core::Memory::Instance();
     if (name && memory->IsValidMapping(reinterpret_cast<VAddr>(name))) {
         new_thread->name = name;
     } else {
