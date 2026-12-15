@@ -323,6 +323,7 @@ Id EmitContext::PushF32(u32 index, std::optional<u32> component) {
 }
 Id EmitContext::PushEyeF32(Id left, u32 index, u32 component) {
     return OpSelect(F32[1], left, PushF32(index, component), PushF32(index + 1, component));
+}
 
 void EmitContext::DefinePrivateVars() {
     if (info.uses_ordered_count) {
@@ -792,9 +793,9 @@ void EmitContext::DefineVertexBlock() {
     const bool needs_clip_distance_emulation = sw_stage == SwStage::Vertex &&
                                                hw_stage == HwStage::Vertex &&
                                                profile.needs_clip_distance_emulation;
-    if (stage == HwStage::Vertex && sw_stage == SwStage::Vertex && runtime_info.hw.vs.HonesBlade())
+    if (hw_stage == HwStage::Vertex && sw_stage == SwStage::Vertex && runtime_info.hw.vs.HonesBlade())
         hone_span = DefineOutput(F32[1], VrCut::HoneLocation);
-    if (stage == HwStage::Vertex && sw_stage == SwStage::Vertex && runtime_info.hw.vs.ClipsBlade()) {
+    if (hw_stage == HwStage::Vertex && sw_stage == SwStage::Vertex && runtime_info.hw.vs.ClipsBlade()) {
         AddCapability(spv::Capability::ClipDistance);
         blade_mouth_distance = DefineVariable(TypeArray(F32[1], ConstU32(1u)), spv::BuiltIn::ClipDistance,
                                               spv::StorageClass::Output);

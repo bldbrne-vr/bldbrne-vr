@@ -39,12 +39,12 @@ std::optional<IR::Value> MoonFactor(IR::Block* block, u32 handle, u32 dword) {
         if (v.IsImmediate()) {
             return false;
         }
-        const IR::Inst* i = v.InstRecursive();
+        const IR::Inst* i = v.Inst();
         if (i->GetOpcode() == IR::Opcode::BitCastF32U32) {
             if (i->Arg(0).IsImmediate()) {
                 return false;
             }
-            i = i->Arg(0).InstRecursive();
+            i = i->Arg(0).Inst();
         }
         return i->GetOpcode() == IR::Opcode::ReadConstBuffer && i->Arg(0).IsImmediate() &&
                i->Arg(1).IsImmediate() && i->Arg(0).U32() == handle && i->Arg(1).U32() == dword;
@@ -125,13 +125,13 @@ void MoonShadowPass(IR::Program& program, const RuntimeInfo& runtime_info) {
             ndc_y->IsImmediate()) {
             continue;
         }
-        IR::Inst* const extract = depth->InstRecursive();
+        IR::Inst* const extract = depth->Inst();
         if (extract->GetOpcode() != IR::Opcode::CompositeExtractF32x4 ||
             !extract->Arg(1).IsImmediate() || extract->Arg(1).U32() != 0 ||
             extract->Arg(0).IsImmediate()) {
             continue;
         }
-        IR::Inst* const sample = extract->Arg(0).InstRecursive();
+        IR::Inst* const sample = extract->Arg(0).Inst();
         if ((sample->GetOpcode() != IR::Opcode::ImageSampleImplicitLod &&
              sample->GetOpcode() != IR::Opcode::ImageSampleExplicitLod) ||
             !sample->Arg(0).IsImmediate()) {
@@ -143,7 +143,7 @@ void MoonShadowPass(IR::Program& program, const RuntimeInfo& runtime_info) {
         std::vector<const IR::Inst*> inputs{extract, sample};
         for (const IR::Value* v : {&*ndc_x, &*ndc_y, &uv}) {
             if (!v->IsImmediate()) {
-                inputs.push_back(v->InstRecursive());
+                inputs.push_back(v->Inst());
             }
         }
         if (std::ranges::any_of(inputs,

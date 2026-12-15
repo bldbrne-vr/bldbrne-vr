@@ -424,7 +424,7 @@ public:
     void ForEachImageWithAddress(VAddr cpu_addr, Func&& func) {
         // Upstream #5240, on the fork's page table: every image is registered in the page of its
         // first byte, so only that page is looked at, and only images starting at the address.
-        const auto it = page_table.find(cpu_addr >> Traits::PAGE_BITS);
+        const auto it = page_table.find(cpu_addr >> Traits::PageBits);
         if (it == nullptr) {
             return;
         }

@@ -1034,8 +1034,8 @@ const GraphicsPipeline* PipelineCache::GetVrMotionPipeline(const GraphicsPipelin
     const Shader::Info* fs{};
     for (const auto* stage : base->GetStages()) {
         if (!stage) continue;
-        if (stage->stage == HwStage::Vertex && stage->sw_stage == SwStage::Vertex) vs = stage;
-        else if (stage->stage == HwStage::Fragment && stage->sw_stage == SwStage::Fragment) fs = stage;
+        if (stage->hw_stage == HwStage::Vertex && stage->sw_stage == SwStage::Vertex) vs = stage;
+        else if (stage->hw_stage == HwStage::Fragment && stage->sw_stage == SwStage::Fragment) fs = stage;
         else return nullptr;
     }
     if (!vs || !fs || vs->uses_reserved_motion_varyings || (fs->mrt_mask & (1u << 7)))
@@ -1119,9 +1119,9 @@ const GraphicsPipeline* PipelineCache::GetVrCapturePipeline(const GraphicsPipeli
     }
     for (const auto* stage : base->GetStages()) {
         if (!stage) continue;
-        const bool vertex = stage->stage == HwStage::Vertex && stage->sw_stage == SwStage::Vertex;
+        const bool vertex = stage->hw_stage == HwStage::Vertex && stage->sw_stage == SwStage::Vertex;
         const bool fragment =
-            stage->stage == HwStage::Fragment && stage->sw_stage == SwStage::Fragment;
+            stage->hw_stage == HwStage::Fragment && stage->sw_stage == SwStage::Fragment;
         if (!vertex && !fragment) {
             return remember_none();
         }
@@ -1804,7 +1804,7 @@ std::shared_ptr<Shader::Info> PipelineCache::OwnResources(Shader::Info&& transla
     LOG_INFO(Render_Vulkan,
              "Shader {} {:#x} permutation {}: resources of its own ({} buffers, {} images, {} "
              "samplers; the program's first: {}, {}, {}): its pipelines take its own layout",
-             translated.stage, translated.pgm_hash, perm_idx, translated.buffers.size(),
+             translated.hw_stage, translated.pgm_hash, perm_idx, translated.buffers.size(),
              translated.images.size(), translated.samplers.size(), program_info.buffers.size(),
              program_info.images.size(), program_info.samplers.size());
     return std::make_shared<Shader::Info>(std::move(translated));

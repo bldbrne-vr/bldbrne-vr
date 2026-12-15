@@ -42,7 +42,7 @@ IR::Inst* As(const IR::Value& v, IR::Opcode op) {
     if (v.IsImmediate()) {
         return nullptr;
     }
-    IR::Inst* const inst = v.InstRecursive();
+    IR::Inst* const inst = v.Inst();
     return inst->GetOpcode() == op ? inst : nullptr;
 }
 
@@ -53,7 +53,7 @@ IR::Inst* SampleExtract(const IR::Value& v, u32 component) {
         e->Arg(1).U32() != component) {
         return nullptr;
     }
-    return IsSample(e->Arg(0).InstRecursive()->GetOpcode()) ? e : nullptr;
+    return IsSample(e->Arg(0).Inst()->GetOpcode()) ? e : nullptr;
 }
 
 // The float read of a constant buffer's dword, with immediate handle and index (through its
@@ -62,12 +62,12 @@ std::optional<std::pair<u32, u32>> ReadOf(const IR::Value& v) {
     if (v.IsImmediate()) {
         return std::nullopt;
     }
-    const IR::Inst* i = v.InstRecursive();
+    const IR::Inst* i = v.Inst();
     if (i->GetOpcode() == IR::Opcode::BitCastF32U32) {
         if (i->Arg(0).IsImmediate()) {
             return std::nullopt;
         }
-        i = i->Arg(0).InstRecursive();
+        i = i->Arg(0).Inst();
     }
     if (i->GetOpcode() != IR::Opcode::ReadConstBuffer || !i->Arg(0).IsImmediate() ||
         !i->Arg(1).IsImmediate()) {
@@ -112,16 +112,16 @@ std::optional<Blend> BloodBlend(IR::Inst* f) {
     if (!found || base.IsImmediate()) {
         return std::nullopt;
     }
-    const IR::Inst* const b = base.InstRecursive();
+    const IR::Inst* const b = base.Inst();
     const IR::Inst* const sub = As(difference, IR::Opcode::FPSub32);
-    if (!sub || sub->Arg(1).IsImmediate() || sub->Arg(1).InstRecursive() != b) {
+    if (!sub || sub->Arg(1).IsImmediate() || sub->Arg(1).Inst() != b) {
         return std::nullopt;
     }
     // W B, either way round.
     const auto mask_of = [&](const IR::Inst* m) -> IR::Inst* {
         for (u32 j = 0; j < 2; ++j) {
             IR::Inst* const w = SampleExtract(m->Arg(j), 3);
-            if (w && !m->Arg(1 - j).IsImmediate() && m->Arg(1 - j).InstRecursive() == b) {
+            if (w && !m->Arg(1 - j).IsImmediate() && m->Arg(1 - j).Inst() == b) {
                 return w;
             }
         }
@@ -145,7 +145,7 @@ std::optional<Blend> BloodBlend(IR::Inst* f) {
 }
 
 bool SameBlood(const Blend& a, const Blend& b) {
-    return a.read == b.read && a.mask->Arg(0).InstRecursive() == b.mask->Arg(0).InstRecursive();
+    return a.read == b.read && a.mask->Arg(0).Inst() == b.mask->Arg(0).Inst();
 }
 
 // A blend like `want` within `depth` steps up `v`'s arguments.
@@ -153,7 +153,7 @@ IR::Inst* FindBlend(const IR::Value& v, const Blend& want, int depth) {
     if (v.IsImmediate() || depth < 0) {
         return nullptr;
     }
-    IR::Inst* const inst = v.InstRecursive();
+    IR::Inst* const inst = v.Inst();
     if (const auto blend = BloodBlend(inst); blend && SameBlood(*blend, want)) {
         return inst;
     }
@@ -236,7 +236,7 @@ void WetBloodPass(IR::Program& program, const RuntimeInfo& runtime_info) {
         if (!root || root->Arg(0).IsImmediate()) {
             return skip("no sqrt(F0) target");
         }
-        IR::Inst* const f = root->Arg(0).InstRecursive();
+        IR::Inst* const f = root->Arg(0).Inst();
         const auto blend = BloodBlend(f);
         if (!blend || (blood && !SameBlood(*blend, *blood))) {
             return skip("F0 blend");
@@ -276,7 +276,7 @@ void WetBloodPass(IR::Program& program, const RuntimeInfo& runtime_info) {
         return env != nullptr && env[0] == '1';
     }();
     const IR::Block* const entry = program.blocks.front();
-    const IR::Inst* const amount_inst = blood->amount.InstRecursive();
+    const IR::Inst* const amount_inst = blood->amount.Inst();
     u32 darkened = 0;
     for (u32 c = 0; c < 3; ++c) {
         IR::Inst* const write = LastWrite(program, IR::Attribute::RenderTarget2, c);

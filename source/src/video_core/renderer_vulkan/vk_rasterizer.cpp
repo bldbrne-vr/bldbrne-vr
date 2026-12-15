@@ -4423,7 +4423,7 @@ bool Rasterizer::SkipNoopDraw(const GraphicsPipeline* pipeline, const RenderStat
         return false;
     };
     const Shader::Info* const vs = stages[static_cast<u32>(SwStage::Vertex)];
-    if (vs == nullptr || vs->stage != Shader::HwStage::Vertex ||
+    if (vs == nullptr || vs->hw_stage != Shader::HwStage::Vertex ||
         stages[static_cast<u32>(SwStage::TessellationControl)] != nullptr ||
         stages[static_cast<u32>(SwStage::TessellationEval)] != nullptr ||
         stages[static_cast<u32>(SwStage::Geometry)] != nullptr) {
@@ -4530,7 +4530,7 @@ const char* Rasterizer::NoopDrawRecheck(const GraphicsPipeline* pipeline,
             continue;
         }
         ++present;
-        if (stage->sw_stage != SwStage::Vertex || stage->stage != Shader::HwStage::Vertex) {
+        if (stage->sw_stage != SwStage::Vertex || stage->hw_stage != Shader::HwStage::Vertex) {
             return "a guest stage other than the hardware VS";
         }
         if (NoopStageMayWrite(*stage)) {
@@ -12564,7 +12564,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                 lds_buffer.Commit();
                 buffer_infos.emplace_back(lds_buffer.Handle(), offset, lds_size);
             } else if (desc.buffer_type == Shader::BufferType::OrderedCountUtility) {
-                auto& ordered_count_buffer = buffer_cache.GetStreamBuffer();
+                auto& ordered_count_buffer = buffer_cache.GetUtilityBuffer(VideoCore::MemoryUsage::Stream);
                 const u32 scratch_size = OrderedCount::UtilityBufferSize;
                 const auto [data, offset] = ordered_count_buffer.Map(scratch_size, alignment);
                 std::memset(data, 0, scratch_size);
@@ -12637,9 +12637,9 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
     // may build it from what its export stage computed. Either may have read a paired camera:
     // the flags of all of them are combined, so neither the eye shift nor the remap is applied twice.
     if (stereo_pipeline &&
-        (stage.stage == Shader::HwStage::Vertex || stage.stage == Shader::HwStage::Geometry ||
-         stage.stage == Shader::HwStage::Export)) {
-        const auto& inputs = stereo_pipeline->PositionFor(stage.stage);
+        (stage.hw_stage == Shader::HwStage::Vertex || stage.hw_stage == Shader::HwStage::Geometry ||
+         stage.hw_stage == Shader::HwStage::Export)) {
+        const auto& inputs = stereo_pipeline->PositionFor(stage.hw_stage);
         u32 flags = 0;
         if (inputs.camera && (inputs.camera & native_paired_buffers) == inputs.camera)
             flags |= Shader::PushData::NativeCameraPaired;

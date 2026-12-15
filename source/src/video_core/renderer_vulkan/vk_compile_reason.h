@@ -337,9 +337,7 @@ inline void DiffKey(const GraphicsPipelineKey& a, const GraphicsPipelineKey& b, 
     Field(out, "patch_control_points", a.patch_control_points, b.patch_control_points);
     Field(out, "num_color_attachments", a.num_color_attachments, b.num_color_attachments);
     for (size_t i = 0; i < a.color_buffers.size(); ++i) {
-        if (!(a.color_buffers[i] == b.color_buffers[i])) {
-            out.Add("color_buffers", i);
-        }
+        Bytes(out, "color_buffers", i, a.color_buffers[i], b.color_buffers[i]);
     }
     for (size_t i = 0; i < a.blend_controls.size(); ++i) {
         Bytes(out, "blend_controls", i, a.blend_controls[i], b.blend_controls[i]);

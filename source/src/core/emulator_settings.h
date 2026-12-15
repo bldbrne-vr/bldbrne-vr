@@ -624,7 +624,6 @@ public:
         if (this != &other) {
             m_shadnet_session_disabled.store(other.m_shadnet_session_disabled.load());
             m_general = other.m_general;
-            m_network = other.m_network;
             m_log = other.m_log;
             m_debug = other.m_debug;
             m_input = other.m_input;

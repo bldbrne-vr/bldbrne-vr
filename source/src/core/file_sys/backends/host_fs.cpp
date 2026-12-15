@@ -4,6 +4,9 @@
 #include <chrono>
 #include <fstream>
 #include <system_error>
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#endif
 
 #include "common/string_util.h"
 #include "core/file_sys/backends/host_fs.h"

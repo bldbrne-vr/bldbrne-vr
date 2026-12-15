@@ -1778,8 +1778,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                                     dma_data->NumBytes(), false, false);
                     } else {
                         UNREACHABLE_MSG("WriteData src_sel = {}, dst_sel = {}",
-                                        u32(dma_data->src_sel.Value()),
-                                        u32(dma_data->dst_sel.Value()));
+                                        u32(dma_data->src_sel),
+                                        u32(dma_data->dst_sel));
                     }
                 };
                 pending_fence = {};
@@ -2252,7 +2252,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 }
             } else {
                 UNREACHABLE_MSG("WriteData src_sel = {}, dst_sel = {}",
-                                u32(dma_data->src_sel.Value()), u32(dma_data->dst_sel.Value()));
+                                u32(dma_data->src_sel), u32(dma_data->dst_sel));
             }
             break;
         }

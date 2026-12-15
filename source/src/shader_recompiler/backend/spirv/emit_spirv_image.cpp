@@ -339,7 +339,7 @@ Id EmitVrBumpSample(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id 
     const auto plain = [&] {
         ImageOperands operands;
         operands.Add(spv::ImageOperandsMask::Bias, bias);
-        operands.AddOffset(ctx, offset);
+        operands.AddOffset(ctx, texture.view_type, offset);
         const Id sample = ctx.OpImageSampleImplicitLod(result_type, sampled_image(), coords,
                                                        operands.mask, operands.operands);
         return texture.is_integer ? ctx.OpBitcast(ctx.F32[4], sample) : sample;
@@ -367,8 +367,8 @@ Id EmitVrBumpSample(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id 
             dy = ctx.OpVectorTimesScalar(ctx.F32[2], dy, grow);
         }
         ImageOperands operands;
-        operands.AddDerivatives(ctx, dx, dy);
-        operands.AddOffset(ctx, offset);
+        operands.AddDerivatives(ctx, texture.view_type, dx, dy);
+        operands.AddOffset(ctx, texture.view_type, offset);
         const Id sample = ctx.OpImageSampleExplicitLod(result_type, sampled_image(), moved,
                                                        operands.mask, operands.operands);
         ctx.OpStore(result, texture.is_integer ? ctx.OpBitcast(ctx.F32[4], sample) : sample);

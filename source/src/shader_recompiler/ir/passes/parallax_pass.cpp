@@ -45,7 +45,7 @@ namespace {
 namespace Tune = Parallax;
 
 IR::Inst* InstOf(const IR::Value& value) {
-    return value.IsImmediate() ? nullptr : value.InstRecursive();
+    return value.IsImmediate() ? nullptr : value.Inst();
 }
 
 IR::Inst* As(const IR::Value& value, IR::Opcode op) {
@@ -384,7 +384,7 @@ std::optional<IR::Value> CopyBefore(const Dominance& dom, const IR::Value& v, IR
     if (v.IsImmediate()) {
         return v;
     }
-    IR::Inst* const inst = v.InstRecursive();
+    IR::Inst* const inst = v.Inst();
     if (inst != at && dom.Before(inst, at)) {
         return IR::Value{inst};
     }
@@ -484,7 +484,7 @@ bool CanClone(const IR::Value& v, const Dependents& d, const IR::Inst* bu, const
     if (v.IsImmediate()) {
         return true;
     }
-    const IR::Inst* const inst = v.InstRecursive();
+    const IR::Inst* const inst = v.Inst();
     if (inst == bu || inst == bv || !d.insts.contains(inst) || seen.contains(inst)) {
         return true;
     }
@@ -507,7 +507,7 @@ IR::Value CloneMoved(const IR::Value& v, IR::Inst* at, const Dependents& d, cons
     if (v.IsImmediate()) {
         return v;
     }
-    IR::Inst* const inst = v.InstRecursive();
+    IR::Inst* const inst = v.Inst();
     if (inst == bu) {
         return mu;
     }

@@ -18,9 +18,59 @@
 #include "core/libraries/kernel/posix_error.h"
 #include "core/libraries/kernel/time.h"
 #include "core/libraries/libs.h"
-#include "core/net/guest_net.h"
+#include "core/libraries/network/sockets.h"
+#ifndef _WIN32
+#include <poll.h>
+#include <sys/ioctl.h>
+#endif
 
 namespace Libraries::Kernel {
+
+namespace {
+// Upstream #5192's socket readiness, on the fork's sockets (upstream's Core::Net layer came with
+// its net rewrite, not taken): the native handle polled without waiting. A virtual (P2P) socket
+// has none and is never ready here.
+struct SocketReady {
+    bool bad{};
+    bool ready{};
+    std::optional<s64> bytes; // readable bytes, when known
+};
+SocketReady PollSocket(const Core::FileSys::File& file, bool write) {
+    if (!file.socket) {
+        return {.bad = true};
+    }
+    const auto native = file.socket->Native();
+    if (!native) {
+        return {};
+    }
+#ifdef _WIN32
+    WSAPOLLFD pfd{.fd = *native, .events = static_cast<SHORT>(write ? POLLWRNORM : POLLRDNORM)};
+    const int n = ::WSAPoll(&pfd, 1, 0);
+#else
+    pollfd pfd{.fd = *native, .events = static_cast<short>(write ? POLLOUT : POLLIN)};
+    const int n = ::poll(&pfd, 1, 0);
+#endif
+    if (n < 0 || (pfd.revents & POLLNVAL)) {
+        return {.bad = true};
+    }
+    SocketReady result{.ready = n > 0 && (pfd.revents != 0)};
+    if (!write) {
+#ifdef _WIN32
+        u_long available = 0;
+        if (::ioctlsocket(*native, FIONREAD, &available) == 0) {
+            result.bytes = static_cast<s64>(available);
+        }
+#else
+        int available = 0;
+        if (::ioctl(*native, FIONREAD, &available) == 0) {
+            result.bytes = available;
+        }
+#endif
+    }
+    return result;
+}
+} // namespace
+
 
 extern boost::asio::io_context io_context;
 extern void KernelSignalRequest();
@@ -325,31 +375,19 @@ bool EqueueInternal::CheckIoEvent(EqueueEvent& ev) {
                 return true;
             }
         } else if (file->type == Core::FileSys::FileType::Socket) {
-            const auto readable = Core::Net::SocketBytesReadable(static_cast<s32>(ev.event.ident));
-            if (readable.error == Core::Net::Host::Error::Ok && readable.value > 0) {
-                ev.TriggerIo(static_cast<u64>(readable.value));
-                return true;
-            }
-
-            Core::Net::SelectEntry entry{
-                .id = static_cast<s32>(ev.event.ident),
-                .interest = Core::Net::Host::EvIn,
-                .ready = 0,
-            };
-            const auto sel = Core::Net::SocketSelect(std::span(&entry, 1), 0);
-            if (sel.error == Core::Net::Host::Error::BadF) {
+            const auto sock = PollSocket(*file, /*write=*/false);
+            if (sock.bad) {
                 ev.TriggerIo(ORBIS_KERNEL_ERROR_EBADF, 0, OrbisKernelEvent::Flags::Error);
                 return true;
             }
-            if (sel.error == Core::Net::Host::Error::Ok && (entry.ready & Core::Net::Host::EvIn)) {
-                const u16 eof_flag =
-                    (readable.error == Core::Net::Host::Error::Ok && readable.value == 0)
-                        ? OrbisKernelEvent::Flags::Eof
-                        : 0;
-                ev.TriggerIo(readable.error == Core::Net::Host::Error::Ok
-                                 ? static_cast<u64>(readable.value)
-                                 : 1,
-                             0, eof_flag);
+            if (sock.bytes && *sock.bytes > 0) {
+                ev.TriggerIo(static_cast<u64>(*sock.bytes));
+                return true;
+            }
+            if (sock.ready) {
+                // Readable with nothing queued: the peer closed.
+                const u16 eof_flag = (sock.bytes && *sock.bytes == 0) ? OrbisKernelEvent::Flags::Eof : 0;
+                ev.TriggerIo(sock.bytes ? static_cast<u64>(*sock.bytes) : 1, 0, eof_flag);
                 return true;
             }
         }
@@ -358,17 +396,12 @@ bool EqueueInternal::CheckIoEvent(EqueueEvent& ev) {
             ev.TriggerIo(0);
             return true;
         } else if (file->type == Core::FileSys::FileType::Socket) {
-            Core::Net::SelectEntry entry{
-                .id = static_cast<s32>(ev.event.ident),
-                .interest = Core::Net::Host::EvOut,
-                .ready = 0,
-            };
-            const auto sel = Core::Net::SocketSelect(std::span(&entry, 1), 0);
-            if (sel.error == Core::Net::Host::Error::BadF) {
+            const auto sock = PollSocket(*file, /*write=*/true);
+            if (sock.bad) {
                 ev.TriggerIo(ORBIS_KERNEL_ERROR_EBADF, 0, OrbisKernelEvent::Flags::Error);
                 return true;
             }
-            if (sel.error == Core::Net::Host::Error::Ok && (entry.ready & Core::Net::Host::EvOut)) {
+            if (sock.ready) {
                 ev.TriggerIo(0);
                 return true;
             }

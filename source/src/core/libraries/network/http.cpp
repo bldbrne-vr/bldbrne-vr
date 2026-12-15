@@ -971,7 +971,7 @@ static s32 RunRealHttpRequest(const SendRequestPlan& plan_in, HttpResponse& out_
 
 #ifdef CPPHTTPLIB_OPENSSL_SUPPORT
         if (plan.scheme == "https") {
-            const bool config_disabled_verify = EmulatorSettings.IsForcedHttpsDisabled();
+            const bool config_disabled_verify = false /* upstream's disable_https (its network settings, not taken): default */;
             const bool game_disabled_verify =
                 (plan.settings.ssl_flags & ORBIS_HTTPS_FLAG_SERVER_VERIFY) == 0;
             bool verify_server = !config_disabled_verify && !game_disabled_verify;
@@ -2739,7 +2739,7 @@ int PS4_SYSV_ABI sceHttpsEnableOption(int id, u32 sslFlags) {
 
 int PS4_SYSV_ABI sceHttpsEnableOptionPrivate(int id, u32 sslFlags) {
     LOG_INFO(Lib_Http, "called id={}, sslFlags={:#x}", id, sslFlags);
-    if (EmulatorSettings.IsForcedHttpsDisabled()) {
+    if (false /* upstream's disable_https (its network settings, not taken): default */) {
         return sceHttpsDisableOptionPrivate(id, sslFlags);
     }
     // Same as sceHttpsEnableOption but accepts the wider Private

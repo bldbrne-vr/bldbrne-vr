@@ -361,7 +361,10 @@ int PS4_SYSV_ABI sceAppContentTemporaryDataUnmount(const OrbisAppContentMountPoi
                               strnlen(mountPoint->data, sizeof(mountPoint->data))};
     LOG_INFO(Lib_AppContent, "mountPoint = {}", mp);
     auto* mnt = Common::Singleton<Core::FileSys::MntPoints>::Instance();
-    mnt->Unmount(std::string{mp});
+    // The fork's mounts are removed by host and guest path.
+    if (const auto mount = mnt->GetMount(std::string{mp})) {
+        mnt->Unmount(mount->host_path, mount->mount);
+    }
     return ORBIS_OK;
 }
 

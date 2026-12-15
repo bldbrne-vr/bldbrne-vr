@@ -1530,7 +1530,7 @@ const GraphicsPipeline* Rasterizer::VrTemporalSelect(const GraphicsPipeline* pip
                 uint32_t(regs.clipper_control.user_clip_plane_enable),state.probe_view_mask,state.num_color_attachments);
             for(const auto* stage:pipeline->GetStages()) if(stage)
                 LOG_WARNING(Render_Vulkan,"VR temporal motion stage: hardware={} logical={} hash={:#x} reserved={}",
-                    uint32_t(stage->stage),uint32_t(stage->sw_stage),stage->pgm_hash,stage->uses_reserved_motion_varyings);
+                    uint32_t(stage->hw_stage),uint32_t(stage->sw_stage),stage->pgm_hash,stage->uses_reserved_motion_varyings);
         }
         // The ordinary draw still writes scene depth. The composer keeps camera motion
         // where no valid object vector matches that depth.

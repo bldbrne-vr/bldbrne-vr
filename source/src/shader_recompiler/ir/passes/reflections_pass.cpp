@@ -45,12 +45,12 @@ bool IsRead(const IR::Value& v, u32 handle, u32 dword) {
     if (v.IsImmediate()) {
         return false;
     }
-    const IR::Inst* i = v.InstRecursive();
+    const IR::Inst* i = v.Inst();
     if (i->GetOpcode() == IR::Opcode::BitCastF32U32) {
         if (i->Arg(0).IsImmediate()) {
             return false;
         }
-        i = i->Arg(0).InstRecursive();
+        i = i->Arg(0).Inst();
     }
     return i->GetOpcode() == IR::Opcode::ReadConstBuffer && i->Arg(0).IsImmediate() &&
            i->Arg(1).IsImmediate() && i->Arg(0).U32() == handle && i->Arg(1).U32() == dword;
@@ -84,7 +84,7 @@ std::optional<IR::Value> CopyTo(IR::Block* block, IR::Block::iterator at, const 
     if (v.IsImmediate()) {
         return v;
     }
-    IR::Inst* const inst = v.InstRecursive();
+    IR::Inst* const inst = v.Inst();
     if (inst->GetParent() == entry) {
         return v;
     }
@@ -179,7 +179,7 @@ void TracePass(IR::Program& program, const RuntimeInfo& runtime_info) {
                      ndc_y.has_value(), depth.has_value());
             continue;
         }
-        IR::Inst* const extract = depth->InstRecursive();
+        IR::Inst* const extract = depth->Inst();
         if (extract->GetOpcode() != IR::Opcode::CompositeExtractF32x4 ||
             !extract->Arg(1).IsImmediate() || extract->Arg(1).U32() != 0 ||
             extract->Arg(0).IsImmediate()) {
@@ -187,7 +187,7 @@ void TracePass(IR::Program& program, const RuntimeInfo& runtime_info) {
                      info.pgm_hash, buffer, IR::NameOf(extract->GetOpcode()));
             continue;
         }
-        IR::Inst* const depth_sample = extract->Arg(0).InstRecursive();
+        IR::Inst* const depth_sample = extract->Arg(0).Inst();
         if (!IsSample(depth_sample->GetOpcode()) || !depth_sample->Arg(0).IsImmediate() ||
             depth_sample->GetParent() != entry) {
             LOG_INFO(Render_Recompiler, "VR reflections: shader {:#x} buffer {}: depth sample {} "
@@ -257,8 +257,8 @@ void TracePass(IR::Program& program, const RuntimeInfo& runtime_info) {
         const auto y_here = x_here ? CopyTo(block, at, *ndc_y, entry) : std::nullopt;
         if (!x_here || !y_here) {
             LOG_INFO(Render_Recompiler, "VR reflections: shader {:#x}: ndc from {} / {}",
-                     info.pgm_hash, IR::NameOf(ndc_x->InstRecursive()->GetOpcode()),
-                     IR::NameOf(ndc_y->InstRecursive()->GetOpcode()));
+                     info.pgm_hash, IR::NameOf(ndc_x->Inst()->GetOpcode()),
+                     IR::NameOf(ndc_y->Inst()->GetOpcode()));
             return skip("ndc not copyable");
         }
         IR::IREmitter ir{*block, at};
@@ -300,7 +300,7 @@ IR::Inst* ReflectionSample(IR::Program& program, const char*& why) {
             if (inst.GetOpcode() != IR::Opcode::ImageSampleExplicitLod || inst.Arg(2).IsImmediate()) {
                 continue;
             }
-            const IR::Inst* lod = inst.Arg(2).InstRecursive();
+            const IR::Inst* lod = inst.Arg(2).Inst();
             if (lod->GetOpcode() == IR::Opcode::FPMin32 && (IsSix(lod->Arg(0)) || IsSix(lod->Arg(1)))) {
                 if (sample) {
                     why = "two reflection samples";
@@ -320,7 +320,7 @@ IR::Inst* As(const IR::Value& v, IR::Opcode op) {
     if (v.IsImmediate()) {
         return nullptr;
     }
-    IR::Inst* const inst = v.InstRecursive();
+    IR::Inst* const inst = v.Inst();
     return inst->GetOpcode() == op ? inst : nullptr;
 }
 
@@ -335,9 +335,9 @@ bool IsAoProduct(const IR::Inst* m) {
         !a->Arg(1).IsImmediate() || !b->Arg(1).IsImmediate()) {
         return false;
     }
-    const IR::Inst* const s = a->Arg(0).InstRecursive();
+    const IR::Inst* const s = a->Arg(0).Inst();
     const u32 ia = a->Arg(1).U32(), ib = b->Arg(1).U32();
-    return s == b->Arg(0).InstRecursive() && IsSample(s->GetOpcode()) &&
+    return s == b->Arg(0).Inst() && IsSample(s->GetOpcode()) &&
            ((ia == 0 && ib == 1) || (ia == 1 && ib == 0));
 }
 
@@ -431,21 +431,21 @@ void SpecularOcclusionPass(IR::Program& program) {
     if (!sample) {
         return skip(why);
     }
-    const IR::Inst* const lod_min = sample->Arg(2).InstRecursive();
+    const IR::Inst* const lod_min = sample->Arg(2).Inst();
     const IR::Value raw = IsSix(lod_min->Arg(0)) ? lod_min->Arg(1) : lod_min->Arg(0);
     // One block, every input before the first shine product.
     IR::Block* const block = shine[0]->GetParent();
-    const IR::Inst* const x_inst = schlick_x->Arg(0).InstRecursive();
+    const IR::Inst* const x_inst = schlick_x->Arg(0).Inst();
     if (std::ranges::any_of(shine, [&](const IR::Inst* i) { return i->GetParent() != block; }) ||
         ao->GetParent() != block || x_inst->GetParent() != block ||
-        (!raw.IsImmediate() && raw.InstRecursive()->GetParent() != block)) {
+        (!raw.IsImmediate() && raw.Inst()->GetParent() != block)) {
         return skip("blocks");
     }
     IR::Inst* first = nullptr;
     bool inputs_before = true;
     u32 seen_inputs = 0;
     for (IR::Inst& inst : block->Instructions()) {
-        if (&inst == ao || &inst == x_inst || (!raw.IsImmediate() && &inst == raw.InstRecursive())) {
+        if (&inst == ao || &inst == x_inst || (!raw.IsImmediate() && &inst == raw.Inst())) {
             ++seen_inputs;
         }
         if (&inst == shine[0] || &inst == shine[1] || &inst == shine[2]) {
@@ -504,12 +504,12 @@ std::optional<UpsampleIn> UpsampleInputs(const IR::Program& program, const IR::I
         if (!factor || factor->IsImmediate()) {
             continue;
         }
-        const IR::Inst* const red = factor->InstRecursive();
+        const IR::Inst* const red = factor->Inst();
         if (red->GetOpcode() != IR::Opcode::CompositeExtractF32x4 || red->Arg(0).IsImmediate() ||
             !red->Arg(1).IsImmediate() || red->Arg(1).U32() != 0) {
             continue;
         }
-        const IR::Inst* const depth_sample = red->Arg(0).InstRecursive();
+        const IR::Inst* const depth_sample = red->Arg(0).Inst();
         if (!IsSample(depth_sample->GetOpcode()) || !depth_sample->Arg(0).IsImmediate() ||
             red->GetParent() != sample->GetParent()) {
             continue;
@@ -560,13 +560,13 @@ IR::Inst* SurfaceColourSample(IR::Program& program) {
                 if (v.IsImmediate()) {
                     continue;
                 }
-                IR::Inst* const inst = v.InstRecursive();
+                IR::Inst* const inst = v.Inst();
                 if (inst->GetOpcode() == IR::Opcode::CompositeExtractF32x4 &&
                     !inst->Arg(0).IsImmediate() && inst->Arg(1).IsImmediate() &&
                     inst->Arg(1).U32() == c &&
-                    inst->Arg(0).InstRecursive()->GetOpcode() ==
+                    inst->Arg(0).Inst()->GetOpcode() ==
                         IR::Opcode::ImageSampleImplicitLod) {
-                    s = inst->Arg(0).InstRecursive();
+                    s = inst->Arg(0).Inst();
                     break;
                 }
                 for (size_t k = 0; k < inst->NumArgs(); ++k) {
@@ -612,7 +612,7 @@ bool MoveBefore(IR::Inst* colour, IR::Inst* sample) {
             if (arg.IsImmediate()) {
                 continue;
             }
-            IR::Inst* const a = arg.InstRecursive();
+            IR::Inst* const a = arg.Inst();
             if (before.contains(a) || taken.contains(a) || a->GetParent() != block) {
                 continue;
             }

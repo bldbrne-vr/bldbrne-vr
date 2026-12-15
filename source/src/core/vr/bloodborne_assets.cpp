@@ -836,6 +836,10 @@ using namespace VR::GameText;
 struct Font {
     ImFontAtlas atlas;
     ImFont* font{nullptr};
+    // ImGui 1.92+: the glyphs at FontPx. A standalone atlas builds as a legacy one: its glyph
+    // ranges are baked when the texture is made, and only those are read (IsGlyphLoaded): a
+    // lookup never loads another glyph, which would draw into (and could move) the pixels below.
+    ImFontBaked* baked{nullptr};
     unsigned char* pixels{nullptr};
     int width{0};
     int height{0};
@@ -932,13 +936,16 @@ void BuildFont(Loader& l) {
             static_cast<int>(imgui_font_notosanscjk_regular_compressed_size), FontPx, &merge,
             l.ranges.data());
     }
+    if (font->font != nullptr) {
+        font->baked = font->font->GetFontBaked(font->font->LegacySize);
+    }
     int bpp = 0;
     font->atlas.GetTexDataAsAlpha8(&font->pixels, &font->width, &font->height, &bpp);
-    if (font->font == nullptr || font->pixels == nullptr || bpp != 1) {
+    if (font->font == nullptr || font->baked == nullptr || font->pixels == nullptr || bpp != 1) {
         LOG_WARNING(Core, "VR assets: the label font could not be built; no labels");
         return;
     }
-    LOG_INFO(Core, "VR assets: label font {} glyphs, atlas {}x{}{}", font->font->Glyphs.Size,
+    LOG_INFO(Core, "VR assets: label font {} glyphs, atlas {}x{}{}", font->baked->Glyphs.Size,
              font->width, font->height, cjk ? " (CJK)" : "");
     l.font.store(font, std::memory_order_release);
 }
@@ -1639,7 +1646,10 @@ bool RasterizeNoto(const Font* f, const char* utf8, std::vector<u8>& fill, u32& 
         if (c == 0) {
             break;
         }
-        const ImFontGlyph* g = f->font->FindGlyph(static_cast<ImWchar>(c));
+        if (!f->baked->IsGlyphLoaded(static_cast<ImWchar>(c))) {
+            continue; // never loaded here: see Font::baked
+        }
+        const ImFontGlyph* g = f->baked->FindGlyph(static_cast<ImWchar>(c));
         if (g == nullptr) {
             continue;
         }
@@ -1649,7 +1659,7 @@ bool RasterizeNoto(const Font* f, const char* utf8, std::vector<u8>& fill, u32& 
     if (glyphs.empty()) {
         return false;
     }
-    const int line = static_cast<int>(std::ceil(f->font->FontSize));
+    const int line = static_cast<int>(std::ceil(f->baked->Size));
     const u32 width = static_cast<u32>(std::ceil(pen)) + 2 * PadPx;
     const u32 height = static_cast<u32>(line) + 2 * PadPx;
     out_width = std::min<u32>(width, 2048);

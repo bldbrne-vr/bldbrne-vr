@@ -109,17 +109,16 @@ struct Read {
     IR::Inst* inst;
 };
 std::optional<Read> CameraRead(IR::Value v) {
-    v = v.Resolve();
     if (v.IsImmediate()) {
         return {};
     }
-    IR::Inst* i = v.InstRecursive();
+    IR::Inst* i = v.Inst();
     if (i->GetOpcode() == IR::Opcode::BitCastF32U32) {
-        v = i->Arg(0).Resolve();
+        v = i->Arg(0);
         if (v.IsImmediate()) {
             return {};
         }
-        i = v.InstRecursive();
+        i = v.Inst();
     }
     if (i->GetOpcode() != IR::Opcode::ReadConstBuffer || !i->Arg(0).IsImmediate() ||
         !i->Arg(1).IsImmediate()) {
@@ -145,11 +144,11 @@ struct Axis {
 
 // Whether `target` is one of the summed terms of v (adds, fma addends, the minuend of a sub).
 bool Contains(const IR::Value& value, const IR::Inst* target, u32 depth = 0) {
-    const IR::Value v = value.Resolve();
+    const IR::Value v = value;
     if (v.IsImmediate() || depth > 24) {
         return false;
     }
-    const IR::Inst* i = v.InstRecursive();
+    const IR::Inst* i = v.Inst();
     if (i == target) {
         return true;
     }
@@ -207,7 +206,7 @@ std::vector<Axis> FindAxes(IR::Program& program) {
                             if ((up ? source.up : source.right)[k] != read->offset) {
                                 continue;
                             }
-                            const IR::Value scale = i.Arg(1 - slot).Resolve();
+                            const IR::Value scale = i.Arg(1 - slot);
                             auto it = std::ranges::find_if(axes, [&](const Axis& a) {
                                 return a.binding == read->binding && a.source == &source &&
                                        a.up == up && a.scale == scale;
@@ -317,20 +316,20 @@ struct SumOf {
     std::vector<IR::Value> addends;
 };
 void Flatten(const IR::Value& value, SumOf& out, u32 depth = 0) {
-    const IR::Value v = value.Resolve();
+    const IR::Value v = value;
     if (!v.IsImmediate() && depth < 16) {
-        IR::Inst* i = v.InstRecursive();
+        IR::Inst* i = v.Inst();
         switch (i->GetOpcode()) {
         case IR::Opcode::FPAdd32:
             Flatten(i->Arg(0), out, depth + 1);
             Flatten(i->Arg(1), out, depth + 1);
             return;
         case IR::Opcode::FPFma32:
-            out.products.push_back({i->Arg(0).Resolve(), i->Arg(1).Resolve()});
+            out.products.push_back({i->Arg(0), i->Arg(1)});
             Flatten(i->Arg(2), out, depth + 1);
             return;
         case IR::Opcode::FPMul32:
-            out.products.push_back({i->Arg(0).Resolve(), i->Arg(1).Resolve()});
+            out.products.push_back({i->Arg(0), i->Arg(1)});
             return;
         default:
             break;
@@ -376,11 +375,11 @@ std::optional<Row> ProjectionRow(const IR::Value& value) {
 // Whether a value moves with the tessellation point (memoized; a phi cycle counts as no).
 bool MovesWithCorner(const IR::Value& value, std::unordered_map<const IR::Inst*, bool>& memo,
                      u32 depth = 0) {
-    const IR::Value v = value.Resolve();
+    const IR::Value v = value;
     if (v.IsImmediate() || depth > 48) {
         return false;
     }
-    const IR::Inst* i = v.InstRecursive();
+    const IR::Inst* i = v.Inst();
     if (const auto it = memo.find(i); it != memo.end()) {
         return it->second;
     }
@@ -400,9 +399,9 @@ bool MovesWithCorner(const IR::Value& value, std::unordered_map<const IR::Inst*,
 
 // Per-particle data: the matrix entries come straight from the patch (never from constants).
 bool FromPatch(const IR::Value& value) {
-    const IR::Value v = value.Resolve();
+    const IR::Value v = value;
     return !v.IsImmediate() &&
-           v.InstRecursive()->GetOpcode() == IR::Opcode::GetTessGenericAttribute;
+           v.Inst()->GetOpcode() == IR::Opcode::GetTessGenericAttribute;
 }
 
 bool RewriteParticleAxes(IR::Program& program) {
@@ -431,7 +430,7 @@ bool RewriteParticleAxes(IR::Program& program) {
         if (rx->p[k] != ry->p[k] || rx->p[k] != rw->p[k] || rx->p[k].IsImmediate()) {
             return false;
         }
-        corner[k] = rx->p[k].InstRecursive();
+        corner[k] = rx->p[k].Inst();
     }
     // The shared factors s_j, taken from the first row; each must appear once in every row.
     std::array<SumOf, 3> rows;
@@ -506,13 +505,13 @@ bool RewriteParticleAxes(IR::Program& program) {
             continue;
         }
         base[j] = IR::Value{0.0f};
-        const IR::Value v = s[j].Resolve();
-        if (!v.IsImmediate() && v.InstRecursive()->GetOpcode() == IR::Opcode::FPAdd32) {
-            const IR::Inst* add = v.InstRecursive();
+        const IR::Value v = s[j];
+        if (!v.IsImmediate() && v.Inst()->GetOpcode() == IR::Opcode::FPAdd32) {
+            const IR::Inst* add = v.Inst();
             const bool m0 = MovesWithCorner(add->Arg(0), memo);
             const bool m1 = MovesWithCorner(add->Arg(1), memo);
             if (m0 != m1) {
-                base[j] = (m0 ? add->Arg(1) : add->Arg(0)).Resolve();
+                base[j] = (m0 ? add->Arg(1) : add->Arg(0));
             }
         }
     }
@@ -535,7 +534,7 @@ bool RewriteParticleAxes(IR::Program& program) {
         if (v.IsImmediate()) {
             return;
         }
-        IR::Inst* i = v.InstRecursive();
+        IR::Inst* i = v.Inst();
         if (i->GetParent() == &block && (!anchor || order[i] > order[anchor])) {
             anchor = i;
         }

@@ -128,9 +128,7 @@ s32 VdecDecoder::Decode(const OrbisVideodec2InputData& input_data,
         static_cast<u8*>(frame_buffer.frame_buffer), frame_buffer.frame_buffer_size, *frame,
         is_avc ? sizeof(OrbisVideodec2AvcPictureInfo) : sizeof(OrbisVideodec2HevcPictureInfo));
     if (!bytes) {
-        av_packet_free(&packet);
-        av_frame_free(&frame);
-        return ORBIS_VIDEODEC2_ERROR_FRAME_BUFFER_SIZE;
+        return ORBIS_VIDEODEC2_ERROR_FRAME_BUFFER_SIZE; // freed by their owners (#5405)
     }
     frame_buffer.is_accepted = true;
 
@@ -218,8 +216,7 @@ s32 VdecDecoder::Flush(OrbisVideodec2FrameBuffer& frame_buffer,
         static_cast<u8*>(frame_buffer.frame_buffer), frame_buffer.frame_buffer_size, *frame,
         is_avc ? sizeof(OrbisVideodec2AvcPictureInfo) : sizeof(OrbisVideodec2HevcPictureInfo));
     if (!bytes) {
-        av_frame_free(&frame);
-        return ORBIS_VIDEODEC2_ERROR_FRAME_BUFFER_SIZE;
+        return ORBIS_VIDEODEC2_ERROR_FRAME_BUFFER_SIZE; // freed by its owner (#5405)
     }
     frame_buffer.is_accepted = true;
 

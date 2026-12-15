@@ -235,7 +235,8 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
 
     memory_tracker = std::make_unique<MemoryTracker>(tracker);
 
-    if (!instance.IsMaintenance6Supported()) {
+    {
+        // Always made: the fork's command recorder and frame matching never see a null handle.
         constexpr u64 NullIndexBufferSize = 16;
         null_index_buffer.emplace(instance, scheduler, MemoryUsage::Stream, 0, AllFlags,
                                   NullIndexBufferSize);
@@ -1060,31 +1061,23 @@ void BufferCache::EncodeVertexBinds(const Vulkan::VertexBinds& binds,
         }
     }
     if (binds.index) {
-        if (binds.index_size != 0) {
-            cmdbuf.bindIndexBuffer2KHR(binds.index_buffer, binds.index_offset, binds.index_size,
-                                       binds.index_type);
-        } else {
-            cmdbuf.bindIndexBuffer(binds.index_buffer, binds.index_offset, binds.index_type);
-        }
+        cmdbuf.bindIndexBuffer(binds.index_buffer, binds.index_offset, binds.index_type);
     }
 }
 
 void BufferCache::BindIndexBuffer(
     u32 index_offset, boost::container::small_vector<vk::BufferMemoryBarrier2, 16>& barriers,
     Vulkan::VertexBinds* binds, bool is_indirect) {
-    // FAST_CPU_STAGEB_SPLIT: the bind as values for EncodeVertexBinds, else encoded here. With
-    // maintenance5 the bind carries its size, so the GPU never reads past the guest's indices.
-    const bool sized = instance.IsMaintenance5Supported();
-    const auto bind = [&](vk::Buffer buffer, vk::DeviceSize offset, vk::DeviceSize size,
+    // FAST_CPU_STAGEB_SPLIT: the bind as values for EncodeVertexBinds, else encoded here. (Plain
+    // binds, as before the port: the fork's command recorder has no sized index bind packet; the
+    // size rules below still decide the guest range obtained.)
+    const auto bind = [&](vk::Buffer buffer, vk::DeviceSize offset, vk::DeviceSize /*size*/,
                           vk::IndexType type) {
         if (binds) {
             binds->index = true;
             binds->index_buffer = buffer;
             binds->index_offset = offset;
             binds->index_type = type;
-            binds->index_size = sized ? size : 0;
-        } else if (sized) {
-            scheduler.Commands().bindIndexBuffer2KHR(buffer, offset, size, type);
         } else {
             scheduler.Commands().bindIndexBuffer(buffer, offset, type);
         }
@@ -1110,12 +1103,8 @@ void BufferCache::BindIndexBuffer(
         base_address != 0 ? memory->ClampRangeSize(index_address, requested_size) : 0;
     const u32 index_buffer_size = static_cast<u32>(Common::AlignDown(mapped_size, index_size));
     if (index_buffer_size == 0) {
-        // Nothing to read: a null bind (maintenance6), else the small zero buffer (#5327).
-        if (null_index_buffer) {
-            bind(null_index_buffer->Handle(), 0, null_index_buffer->SizeBytes(), index_type);
-        } else {
-            bind(VK_NULL_HANDLE, 0, 0, index_type);
-        }
+        // Nothing to read: the small zero buffer (upstream #5327's fallback, used always here).
+        bind(null_index_buffer->Handle(), 0, null_index_buffer->SizeBytes(), index_type);
         return;
     }
     // Bit 34: the bind itself is always recorded (other code binds index buffers into the same

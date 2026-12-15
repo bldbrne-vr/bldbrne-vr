@@ -42,7 +42,7 @@ std::optional<Coord> MatchCoord(const IR::Value& value) {
         if (v.IsImmediate()) {
             return v.U32() == 0;
         }
-        const IR::Inst* inst = v.InstRecursive();
+        const IR::Inst* inst = v.Inst();
         switch (inst->GetOpcode()) {
         case IR::Opcode::IAdd32:
         case IR::Opcode::BitwiseOr32:
@@ -59,7 +59,7 @@ std::optional<Coord> MatchCoord(const IR::Value& value) {
             if (group_axis != ~0u || !inst->Arg(1).IsImmediate() || inst->Arg(0).IsImmediate()) {
                 return false;
             }
-            const IR::Inst* id = inst->Arg(0).InstRecursive();
+            const IR::Inst* id = inst->Arg(0).Inst();
             if (id->GetOpcode() != IR::Opcode::GetAttributeU32 ||
                 id->Arg(0).Attribute() != IR::Attribute::WorkgroupId) {
                 return false;
@@ -89,7 +89,7 @@ std::optional<std::array<Coord, 2>> MatchCoords(const IR::Value& coords) {
     if (coords.IsImmediate()) {
         return std::nullopt;
     }
-    const IR::Inst* inst = coords.InstRecursive();
+    const IR::Inst* inst = coords.Inst();
     switch (inst->GetOpcode()) {
     case IR::Opcode::CompositeConstructU32x2:
     case IR::Opcode::CompositeConstructU32x3:
@@ -172,7 +172,7 @@ void ScreenRectPass(IR::Program& program) {
         if (!coord || bound.IsImmediate() || *coord != (*dst)[coord->axis]) {
             continue;
         }
-        const IR::Inst* read = bound.InstRecursive();
+        const IR::Inst* read = bound.Inst();
         if (read->GetOpcode() == IR::Opcode::ReadConstBuffer && read->Arg(0).IsImmediate() &&
             read->Arg(1).IsImmediate() && read->Arg(0).U32() == coord->binding) {
             end[coord->axis] = read->Arg(1).U32();

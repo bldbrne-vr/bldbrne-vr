@@ -12,12 +12,11 @@ struct ScreenExpression {
     bool valid{}, reciprocal_w{};
 };
 IR::Value ScreenRoot(IR::Value v) {
-    v = v.Resolve();
     while (!v.IsEmpty() && !v.IsImmediate()) {
-        auto* i = v.InstRecursive();
+        auto* i = v.Inst();
         if (i->GetOpcode() != IR::Opcode::BitCastF32U32 &&
             i->GetOpcode() != IR::Opcode::BitCastU32F32) break;
-        v = i->Arg(0).Resolve();
+        v = i->Arg(0);
     }
     return v;
 }
@@ -55,7 +54,7 @@ ScreenExpression ScreenAnalyze(IR::Value v, const std::array<IR::Value,3>& roots
         if (v.Type()!=IR::Type::F32) return {};
         r.coefficients[5]=v.F32(); return r;
     }
-    auto* i=v.InstRecursive();
+    auto* i=v.Inst();
     const auto arg=[&](u32 n){return ScreenAnalyze(i->Arg(n),roots,depth+1);};
     switch (i->GetOpcode()) {
     case IR::Opcode::FPAdd32: return ScreenAdd(arg(0),arg(1));
@@ -83,20 +82,20 @@ struct BlendedScreenTerm {
 bool ScreenUniform(IR::Value v) {
     v=ScreenRoot(v);
     if (v.IsEmpty() || v.IsImmediate()) return false;
-    const auto* i=v.InstRecursive();
+    const auto* i=v.Inst();
     return i->GetOpcode()==IR::Opcode::ReadConstBuffer &&
            i->Arg(0).IsImmediate() && i->Arg(1).IsImmediate();
 }
 bool SameScreenUniform(IR::Value a, IR::Value b) {
     if (!ScreenUniform(a) || !ScreenUniform(b)) return false;
-    const auto* x=ScreenRoot(a).InstRecursive();
-    const auto* y=ScreenRoot(b).InstRecursive();
+    const auto* x=ScreenRoot(a).Inst();
+    const auto* y=ScreenRoot(b).Inst();
     return x->Arg(0)==y->Arg(0) && x->Arg(1)==y->Arg(1);
 }
 BlendedScreenTerm ScreenBlend(IR::Value v, IR::Value root) {
     v=ScreenRoot(v);
     if (v.IsEmpty() || v.IsImmediate()) return {};
-    auto* i=v.InstRecursive();
+    auto* i=v.Inst();
     if (i->GetOpcode()!=IR::Opcode::FPAdd32 && i->GetOpcode()!=IR::Opcode::FPFma32) return {};
     for (u32 swap=0;swap<2;++swap) {
         IR::Value a,b,local;
@@ -105,15 +104,15 @@ BlendedScreenTerm ScreenBlend(IR::Value v, IR::Value root) {
         } else {
             auto product=ScreenRoot(i->Arg(swap));
             if (product.IsEmpty() || product.IsImmediate() ||
-                product.InstRecursive()->GetOpcode()!=IR::Opcode::FPMul32) continue;
-            auto* m=product.InstRecursive();
+                product.Inst()->GetOpcode()!=IR::Opcode::FPMul32) continue;
+            auto* m=product.Inst();
             a=m->Arg(0); b=m->Arg(1); local=i->Arg(1-swap);
             if (!ScreenUniform(a)) std::swap(a,b);
         }
         if (!ScreenUniform(a)) continue;
         float sign=1.f; b=ScreenRoot(b);
-        if (!b.IsEmpty() && !b.IsImmediate() && b.InstRecursive()->GetOpcode()==IR::Opcode::FPNeg32) {
-            sign=-1.f; b=ScreenRoot(b.InstRecursive()->Arg(0));
+        if (!b.IsEmpty() && !b.IsImmediate() && b.Inst()->GetOpcode()==IR::Opcode::FPNeg32) {
+            sign=-1.f; b=ScreenRoot(b.Inst()->Arg(0));
         }
         if (b==root) return {a,local,sign};
     }
@@ -121,8 +120,8 @@ BlendedScreenTerm ScreenBlend(IR::Value v, IR::Value root) {
 }
 bool ScreenLocalProduct(IR::Value v, IR::Value uniform) {
     v=ScreenRoot(v);
-    if (v.IsEmpty() || v.IsImmediate() || v.InstRecursive()->GetOpcode()!=IR::Opcode::FPMul32) return false;
-    auto* i=v.InstRecursive();
+    if (v.IsEmpty() || v.IsImmediate() || v.Inst()->GetOpcode()!=IR::Opcode::FPMul32) return false;
+    auto* i=v.Inst();
     return SameScreenUniform(i->Arg(0),uniform) || SameScreenUniform(i->Arg(1),uniform);
 }
 void FindBlendedScreenExports(EmitContext& ctx, const IR::Program& program,

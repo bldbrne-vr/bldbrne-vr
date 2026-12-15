@@ -87,7 +87,6 @@ struct VertexBinds {
     vk::Buffer index_buffer{};
     vk::DeviceSize index_offset{};
     vk::IndexType index_type{};
-    vk::DeviceSize index_size{}; // non-zero: bindIndexBuffer2KHR with this size (maintenance5)
     void Clear() {
         vertex_input = two = index = false;
         bindings.clear();

@@ -46,12 +46,12 @@ std::optional<Read> ReadOf(const IR::Value& v) {
     if (v.IsImmediate()) {
         return std::nullopt;
     }
-    const IR::Inst* i = v.InstRecursive();
+    const IR::Inst* i = v.Inst();
     if (i->GetOpcode() == IR::Opcode::BitCastF32U32) {
         if (i->Arg(0).IsImmediate()) {
             return std::nullopt;
         }
-        i = i->Arg(0).InstRecursive();
+        i = i->Arg(0).Inst();
     }
     if (i->GetOpcode() != IR::Opcode::ReadConstBuffer || !i->Arg(0).IsImmediate() ||
         !i->Arg(1).IsImmediate()) {
@@ -133,13 +133,13 @@ void LightShadowPass(IR::Program& program, const RuntimeInfo& runtime_info) {
             continue;
         }
         // The depth: an image sample's x; its coordinates are the pixel's.
-        IR::Inst* const extract = depth->InstRecursive();
+        IR::Inst* const extract = depth->Inst();
         if (extract->GetOpcode() != IR::Opcode::CompositeExtractF32x4 ||
             !extract->Arg(1).IsImmediate() || extract->Arg(1).U32() != 0 ||
             extract->Arg(0).IsImmediate()) {
             continue;
         }
-        IR::Inst* const sample = extract->Arg(0).InstRecursive();
+        IR::Inst* const sample = extract->Arg(0).Inst();
         if ((sample->GetOpcode() != IR::Opcode::ImageSampleImplicitLod &&
              sample->GetOpcode() != IR::Opcode::ImageSampleExplicitLod) ||
             !sample->Arg(0).IsImmediate()) {
@@ -236,7 +236,7 @@ void LightShadowPass(IR::Program& program, const RuntimeInfo& runtime_info) {
             std::vector<const IR::Inst*> inputs{extract, sample};
             for (const IR::Value* v : {&*ndc_x, &*ndc_y, &uv}) {
                 if (!v->IsImmediate()) {
-                    inputs.push_back(v->InstRecursive());
+                    inputs.push_back(v->Inst());
                 }
             }
             if (std::ranges::any_of(inputs,
@@ -348,7 +348,7 @@ void LightShadowPass(IR::Program& program, const RuntimeInfo& runtime_info) {
                     tinted.push_back(v);
                 }
             }
-            IR::Inst* const last_added = tint ? tinted.back()[2].InstRecursive() : visibility.back().InstRecursive();
+            IR::Inst* const last_added = tint ? tinted.back()[2].Inst() : visibility.back().Inst();
             // Each colour read's float uses get light k's visibility.
             u32 scaled = 0;
             for (u32 k = 0; k < count; ++k) {
@@ -385,7 +385,7 @@ void LightShadowPass(IR::Program& program, const RuntimeInfo& runtime_info) {
                             IR::IREmitter at_cast{*block, pos};
                             const IR::F32 lit = at_cast.FPMul(IR::F32{IR::Value{cast}},
                                                               tint ? tinted[k][(c - 4) % 4] : visibility[k]);
-                            IR::Inst* const mul = lit.InstRecursive();
+                            IR::Inst* const mul = lit.Inst();
                             std::vector<std::pair<IR::Inst*, u32>> users;
                             for (const auto& use : cast->Uses()) {
                                 if (use.user != mul) {
@@ -480,7 +480,7 @@ void AmbientOcclusionPass(IR::Program& program, const RuntimeInfo& runtime_info)
         }
     }
     if (!red || !green || green->Arg(1).IsImmediate() ||
-        green->Arg(1).InstRecursive()->GetOpcode() != IR::Opcode::FPFract32) {
+        green->Arg(1).Inst()->GetOpcode() != IR::Opcode::FPFract32) {
         LOG_INFO(Render_Recompiler, "VR ambient occlusion: shader {:#x} left as it is (outputs)",
                  info.pgm_hash);
         return;
@@ -510,13 +510,13 @@ void AmbientOcclusionPass(IR::Program& program, const RuntimeInfo& runtime_info)
             ndc_y->IsImmediate()) {
             continue;
         }
-        IR::Inst* const extract = depth->InstRecursive();
+        IR::Inst* const extract = depth->Inst();
         if (extract->GetOpcode() != IR::Opcode::CompositeExtractF32x4 ||
             !extract->Arg(1).IsImmediate() || extract->Arg(1).U32() != 0 ||
             extract->Arg(0).IsImmediate()) {
             continue;
         }
-        IR::Inst* const sample = extract->Arg(0).InstRecursive();
+        IR::Inst* const sample = extract->Arg(0).Inst();
         if ((sample->GetOpcode() != IR::Opcode::ImageSampleImplicitLod &&
              sample->GetOpcode() != IR::Opcode::ImageSampleExplicitLod) ||
             !sample->Arg(0).IsImmediate()) {
@@ -526,7 +526,7 @@ void AmbientOcclusionPass(IR::Program& program, const RuntimeInfo& runtime_info)
         std::vector<const IR::Inst*> inputs{extract, sample};
         for (const IR::Value* v : {&*ndc_x, &*ndc_y, &uv}) {
             if (!v->IsImmediate()) {
-                inputs.push_back(v->InstRecursive());
+                inputs.push_back(v->Inst());
             }
         }
         if (std::ranges::any_of(inputs,
@@ -648,7 +648,7 @@ void AmbientOcclusionPass(IR::Program& program, const RuntimeInfo& runtime_info)
                         !inst.Arg(1).IsImmediate()) {
                         continue;
                     }
-                    const IR::Inst* const from = inst.Arg(0).InstRecursive();
+                    const IR::Inst* const from = inst.Arg(0).Inst();
                     if ((from->GetOpcode() == IR::Opcode::ImageSampleImplicitLod ||
                          from->GetOpcode() == IR::Opcode::ImageSampleExplicitLod) &&
                         from->Arg(0).IsImmediate()) {
@@ -735,7 +735,7 @@ static IR::Inst* ToneMapFloorOf(const IR::Value& v, int depth) {
     if (v.IsImmediate() || depth < 0) {
         return nullptr;
     }
-    IR::Inst* const inst = v.InstRecursive();
+    IR::Inst* const inst = v.Inst();
     if (inst->GetOpcode() == IR::Opcode::FPMax32) {
         for (size_t a = 0; a < 2; ++a) {
             const IR::Value arg = inst->Arg(a);
@@ -818,7 +818,7 @@ static void FilmicPass(IR::Program& program, const RuntimeInfo& runtime_info) {
         if (v.IsImmediate()) {
             return nullptr;
         }
-        const IR::Inst* const inst = v.InstRecursive();
+        const IR::Inst* const inst = v.Inst();
         return inst->GetParent() == block ? inst : nullptr;
     };
     std::vector<const IR::Inst*> inputs{floors.begin(), floors.end()};
@@ -828,7 +828,7 @@ static void FilmicPass(IR::Program& program, const RuntimeInfo& runtime_info) {
         }
     }
     const auto is_exp = [&](const IR::Value& v) {
-        return !v.IsImmediate() && std::ranges::find(exps, v.InstRecursive()) != exps.end();
+        return !v.IsImmediate() && std::ranges::find(exps, v.Inst()) != exps.end();
     };
     auto at = block->Instructions().begin();
     bool have_inputs = false;
@@ -993,12 +993,12 @@ void BouncePass(IR::Program& program, const RuntimeInfo& runtime_info) {
             ndc_y->IsImmediate()) {
             continue;
         }
-        IR::Inst* const extract = depth->InstRecursive();
+        IR::Inst* const extract = depth->Inst();
         if (extract->GetOpcode() != IR::Opcode::CompositeExtractF32x4 ||
             extract->Arg(0).IsImmediate()) {
             continue;
         }
-        IR::Inst* const sample = extract->Arg(0).InstRecursive();
+        IR::Inst* const sample = extract->Arg(0).Inst();
         if ((sample->GetOpcode() != IR::Opcode::ImageSampleImplicitLod &&
              sample->GetOpcode() != IR::Opcode::ImageSampleExplicitLod) ||
             !sample->Arg(0).IsImmediate() ||
@@ -1021,13 +1021,13 @@ void BouncePass(IR::Program& program, const RuntimeInfo& runtime_info) {
                     if (!a.IsImmediate() || a.F32() != 255.0f || b.IsImmediate()) {
                         continue;
                     }
-                    IR::Inst* const w = b.InstRecursive();
+                    IR::Inst* const w = b.Inst();
                     if (w->GetOpcode() != IR::Opcode::CompositeExtractF32x4 ||
                         !w->Arg(1).IsImmediate() || w->Arg(1).U32() != 3 ||
                         w->Arg(0).IsImmediate()) {
                         continue;
                     }
-                    const IR::Inst* const s = w->Arg(0).InstRecursive();
+                    const IR::Inst* const s = w->Arg(0).Inst();
                     if ((s->GetOpcode() == IR::Opcode::ImageSampleImplicitLod ||
                          s->GetOpcode() == IR::Opcode::ImageSampleExplicitLod) &&
                         s->Arg(0).IsImmediate()) {
@@ -1039,7 +1039,7 @@ void BouncePass(IR::Program& program, const RuntimeInfo& runtime_info) {
         }
         for (const IR::Value* v : {&*ndc_x, &*ndc_y, &uv}) {
             if (!v->IsImmediate()) {
-                inputs.push_back(v->InstRecursive());
+                inputs.push_back(v->Inst());
             }
         }
         if (std::ranges::any_of(inputs,

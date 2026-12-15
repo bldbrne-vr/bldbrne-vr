@@ -548,7 +548,7 @@ private:
     StreamBuffer device_buffer;
     Buffer gds_buffer;
     Buffer bda_pagetable_buffer;
-    // Bound for an empty index range without maintenance6 (upstream #5327); zeros.
+    // Bound for an empty index range (upstream #5327); zeros.
     std::optional<Buffer> null_index_buffer;
     // Before slot_buffers: destroyed after them, so no view outlives the slabs it binds.
     SparsePool sparse_pool;

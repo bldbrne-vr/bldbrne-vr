@@ -235,7 +235,7 @@ std::optional<PrepProgramResult> PipelineCache::PrepareProgramLocked(
     if (it == program_cache.end() || !it->second->prep_template) return {};
     const auto& program = *it->second;
     const auto& prototype = *program.prep_template;
-    if (prototype.stage != request.stage || prototype.sw_stage != request.logical_stage) return {};
+    if (prototype.hw_stage != request.stage || prototype.sw_stage != request.logical_stage) return {};
     auto [private_it, inserted] = worker.inputs.try_emplace(&prototype, prototype);
     auto& owned = private_it->second;
     auto& info = owned.info;

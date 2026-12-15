@@ -831,7 +831,7 @@ void AuditEyeDependence(const IR::Program& program) {
         if (root.IsEmpty() || root.IsImmediate()) {
             return false;
         }
-        std::vector<const IR::Inst*> todo{root.InstRecursive()}, order;
+        std::vector<const IR::Inst*> todo{root.Inst()}, order;
         std::unordered_map<const IR::Inst*, u8> local;
         bool found = false;
         while (!todo.empty() && !found) {
@@ -852,7 +852,7 @@ void AuditEyeDependence(const IR::Program& program) {
             for (size_t i = 0; i < inst->NumArgs(); ++i) {
                 const auto arg = inst->Arg(i);
                 if (!arg.IsEmpty() && !arg.IsImmediate()) {
-                    todo.push_back(arg.InstRecursive());
+                    todo.push_back(arg.Inst());
                 }
             }
         }
@@ -918,7 +918,7 @@ std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_in
         std::vector<IR::Inst*> todo, seen;
         for (auto* block : program.blocks) for (auto& inst : *block) {
             if (inst.GetOpcode()==IR::Opcode::SetAttribute && inst.Arg(0).Attribute()==IR::Attribute::Position0 && !inst.Arg(1).IsImmediate())
-                todo.push_back(inst.Arg(1).InstRecursive());
+                todo.push_back(inst.Arg(1).Inst());
         }
         while (!todo.empty()) {
             auto* inst=todo.back();todo.pop_back();
@@ -937,7 +937,7 @@ std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_in
             }
             for (size_t i=0;i<inst->NumArgs();++i) {
                 const auto arg=inst->Arg(i);
-                if (!arg.IsEmpty() && !arg.IsImmediate()) todo.push_back(arg.InstRecursive());
+                if (!arg.IsEmpty() && !arg.IsImmediate()) todo.push_back(arg.Inst());
             }
         }
         AuditEyeDependence(program);

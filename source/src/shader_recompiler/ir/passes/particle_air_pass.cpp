@@ -35,7 +35,7 @@ namespace {
 // The value under any FPNeg / FPAbs (a square does not see them).
 IR::Value Unsigned(IR::Value v) {
     for (int k = 0; k < 4 && !v.IsImmediate(); ++k) {
-        const IR::Inst* const inst = v.InstRecursive();
+        const IR::Inst* const inst = v.Inst();
         if (inst->GetOpcode() != IR::Opcode::FPNeg32 && inst->GetOpcode() != IR::Opcode::FPAbs32) {
             break;
         }
@@ -48,7 +48,7 @@ bool SameValue(const IR::Value& a, const IR::Value& b) {
     if (a.IsImmediate() || b.IsImmediate()) {
         return false;
     }
-    return a.InstRecursive() == b.InstRecursive();
+    return a.Inst() == b.Inst();
 }
 
 // v * v (through any sign), else nothing: v.
@@ -56,7 +56,7 @@ std::optional<IR::Value> SquareOf(const IR::Value& v) {
     if (v.IsImmediate()) {
         return std::nullopt;
     }
-    const IR::Inst* const m = v.InstRecursive();
+    const IR::Inst* const m = v.Inst();
     if (m->GetOpcode() != IR::Opcode::FPMul32) {
         return std::nullopt;
     }
@@ -87,7 +87,7 @@ bool Collect(const IR::Value& v, std::optional<Source>& found, int depth) {
     if (depth > 8) {
         return false;
     }
-    const IR::Inst* const inst = v.InstRecursive();
+    const IR::Inst* const inst = v.Inst();
     switch (inst->GetOpcode()) {
     case IR::Opcode::GetAttribute: {
         if (!inst->Arg(1).IsImmediate() || !inst->Arg(2).IsImmediate()) {
@@ -136,7 +136,7 @@ IR::F32 Rebuild(IR::IREmitter& ir, const IR::Value& v, const Source& source, u32
     if (v.IsImmediate()) {
         return IR::F32{v};
     }
-    const IR::Inst* const inst = v.InstRecursive();
+    const IR::Inst* const inst = v.Inst();
     const auto arg = [&](size_t k) { return Rebuild(ir, inst->Arg(k), source, chan); };
     switch (inst->GetOpcode()) {
     case IR::Opcode::GetAttribute: {
@@ -203,7 +203,7 @@ void ParticleAirPass(IR::Program& program, const RuntimeInfo& runtime_info) {
             if (found || inst.GetOpcode() != IR::Opcode::FPSqrt || inst.Arg(0).IsImmediate()) {
                 continue;
             }
-            const IR::Inst* const sum = inst.Arg(0).InstRecursive();
+            const IR::Inst* const sum = inst.Arg(0).Inst();
             if (sum->GetOpcode() != IR::Opcode::FPAdd32) {
                 continue;
             }

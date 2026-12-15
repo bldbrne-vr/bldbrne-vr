@@ -68,7 +68,7 @@ public:
         const Id output_id{DefineVariable(type, builtin, spv::StorageClass::Output)};
         if (location) {
             Decorate(output_id, spv::Decoration::Location, *location);
-            if (sw_stage == SwStage::Vertex && stage == HwStage::Vertex) {
+            if (sw_stage == SwStage::Vertex && hw_stage == HwStage::Vertex) {
                 ASSERT(*location < 64);
                 info.vertex_output_locations |= u64{1} << *location;
             }
@@ -361,7 +361,7 @@ public:
     // renderer_vulkan/vr_dibr_upscale.h: baked addresses, no VrPushData).
     bool VertexMotion() const {
         // A body-map capture (VrMotion::Capture) is the moon's single-view shadow pass's.
-        return stage == HwStage::Vertex && sw_stage == SwStage::Vertex &&
+        return hw_stage == HwStage::Vertex && sw_stage == SwStage::Vertex &&
                (!runtime_info.native_stereo || runtime_info.native_multiview ||
                 runtime_info.vr_motion.Capture()) &&
                !runtime_info.hw.vs.clip_disable && runtime_info.vr_motion.enabled &&
@@ -395,7 +395,7 @@ public:
     // ...and the last vertex stage (the hardware VS stage: the vertex or evaluation program, or
     // the geometry program) writes gl_Layer, the eye's layer of the two-layer attachments.
     bool NativeLayerOutput() const {
-        return NativeLayerDraws() && (stage == HwStage::Vertex || sw_stage == SwStage::Geometry);
+        return NativeLayerDraws() && (hw_stage == HwStage::Vertex || sw_stage == SwStage::Geometry);
     }
     // vr_hud as a graphics stage reads its flags: without a layer draw's eye bit.
     Id NativeHud(Id hud);

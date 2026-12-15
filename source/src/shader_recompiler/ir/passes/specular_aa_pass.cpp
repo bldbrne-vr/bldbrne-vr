@@ -47,7 +47,7 @@ IR::Inst* As(const IR::Value& v, IR::Opcode op) {
     if (v.IsImmediate()) {
         return nullptr;
     }
-    IR::Inst* const inst = v.InstRecursive();
+    IR::Inst* const inst = v.Inst();
     return inst->GetOpcode() == op ? inst : nullptr;
 }
 
@@ -58,7 +58,7 @@ IR::Inst* SampleExtract(const IR::Value& v, u32 component = ~0u) {
         (component != ~0u && e->Arg(1).U32() != component)) {
         return nullptr;
     }
-    return IsSample(e->Arg(0).InstRecursive()->GetOpcode()) ? e : nullptr;
+    return IsSample(e->Arg(0).Inst()->GetOpcode()) ? e : nullptr;
 }
 
 // The float read of a constant buffer's dword, with immediate handle and index (through its
@@ -67,12 +67,12 @@ std::optional<std::pair<u32, u32>> ReadOf(const IR::Value& v) {
     if (v.IsImmediate()) {
         return std::nullopt;
     }
-    const IR::Inst* i = v.InstRecursive();
+    const IR::Inst* i = v.Inst();
     if (i->GetOpcode() == IR::Opcode::BitCastF32U32) {
         if (i->Arg(0).IsImmediate()) {
             return std::nullopt;
         }
-        i = i->Arg(0).InstRecursive();
+        i = i->Arg(0).Inst();
     }
     if (i->GetOpcode() != IR::Opcode::ReadConstBuffer || !i->Arg(0).IsImmediate() ||
         !i->Arg(1).IsImmediate()) {
@@ -185,7 +185,7 @@ void SpecularAaPass(IR::Program& program, const RuntimeInfo& runtime_info) {
             if (!IsImm(inst.Arg(a), 2.0f) || !e || e->Arg(1).U32() > 2) {
                 continue;
             }
-            IR::Inst* const s = e->Arg(0).InstRecursive();
+            IR::Inst* const s = e->Arg(0).Inst();
             if (normal && normal != s) {
                 return skip("two normal decodes");
             }
@@ -206,7 +206,7 @@ void SpecularAaPass(IR::Program& program, const RuntimeInfo& runtime_info) {
     for (const IR::Use& use : uses) {
         users.insert(use.user);
     }
-    std::vector<const IR::Inst*> inputs{gloss, normal, position->depth.InstRecursive()};
+    std::vector<const IR::Inst*> inputs{gloss, normal, position->depth.Inst()};
     if (std::ranges::any_of(inputs,
                             [&](const IR::Inst* i) { return i->GetParent() != entry; })) {
         return skip("inputs outside the entry");
