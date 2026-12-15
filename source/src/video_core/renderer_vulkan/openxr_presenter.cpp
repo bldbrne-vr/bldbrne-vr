@@ -21388,6 +21388,9 @@ struct OpenXRPresenter::Impl {
                     views[i].subImage.swapchain = swapchains[content[i].swapchain].handle;
                     views[i].subImage.imageRect = content[i].projection.rect;
                 }
+                if (!late_used) {
+                    NativeTurnFollow(frame_state, views);
+                }
                 const EyeSource& optical_source = content[0].source;
                 const bool dibr_optical = content[0].dibr && content[1].dibr &&
                                           !content[0].native && !content[1].native &&
@@ -24817,6 +24820,62 @@ struct OpenXRPresenter::Impl {
             return LateRefusal::Teleport;
         }
         return LateRefusal::None;
+    }
+
+    // Native stereo (the game draws both eyes; the late warp needs a DIBR capture): the eye
+    // poses a native frame goes up with are moved with the game camera's own motion since its
+    // camera update (smooth stick turns, lock-on, walking: LateMotion, the late warp's own model,
+    // at this XR frame's display time), so the runtime's reprojection turns the picture with the
+    // world on the refreshes that show it again, as it already does for the head. Without it a
+    // stick turn below the headset's rate stands still for a refresh and jumps: a double image.
+    // The hunter's arms and weapon are in the picture and turn with it (by at most a refresh's
+    // turn). Follows late_warp_motion (Comfort > Smooth motion); VR_NATIVE_TURN=0 turns it off.
+    void NativeTurnFollow(const XrFrameState& fs,
+                          std::array<XrCompositionLayerProjectionView, 2>& views) {
+        static const bool env_off = [] {
+            const char* value = std::getenv("VR_NATIVE_TURN");
+            return value && value[0] == '0';
+        }();
+        if (env_off || !content[0].native || !content[1].native ||
+            session_state != XR_SESSION_STATE_FOCUSED || content[0].source.record == 0 ||
+            content[0].source.record != content[1].source.record) {
+            return;
+        }
+        auto& st = native_turn_stats;
+        ++st.frames;
+        VR::CameraRecord rec{};
+        VrLate::Motion m{};
+        if (!VR::GetRecord(content[0].source.record, rec) || !rec.has_render_position ||
+            !LateMotion(fs, rec, m)) {
+            ++st.unmoved;
+        } else {
+            for (u32 i = 0; i < 2; ++i) {
+                auto& pose = views[i].pose;
+                VrLate::Quat q{pose.orientation.x, pose.orientation.y, pose.orientation.z,
+                               pose.orientation.w};
+                VrLate::Vec3 c{pose.position.x, pose.position.y, pose.position.z};
+                VrLate::MoveCamera(m, q, c);
+                pose.orientation = {q.x, q.y, q.z, q.w};
+                pose.position = {c.x, c.y, c.z};
+            }
+            const double deg = std::abs(m.yaw) * RadToDeg;
+            ++st.moved;
+            st.deg += deg;
+            st.deg_max = std::max(st.deg_max, deg);
+        }
+        const s64 now = SteadyNs();
+        if (st.since_ns == 0) {
+            st.since_ns = now;
+        } else if (now - st.since_ns >= 5'000'000'000) {
+            if (st.moved != 0) {
+                LOG_INFO(Render_Vulkan,
+                         "VR native turn: {} of {} frames turned with the game camera, "
+                         "{:.3f} deg on average, {:.3f} at most",
+                         st.moved, st.frames, st.deg / st.moved, st.deg_max);
+            }
+            st = {};
+            st.since_ns = now;
+        }
     }
 
     // Frame thread (Submit), the shown capture's camera update `rec`: the world's motion to show
@@ -30432,6 +30491,11 @@ struct OpenXRPresenter::Impl {
         double motion_deg{}, motion_deg_max{};
         double body_capsules{};
     } late_stats{};
+    struct NativeTurnStats {
+        u32 frames{}, moved{}, unmoved{};
+        double deg{}, deg_max{};
+        s64 since_ns{};
+    } native_turn_stats{};
     // NoteLateRoom, per 5 s: each edge's use per warp, warps past the capture's edge, the room.
     struct LateRoom {
         std::array<std::vector<float>, 4> used{};
