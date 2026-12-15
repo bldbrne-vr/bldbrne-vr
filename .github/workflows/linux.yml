@@ -1,0 +1,52 @@
+name: Linux build
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'source/launcher/**'
+      - 'source/src/**'
+      - 'source/externals/**'
+      - 'source/cmake/**'
+      - 'source/CMakeLists.txt'
+      - 'source/tools/linux_checks/**'
+      - '.github/workflows/linux.yml'
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    env:
+      CC: clang-19
+      CXX: clang++-19
+    steps:
+      - uses: actions/checkout@v6
+      - name: Fetch dependencies
+        run: git submodule update --init --recursive --depth 1 --jobs 8
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 lld-19 ninja-build glslang-tools libvulkan-dev libgl-dev \
+            libx11-dev libxext-dev libwayland-dev libdecor-0-dev libxkbcommon-dev libxcursor-dev libxi-dev \
+            libxss-dev libxtst-dev libxrandr-dev libasound2-dev libpulse-dev libopenal-dev libudev-dev uuid-dev
+      - name: Build and run the checks that need no graphics card
+        run: |
+          cmake -S source/tools/linux_checks -B build/checks -G Ninja
+          cmake --build build/checks
+          ctest --test-dir build/checks --output-on-failure --no-tests=error
+      - name: Build the launcher
+        run: |
+          cmake -S source/launcher -B build/launcher -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/launcher
+          cmake --install build/launcher --prefix "$PWD/linux-launcher"
+          cmake -S source/launcher/benchmark_runtime -B build/mock -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/mock --target benchmark_xr
+      - name: Build the emulator
+        run: |
+          cmake -S source -B build/emulator -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/emulator --target shadps4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-launcher-linux
+          path: |
+            linux-launcher
+            build/emulator/shadps4
