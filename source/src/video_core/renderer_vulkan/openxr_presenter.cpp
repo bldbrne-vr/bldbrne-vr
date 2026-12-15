@@ -216,6 +216,10 @@
 #endif
 
 #ifdef ENABLE_OPENXR
+#ifdef __linux__
+#include <time.h>
+#define XR_USE_TIMESPEC
+#endif
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 #include "video_core/renderer_vulkan/vr_benchmark_refresh.h"
@@ -326,6 +330,9 @@ struct OpenXRRuntime {
     // XR_KHR_win32_convert_performance_counter_time enabled: XrTime against the steady clock
     // (OpenXRPresenter MeasureXrClock).
     bool has_qpc_time{false};
+#ifdef __linux__
+    bool has_timespec_time{false}; // XR_KHR_convert_timespec_time, the same for CLOCK_MONOTONIC
+#endif
     // XrInstanceProperties::runtimeName, read once the instance exists (before the Vulkan device:
     // its queues depend on it, vr_xr_queue_policy.h).
     std::string runtime_name;
@@ -481,6 +488,11 @@ struct OpenXRRuntime {
         has_qpc_time = has_extension("XR_KHR_win32_convert_performance_counter_time");
         if (has_qpc_time) {
             enabled_extensions.push_back("XR_KHR_win32_convert_performance_counter_time");
+        }
+#elif defined(__linux__)
+        has_timespec_time = has_extension(XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME);
+        if (has_timespec_time) {
+            enabled_extensions.push_back(XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME);
         }
 #endif
         XrInstanceCreateInfo create_info{XR_TYPE_INSTANCE_CREATE_INFO};
@@ -2240,6 +2252,39 @@ struct OpenXRPresenter::Impl {
                  : std::abs(offset) < VrXrLayers::ClockOffsetMinNs
                      ? "not applied: under 1 ms, XrTime is the steady clock"
                      : "not applied: Meta's runtime keeps XrTime as the steady clock");
+#elif defined(__linux__)
+        // The same with XR_KHR_convert_timespec_time and CLOCK_MONOTONIC, the steady clock here.
+        auto& runtime = Runtime();
+        PFN_xrConvertTimespecTimeToTimeKHR convert{};
+        if (!runtime.has_timespec_time ||
+            XR_FAILED(runtime.LoadFunction("xrConvertTimespecTimeToTimeKHR", convert))) {
+            LOG_INFO(Render_Vulkan, "VR: XrTime offset vs steady_clock: not measured (the runtime "
+                                    "has no XR_KHR_convert_timespec_time); XrTime taken as the "
+                                    "steady clock");
+            return;
+        }
+        std::array<VrXrLayers::ClockSample, 8> samples{};
+        for (auto& sample : samples) {
+            timespec at{};
+            sample.steady_before = SteadyNs();
+            clock_gettime(CLOCK_MONOTONIC, &at);
+            sample.steady_after = SteadyNs();
+            XrTime time{};
+            if (const XrResult r = convert(runtime.instance, &at, &time); XR_FAILED(r)) {
+                LOG_WARNING(Render_Vulkan,
+                            "VR: XrTime offset vs steady_clock: not measured (the conversion "
+                            "failed: {}); XrTime taken as the steady clock",
+                            static_cast<s32>(r));
+                return;
+            }
+            sample.xr = time;
+        }
+        const s64 offset = VrXrLayers::ClockOffset(samples);
+        const bool apply = VrXrLayers::ApplyClockOffset(offset, xr_runtime);
+        xr_clock_offset_ns = apply ? offset : 0;
+        xr_clock_calibrated = true;
+        LOG_INFO(Render_Vulkan, "VR: XrTime offset vs steady_clock: {:.3f} ms ({})",
+                 static_cast<double>(offset) * 1e-6, apply ? "applied" : "not applied");
 #endif
     }
 
@@ -3601,6 +3646,8 @@ struct OpenXRPresenter::Impl {
         Common::Log::WriteThisThreadInBackground();
 #ifdef _WIN32
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+#elif defined(__linux__)
+        Common::SetCurrentThreadPriority(Common::ThreadPriority::VeryHigh);
 #endif
         auto last = std::chrono::steady_clock::now();
         state_since = last;
@@ -24908,6 +24955,8 @@ struct OpenXRPresenter::Impl {
             Common::SetCurrentThreadName("shadPS4:VrWarpDone");
 #ifdef _WIN32
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+#elif defined(__linux__)
+            Common::SetCurrentThreadPriority(Common::ThreadPriority::VeryHigh);
 #endif
             while (!token.stop_requested()) {
                 WarpDone w{};

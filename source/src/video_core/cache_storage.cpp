@@ -41,7 +41,7 @@ extern "C" __declspec(dllexport) int BbvrSharedShaderCacheV1() { return 1; }
 #endif
 
 namespace {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
 Common::ShaderCacheLock cache_lock;
 #endif
 
@@ -426,6 +426,12 @@ void DataBase::Open() {
             const std::filesystem::path requested{shared};
             if (requested.is_absolute()) cache_root = requested;
         }
+#elif defined(__linux__)
+        // As on Windows.
+        if (const char* const shared = std::getenv("BBVR_SHADER_CACHE_ROOT"); shared && *shared) {
+            const std::filesystem::path requested{shared};
+            if (requested.is_absolute()) cache_root = requested;
+        }
 #endif
         cache_path = cache_root / game_info.GameSerial();
         if (!Common::PrepareShaderCacheDirectory(cache_path)) {
@@ -436,7 +442,7 @@ void DataBase::Open() {
                 12.0f, shadNotifications::position::TopLeft);
             return;
         }
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
         if (!cache_lock.Acquire(cache_path, std::chrono::seconds{3})) {
             LOG_BENCHMARK_WARNING(Render, "Pipeline cache busy or unavailable; this session uses memory only");
             RENDER_DIAGNOSTIC_ONCE("Shader disk cache unavailable after bounded retry: error={} path={}",
@@ -503,7 +509,7 @@ void DataBase::Close() {
     }
 
     opened = false;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     cache_lock.Release();
 #endif
     LOG_INFO(Render, "Cache dumped ({} entries written this session, {} failed)",

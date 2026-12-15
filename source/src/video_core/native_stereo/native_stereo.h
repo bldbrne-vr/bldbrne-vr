@@ -48,7 +48,7 @@ bool LayerDraws(); // native stereo with layer draws
 // and native sessions on one card then keep one shader cache, whose profile they share.
 bool LayerDrawsMode();
 void ChooseLayerDraws(u32 vendor_id, u32 device_id, std::string_view device_name,
-                      bool shader_output_layer);
+                      bool shader_output_layer, bool multiview);
 // Narrow, opt-in experiment for the audited Bloodborne directional shadow atlas.
 bool SharedShadowAtlas(const VideoCore::ImageInfo&);
 // A perspective (spot light) camera drew into the shared atlas: logged once, never fatal.

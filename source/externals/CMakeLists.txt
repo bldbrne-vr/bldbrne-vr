@@ -17,6 +17,10 @@ if (ENABLE_OPENXR)
     set(BUILD_SDK_TESTS OFF CACHE BOOL "" FORCE)
     set(BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(DYNAMIC_LOADER OFF CACHE BOOL "" FORCE)
+    if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        # The static loader is exported; a system jsoncpp would add a target no export set has.
+        set(BUILD_WITH_SYSTEM_JSONCPP OFF CACHE BOOL "" FORCE)
+    endif()
     add_subdirectory(openxr EXCLUDE_FROM_ALL)
 endif()
 

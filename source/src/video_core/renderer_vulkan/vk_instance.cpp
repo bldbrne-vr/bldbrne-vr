@@ -723,7 +723,8 @@ bool Instance::CreateDevice() {
     // Layer draws or multiview, before any pipeline or pass is made, in DIBR sessions too: the
     // shader cache's profile carries the card's mode (NativeStereo::LayerDrawsMode).
     NativeStereo::ChooseLayerDraws(properties.vendorID, properties.deviceID,
-                                   properties.deviceName.data(), vk12_features.shaderOutputLayer);
+                                   properties.deviceName.data(), vk12_features.shaderOutputLayer,
+                                   vk11_features.multiview);
     vk::StructureChain device_chain = {
         vk::DeviceCreateInfo{
             .queueCreateInfoCount = 1u,
