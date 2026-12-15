@@ -2021,6 +2021,7 @@ if (${CMAKE_SYSTEM_NAME} STREQUAL "Linux")
         src/platform/linux/card_memory.h
         src/platform/linux/core_layout.h
         src/platform/linux/free_regions.h
+        src/platform/linux/sense_gamepads.h
         src/platform/linux/shader_cache_lock.h
         src/platform/linux/speculative_read.h
         src/platform/linux/thread.h
