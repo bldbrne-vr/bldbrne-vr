@@ -769,6 +769,7 @@ struct Rasterizer::DrawPacket {
     }
     void Build(AmdGpu::Liverpool& live, const Pipeline* pipeline, bool graphics, bool prepare_constants,
                const PreparedDraw* prepared = nullptr) {
+        ScratchProfile::Cpu scratch_build(53, "Packet::Build");
         static const u64 verify_every = [] {
             const char* value = std::getenv("FAST_PIPE_VERIFY");
             return value ? std::strtoull(value, nullptr, 0) : 0ULL;
@@ -845,6 +846,7 @@ struct Rasterizer::DrawPacket {
     // written ranges, native captures). `reuse` takes parts of them from the worker instead.
     void BuildStages(const Pipeline* pipeline, bool graphics, bool prepare_constants,
                      const PreparedDraw* prepared, u32 reuse) {
+        ScratchProfile::Cpu scratch_stages(52, "Packet::BuildStages");
         if (!pipeline)
             return;
         for (const auto* stage : pipeline->GetStages()) {
@@ -1139,6 +1141,7 @@ struct Rasterizer::DrawPacket {
         return ok;
     }
     void ReuseResources(const PreparedDraw& prepared, bool prepare_constants) {
+        ScratchProfile::Cpu scratch_reuse(51, "Packet::ReuseResources");
         const auto& p = reuse_packet;
         const auto* at = reuse_base + p.resources;
         if (prepare_constants) {
@@ -1388,6 +1391,7 @@ struct Rasterizer::DrawPacket {
     std::vector<DA::Range> ce_reads;
     u32 ce_untracked{}; // reason bits: 1 no pipeline, 2 uses_dma, 4 metadata, 8 image format, 16 indirect
     void CollectCeReads(AmdGpu::Liverpool& live, const Pipeline* pipeline, VAddr lo, VAddr hi) {
+        ScratchProfile::Cpu scratch_ce(50, "Packet::CollectCeReads");
         ce_reads.clear();
         ce_untracked = pipeline ? 0 : 1;
         const auto add = [&](VAddr at, u64 bytes) {
@@ -1704,6 +1708,24 @@ struct Rasterizer::DrawPacket {
     // into the pipe; the push's ticket.
     u64 PushSlim(DrawPipe& pipe) {
         SlimChoose();
+        // One encoding pass into a reserved slot (the size pass skipped); a larger packet, or
+        // the verify mode, takes the two passes below.
+        static const bool single_pass = [] {
+            const char* value = std::getenv("FAST_CPU_SINGLE_PASS_PACKET");
+            return !(value && value[0] == '0');
+        }();
+        if (single_pass && !g_slim_packet_verify) {
+            constexpr u32 Reserve = 16u << 10;
+            const u64 ticket = pipe.PushEncodedUpTo(Reserve, [&](std::byte* destination,
+                                                                 size_t capacity) {
+                return EncodeSlim(destination, capacity);
+            });
+            if (ticket != 0) {
+                if (send_camera)
+                    held_camera.Sent(camera);
+                return ticket;
+            }
+        }
         const size_t slim = EncodeSlim();
         const size_t full_at =
             g_slim_packet_verify ? Common::AlignUp(slim, FastRender::PacketAlignment) : slim;
@@ -1744,8 +1766,10 @@ struct Rasterizer::DrawPacket {
         }
         return ticket;
     }
-    size_t EncodeSlim(std::byte* output = nullptr) const {
-        FastRender::PacketWriter writer{output, packet_views};
+    size_t EncodeSlim(std::byte* output = nullptr,
+                      size_t capacity = std::numeric_limits<size_t>::max()) const {
+        ScratchProfile::Cpu scratch_slim(49, "Packet::EncodeSlim");
+        FastRender::PacketWriter writer{output, packet_views, capacity};
         const auto value = [&](const auto& item) { writer.Value(item); };
         const auto words = [&](const auto& items) { writer.Array(items); };
         const bool page = constant_page != ConstantRing::NoPage;
@@ -2776,6 +2800,7 @@ struct Rasterizer::GuardProgress {
 };
 
 void Rasterizer::PrepareConstants(DrawPacket& packet, bool enabled) {
+    ScratchProfile::Cpu scratch_consts(54, "Rasterizer::PrepareConstants");
     // No selection mutex is held here: allocation retirement and readback may drain B.
     FastRender::ProducerScope allow_readback{false};
     using OldGuard = FastRender::ConstantWriteGuard;
@@ -4277,6 +4302,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     // worker's guess on a prepared hit, else this draw's own (GetDrawPipeline).
     const u32 view_mask = NativeStereo::Enabled() ? 3 : 0;
     bool validated = false;
+    std::optional<ScratchProfile::Cpu> scratch_select{std::in_place, 45, "Draw::Select"};
     const GraphicsPipeline* pipeline =
         try_prepared ? pipeline_cache.TryPreparedGraphics(prepared, prepared_checksum, view_mask,
                                                           own_camera ? &draw_camera : nullptr,
@@ -4294,9 +4320,13 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     if (WaterReflectionCapped(std::as_const(ScratchDraw::Registers(liverpool)).num_indices,
                               pipeline))
         return; // over the water reflection's budget (no packet: nothing to draw)
+    scratch_select.reset();
     VrSkipNoteDraw(pipeline); // bit 40's skip rule: the UI phase starts at the composite
-    if (!PrepareVrDraw(pipeline, is_indexed, false, index_offset))
-        return;
+    {
+        ScratchProfile::Cpu scratch_vr(46, "Draw::PrepareVrDraw");
+        if (!PrepareVrDraw(pipeline, is_indexed, false, index_offset))
+            return;
+    }
     if (worker_active || FastRender::On(FastRender::PacketLoopback)) {
         // Bit 32: the worker's packet preparation belongs to the hit's own pipeline only
         // (PrepareVrDraw may substitute a body-cut variant).
@@ -4304,6 +4334,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
                                   FastRender::On(PacketPrepBit)
                               ? prepared
                               : nullptr;
+        ScratchProfile::Cpu scratch_record(47, "Draw::RecordPacket");
         RecordPacket(std::move(selection_lock), pipeline, PacketKind::Draw, is_indexed, 0,
                      index_offset);
     } else {

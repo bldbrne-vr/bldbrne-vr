@@ -276,6 +276,17 @@ public:
     head += pending;
     published.store(head, std::memory_order_seq_cst);
   }
+  // Commit after Begin(reserved) with `payload` <= reserved bytes actually written: the header
+  // and the slot are shrunk to them (nothing is published before this).
+  void Commit(std::uint32_t payload) {
+    const auto size = std::uint32_t((payload + sizeof(Header) + 63) & ~63u);
+    if (size > pending)
+      throw std::length_error("draw packet commit larger than its reservation");
+    const Header header{size, payload};
+    std::memcpy(storage->bytes + head % Capacity, &header, sizeof(header));
+    pending = size;
+    Commit();
+  }
   std::span<const std::byte> Peek() {
     while (tail != published.load(std::memory_order_acquire)) {
       Header header;
