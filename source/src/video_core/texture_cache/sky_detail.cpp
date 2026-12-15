@@ -265,7 +265,7 @@ void Scan() {
     // map file in it hid the whole base game, 2026-10-29).
     std::vector<std::filesystem::path> roots;
     std::error_code ec;
-    if (const auto* mount = mnt->GetMount("/app0")) {
+    if (const auto mount = mnt->GetMount("/app0")) {
         for (auto it = mount->backends.rbegin(); it != mount->backends.rend(); ++it) {
             if (auto folder = (*it)->RootHostPath()) {
                 auto root = *folder / "dvdroot_ps4/map";
