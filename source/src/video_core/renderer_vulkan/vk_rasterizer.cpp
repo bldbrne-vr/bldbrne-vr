@@ -3084,7 +3084,20 @@ void Rasterizer::PrepareConstants(DrawPacket& packet, bool enabled) {
         packet.constant_page = constant_ring->Page();
         // The stereo pairs read the bytes from the scratch copy when there is one (cached memory,
         // not the ring's write-combined pages).
-        const auto* floats = reinterpret_cast<const float*>(scratch ? scratch : target);
+        // What the camera and lighting checks below read: the same bytes from cached memory when
+        // the draw holds them (scratch, flat words, its owned copy of guest memory); the ring's
+        // pages are write-combined, slow to read back. Live guest memory (possibly sparse) is
+        // read from the ring's copy as before. FAST_CPU_RING_READBACK=1: always the ring.
+        static const bool ring_readback = [] {
+            const char* value = std::getenv("FAST_CPU_RING_READBACK");
+            return value && value[0] == '1';
+        }();
+        const void* cached = scratch ? static_cast<const void*>(scratch)
+                             : c.flat ? static_cast<const void*>(packet.owned[c.input].flat.data())
+                             : (source && source != guest) ? source
+                                                          : nullptr;
+        const auto* floats =
+            reinterpret_cast<const float*>(cached && !ring_readback ? cached : target);
         if (probe) {
             c.probe = true;
             c.left = {constant_ring->Handle(), offset, c.bytes};
