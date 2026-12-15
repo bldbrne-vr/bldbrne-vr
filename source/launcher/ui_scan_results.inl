@@ -5,7 +5,7 @@
 // LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR, offer your
 // changes under the same licence, and release any model trained on this file as it requires.
     void Tick(ImFont* font) {
-        const float h=font->FontSize;
+        const float h=font->LegacySize;
         const auto p=ImGui::GetCursorScreenPos();
         const ImVec2 points[]{{p.x+h*.12f,p.y+h*.54f},{p.x+h*.38f,p.y+h*.78f},{p.x+h*.86f,p.y+h*.24f}};
         ImGui::GetWindowDrawList()->AddPolyline(points,3,ImGui::GetColorU32(ready_green),ImDrawFlags_None,S(2.2f));

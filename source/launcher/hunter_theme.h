@@ -679,7 +679,7 @@ inline bool Tab(const char* label, ImGuiTabItemFlags flags, const Art& art, floa
             draw->PushClipRect({tab_bar.ScrollingRectMinX,a.y-1},{tab_bar.ScrollingRectMaxX,b.y},true);
             const ImVec2 start{a.x+tab_bar.FramePadding.x,a.y+tab_bar.FramePadding.y-PlaqueLabelLift(scale)};
             const ImVec2 end{b.x-tab_bar.FramePadding.x,b.y};
-            ImGui::RenderTextEllipsis(draw,start,end,end.x,b.x-1,label,nullptr,nullptr);
+            ImGui::RenderTextEllipsis(draw,start,end,b.x-1,label,nullptr,nullptr);
             draw->PopClipRect();
         }
         return selected;
