@@ -230,6 +230,25 @@ struct ComputeProgram {
     }
 };
 
+// SearchBinaryInfo without the assertion: nullptr when `code` holds no shader header.
+static constexpr const BinaryInfo* TrySearchBinaryInfo(const u32* code) {
+    constexpr u32 token_mov_vcchi = 0xBEEB03FF;
+    if (code[0] == token_mov_vcchi) {
+        const auto* info = std::bit_cast<const BinaryInfo*>(code + (code[1] + 1) * 2);
+        if (info->Valid()) {
+            return info;
+        }
+    }
+    constexpr u32 search_limit = 0x4000;
+    const u32* end = code + search_limit;
+    for (const u32* it = code; it < end; ++it) {
+        if (const BinaryInfo* info = std::bit_cast<const BinaryInfo*>(it); info->Valid()) {
+            return info;
+        }
+    }
+    return nullptr;
+}
+
 static constexpr const BinaryInfo& SearchBinaryInfo(const u32* code) {
     constexpr u32 token_mov_vcchi = 0xBEEB03FF;
     if (code[0] == token_mov_vcchi) {

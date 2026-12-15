@@ -997,10 +997,26 @@ const GraphicsPipeline* PipelineCache::GetDrawPipeline(u32 view_mask, bool may_s
     if (regs.stage_enable.IsStageEnabled(fs)) {
         const auto* pgm = regs.ProgramForStage(fs);
         if (pgm && pgm->Address<u32*>()) {
-            const auto it =
-                program_cache.find(AmdGpu::SearchBinaryInfo(pgm->Address<u32*>()).shader_hash);
-            mrt_known = it != program_cache.end();
-            mrt_mask = mrt_known ? it->second->info.mrt_mask : 0u;
+            // A guess only: a fragment program address holding no shader header is left to the
+            // selection below (which decides whether the stage is bound) instead of asserting.
+            const auto* bininfo = AmdGpu::TrySearchBinaryInfo(pgm->Address<u32*>());
+            if (bininfo == nullptr) {
+                static std::atomic<u32> logged{0};
+                if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+                    const u32* w = pgm->Address<u32*>();
+                    LOG_WARNING(Render_Vulkan,
+                                "View predict: fragment program {} has no shader header "
+                                "(words {:#x} {:#x} {:#x} {:#x}, stage_enable {:#x}, "
+                                "color_control {:#x}, mrt mask {:#x})",
+                                fmt::ptr(w), w[0], w[1], w[2], w[3], u32(regs.stage_enable.raw),
+                                std::bit_cast<u32>(regs.color_control), regs.color_target_mask.raw);
+                }
+                mrt_known = false;
+            } else {
+                const auto it = program_cache.find(bininfo->shader_hash);
+                mrt_known = it != program_cache.end();
+                mrt_mask = mrt_known ? it->second->info.mrt_mask : 0u;
+            }
         }
     }
     if (PredictViewMask(regs, mrt_mask, mrt_known) != 0) {
