@@ -116,7 +116,7 @@ struct PhiScc {
             phi->SetFlags(new_type);
 
             IR::Inst* replacement{};
-            auto& uses = phi->Uses();
+            const auto uses = phi->Uses(); // a copy: the loop below moves uses
             for (auto it = uses.begin(); it != uses.end();) {
                 auto [user, operand] = *it;
                 ++it;

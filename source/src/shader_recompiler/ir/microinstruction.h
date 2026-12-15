@@ -103,7 +103,10 @@ public:
         return std::bit_cast<DefinitionType>(definition);
     }
 
-    const auto& Uses() const {
+    // A copy, as before upstream #4906: the VR passes (and any caller) may rewrite uses while
+    // walking them (SetArg moves a use to another value's list, which a live walk would follow
+    // forever: the command processor hung in BillboardFaceEyePass).
+    auto Uses() const {
         return uses;
     }
 

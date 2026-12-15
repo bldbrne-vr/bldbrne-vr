@@ -166,7 +166,7 @@ struct BufferResource {
             buffer = GetVrHostBuffer(static_cast<VrHostBuffer>(vr_host));
             return buffer.Valid() ? buffer : AmdGpu::Buffer::Null();
         }
-        if (!sharp_fetch.Fetch(info.flattened_ud_buf.data(), &buffer)) {
+        if (!sharp_fetch.Fetch(info.FlatUserData().data(), &buffer)) {
             return AmdGpu::Buffer::Null();
         }
         if (post_op == SharpFetchPostOp::BitwiseOrDw1WithImm) {
@@ -212,7 +212,7 @@ struct ImageResource {
         AmdGpu::Image image{};
         if (IsVrHost()) {
             image = GetVrHostImage(static_cast<VrHostImage>(vr_host));
-        } else if (!Fetch(info.flattened_ud_buf.data(), &image)) {
+        } else if (!Fetch(info.FlatUserData().data(), &image)) {
             return AmdGpu::Image::Null(is_depth);
         }
         if (post_op == SharpFetchPostOp::ConvertCubeTo2DArray) {
@@ -263,9 +263,9 @@ struct SamplerResource {
 
     constexpr AmdGpu::Sampler GetSharp(const auto& info) const noexcept {
         AmdGpu::Sampler sampler{};
-        sharp_fetch.Fetch(info.flattened_ud_buf.data(), &sampler);
+        sharp_fetch.Fetch(info.FlatUserData().data(), &sampler);
         if (post_op == SharpFetchPostOp::DisableAnisoIfSingleLod) {
-            const u32 tsharp_dw3 = info.flattened_ud_buf[post_op_tsharp_dw3_off];
+            const u32 tsharp_dw3 = info.FlatUserData()[post_op_tsharp_dw3_off];
             if (((tsharp_dw3 >> 12) & 0xff) == 0) {
                 sampler.max_aniso.Assign(AmdGpu::AnisoRatio::One);
             }
