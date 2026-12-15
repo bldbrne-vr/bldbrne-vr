@@ -2,15 +2,17 @@
 
 The native runtime incorporates Dr-Bongjoose’s [Linux build fixes from PR #41](https://github.com/bldbrne-vr/bldbrne-vr/pull/41). The contributor tested their version in-game on a Valve Index with SteamVR and NVIDIA. The launcher and portable packaging described here are maintained in this tree.
 
-Extract the Linux archive into its own folder and run `./Bldbrne-VR`. Select the Bloodborne 1.09 folder containing `eboot.bin`. The launcher checks executable signatures and shows whether it found The Old Hunters. Select a separate DLC folder if needed.
+Extract the Linux archive into its own folder and run `./Bldbrne-VR`, or make the AppImage executable and run that. Select the Bloodborne 1.09 folder containing `eboot.bin`. The launcher checks executable signatures and shows whether it found The Old Hunters. Select a separate DLC folder if needed.
 
 The archive includes `LINUX-RUNTIME.txt` with the glibc and libstdc++ versions imported by its binaries. These depend on the distribution used to build the archive. Compare its glibc entry with `ldd --version` on the gaming PC.
 
-The frontend requires x86-64 Linux, Python 3.12 or newer with Tk, an OpenGL 3 desktop driver, and an X11 or XWayland display. Fontconfig selects the installed sans, serif and italic faces (Liberation or DejaVu work well). Playing requires a working Vulkan driver and an active native OpenXR runtime. Start the headset first. `./Bldbrne-VR --headset` prints the name and per-eye sizes reported by OpenXR.
+The frontend requires x86-64 Linux, Python 3.12 or newer with Tk (the AppImage has its own), an OpenGL 3 desktop driver, and an X11 or XWayland display. Fontconfig selects the installed sans, serif and italic faces (Liberation or DejaVu work well). Playing requires a working Vulkan driver and an active native OpenXR runtime. Start the headset first. `./Bldbrne-VR --headset` prints the name and per-eye sizes reported by OpenXR.
 
 The headset report also includes the Vulkan GPU's UUID when available. On hybrid systems Perf Scan uses this ID to measure the same GPU the headset uses. An active refresh rate of zero means the runtime did not supply one. In that case, choose the headset's rate in Perf Scan to override its 90 Hz default.
 
-Player data lives under `$XDG_DATA_HOME/Bldbrne-VR`, defaulting to `~/.local/share/Bldbrne-VR`. Saves and settings persist across versions. Perf Scan creates a separate emulator profile for its benchmark save. Updates use the official GitHub release feed and require a published Linux archive with its digest.
+Player data lives under `$XDG_DATA_HOME/Bldbrne-VR`, defaulting to `~/.local/share/Bldbrne-VR`. Saves and settings persist across versions. Perf Scan creates a separate emulator profile for its benchmark save. 
+
+**Updates** looks at the official GitHub releases and only offers a later version that has a Linux package with its digest. An AppImage takes `Bldbrne-VR-x86_64.AppImage`; the portable takes `Bldbrne-VR-linux-portable.tar.gz`. The new version is downloaded beside this one, under `releases/` in the player data folder, verified, and started once as a test before it is offered to you. Your settings are copied to `settings_backups/` first, and a desktop shortcut made by the launcher then opens the new version. The copy you have is never changed: open it again if you want to go back.
 
 ## Using the launcher
 
@@ -18,7 +20,9 @@ Use the sidebar to edit VR settings, manage ZIP and 7z mods, or explore controll
 
 On first launch, Play shows the upscaler or reduced far shadows selected for your GPU and offers a Perf Scan. The wide desktop mirror in optional setup opens fullscreen and shows both eyes at full frame rate. With the option off, the normal desktop mirror opens in a window. For a single command-line launch, `--fullscreen` or `--no-fullscreen` overrides the window mode.
 
-**Desktop shortcut** creates an entry that opens this copy of the launcher. Move the portable folder first if you plan to keep it somewhere else. Run the shortcut action again after moving it.
+**Show in headset** puts the launcher on a flat panel in front of you whenever no game runs. It is on by default and appears by itself once your VR software runs (SteamVR is never started for it); the box in the sidebar turns it off. Point a controller at the panel and pull the trigger to click, push its stick up or down to scroll, and press B to go one step back. Click the stick to bring the panel in front of you again. The panel closes before a game, a headset check or a Perf Scan, so they have the headset to themselves, and comes back afterwards. If it could not start, the reason is shown under the box: untick and tick it to try again. Typing still needs a keyboard.
+
+**Desktop shortcut** creates an entry that opens this copy of the launcher. Move the portable folder or AppImage first if you plan to keep it somewhere else. Run the shortcut action again after moving it.
 
 ## Building
 
@@ -71,12 +75,20 @@ cmake --build build --target shadps4 --parallel
 
 The result runs with glibc 2.35 and later (Ubuntu 22.04, Debian 12, Fedora 36) and has the C++ library in it. The launcher, the benchmark runtime and the upscaler bridges take the same two options. The script needs `bsdtar` (libarchive).
 
+### AppImage
+
+`package_appimage.sh` makes one file of an unpacked package, with its own Python and Tk. Files in the last folder replace the package's:
+
+```sh
+launcher/linux/package_appimage.sh <unpacked package> Bldbrne-VR-x86_64.AppImage [<folder of newly built files>]
+```
+
 ### Where the Linux code is
 
 | Place | What |
 |---|---|
 | `src/platform/linux/` | The emulator's own Linux code. Shared files reach it through small `__linux__` blocks |
-| `launcher/linux/` | The launcher and packaging |
+| `launcher/linux/` | The launcher, its panel in the headset, and packaging |
 | `tools/linux_checks/` | Small stand-alone checks, also run by `.github/workflows/linux.yml` |
 | `cmake/CMakeLinuxPresets.json`, `cmake/LinuxPortable.cmake`, `scripts/linux_sysroot.py` | The presets and the build for older systems |
 

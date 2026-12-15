@@ -42,6 +42,25 @@ install(FILES ../assets/app-icon.png ../assets/theme/leather.png ../assets/theme
               ../assets/theme/frame.png DESTINATION theme)
 install(FILES desktop_shortcut.py DESTINATION .)
 
+# The launcher's panel in the headset, on the vendored OpenXR loader (players need no package).
+foreach(option BUILD_API_LAYERS BUILD_CONFORMANCE_TESTS BUILD_SDK_TESTS BUILD_TESTS DYNAMIC_LOADER BUILD_WITH_SYSTEM_JSONCPP)
+    set(${option} OFF CACHE BOOL "" FORCE)
+endforeach()
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+add_subdirectory("${repo}/externals/openxr" openxr EXCLUDE_FROM_ALL)
+add_library(bbvr-headset-panel STATIC headset_panel.cpp)
+target_compile_features(bbvr-headset-panel PUBLIC cxx_std_20)
+target_include_directories(bbvr-headset-panel PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}"
+    PRIVATE "${repo}/externals/vulkan-headers/include")
+target_link_libraries(bbvr-headset-panel PRIVATE OpenXR::openxr_loader Vulkan::Vulkan)
+# A check program against the mock headset (tools/linux_checks/headset_panel_check.cpp); not installed.
+option(BBVR_LINUX_CHECKS "Build the launcher's headset check" OFF)
+if(BBVR_LINUX_CHECKS)
+    add_executable(headset_panel_check "${repo}/tools/linux_checks/headset_panel_check.cpp")
+    target_link_libraries(headset_panel_check PRIVATE bbvr-headset-panel)
+    target_include_directories(headset_panel_check PRIVATE "${repo}/externals/stb")
+endif()
+
 # Draw the shared Windows layouts on the native Linux OpenGL surface.
 find_package(OpenGL REQUIRED)
 find_package(X11 REQUIRED COMPONENTS Xext)
@@ -52,12 +71,12 @@ add_library(bbvr-ui SHARED native_ui.cpp
     "${imgui}/misc/cpp/imgui_stdlib.cpp")
 target_include_directories(bbvr-ui PRIVATE "${imgui}" "${imgui}/backends" "${imgui}/misc/cpp"
     "${repo}/externals/stb")
-target_link_libraries(bbvr-ui PRIVATE bbvr-launcher-common OpenGL::GL X11::X11 X11::Xext)
+target_link_libraries(bbvr-ui PRIVATE bbvr-launcher-common bbvr-headset-panel OpenGL::GL X11::X11 X11::Xext)
 # Only its own functions are seen outside (native_ui.py): it shares the process with other copies of
 # the C++ library and of ImGui.
 target_link_options(bbvr-ui PRIVATE -Wl,-z,defs
     "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/native_ui.map")
 set_property(TARGET bbvr-ui APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/native_ui.map")
 install(TARGETS bbvr-ui LIBRARY DESTINATION .)
-install(FILES native_ui.py DESTINATION .)
+install(FILES native_ui.py dialogs.py DESTINATION .)
 install(FILES ../assets/theme/yharnam.jpg ../assets/theme/scrollbar-eye.png DESTINATION theme)
