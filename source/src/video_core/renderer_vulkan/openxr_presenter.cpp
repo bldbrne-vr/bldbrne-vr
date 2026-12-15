@@ -24845,8 +24845,22 @@ struct OpenXRPresenter::Impl {
         ++st.frames;
         VR::CameraRecord rec{};
         VrLate::Motion m{};
-        if (!VR::GetRecord(content[0].source.record, rec) || !rec.has_render_position ||
-            !LateMotion(fs, rec, m)) {
+        const bool have = VR::GetRecord(content[0].source.record, rec) && rec.has_render_position;
+        const bool moved = have && LateMotion(fs, rec, m);
+        // VR_NATIVE_TURN_LOG=<n> (tests): n lines, one per XR frame: the display time, the shown
+        // frame's record, its camera update's time and heading, and the turn added (a steady
+        // stick turn shows as a straight line of heading + turn over the display time).
+        static s32 log_left = [] {
+            const char* value = std::getenv("VR_NATIVE_TURN_LOG");
+            return value ? std::max(std::atoi(value), 0) : 0;
+        }();
+        if (log_left > 0 && have) {
+            --log_left;
+            LOG_INFO(Render_Vulkan, "VR native turn log: display {} rec {} tick {} base {:.6f} add {:.6f} moved {}",
+                     XrToSteady(fs.predictedDisplayTime), rec.id, rec.tick_ns, rec.base_yaw,
+                     moved ? m.yaw : 0.0f, moved ? 1 : 0);
+        }
+        if (!moved) {
             ++st.unmoved;
         } else {
             for (u32 i = 0; i < 2; ++i) {
