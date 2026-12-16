@@ -1,0 +1,34 @@
+// SPDX-FileCopyrightText: 2026 BB-VR contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
+// Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
+
+// Native turn warp (renderer_vulkan/vr_native_turn.h), the capture: both eyes' scene depth (the
+// game's D32 depth target, one layer an eye, read through an R32F view of its depth aspect) as 1/z
+// in game units (0 = sky or the far plane), the warp's test for the hunter's body.
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2DArray depth_tex;
+layout(set = 0, binding = 1, r32f) uniform writeonly image2DArray inv_z_img;
+
+layout(push_constant) uniform Push {
+    vec4 k;     // 1/near, 1/near - 1/far, the viewport's minDepth, 1 / (maxDepth - minDepth)
+    ivec4 dims; // width, height, layers, unused
+} pc;
+
+void main() {
+    const ivec3 p = ivec3(gl_GlobalInvocationID.xyz);
+    if (p.x >= pc.dims.x || p.y >= pc.dims.y || p.z >= pc.dims.z) {
+        return;
+    }
+    const float d = texelFetch(depth_tex, p, 0).r;
+    const float n = clamp((d - pc.k.z) * pc.k.w, 0.0, 1.0);
+    const float inv_z = n >= 1.0 - 1e-7 ? 0.0 : max(pc.k.x - n * pc.k.y, 0.0);
+    imageStore(inv_z_img, p, vec4(inv_z, 0.0, 0.0, 0.0));
+}

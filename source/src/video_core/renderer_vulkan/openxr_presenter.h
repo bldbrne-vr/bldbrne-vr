@@ -134,6 +134,9 @@ public:
         // The late warp's source (VrStereoWarp::GetLateCapture; invalid without vr.ini
         // late_warp): while the pair is shown, the frame thread warps it again every XR frame.
         VrStereoWarp::LateCapture late{};
+        // The native turn warp's capture of this pair (vr_native_turn.h; -1: none, the pair
+        // turns as a whole).
+        s32 native_turn_slot{-1};
         vk::Format image_format{vk::Format::eUndefined};
     };
     // True while DIBR eyes are submitted with their depth (vr.ini xr_depth, the runtime has

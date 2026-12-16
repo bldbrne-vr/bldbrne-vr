@@ -808,6 +808,8 @@ void ParseSettingsLine(Settings& s, const std::string& key, const std::string& v
         s.late_warp = std::clamp(static_cast<s32>(f()), 0, 1);
     } else if (key == "late_warp_motion") {
         s.late_warp_motion = value == "1" || value == "true";
+    } else if (key == "native_turn_warp") {
+        s.native_turn_warp = value == "1" || value == "true";
     } else if (key == "late_warp_fetch_once") {
         s.late_warp_fetch_once = value == "1" || value == "true";
     } else if (key == "late_warp_edge_blend") {
@@ -2186,6 +2188,7 @@ void LoadSettings() {
                    "your walking\n# and turning in the game (your own body stays put); 0 = head "
                    "motion only\n"
                 << "late_warp_motion=" << (d.late_warp_motion ? 1 : 0) << "\n"
+                << "native_turn_warp=" << (d.native_turn_warp ? 1 : 0) << "\n"
                 << "# with late_warp: depth edges that move apart by less than this many pixels "
                    "between the\n# game frame and your view are blended, not stepped (less edge "
                    "crawl); 0 = off\n"

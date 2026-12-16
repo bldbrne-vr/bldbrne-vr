@@ -39,6 +39,7 @@
 #include "sdl_window.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderdoc.h"
+#include "video_core/renderer_vulkan/vr_native_turn.h"
 #include "video_core/renderer_vulkan/openxr_presenter.h"
 #include "video_core/renderer_vulkan/vk_flat_lamp.h"
 #include "video_core/renderer_vulkan/vk_gpu_frame_timer.h"
@@ -1478,6 +1479,13 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
                 eyes.crop[i] = {frame->vr_eye_fov[i], frame->vr_eye_rect[i]};
             }
             eyes.eye_offset_m = frame->vr_eye_offset_m;
+            // The native turn warp (vr_native_turn.h): the eyes kept with their depth.
+            if (eyes.native && VrNativeTurn::Enabled()) {
+                eyes.native_turn_slot = VrNativeTurn::CaptureColour(
+                    instance, cmdbuf, eyes.image, eyes.extent,
+                    {frame->vr_eye_rect[0], frame->vr_eye_rect[1]}, {frame->width, frame->height},
+                    frame->vr_tag.record.id);
+            }
             if (openxr_presenter->CopyStereoFrame(
                     cmdbuf, eyes, frame->vr_scene_image ? frame->vr_scene_image : frame->image,
                     {frame->width, frame->height}, frame->vr_tag, *scheduler.GetMasterSemaphore())) {

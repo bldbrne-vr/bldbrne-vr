@@ -160,6 +160,7 @@ public:
         u32 vignettes{};       // warps that blended vignettes into the eyes (vignette_in_warp)
         u32 fetch_once{};      // warps through the fetch-once pass 2 (late_warp_fetch_once)
         u32 canted{};          // warps whose eyes were turned into a canted display's views
+        u32 native{};          // native turn warps (RenderNative)
         std::array<vk::Extent2D, 2> out{}; // the last warp's eye sizes in the swapchain
     };
 
@@ -199,6 +200,27 @@ public:
     // Queue lock held: warps `source` and fills both views (pose, FOV, swapchain rect). False: no
     // pair this frame (the caller shows the game-rate pair).
     bool Render(const Source& source, std::array<XrCompositionLayerProjectionView, 2>& views);
+    // The native turn warp (vr_native_turn.h, the presenter's NativeTurnWarp): both eyes of the
+    // shown native pair (their own images and 1/z), the world turned by each eye's M (source ray =
+    // M * output ray, eye space), the hunter's body (his capsules, `body`) as drawn; submitted with
+    // `eye_poses` as they are (the runtime corrects the head only). Queue lock held, like Render.
+    // False: none this frame (the caller shows the pair as it is).
+    struct NativeSource {
+        vk::ImageView inv_z{};                       // R32F 2D array (layer = eye), eGeneral
+        std::array<vk::ImageView, 2> colour{};       // 8-bit UNORM, eShaderReadOnlyOptimal
+        std::array<vk::Extent2D, 2> eye_size{};
+        std::array<vk::Rect2D, 2> crops{};           // each eye image's part of inv_z
+        std::array<VrLate::BodyShapes, 2> body{};    // the hunter, each eye's camera frame
+        std::array<std::array<float, 12>, 2> m{};    // each eye's M: 3 rows of 4 (4th unused)
+        std::array<std::array<float, 4>, 2> tan{};   // tan(left), tan(right), tan(up), tan(down)
+        std::array<XrPosef, 2> eye_poses{};
+        std::array<XrFovf, 2> fovs{};
+        vk::Semaphore gpu{}; // the pair's draw-stream timeline ...
+        u64 gpu_tick{0};     // ... and the tick that finished it (and its capture)
+        u32 space{0};        // the tracking space of eye_poses (Reuse)
+    };
+    bool RenderNative(const NativeSource& source,
+                      std::array<XrCompositionLayerProjectionView, 2>& views);
     // The last warp again (at most ReuseFrames frames after it), only in its original tracking
     // space. After a recenter the caller's game-rate pair has rebased poses; this cache does not.
     bool Reuse(std::array<XrCompositionLayerProjectionView, 2>& views, u32 current_space);
@@ -286,6 +308,14 @@ private:
     bool Record(Slot& slot, u32 index, const Source& source, bool scaling,
                 const std::array<vk::Extent2D, 2>& out, const std::array<vk::Extent2D, 2>& shown);
     void FillViews(std::array<XrCompositionLayerProjectionView, 2>& views) const;
+    bool CreateNativePipeline();
+    bool RecordNative(Slot& slot, u32 index, const NativeSource& source);
+    bool native_tried{false};
+    vk::Sampler native_sampler{};
+    vk::DescriptorSetLayout native_set_layout;
+    vk::PipelineLayout native_layout;
+    vk::Pipeline native_pipeline;
+    Buffer native_uniforms{}; // per slot and eye: the body capsules (vr_native_turn.comp Body)
 
     static constexpr u32 ReuseFrames = 2;
     static constexpr u32 QueriesPerSlot = 7;

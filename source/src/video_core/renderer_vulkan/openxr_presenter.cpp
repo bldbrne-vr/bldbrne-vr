@@ -14,6 +14,8 @@
 #include "core/vr/eye_distance.h"
 #include "core/vr/eye_history.h"
 #include "core/vr/free_camera.h"
+#include "video_core/renderer_vulkan/vr_native_turn.h"
+#include "video_core/native_stereo/native_stereo.h"
 #include "video_core/renderer_vulkan/openxr_presenter.h"
 
 #include <algorithm>
@@ -2630,7 +2632,10 @@ struct OpenXRPresenter::Impl {
         if (const char* env = std::getenv("VR_LATE_WARP")) {
             mode = std::atoi(env);
         }
-        if (mode <= 0) {
+        // The native turn warp (vr_native_turn.h) uses the late warp's swapchain and queue
+        // handling, not the DIBR warp: its pipelines made, late_enabled left off.
+        const bool native_only = mode <= 0 && NativeStereo::Enabled() && VrNativeTurn::Enabled();
+        if (mode <= 0 && !native_only) {
             LOG_INFO(Render_Vulkan, "VR late warp: off (vr.ini late_warp=0)");
             return;
         }
@@ -2674,6 +2679,13 @@ struct OpenXRPresenter::Impl {
                             {sync.wait, sync.wait_value, sync.signal, sync.signal_value});
                     },
             });
+        }
+        if (native_only) {
+            native_turn_on = true;
+            LOG_INFO(Render_Vulkan,
+                     "VR native turn warp: on (native_turn_warp=1: the world turned in the eyes, "
+                     "the hunter's body as drawn; the UI and overlay as layers)");
+            return;
         }
         late_enabled.store(true);
         StartWarpDoneWatcher();
@@ -19984,7 +19996,8 @@ struct OpenXRPresenter::Impl {
         // also waits for Submit when the eyes can carry the overlay; other paths record here.
         overlay_deferred = dibr_optical_overlay_pending ||
                           (s.overlay_compose_eyes && content_immersive && !panel_shown &&
-                           !late_enabled.load() && content[0].native && !compose_failed &&
+                           !late_enabled.load() && !native_turn_on && content[0].native &&
+                           !compose_failed &&
                            overlay_in_eye.IsActive());
         if (!overlay_deferred) {
             if (shown_edges_baked) {
@@ -21215,7 +21228,7 @@ struct OpenXRPresenter::Impl {
 
         WaitForStereoGpu();
         if (session_state == XR_SESSION_STATE_FOCUSED &&
-            late_enabled.load(std::memory_order_relaxed)) {
+            (late_enabled.load(std::memory_order_relaxed) || native_turn_on)) {
             late.BeginFrame(); // its swapchain image (1 ms at most), before the locks
         }
         const bool late_probe_frame = late_probe; // a frame without the late warp's pair
@@ -23560,7 +23573,7 @@ struct OpenXRPresenter::Impl {
             dibr_recording.depth = with_depth;
             dibr_recording.ui_set = false;
             dibr_recording.ui = {};
-            dibr_recording.compose = eyes.native && !late_enabled.load() &&
+            dibr_recording.compose = eyes.native && !late_enabled.load() && !native_turn_on &&
                 (VR::GetSettings().ui_compose_eyes || VR::GetSettings().overlay_compose_eyes);
         }
 
@@ -23737,6 +23750,7 @@ struct OpenXRPresenter::Impl {
                                    turned[0], turned[1], correction_requested && correction_delegated);
         }
         frame.late = eyes.late;
+        frame.native_turn_slot = eyes.native_turn_slot;
         frame.record = record;
         frame.render_crops = render_crops;
         frame.flip_record = tag.flip_record;
@@ -24169,6 +24183,7 @@ struct OpenXRPresenter::Impl {
                      r.head_time);
         }
         late_shown = adopted.late;
+        native_turn_shown = adopted.native_turn_slot;
         late_shown_record = adopted.record;
         late_shown_crops = adopted.render_crops;
         late_shown_serial = source.serial;
@@ -24286,6 +24301,17 @@ struct OpenXRPresenter::Impl {
             busy |= 1u << late_shown.slot;
         }
         late_busy.store(busy, std::memory_order_release);
+        // The native turn warp's slots the same way (vr_native_turn.h).
+        u32 native_busy = 0;
+        for (u32 i = 0; i < dibr_queued; ++i) {
+            if (dibr_queue[i].native_turn_slot >= 0) {
+                native_busy |= 1u << dibr_queue[i].native_turn_slot;
+            }
+        }
+        if (native_turn_shown >= 0) {
+            native_busy |= 1u << native_turn_shown;
+        }
+        VrNativeTurn::SetBusy(native_busy);
     }
 
     // Frame thread, Submit (both locks held), the eye layer about to show the adopted DIBR pair:
@@ -24822,6 +24848,121 @@ struct OpenXRPresenter::Impl {
         return LateRefusal::None;
     }
 
+    // The native turn warp (vr_native_turn.h; vr.ini native_turn_warp): the shown native pair warped
+    // by `m` (NativeTurnFollow's motion: the world turned by m.yaw about tracking up), the body as
+    // drawn, submitted from the late warp's own swapchain with the pairs' poses unmoved. False:
+    // nothing (no capture of this pair, the warp unavailable): the caller turns the poses instead.
+    bool NativeTurnWarp(const XrFrameState& fs, const VrLate::Motion& m,
+                        std::array<XrCompositionLayerProjectionView, 2>& views) {
+        (void)fs;
+        if (!native_turn_on || late_stopped || !late.IsActive()) {
+            return false;
+        }
+        const auto slot = VrNativeTurn::Get(native_turn_shown);
+        if (!slot.valid || slot.record != content[0].source.record) {
+            ++native_turn_stats.no_capture;
+            return false;
+        }
+        VrLateWarp::NativeSource src{};
+        src.inv_z = slot.inv_z;
+        src.colour = slot.colour;
+        src.eye_size = slot.eye_size;
+        // Each eye's part of the scene in the depth's pixels (the scene can be the upscaler's
+        // output, the depth the render's input size).
+        const float sx = slot.render.width ? float(slot.world.width) / float(slot.render.width) : 1.0f;
+        const float sy = slot.render.height ? float(slot.world.height) / float(slot.render.height) : 1.0f;
+        for (u32 e = 0; e < 2; ++e) {
+            const vk::Rect2D& c = slot.crops[e];
+            src.crops[e] = {{static_cast<s32>(std::lround(c.offset.x * sx)),
+                             static_cast<s32>(std::lround(c.offset.y * sy))},
+                            {static_cast<u32>(std::lround(c.extent.width * sx)),
+                             static_cast<u32>(std::lround(c.extent.height * sy))}};
+        }
+        // The hunter's body capsules in each eye's camera frame (LateBodyShapes, as the late
+        // warp's own): the frame's camera point (its head) moved by the eye's offset from the
+        // pair's middle. Only in the frame's own tracking space (after a recenter: none).
+        VR::CameraRecord rec{};
+        if (!VR::GetRecord(content[0].source.record, rec) || rec.space_serial != recenter_serial) {
+            ++native_turn_stats.no_capture;
+            return false;
+        }
+        {
+            const VR::Quat q_head =
+                VR::QuatFromYawPitchRoll(rec.head_yaw, rec.head_pitch, rec.head_roll);
+            const VrLate::Quat qh{q_head.x, q_head.y, q_head.z, q_head.w};
+            const VrLate::Vec3 c_head = VrLate::CameraPoint(
+                {rec.head_position.x, rec.head_position.y, rec.head_position.z},
+                VrLate::YawOf(qh), {rec.head_origin.x, rec.head_origin.y, rec.head_origin.z},
+                rec.head_offset_limit_m, rec.eye_forward_m, rec.head_offset_down_m,
+                rec.roomscale);
+            const XrVector3f& p0 = content[0].pose.position;
+            const XrVector3f& p1 = content[1].pose.position;
+            const VrLate::Vec3 mid{0.5f * (p0.x + p1.x), 0.5f * (p0.y + p1.y),
+                                   0.5f * (p0.z + p1.z)};
+            for (u32 e = 0; e < 2; ++e) {
+                const XrPosef& pose = content[e].pose;
+                const VrLate::Vec3 c_e =
+                    c_head + (VrLate::Vec3{pose.position.x, pose.position.y, pose.position.z} - mid);
+                bool game_arm = false;
+                src.body[e] = LateBodyShapes(rec,
+                                             {pose.orientation.x, pose.orientation.y,
+                                              pose.orientation.z, pose.orientation.w},
+                                             c_e, rec.world_scale, game_arm);
+            }
+        }
+        src.gpu = content[0].source.gpu != nullptr ? content[0].source.gpu->Handle() : vk::Semaphore{};
+        src.gpu_tick = content[0].source.gpu_tick;
+        src.space = content[0].source.space;
+        const float c = std::cos(-m.yaw), sn = std::sin(-m.yaw);
+        // RotY(a): x' = cos a x + sin a z, z' = -sin a x + cos a z (tracking space, y up).
+        const float ry[3][3] = {{c, 0.0f, sn}, {0.0f, 1.0f, 0.0f}, {-sn, 0.0f, c}};
+        for (u32 e = 0; e < 2; ++e) {
+            const XrPosef pose = content[e].pose;
+            const XrFovf fov = content[e].projection.fov;
+            if (content[e].projection.rect.extent.width != static_cast<s32>(slot.eye_size[e].width) ||
+                content[e].projection.rect.extent.height != static_cast<s32>(slot.eye_size[e].height)) {
+                ++native_turn_stats.size_mismatch;
+                return false;
+            }
+            src.eye_poses[e] = pose;
+            src.fovs[e] = fov;
+            src.tan[e] = {std::tan(fov.angleLeft), std::tan(fov.angleRight), std::tan(fov.angleUp),
+                          std::tan(fov.angleDown)};
+            // R: eye -> tracking (the pose's orientation).
+            const XrQuaternionf& q = pose.orientation;
+            const float x = q.x, y = q.y, z = q.z, w = q.w;
+            const float r[3][3] = {
+                {1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)},
+                {2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)},
+                {2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)},
+            };
+            // M = R^T RotY(-yaw) R: the source ray of an output ray (eye space), the image the
+            // runtime would show for the pose turned by YawQuat(yaw) (VrLate::MoveCamera).
+            float t[3][3]{};
+            for (u32 i = 0; i < 3; ++i)
+                for (u32 j = 0; j < 3; ++j)
+                    for (u32 k = 0; k < 3; ++k)
+                        t[i][j] += ry[i][k] * r[k][j];
+            for (u32 i = 0; i < 3; ++i) {
+                for (u32 j = 0; j < 3; ++j) {
+                    float v = 0.0f;
+                    for (u32 k = 0; k < 3; ++k)
+                        v += r[k][i] * t[k][j];
+                    src.m[e][i * 4 + j] = v;
+                }
+                src.m[e][i * 4 + 3] = 0.0f;
+            }
+        }
+        // Its work goes on the graphics queue: with the runtime's own queue Submit does not hold
+        // the game's submit lock here (it takes it around the late warp alone, as here, in the
+        // same order: after xr_mutex and the XR queue's lock); else Submit holds it already.
+        std::unique_lock game_lock{Scheduler::submit_mutex, std::defer_lock};
+        if (xrq.Own()) {
+            game_lock.lock();
+        }
+        return late.RenderNative(src, views);
+    }
+
     // Native stereo (the game draws both eyes; the late warp needs a DIBR capture): the eye
     // poses a native frame goes up with are moved with the game camera's own motion since its
     // camera update (smooth stick turns, lock-on, walking: LateMotion, the late warp's own model,
@@ -24862,6 +25003,14 @@ struct OpenXRPresenter::Impl {
         }
         if (!moved) {
             ++st.unmoved;
+        } else if (NativeTurnWarp(fs, m, views)) {
+            // The native turn warp (vr_native_turn.h): the world turned in the image, the body
+            // as drawn, the poses unmoved.
+            const double deg = std::abs(m.yaw) * RadToDeg;
+            ++st.moved;
+            ++st.warped;
+            st.deg += deg;
+            st.deg_max = std::max(st.deg_max, deg);
         } else {
             for (u32 i = 0; i < 2; ++i) {
                 auto& pose = views[i].pose;
@@ -24883,9 +25032,11 @@ struct OpenXRPresenter::Impl {
         } else if (now - st.since_ns >= 5'000'000'000) {
             if (st.moved != 0) {
                 LOG_INFO(Render_Vulkan,
-                         "VR native turn: {} of {} frames turned with the game camera, "
-                         "{:.3f} deg on average, {:.3f} at most",
-                         st.moved, st.frames, st.deg / st.moved, st.deg_max);
+                         "VR native turn: {} of {} frames turned with the game camera ({} by the "
+                         "turn warp; not warped: {} no capture, {} size), {:.3f} deg on average, "
+                         "{:.3f} at most",
+                         st.moved, st.frames, st.warped, st.no_capture, st.size_mismatch,
+                         st.deg / st.moved, st.deg_max);
             }
             st = {};
             st.since_ns = now;
@@ -29136,6 +29287,7 @@ struct OpenXRPresenter::Impl {
         // The late warp's source: the frame's capture (in its VrStereoWarp slot), the camera
         // record it was drawn with, each eye's crop of the render and the stamp's other rows.
         VrStereoWarp::LateCapture late{};
+        s32 native_turn_slot{-1}; // StereoEyes::native_turn_slot
         VR::CameraRecord record{};
         std::array<EyeProjection, 2> render_crops{};
         u64 flip_record{0};
@@ -30441,6 +30593,7 @@ struct OpenXRPresenter::Impl {
     bool late_stopped{false};             // ShutdownLateWarp (xr_mutex)
     std::atomic<u32> late_busy{0};        // VrStereoWarp slots in use (UpdateLateBusy)
     VrStereoWarp::LateCapture late_shown{}; // the shown pair's capture ...
+    s32 native_turn_shown{-1}; // the shown native pair's turn warp slot (vr_native_turn.h)
     VR::CameraRecord late_shown_record{};   // ... its camera record, crops, publish serial,
     std::array<EyeProjection, 2> late_shown_crops{};
     u64 late_shown_serial{0};
@@ -30507,9 +30660,11 @@ struct OpenXRPresenter::Impl {
     } late_stats{};
     struct NativeTurnStats {
         u32 frames{}, moved{}, unmoved{};
+        u32 warped{}, no_capture{}, size_mismatch{}; // the native turn warp (NativeTurnWarp)
         double deg{}, deg_max{};
         s64 since_ns{};
     } native_turn_stats{};
+    bool native_turn_on{false}; // vr_native_turn.h: the warp's pipelines ready (InitLateWarp)
     // NoteLateRoom, per 5 s: each edge's use per warp, warps past the capture's edge, the room.
     struct LateRoom {
         std::array<std::vector<float>, 4> used{};

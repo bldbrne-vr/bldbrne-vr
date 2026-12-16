@@ -365,6 +365,11 @@ struct Settings {
     // hunter's own body (arms, weapons, legs) staying put; none across snap turns, camera changes,
     // teleports, recenters, menus and cinematics, never past one frame. 0 = head motion only.
     bool late_warp_motion{true};
+    // native_turn_warp (renderer_vulkan/vr_native_turn.h; with late_warp_motion; VR_NATIVE_WARP=0/1
+    // overrides): native stereo's eyes warped again every XR frame, the world turned with the game
+    // camera (stick turns) and the hunter's body (his body capsules) left where it was drawn, in place of
+    // NativeTurnFollow's whole-picture turn. Off by default until confirmed in the headset.
+    bool native_turn_warp{false};
     // late_warp_edge_blend (with late_warp): at a depth edge of the game frame the late warp takes
     // the nearest texel (no smearing across silhouettes), which flips by a whole texel as the view
     // slides over the frame every refresh (the late warp's own crawl on fine detail: trees,

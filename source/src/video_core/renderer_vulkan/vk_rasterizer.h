@@ -1192,6 +1192,7 @@ private:
     s64 flat_ui_hidden_ns{};                 // the last time the lamp's box was to be hidden
     s64 flat_ui_hidden_since_ns{};           // ... and when that stretch of hiding began
     // `depth`: also the scene depth candidates (DIBR frames).
+    void VrNativeTurnDepth(vk::Extent2D world);
     void VrTrackTargets(const GraphicsPipeline* pipeline, const RenderState& state, bool depth);
     // The camera update the frame's main-view draws really use: the one whose render position and
     // view direction its vertex shader's constants hold (the frame's first draw can come after the

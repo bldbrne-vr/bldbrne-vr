@@ -447,6 +447,13 @@ bool Presenter::RecordNativeStereo(vk::CommandBuffer cmd, Frame& frame, VideoCor
         GpuPassProfiler::MarkAt(draw_scheduler, 0xF11F'0000'0012ull,
                                 GpuPassProfiler::Group::VrHost,
                                 "VR eye copy into the XR swapchains");
+        // The native turn warp (vr_native_turn.h): the eyes kept with their depth (the scene's
+        // crops: the depth is the render's, whatever size the eyes were fitted to).
+        if (Vulkan::VrNativeTurn::Enabled()) {
+            stereo.native_turn_slot = Vulkan::VrNativeTurn::CaptureColour(
+                instance, cmd, stereo.image, stereo.extent, {crops[0].rect, crops[1].rect},
+                world_size, frame.vr_tag.record.id);
+        }
         frame.vr_published=openxr_presenter->RecordStereoCopy(cmd,stereo,frame.vr_tag);
     }
     if (frame.vr_published) {

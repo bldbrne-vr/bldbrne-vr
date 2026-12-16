@@ -1635,6 +1635,8 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
     src/video_core/renderer_vulkan/vr_body_maps.cpp
     src/video_core/renderer_vulkan/vr_depth_pyramid.h
     src/video_core/renderer_vulkan/vr_depth_pyramid.cpp
+    src/video_core/renderer_vulkan/vr_native_turn.h
+    src/video_core/renderer_vulkan/vr_native_turn.cpp
     src/video_core/renderer_vulkan/vr_shadow_edges.h
     src/video_core/renderer_vulkan/vr_shadow_edges.cpp
     src/video_core/renderer_vulkan/vr_fog_grid.h
