@@ -1,8 +1,13 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <mutex>
 
 #include "common/alignment.h"
 #include "common/logging/log.h"
@@ -12,6 +17,7 @@
 #include "core/libraries/kernel/memory.h"
 #include "core/libraries/network/net.h"
 #include "core/libraries/network/net_util.h"
+#include "core/libraries/np/friends/friends_coop.h"
 #include "core/libraries/np/np_common.h"
 #include "core/libraries/np/np_error.h"
 #include "core/libraries/np/np_signaling/np_signaling_helpers.h"
@@ -204,8 +210,10 @@ using Libraries::Net::sceNetNtohs;
 
 static Kernel::PthreadT g_dispatch_thread{};
 static Kernel::PthreadT g_receive_thread{};
-static bool g_receive_stop = false;
+static std::atomic<bool> g_receive_stop{false};
 static Kernel::PthreadT g_ping_thread{};
+static std::mutex g_ping_mutex;
+static std::condition_variable g_ping_cv;
 static bool g_ping_stop = false;
 
 static void HandleStunEcho(s32 ctx_id, const StunEcho& echo) {
@@ -234,7 +242,7 @@ static bool HasSignalingMagic(const u8* buf, size_t nbytes) {
 static void DrainControlPackets() {
     static constexpr u32 kBufSize = 256;
     u8 buf[kBufSize];
-    for (;;) {
+    while (!g_receive_stop.load(std::memory_order_relaxed)) {
         u32 from_addr = 0;
         u16 from_port = 0;
         const int rc = Stubs::ControlRecvFrom(buf, kBufSize, &from_addr, &from_port);
@@ -257,7 +265,7 @@ static void ReceiveThreadMain() {
     static constexpr u32 kBufSize = 256;
     u8 buf[kBufSize];
 
-    while (!g_receive_stop) {
+    while (!g_receive_stop.load(std::memory_order_relaxed)) {
         DrainControlPackets();
 
         u32 from_addr = 0;
@@ -280,6 +288,8 @@ static void ReceiveThreadMain() {
         }
 
         if (nbytes == sizeof(StunEcho)) {
+            if (Friends::Enabled())
+                continue; // Friends uses the separate, transaction-matched STUN handler.
             s32 ctx_id = 0;
             {
                 SignalingMutexGuard lock;
@@ -308,6 +318,15 @@ static void ReceiveThreadMain() {
 
         if (nbytes == sizeof(SignalingEchoPing) &&
             type == static_cast<u8>(SignalingPacketType::EchoPing)) {
+            if (Friends::Enabled()) {
+                SignalingMutexGuard lock;
+                if (std::none_of(g_connections.begin(), g_connections.end(), [&](const auto& item) {
+                        const auto& ci = item.second;
+                        return ci.state == ConnState::Established && ci.addr == from_addr &&
+                               ci.port == from_port;
+                    }))
+                    continue;
+            }
             SignalingEchoPing ping{};
             std::memcpy(&ping, buf, sizeof(ping));
             SignalingEchoPong pong{};
@@ -321,12 +340,19 @@ static void ReceiveThreadMain() {
             SignalingEchoPong pong{};
             std::memcpy(&pong, buf, sizeof(pong));
             const s64 now = NowUs();
-            s32 rtt_us = static_cast<s32>(now - static_cast<s64>(pong.orig_ts_us));
-            if (rtt_us < 0) {
-                rtt_us = 0;
-            }
+            const u64 elapsed = static_cast<u64>(now) - pong.orig_ts_us;
+            if (elapsed > INT32_MAX)
+                continue;
             SignalingMutexGuard lock;
-            RecordRttSampleLocked(static_cast<s32>(pong.conn_id), rtt_us);
+            const auto id = static_cast<s32>(pong.conn_id);
+            if (Friends::Enabled()) {
+                const auto it = g_connections.find(id);
+                if (it == g_connections.end() || it->second.state != ConnState::Established ||
+                    it->second.addr != from_addr || it->second.port != from_port ||
+                    static_cast<u64>(it->second.last_echo_ping_us) != pong.orig_ts_us)
+                    continue;
+            }
+            RecordRttSampleLocked(id, static_cast<s32>(elapsed));
             continue;
         }
         if (nbytes == sizeof(SignalingHandshake) &&
@@ -348,7 +374,7 @@ static PS4_SYSV_ABI void* ReceiveThreadFunc(void*) {
 }
 
 static void StartReceiveThread(s32 priority, u64 affinity_mask, u64 stack_size) {
-    g_receive_stop = false;
+    g_receive_stop.store(false, std::memory_order_relaxed);
     if (!g_receive_thread) {
         NpCommon::sceNpCreateThread(&g_receive_thread, ReceiveThreadFunc, nullptr, priority,
                                     stack_size, affinity_mask, "SceNpSignalingRecv");
@@ -356,10 +382,7 @@ static void StartReceiveThread(s32 priority, u64 affinity_mask, u64 stack_size) 
 }
 
 static void StopReceiveThread() {
-    {
-        SignalingMutexGuard lock;
-        g_receive_stop = true;
-    }
+    g_receive_stop.store(true, std::memory_order_relaxed);
     if (g_receive_thread) {
         NpCommon::sceNpJoinThread(g_receive_thread, nullptr);
         g_receive_thread = {};
@@ -367,23 +390,25 @@ static void StopReceiveThread() {
 }
 
 static void PingThreadMain() {
+    std::unique_lock ping_lock(g_ping_mutex);
     while (!g_ping_stop) {
+        ping_lock.unlock();
         if (!Stubs::EnsureTransport()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(kSigRetryMs));
+            ping_lock.lock();
+            g_ping_cv.wait_for(ping_lock, std::chrono::milliseconds(kSigRetryMs),
+                               [] { return g_ping_stop; });
             continue;
         }
 
-        struct CtxSnapshot {
-            s32 ctx_id;
-            OrbisNpOnlineId online_id{};
-            bool resolved;
-        };
-        std::vector<CtxSnapshot> contexts;
+        std::array<OrbisNpOnlineId, kMaxSignalingContexts> owners;
+        size_t count = 0;
+        bool any_unresolved = false;
         {
             SignalingMutexGuard lock;
-            for (const auto& [ctx_id, ctx] : g_contexts) {
-                if (ctx.active) {
-                    contexts.push_back({ctx_id, ctx.owner_online_id, ctx.ext_addr.load() != 0});
+            for (const auto& [id, ctx] : g_contexts) {
+                if (ctx.active && count < owners.size()) {
+                    owners[count++] = ctx.owner_online_id;
+                    any_unresolved |= ctx.ext_addr.load() == 0;
                 }
             }
         }
@@ -391,13 +416,13 @@ static void PingThreadMain() {
         if (Stubs::Matching2Enabled()) {
             const auto [server_addr, server_port] = Stubs::MmServerEndpoint();
 
-            for (const auto& cs : contexts) {
+            for (size_t i = 0; i < count; ++i) {
                 if (server_addr == 0 || server_port == 0) {
                     break;
                 }
                 StunPing ping{};
                 ping.cmd = 0x01;
-                std::memcpy(ping.online_id, cs.online_id.data, ORBIS_NP_ONLINEID_MAX_LENGTH);
+                std::memcpy(ping.online_id, owners[i].data, ORBIS_NP_ONLINEID_MAX_LENGTH);
                 ping.local_ip = Stubs::AdvertisedAddr();
 
                 Stubs::SignalingSendTo(&ping, sizeof(ping), server_addr, server_port);
@@ -406,10 +431,10 @@ static void PingThreadMain() {
 
         SendEchoPings();
 
-        const bool any_unresolved = std::any_of(contexts.begin(), contexts.end(),
-                                                [](const auto& cs) { return !cs.resolved; });
         const u32 sleep_ms = any_unresolved ? kSigRetryMs : kSigPingMs;
-        std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
+        ping_lock.lock();
+        g_ping_cv.wait_for(ping_lock, std::chrono::milliseconds(sleep_ms),
+                           [] { return g_ping_stop; });
     }
 }
 
@@ -419,7 +444,10 @@ static PS4_SYSV_ABI void* PingThreadFunc(void*) {
 }
 
 static void StartPingThread(s32 priority, u64 affinity_mask, u64 stack_size) {
-    g_ping_stop = false;
+    {
+        std::lock_guard lock(g_ping_mutex);
+        g_ping_stop = false;
+    }
     if (!g_ping_thread) {
         NpCommon::sceNpCreateThread(&g_ping_thread, PingThreadFunc, nullptr, priority, stack_size,
                                     affinity_mask, "SceNpSignalingPing");
@@ -427,60 +455,39 @@ static void StartPingThread(s32 priority, u64 affinity_mask, u64 stack_size) {
 }
 
 static void StopPingThread() {
-    g_ping_stop = true;
+    {
+        std::lock_guard lock(g_ping_mutex);
+        g_ping_stop = true;
+    }
+    g_ping_cv.notify_one();
     if (g_ping_thread) {
         NpCommon::sceNpJoinThread(g_ping_thread, nullptr);
         g_ping_thread = {};
     }
 }
 
+static std::stop_source g_lookup_stop;
+
 static void DispatchThreadMain() {
+    const auto stop = g_lookup_stop.get_token();
     for (;;) {
-        ProcessPendingActivations();
+        ProcessPendingActivations(stop);
 
-        QueuedDispatch dispatch;
-        {
-            std::unique_lock<std::mutex> lock(g_dispatch_mutex);
-            for (;;) {
-                if (g_dispatch_stop) {
-                    return;
-                }
-                if (g_dispatch_queue.empty()) {
-                    g_dispatch_cv.wait_for(lock, std::chrono::seconds(1), [] {
-                        return g_dispatch_stop || !g_dispatch_queue.empty();
-                    });
-                    break;
-                }
-                const auto it = g_dispatch_queue.begin();
-                const auto now = std::chrono::steady_clock::now();
-                if (it->first > now) {
-                    g_dispatch_cv.wait_until(lock, it->first);
-                    break;
-                }
-                dispatch = std::move(it->second);
-                g_dispatch_queue.erase(it);
-                break;
-            }
-        }
-
-        if (dispatch.callback) {
-            LOG_INFO(Lib_NpSignaling, "t={} ctxId={} connId={} event={}({}) delay={}ms", NowMs(),
-                     dispatch.ctx_id, dispatch.conn_id, dispatch.event_type,
-                     SignalingEventName(dispatch.event_type), dispatch.delay_ms);
-            LOG_DEBUG(Lib_NpSignaling,
-                      "INVOKE signaling_cb={} ctxId={} connId={} event={}({}) errorCode={} arg={}",
-                      fmt::ptr(reinterpret_cast<void*>(dispatch.callback)), dispatch.ctx_id,
-                      dispatch.conn_id, dispatch.event_type,
-                      SignalingEventName(dispatch.event_type), dispatch.error_code,
-                      fmt::ptr(dispatch.callback_arg));
-            dispatch.callback(static_cast<u32>(dispatch.ctx_id), static_cast<u32>(dispatch.conn_id),
-                              dispatch.event_type, dispatch.error_code, dispatch.callback_arg);
-        }
+        if (!DispatchNext())
+            return;
     }
 }
 
+static thread_local bool on_dispatch_thread = false;
+
+bool IsDispatchThread() {
+    return on_dispatch_thread;
+}
+
 static PS4_SYSV_ABI void* DispatchThreadFunc(void*) {
+    on_dispatch_thread = true;
     DispatchThreadMain();
+    on_dispatch_thread = false;
     return nullptr;
 }
 
@@ -488,6 +495,7 @@ static void StartDispatchThread(s32 priority, u64 affinity_mask, u64 stack_size)
     std::lock_guard<std::mutex> lock(g_dispatch_mutex);
     g_dispatch_stop = false;
     if (!g_dispatch_thread) {
+        g_lookup_stop = std::stop_source{};
         NpCommon::sceNpCreateThread(&g_dispatch_thread, DispatchThreadFunc, nullptr, priority,
                                     stack_size, affinity_mask, "SceNpSignalingMain");
     }
@@ -498,8 +506,10 @@ static void StopDispatchThread() {
         std::lock_guard<std::mutex> lock(g_dispatch_mutex);
         g_dispatch_stop = true;
         g_dispatch_queue.clear();
+        g_pending_activations.clear();
     }
     g_dispatch_cv.notify_all();
+    g_lookup_stop.request_stop();
     if (g_dispatch_thread) {
         NpCommon::sceNpJoinThread(g_dispatch_thread, nullptr);
         g_dispatch_thread = {};

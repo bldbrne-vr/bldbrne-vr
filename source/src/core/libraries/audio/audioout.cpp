@@ -239,6 +239,7 @@ static void AudioOutputThread(std::shared_ptr<PortOut> port, const std::stop_tok
     crush_audio.SetPcm({reinterpret_cast<const char*>(VR::ItemAudio::ShieldCrushPcm),
                         sizeof(VR::ItemAudio::ShieldCrushPcm)});
     VR::ItemAudio::Mixer gulp_audio(VR::ItemAudio::Gulp);
+    VR::ColdOne::SipMixer sip_audio(VR::ColdOne::SipBank(), VR::GameSounds::Gulp);
     // The Great Cold One's hiss (opened, shaken): made here once, no recording.
     static const std::vector<std::int16_t> fizz_pcm = VR::ColdOne::FizzPcm();
     VR::ItemAudio::Mixer fizz_audio(VR::ItemAudio::Fizz);
@@ -434,6 +435,10 @@ static void AudioOutputThread(std::shared_ptr<PortOut> port, const std::stop_tok
                                        port->format_info.num_channels, port->sample_rate,
                                        port->format_info.is_float,
                                        VR::ItemAudio::Latest(VR::ItemAudio::Gulp), now);
+                        sip_audio.Mix(port->output_buffer, port->buffer_frames,
+                                      port->format_info.num_channels, port->sample_rate,
+                                      port->format_info.is_float,
+                                      VR::ItemAudio::Latest(VR::ItemAudio::BeerSip), now);
                         fizz_audio.Mix(port->output_buffer, port->buffer_frames,
                                        port->format_info.num_channels, port->sample_rate,
                                        port->format_info.is_float,

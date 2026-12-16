@@ -12,8 +12,6 @@
 #endif
 #include <dxgi.h>
 #pragma comment(lib, "dxgi.lib")
-#elif defined(__linux__)
-#include "platform/linux/card_memory.h"
 #endif
 
 namespace VR {
@@ -45,8 +43,6 @@ u64 Ask() {
     }
     factory->Release();
     return most;
-#elif defined(__linux__)
-    return Linux::CardMemoryBytes();
 #else
     return 0;
 #endif

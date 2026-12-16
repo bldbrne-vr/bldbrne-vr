@@ -38,6 +38,4 @@ __declspec(noinline) inline bool TrySpeculativeRead(void (*read)(void*), void* c
     return success;
 }
 }
-#elif defined(__linux__) && defined(__x86_64__)
-#include "platform/linux/speculative_read.h"
 #endif

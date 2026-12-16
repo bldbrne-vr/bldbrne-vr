@@ -160,7 +160,7 @@ private:
         FastRender::g_on_stage_b = true;
         Common::SetCurrentThreadName("fast:StageB");
         Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
-        Common::PreferPerformanceCores();
+        Common::PreferPerformanceCores(Common::RenderWorker::StageB);
         FastRender::RegisterThread(FastRender::Role::StageB);
         // FAST_PIPE_SPIN_US, else 50 us with 8 or more CPUs to run on and none with fewer, as the
         // recorder's (vk_recorder.cpp CommandRecorder::Run has the 2026-11-04 A/Bs; 200 us

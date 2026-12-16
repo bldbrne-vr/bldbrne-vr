@@ -35,6 +35,7 @@ fs::path Write(const fs::path &path, const std::string &text,
 std::wstring Quote(std::wstring_view text);
 fs::path NormalizeSaveHome(const fs::path &path);
 fs::path GameExecutable(const fs::path &path);
+void CheckGameLibrary(const fs::path &game_root);
 enum class StereoChoice { Auto, Dibr, Native };
 inline constexpr const char* StereoLabel(StereoPreset preset) {
     return preset == StereoPreset::Dibr ? "Simplified Rendering" : "Native stereo";
@@ -77,6 +78,7 @@ std::string GameSupportInfo(const fs::path &eboot);
 // A path as the game can read it: shadPS4's narrow main() gets '?' for characters outside the
 // system code page, so such a path becomes its Windows short name (or this throws).
 std::wstring ArgumentPath(const fs::path &path);
+std::wstring GameArgumentPath(const fs::path &game);
 fs::path ExecutableDirectory();
 fs::path LocalAppData();
 struct Paths {

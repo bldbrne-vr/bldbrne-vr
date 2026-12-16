@@ -36,14 +36,14 @@ public:
         error = 0;
         const auto deadline = std::chrono::steady_clock::now() + wait;
         const auto path = directory / ".bbvr-cache.lock";
-        const int file = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        const int file = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (file < 0) {
             error = errno;
             return false;
         }
         while (flock(file, LOCK_EX | LOCK_NB) != 0) {
             error = errno;
-            if (error == ENOLCK || error == EOPNOTSUPP) break; // this file system has no locks
+            // Filesystems without locks use the existing memory-only fallback.
             const auto now = std::chrono::steady_clock::now();
             // Only a live owner can recover shortly.
             if ((error != EWOULDBLOCK && error != EINTR) || now >= deadline) {

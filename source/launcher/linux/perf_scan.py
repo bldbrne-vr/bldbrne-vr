@@ -168,6 +168,10 @@ def run(package, data, options, headset, prepare, cancelled, progress, thorough)
                 MOCKXR_MAX_SWAPCHAIN=f"{headset['max_width']}x{headset['max_height']}",
                 VR_INI=str(user / "vr.ini"), VR_S1_DRS="0", VR_GPU_TIMING="1", VR_FRAME_TIMES="1",
                 VR_GPU_TIMING_WINDOW_S="5", VR_MELEE_LOG="1", VR_ANIM_LOG="1", VR_LATENCY_GPU="1")
+            if hardware["vram"] > 0:
+                env["VR_CARD_GB"] = str(hardware["vram"] / (1 << 30))
+            if os.environ.get("BBVR_RENDER_L3") == "1":
+                env["BBVR_RENDER_L3"] = "1"
             if hardware["gpu_uuid"]:
                 env["MOCKXR_GPU_UUID"] = hardware["gpu_uuid"]
             log = user / "log/shad_log.txt"

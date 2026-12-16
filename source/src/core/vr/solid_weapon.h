@@ -802,10 +802,8 @@ struct Touch {
                          // other: held past `cross`, or a pair still inside the other from it
 };
 
-// Pressed this far across each other, they let each other pass (0.15 until 2026-11-29: the user
-// wanted them to hold out 2 cm longer, with the give starting 2 cm in; 0.17 until 2026-12-01: the
-// user, "can we make that 18.5cm?").
-constexpr float CrossM = 0.185f;
+// Weapons and bare hands let each other pass beyond this much crossing, in metres.
+constexpr float CrossM = 0.205f;
 
 // Capsule `k` of a weapon in its hand's frame: 0 its line, 1.. its further capsules (fitted to its
 // model). False past the last, or for the bare hand.

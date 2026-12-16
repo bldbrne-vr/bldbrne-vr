@@ -25,6 +25,8 @@ void DecodePngTexture(std::vector<u8> data, Inner* core);
 
 void DecodePngFile(std::filesystem::path path, Inner* core);
 
+void UploadRgba(std::vector<u8> rgba, u32 width, u32 height, Inner* core);
+
 void Submit();
 
 }; // namespace ImGui::Core::TextureManager

@@ -3,6 +3,7 @@
 #include "vr_render_core_placement.h"
 
 #ifdef _WIN32
+#include "common/thread.h"
 #include <algorithm>
 #include <cstdlib>
 #include <windows.h>
@@ -30,7 +31,7 @@ bool RenderCorePlacement::Apply(HANDLE stage, HANDLE recorder) {
     const char* reserve = std::getenv("FAST_STAGE_B_CORE_RESERVE");
     const char* any = std::getenv("VR_ANY_CORE");
     if (!stage || !recorder || stage == recorder || stage_thread || (reserve && *reserve == '0') ||
-        (any && *any == '1')) {
+        (any && *any == '1') || Common::RenderL3Enabled()) {
         return false;
     }
     // Enable only on the measured topology: eight identical SMT pairs sharing an LLC and NUMA

@@ -65,9 +65,12 @@ void* PS4_SYSV_ABI NpCalloutThreadMain(void* arg) {
             const u64 remaining = deadline - now;
             if (deadline < now || remaining == 0) {
                 ctx->head = entry->next;
+                // Cancellation can free or reuse the entry as soon as we unlock.
+                const auto handler = entry->handler;
+                const auto handler_arg = entry->arg;
                 sceNpMutexUnlock(mutex);
-                if (entry->handler != nullptr) {
-                    entry->handler(entry->arg);
+                if (handler != nullptr) {
+                    handler(handler_arg);
                 }
                 sceNpMutexLock(mutex);
                 continue;
@@ -439,11 +442,8 @@ s32 PS4_SYSV_ABI sceNpCalloutStartOnCtx(OrbisNpCalloutContext* callout_ctx,
         return ORBIS_NP_CALLOUT_ERROR_NOT_INITIALIZED;
     }
 
-    entry->next = nullptr;
-    entry->handler = reinterpret_cast<OrbisNpCalloutHandler>(handler);
-    entry->arg = arg;
-    sceNpGetSystemClockUsec(&entry->deadline_usec);
-    entry->deadline_usec += static_cast<s64>(static_cast<u32>(delay_usec));
+    s64 now_usec = 0;
+    sceNpGetSystemClockUsec(&now_usec);
 
     sceNpMutexLock(&callout_ctx->mutex);
 
@@ -454,6 +454,10 @@ s32 PS4_SYSV_ABI sceNpCalloutStartOnCtx(OrbisNpCalloutContext* callout_ctx,
         }
     }
 
+    // A duplicate must leave the queued entry and its successor intact.
+    entry->handler = reinterpret_cast<OrbisNpCalloutHandler>(handler);
+    entry->arg = arg;
+    entry->deadline_usec = now_usec + static_cast<s64>(static_cast<u32>(delay_usec));
     OrbisNpCalloutEntry** prev_next = &callout_ctx->head;
     for (auto* cur = callout_ctx->head; cur != nullptr; cur = cur->next) {
         if (cur->deadline_usec >= entry->deadline_usec) {
@@ -480,11 +484,8 @@ s32 PS4_SYSV_ABI sceNpCalloutStartOnCtx64(OrbisNpCalloutContext* callout_ctx,
         return ORBIS_NP_CALLOUT_ERROR_NOT_INITIALIZED;
     }
 
-    entry->next = nullptr;
-    entry->handler = reinterpret_cast<OrbisNpCalloutHandler>(handler);
-    entry->arg = arg;
-    sceNpGetSystemClockUsec(&entry->deadline_usec);
-    entry->deadline_usec += delay_usec;
+    s64 now_usec = 0;
+    sceNpGetSystemClockUsec(&now_usec);
 
     sceNpMutexLock(&callout_ctx->mutex);
 
@@ -495,6 +496,10 @@ s32 PS4_SYSV_ABI sceNpCalloutStartOnCtx64(OrbisNpCalloutContext* callout_ctx,
         }
     }
 
+    // A duplicate must leave the queued entry and its successor intact.
+    entry->handler = reinterpret_cast<OrbisNpCalloutHandler>(handler);
+    entry->arg = arg;
+    entry->deadline_usec = now_usec + delay_usec;
     OrbisNpCalloutEntry** prev_next = &callout_ctx->head;
     for (auto* cur = callout_ctx->head; cur != nullptr; cur = cur->next) {
         if (cur->deadline_usec >= entry->deadline_usec) {

@@ -30,6 +30,7 @@
 // clang-format on
 #include "common/assert.h"
 #include "common/logging/log.h"
+#include "common/render_diagnostic.h"
 #include "common/singleton.h"
 #include "core/libraries/kernel/kernel.h"
 #include "core/libraries/network/net_util.h"
@@ -99,7 +100,9 @@ void PacketLogLine(std::string_view tag, std::string_view text) {
     if (file == nullptr) {
         return;
     }
-    const std::string line = fmt::format("{} {} {}\n", PacketStamp(), tag, text);
+    // (Internet addresses masked: players share this file. common/render_diagnostic.h.)
+    const std::string line =
+        fmt::format("{} {} {}\n", PacketStamp(), tag, Common::RenderDiagnostic::MaskAddresses(text));
     std::lock_guard lock(g_packet_log_mutex);
     std::fwrite(line.data(), 1, line.size(), file);
     std::fflush(file);

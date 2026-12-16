@@ -57,6 +57,7 @@
 #include "core/vr/bloodborne_frame_rate.h"
 #include "core/vr/bloodborne_gpu_memory.h"
 #include "core/vr/bloodborne_lamps.h"
+#include "core/vr/lamp_channel.h"
 #include "core/vr/game_reflections.h"
 #include "core/vr/bloodborne_respec.h"
 #include "core/vr/soft_save.h"
@@ -1764,6 +1765,16 @@ void OnEbootLoaded(VAddr base, u64 size) {
         InstallShadowCascadeOverlap(base, size); // moon_shadows: the cascades overlap
         InstallFlatRenderCamera(base, size);     // the frame's camera record (read only)
         InstallFlatGunFog(base, size);           // gunshots part the fog (read only)
+    }
+    // The flat screen's lamp page (the user, 2026-12-16: "I want to have our own lamp menu also
+    // show up in flat"): the lamp's box known by its menu job, the lamp code on the flat pose
+    // hook (bloodborne_body.cpp OnPoseWrittenFlat), the page drawn by vk_flat_lamp.cpp.
+    static bool flat_lamps_installed = false;
+    if (!VR::IsEnabled() && !flat_lamps_installed) {
+        flat_lamps_installed = true;
+        VR::Lamps::SetFlatScreen(); // (on whatever the VR play style says: lamp_channel.h)
+        MenuFlatEbootLoaded(base, size);
+        LampsEbootLoaded(base, size);
     }
     if (!VR::IsEnabled() || g_installed) {
         return;

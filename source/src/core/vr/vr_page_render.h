@@ -138,6 +138,11 @@ struct View {
     // A page of centred rows (the lantern's): the frame without the settings page's column
     // divider and the panel texture's dark gutter beside it (they cut through centred labels).
     bool single_column{false};
+    // A co-op notice (the user, 2026-12-15: the countdown, the boss wait, the wipe, the rejoin as a
+    // small card, not a settings page): the frame's top and bottom bands close together, centred,
+    // headers[0] as its title, `big` (the countdown's seconds) large under it, `help` at the bottom.
+    bool notice{false};
+    std::string big;
 };
 
 // The view of `model` now (values read from its store).

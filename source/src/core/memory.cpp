@@ -114,6 +114,12 @@ MemoryManager::MemoryManager() {
         const auto last = std::prev(vma_map.end());
         vma_lower = vma_map.begin()->first;
         vma_upper = last->first + last->second.size;
+#if defined(__linux__) && defined(ARCH_X86_64)
+        if (regions.iterative_size() > 1) {
+            driver_gaps.insert({vma_lower, vma_upper});
+            driver_gaps -= regions;
+        }
+#endif
     }
 
     // Flexible pages follow direct pages in the same host allocation.
@@ -1337,6 +1343,9 @@ s32 MemoryManager::UnmapMemoryImpl(VAddr virtual_addr, u64 size) {
 
 s32 MemoryManager::QueryProtection(VAddr addr, void** start, void** end, u32* prot) {
     std::shared_lock lk{mutex};
+#if defined(__linux__) && defined(ARCH_X86_64)
+    if (!IsValidMapping(addr)) return ORBIS_KERNEL_ERROR_EACCES;
+#endif
     VAddr min_query_addr = impl.SystemManagedVirtualBase();
     if (addr < min_query_addr) {
         LOG_ERROR(Kernel_Vmm, "Address {:#x} is not mapped", addr);
@@ -1478,6 +1487,12 @@ s32 MemoryManager::VirtualQuery(VAddr addr, s32 flags,
 
     std::shared_lock lk{mutex};
     auto it = FindVMA(query_addr);
+#if defined(__linux__) && defined(ARCH_X86_64)
+    if (query_addr - it->second.base >= it->second.size) {
+        if (flags != 1) return ORBIS_KERNEL_ERROR_EACCES;
+        ++it;
+    }
+#endif
 
     while (it != vma_map.end() && it->second.type == VMAType::Free && flags == 1) {
         ++it;
@@ -1785,6 +1800,12 @@ VAddr MemoryManager::SearchFree(VAddr virtual_addr, u64 size, u32 alignment) {
         virtual_addr = min_search_address;
     }
 
+#if defined(__linux__) && defined(ARCH_X86_64)
+    // A search hint inside a driver reservation can still use the next guest range.
+    if (const auto gap = driver_gaps.find(virtual_addr); gap != driver_gaps.end()) {
+        virtual_addr = gap->upper();
+    }
+#endif
     // If the requested address is beyond the maximum our code can handle, throw an assert
     if (!IsValidMapping(virtual_addr)) {
         LOG_ERROR(Kernel_Vmm, "addr = {:#x} is outside the memory map", virtual_addr);

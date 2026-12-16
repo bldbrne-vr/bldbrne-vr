@@ -139,8 +139,21 @@ def play(options, style=None, fullscreen=None, bypass_mods=False):
             except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as e:
                 print(f"Headset rate unavailable ({e}). Starting at 90 Hz and following the session.", file=sys.stderr)
         stereo = options["stereo"]
-        if stereo == "Auto":
-            stereo = hardware(dict(action="hardware"), detected)["auto_stereo"]
+        stereo_auto = stereo == "Auto"
+        # Use the same adapter for the stereo choice and the game's VRAM defaults.
+        # An explicit stereo mode must still start if the optional hardware probe fails.
+        try:
+            if stereo_auto:
+                gpu = hardware(dict(action="hardware"), detected)
+            else:
+                # Manual refresh and stereo should never start a separate XR session here.
+                gpu = hardware(dict(action="hardware"), detected or {})
+        except (OSError, ValueError, subprocess.SubprocessError):
+            if stereo_auto:
+                raise
+            gpu = {}
+        if stereo_auto:
+            stereo = gpu["auto_stereo"]
         req = dict(game=str(game), bypass_mods=bypass_mods, user=str(user), config=read(user / "config.json", ""),
                    ini=read(user / "vr.ini", ""), patch=(PACKAGE / "bbvr_patch.xml").read_text(),
                    hz=hz, follow=auto, native=stereo == "Native stereo",
@@ -161,6 +174,13 @@ def play(options, style=None, fullscreen=None, bypass_mods=False):
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("VR_", "FAST_", "MOCKXR_", "BBVR_BENCHMARK", "BBVR_SHADER_CACHE_ROOT"))}
         env.update(plan["env"], VR_INI=str(user / "vr.ini"))
+        # Don't size defaults from a guessed GPU on a multi-adapter PC.
+        uuid = (detected or {}).get("gpu_uuid", "")
+        if detected is None and stereo_auto and gpu.get("multiple_gpus"):
+            uuid = startup_headset_gpu()  # cached by hardware()
+        identified = not gpu.get("multiple_gpus") or (uuid and uuid == gpu.get("gpu_uuid"))
+        if identified and gpu.get("vram", 0) > 0:
+            env["VR_CARD_GB"] = str(gpu["vram"] / (1 << 30))
         if (PACKAGE / "voice").is_dir():
             env["VR_VOICE_DIR"] = str(PACKAGE / "voice")
         if snapshot:

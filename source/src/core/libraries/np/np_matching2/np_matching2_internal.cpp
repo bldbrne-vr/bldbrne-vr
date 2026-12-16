@@ -460,8 +460,7 @@ void* BuildLeaveRoomPayload(ContextObject& ctx, const shadnet::LeaveRoomReply& r
     return p.request_data;
 }
 
-void* BuildGetWorldInfoListPayload(ContextObject& ctx, const shadnet::GetWorldInfoListReply& resp) {
-    CallbackPayload& p = RequestPayload(ctx);
+void* BuildGetWorldInfoListPayload(CallbackPayload& p, const shadnet::GetWorldInfoListReply& resp) {
     p.Reset();
 
     p.world_list.resize(resp.worlds_size());
@@ -1283,6 +1282,7 @@ ContextObject* ContextManager::Get(OrbisNpMatching2ContextId ctx_id) {
 }
 
 bool ContextManager::Destroy(OrbisNpMatching2ContextId ctx_id) {
+    std::lock_guard room_lock(room_state_mutex);
     std::lock_guard lock(m_mutex);
     ContextObject* ctx = GetLocked(ctx_id);
     if (!ctx) {
@@ -1301,6 +1301,7 @@ bool ContextManager::Destroy(OrbisNpMatching2ContextId ctx_id) {
 }
 
 void ContextManager::CompleteStop(OrbisNpMatching2ContextId ctx_id) {
+    std::lock_guard room_lock(room_state_mutex);
     std::lock_guard lock(m_mutex);
     ContextObject* ctx = GetLocked(ctx_id);
     if (!ctx) {
@@ -1317,6 +1318,7 @@ void ContextManager::CompleteStop(OrbisNpMatching2ContextId ctx_id) {
 }
 
 s32 ContextManager::Start(OrbisNpMatching2ContextId ctx_id) {
+    std::lock_guard room_lock(room_state_mutex);
     std::lock_guard lock(m_mutex);
     ContextObject* ctx = GetLocked(ctx_id);
     if (!ctx) {
@@ -1333,6 +1335,7 @@ s32 ContextManager::Start(OrbisNpMatching2ContextId ctx_id) {
 }
 
 s32 ContextManager::Stop(OrbisNpMatching2ContextId ctx_id) {
+    std::lock_guard room_lock(room_state_mutex);
     std::lock_guard lock(m_mutex);
     ContextObject* ctx = GetLocked(ctx_id);
     if (!ctx) {
@@ -1342,6 +1345,20 @@ s32 ContextManager::Stop(OrbisNpMatching2ContextId ctx_id) {
         return ORBIS_NP_MATCHING2_ERROR_CONTEXT_NOT_STARTED;
     }
     ctx->started = false;
+    // Stop is not LeaveRoom. Preserve established peers and membership,
+    // but retire in-flight challenges before a possible context restart.
+    for (auto& [id, peer] : ctx->peers) {
+        peer.lookup_id = 0;
+        peer.handoff = {};
+        peer.rebind = {};
+        if (peer.handshake.deadline != HandshakeTimer::Time{}) {
+            peer.status = 0;
+            peer.handshake = {};
+            peer.nonce = 0;
+            peer.checks = {};
+            peer.last_check_send = {};
+        }
+    }
     PublishAuthority(ctx_id, {});
     ctx->stop_pending = true;
     LOG_DEBUG(Lib_NpMatching2, "context stopped: id={}", ctx_id);
@@ -1361,6 +1378,7 @@ void ContextManager::ApplyContextCallback(OrbisNpMatching2ContextCallback callba
 }
 
 void ContextManager::Reset() {
+    std::lock_guard room_lock(room_state_mutex);
     std::lock_guard lock(m_mutex);
     for (auto& ctx : m_contexts) {
         ctx.Reset();

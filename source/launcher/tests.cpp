@@ -5,6 +5,7 @@
 // LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR, offer your
 // changes under the same licence, and release any model trained on this file as it requires.
 #include "core.h"
+#include "mods.h"
 #include "controls_guide.h"
 #include "core/vr/controls_view.h"
 #include "core/vr/native_views.h"
@@ -208,6 +209,49 @@ int main() {
         Check(Read(config).empty(), "reset clears overrides");
         const auto game_folder = root / "game folder";
         fs::create_directories(game_folder / "sce_sys");
+        const auto module = fs::path("sce_module") / "libc.prx";
+        fs::create_directories(game_folder / "sce_module");
+        Write(game_folder / module, "fixture");
+        {
+            const auto base = root / "CUSA03173";
+            const auto update = root / "CUSA03173-UPDATE";
+            const auto patch = root / "CUSA03173-patch";
+            const auto exe = update / "eboot.bin";
+            fs::create_directories(update / "sce_module");
+            Write(exe, "fixture");
+            Throws([&] { CheckGameLibrary(Mods::GameRoot(exe)); }, "update alone needs base libc");
+            fs::create_directories(patch / "sce_module");
+            Write(patch / module, "patch");
+            fs::create_directory(base);
+            Throws([&] { CheckGameLibrary(Mods::GameRoot(exe)); }, "-UPDATE hides -patch");
+            Write(base / module, "base");
+            CheckGameLibrary(Mods::GameRoot(exe));
+            Write(update / module, "");
+            Throws([&] { CheckGameLibrary(base); }, "empty override hides valid base");
+            Write(update / module, "update");
+            HANDLE held = CreateFileW((update / module).c_str(), GENERIC_READ, 0, nullptr,
+                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            Check(held != INVALID_HANDLE_VALUE, "hold update library exclusively");
+            bool locked_diagnosed = false;
+            try {
+                CheckGameLibrary(base);
+            } catch (const std::runtime_error &error) {
+                locked_diagnosed = std::string_view(error.what()).find(PathText(update / module)) !=
+                                   std::string_view::npos;
+            }
+            CloseHandle(held);
+            Check(locked_diagnosed, "locked update names the unreadable override");
+            CheckGameLibrary(base);
+            const auto mods = root / "CUSA03173-mods";
+            Write(mods / module, "");
+            Throws([&] { CheckGameLibrary(base); }, "loose mods take priority over update");
+            fs::remove(mods / module);
+            fs::remove(base / module);
+            fs::rename(update, root / "aside");
+            CheckGameLibrary(base);
+            Write(root / "packed.zar", "fixture");
+            CheckGameLibrary(root / "packed");
+        }
         // The audited frame-limiter bytes at their file offsets; zeros elsewhere.
         const auto limiter_offset = std::streamoff(0x28eb0) + 0x02434ADA - 0x400000;
         {
@@ -1014,8 +1058,33 @@ int main() {
         SetEnvironmentVariableW(L"BBVR_BENCHMARK_INPUT_LOCK", L"1");
         SetEnvironmentVariableW(L"BBVR_SHADER_CACHE_ROOT", L"C:/unrelated-cache");
         {
+            // A valid 1.09 eboot and SFO can come from the update alone.
+            const auto base = root / "split" / "CUSA03173";
+            const auto update = root / "split" / "CUSA03173-UPDATE";
+            fs::create_directories(update / "sce_sys");
+            fs::copy_file(game_folder / "eboot.bin", update / "eboot.bin");
+            WriteParamSfo(update / "sce_sys" / "param.sfo", "01.09", "CUSA03173", "01.00");
+            auto split = profile;
+            split.game = PathText(update);
+            const auto config_before = Read(paths.Config());
+            bool diagnosed = false;
+            try {
+                Prepare(split, paths);
+            } catch (const std::runtime_error &error) {
+                diagnosed = std::string_view(error.what()).find("sce_module/libc.prx") !=
+                            std::string_view::npos;
+            }
+            Check(diagnosed && Read(paths.Config()) == config_before,
+                  "update alone is diagnosed before writing launch settings");
+            Write(base / module, "base");
+            Check(!Prepare(split, paths).executable.empty(),
+                  "paired update can launch with libc only in the base game");
+        }
+        {
             const auto base_game = root/"base game";
             fs::create_directories(base_game/"sce_sys");
+            fs::create_directories(base_game/"sce_module");
+            Write(base_game / module, "fixture");
             fs::copy_file(GameExecutable(Path(profile.game)), base_game/"eboot.bin");
             WriteParamSfo(base_game/"sce_sys"/"param.sfo", "01.00", "CUSA00900");
             const auto folder = root/"separate DLC"/"renamed";
@@ -2069,6 +2138,18 @@ int main() {
             if (!argument.empty())
                 Check(fs::equivalent(fs::path(argument), unicode),
                       "representable launch paths still point at the game");
+            const auto split = unicode.parent_path() / "CUSA03173-UPDATE" / "eboot.bin";
+            fs::create_directories(split.parent_path());
+            Write(split, "fixture");
+            const auto base = unicode.parent_path() / "CUSA03173";
+            Write(base / module, "base");
+            if (!argument.empty()) {
+                const fs::path passed = GameArgumentPath(split);
+                Check(passed.parent_path().filename() == "CUSA03173-UPDATE" &&
+                          fs::equivalent(passed, split) && fs::equivalent(Mods::GameRoot(passed), base),
+                      "short paths retain the update suffix and resolve the same base");
+                CheckGameLibrary(Mods::GameRoot(passed));
+            }
         }
         Check(SameValue("0.50", "0.5") && SameValue("true", "1") && SameValue("false", "0") &&
                   !SameValue("1", "true") && !SameValue("look_down", "always"),

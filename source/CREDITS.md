@@ -147,6 +147,13 @@ Standing leans use two recordings by Sadiquecat, an overhead air sweep (“Open-
 - “Split grain” layers an axe hitting a log with a timber thud. Both recordings were trimmed, mixed and resampled. [Group39](https://freesound.org/people/Group39/sounds/708494/) · [craigsmith](https://freesound.org/people/craigsmith/sounds/487078/) · [CC0](https://creativecommons.org/publicdomain/zero/1.0/)
 - “Shield crush” uses the impact from “Shield Bash Impact” by Hybrid_V, trimmed, level-adjusted and resampled. [Original recording](https://freesound.org/people/Hybrid_V/sounds/319590/) · [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)
 
+## Great Cold One drinking sounds
+
+The eight swallows mix separate takes with quiet liquid sounds. The recordings were trimmed, filtered, faded and resampled to 24 kHz mono. All sources are [CC0](https://creativecommons.org/publicdomain/zero/1.0/).
+
+- [SGAK – gulps](https://freesound.org/people/SGAK/sounds/87565/) · [sagetyrtle – drinking](https://freesound.org/people/sagetyrtle/sounds/37226/) · [Mikes-MultiMedia – heavy swallow](https://freesound.org/people/Mikes-MultiMedia/sounds/368711/)
+- [Breviceps – Drink / Drinking liquid](https://freesound.org/people/Breviceps/sounds/445970/) · [Q.K. – Water Drink](https://freesound.org/people/Q.K./sounds/56270/) · [FillSoko – Pouring Water and Drinking](https://freesound.org/people/FillSoko/sounds/257957/)
+
 ## Glass recording
 
 A glass break uses the “Clean crack” edit of IENBA’s glass recording, trimmed and resampled to 24 kHz. [Original recording](https://freesound.org/people/IENBA/sounds/607910/) · [CC0](https://creativecommons.org/publicdomain/zero/1.0/)

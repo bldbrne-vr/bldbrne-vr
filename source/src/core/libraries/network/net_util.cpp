@@ -335,11 +335,11 @@ const std::string& NetUtilInternal::GetIp() const {
 }
 
 u32 NetUtilInternal::GetExternalIp() const {
-    return external_ip;
+    return external_ip.load(std::memory_order_relaxed);
 }
 
 void NetUtilInternal::SetExternalIp(u32 addr) {
-    external_ip = addr;
+    external_ip.store(addr, std::memory_order_relaxed);
 }
 
 u32 NetUtilInternal::GetNatType() const {

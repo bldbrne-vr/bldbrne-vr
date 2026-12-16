@@ -9,6 +9,7 @@
 #include <string>
 #include <thread>
 #include "common/types.h"
+#include "router_mapping.h"
 
 #include <miniupnpc.h>
 #include <upnpcommands.h>
@@ -34,11 +35,9 @@ public:
     // External IP as a dotted-decimal string. Empty if not yet known.
     std::string GetExternalIpString() const;
 
-    // External port the IGD mapped for us. Matches the internal port unless the router remapped it.
-    u16 GetExternalPort() const;
-
-    void AddMapping(u16 port);
-    void RemoveMapping(u16 port);
+    // Called only on the friends mapping worker. Never request a permanent rule.
+    Router::Lease MapGamePort(const Router::Request& request, const std::string& owner,
+                              Router::Protocol& protocol, u16 previous);
 
 private:
     UPnPClient() = default;
@@ -52,8 +51,8 @@ private:
     std::atomic<bool> m_p2p_features_enabled{true};
     std::atomic<bool> m_done{false};
     std::atomic<bool> m_available{false};
+    bool m_discovery_denied{}; // published by m_done
     std::atomic<u32> m_external_ip_nbo{0};
-    std::atomic<u16> m_external_port{0};
     char m_external_ip_str[16]{};
 
     char m_lan_addr[64]{};

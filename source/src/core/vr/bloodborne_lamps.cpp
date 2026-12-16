@@ -68,6 +68,7 @@ enum class Phase { Idle, Offering, Responding, Warp };
 P::Sequence sequence;
 P::Pad last_pad{P::Pad::Neutral};
 Phase phase{Phase::Idle};
+bool direct{}; // the offer has no game box: the co-op host's own lamp (CoopLamp below)
 s64 started{}, phase_start{}, last_receipt_ns{};
 int default_choice{};
 const char* refusal{};
@@ -83,12 +84,14 @@ void Refuse(const char* reason) {
 }
 void Cancel(const char* reason) {
     VR::PublishLampBoxHidden(false);
+    P::SetCoopLampNear(false);
     if (phase == Phase::Idle)
         return;
     LOG_INFO(Core, "VR lamp: cancelled serial {}: {}", offered_serial, reason);
     P::Mailbox().Cancel();
     phase = Phase::Idle;
     offered_player = nullptr;
+    direct = false;
 }
 bool Globals() {
     return Plausible(Global(WorldChr)) && Plausible(Global(GameData)) &&
@@ -132,8 +135,8 @@ const char* PlayerBlock(u8* player) {
     // Another player in the world never counts as single-player (online alone does: PartnerHere).
     // The one exception is the host of a co-op with friends that stays together (the user,
     // 2026-12-13: "Can we make this work too?"): a travel is a load the session is kept through,
-    // and the partner follows him (core/vr/bloodborne_seamless.cpp). Travel only: the offer has
-    // no Rest (Offer::rest).
+    // and the partner follows him (core/vr/bloodborne_seamless.cpp). A Rest too since 2026-12-16
+    // (a Rest is a warp to this lamp: the same load).
     if (PartnerHere() && !(SeamlessKept() && Libraries::Np::Friends::Enabled()))
         return "another player in the world";
     u8* modules = Read<u8*>(player + 0x3b0);
@@ -320,7 +323,11 @@ void InstallVialRefill(u64 size) {
 }
 
 bool Warp(u8* player) {
-    if (request.action == P::Action::Rest && PartnerHere()) {
+    // A Rest with a partner in the world only for the host of a co-op with friends that stays
+    // together (PlayerBlock's exception): his Rest is a load the session is kept through, and
+    // the partner follows it (the user, 2026-12-16: Rest for the host too, the world resets).
+    if (request.action == P::Action::Rest && PartnerHere() &&
+        !(SeamlessKept() && Libraries::Np::Friends::Enabled())) {
         Refuse("no Rest with a partner in the world");
         return false;
     }
@@ -591,6 +598,101 @@ const P::Lamp* CurrentLamp(int talk_id) {
     }
     return nullptr;
 }
+// The co-op host's own lamp (the user, 2026-12-16: "Fix it": the game shows no lamp prompt with a
+// partner in the world, so its box never comes). Cross at a lit lamp opens the page with no box;
+// Rest and Travel warp from here (Warp), the partner follows the load
+// (core/vr/bloodborne_seamless.cpp). CoopLampSearch limits full map scans per hunter.
+constexpr float CoopLampReachM = 1.8f; // the game's box opens about 0.5 m from the lamp object
+struct LampSpot {
+    const P::Lamp* lamp{};
+    float x{}, y{}, z{};
+};
+struct LampSpots {
+    u8* player{};
+    P::CoopLampSearch search{};
+    std::vector<LampSpot> spots;
+};
+LampSpots lamp_spots;
+// A Rest, Travel or Dream chosen at the co-op host's own lamp: its hunter and when. Until the
+// load takes him (a new hunter), or 30 s, the lamp does not open again: the page's 2 s of held
+// input end while the warp is still playing, and a second Cross stacked a second warp on it.
+u8* direct_warp_player{};
+s64 direct_warp_at{};
+u64 direct_serial{1ull << 62}; // never a menu serial (those count menu opens from 1)
+u32 interact_seen{};
+bool interact_known{};
+
+std::optional<std::array<float, 3>> PlayerPosition() {
+    u8* const world = Global(WorldChr);
+    u8* const player = Plausible(world) ? Read<u8*>(world + 0x60) : nullptr;
+    u8* const ctrl = Plausible(player) ? Read<u8*>(player + 0x58) : nullptr;
+    if (!Plausible(ctrl) || Read<u8*>(ctrl + 0x08) != player)
+        return {};
+    std::array<float, 12> rows{};
+    if (!Copy(ctrl + 0x90, rows.data(), sizeof(rows)))
+        return {};
+    if (!std::isfinite(rows[3]) || !std::isfinite(rows[7]) || !std::isfinite(rows[11]))
+        return {};
+    return std::array<float, 3>{rows[3], rows[7], rows[11]};
+}
+
+// Every catalog lamp's object in the loaded map blocks (as FindNearLamp reads them).
+std::vector<LampSpot> ScanLampObjects() {
+    std::vector<LampSpot> out;
+    u8* const man = Global(ObjectMan);
+    const auto block_count = Plausible(man) ? SafeRead<s32>(man + 0x20) : std::nullopt;
+    const auto blocks = Plausible(man) ? SafeRead<u8*>(man + 0x28) : std::nullopt;
+    if (!block_count || *block_count <= 0 || *block_count > 256 || !blocks || !Plausible(*blocks))
+        return out;
+    for (s32 b = 0; b < *block_count; ++b) {
+        u8* const entry = *blocks + b * 0x1F8;
+        const auto count = SafeRead<s32>(entry + 0xC8);
+        const auto objects = SafeRead<u8*>(entry + 0xD0);
+        if (!count || *count <= 0 || *count > 0x100000 || !objects || !Plausible(*objects))
+            continue;
+        for (s32 i = 0; i < *count; ++i) {
+            const auto part = SafeRead<u8*>(*objects + static_cast<size_t>(i) * 0x2E0 + 0x28);
+            if (!part || !Plausible(*part))
+                continue;
+            std::array<u8, 0x180> data{};
+            if (!Copy(*part, data.data(), data.size()))
+                continue;
+            for (size_t o = 0xD0; o + 8 <= data.size(); o += 4) {
+                s32 id, next;
+                std::memcpy(&id, data.data() + o, 4);
+                std::memcpy(&next, data.data() + o + 4, 4);
+                if (next != -1 || id % 10000 < 1950 || id % 10000 > 1959)
+                    continue;
+                if (const auto* lamp = P::ByReturnPoint(id + 1000)) {
+                    float pos[3];
+                    std::memcpy(pos, data.data() + 0x28, sizeof(pos));
+                    if (std::isfinite(pos[0]) && std::isfinite(pos[1]) && std::isfinite(pos[2]))
+                        out.push_back({lamp, pos[0], pos[1], pos[2]});
+                    break;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// The nearest found lamp within reach of the hunter, or none.
+const P::Lamp* CoopLampInReach(const std::array<float, 3>& at, float* distance = nullptr) {
+    const P::Lamp* best{};
+    float best_d = CoopLampReachM;
+    for (const auto& s : lamp_spots.spots) {
+        const float dx = s.x - at[0], dy = s.y - at[1], dz = s.z - at[2];
+        const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (d < best_d) {
+            best = s.lamp;
+            best_d = d;
+        }
+    }
+    if (distance)
+        *distance = best_d;
+    return best;
+}
+
 const P::Lamp* offered_lamp{};
 bool offered_lamp_verified{};
 P::CleanupArrival cleanup_arrival;
@@ -723,6 +825,78 @@ bool TestTravel(u8* player, s64 now) {
     return true;
 }
 
+// The co-op host's own lamp: only with a partner in the world (alone, the game's own box comes and
+// is answered as ever). PlayerBlock has passed, so this is the host of a co-op with friends that
+// stays together. True when the page was offered.
+bool CoopLamp(u8* player, s64 now, bool modal) {
+    const bool host = PartnerHere();
+    if (!host) {
+        interact_known = false;
+        P::SetCoopLampNear(false);
+        return false;
+    }
+    if (direct_warp_player == player && now - direct_warp_at < 30'000'000'000) {
+        interact_known = false; // (a warp chosen here is on its way)
+        P::SetCoopLampNear(false);
+        return false;
+    }
+    if (lamp_spots.player != player) {
+        lamp_spots = {player, {now}, {}};
+    }
+    const auto at = PlayerPosition();
+    const u32 presses = P::InteractPresses();
+    const bool pressed = interact_known && presses != interact_seen;
+    interact_seen = presses;
+    interact_known = true;
+    float distance{};
+    const P::Lamp* lamp = at ? CoopLampInReach(*at, &distance) : nullptr;
+    if (!modal && !lamp && at &&
+        lamp_spots.search.BeginIfDue(now, *at, lamp_spots.spots.empty(), pressed)) {
+        lamp_spots.spots = ScanLampObjects();
+        lamp = CoopLampInReach(*at, &distance);
+        std::string names;
+        for (const auto& s : lamp_spots.spots)
+            names += (names.empty() ? "" : ", ") + std::string(s.lamp->name);
+        LOG_INFO(Core, "VR lamp: co-op host: {} lamp(s) in the map ({:.2f} ms){}{}",
+                 lamp_spots.spots.size(),
+                 static_cast<double>(P::NowNs() - now) * 1e-6, names.empty() ? "" : ": ", names);
+    }
+    const bool lit = lamp && P::Available(*lamp, Flag);
+    P::SetCoopLampNear(lit && !modal);
+    if (pressed) {
+        LOG_INFO(Core, "VR lamp: co-op host: Cross ({}): {}{}{}", presses,
+                 lamp ? lamp->name : "no lamp in reach", lamp && !lit ? ", not lit" : "",
+                 modal ? ", a game menu is open" : "");
+    }
+    if (!pressed || modal)
+        return false;
+    if (!lamp) {
+        // (Not a lamp press at all, most of the time: Cross is the game's interact.)
+        return false;
+    }
+    if (!lit) {
+        Refuse("co-op host: the lamp here is not lit");
+        return false;
+    }
+    offer = {++direct_serial, lamp->ReturnPoint(), P::TravelPages(Flag), true, true, true, true};
+    offered_serial = offer.serial;
+    offered_player = player;
+    offered_dialog = nullptr;
+    offered_lamp = lamp;
+    offered_lamp_verified = true; // by its own object, within reach
+    refusal = nullptr;
+    direct = true;
+    P::Mailbox().Publish(offer);
+    phase = Phase::Offering;
+    started = phase_start = now;
+    P::SetCoopLampNear(false);
+    LOG_INFO(Core,
+             "VR lamp: co-op host's own lamp: Cross at {} ({:.2f} m), offer {} ({} travel pages; "
+             "the partner follows a Rest or Travel, goes to his own Dream with ours)",
+             lamp->name, distance, offer.serial, offer.pages.size());
+    return true;
+}
+
 void LampsSiteA(u8* player) {
     if (cleanup_arrival.Update(reinterpret_cast<uintptr_t>(player), P::NowNs())) {
         VR::RequestTransitionTextureCleanup(true);
@@ -733,7 +907,14 @@ void LampsSiteA(u8* player) {
         VR::PublishLampWarp(true);
         LOG_INFO(Core, "VR lamp: arrived (a new player after the warp)");
     }
-    if (!ready || !P::Enabled() || !VR::GetSettings().menu_mode) {
+    if (!ready || !VR::GetSettings().menu_mode) {
+        Cancel("disabled");
+        return;
+    }
+    // lamp_travel off (the gamepad third-person play style in VR): the game's own lamp box stays
+    // the game's, but the co-op host's own lamp still opens (Offer::own: co-op shows no box).
+    const bool boxes = P::Enabled();
+    if (!boxes && phase != Phase::Idle && !direct) {
         Cancel("disabled");
         return;
     }
@@ -762,8 +943,12 @@ void LampsSiteA(u8* player) {
     const bool lamp_box =
         modal && MenuIsMessageBox(serial) && Plausible(dialog) && message == LampMessage;
     if (phase == Phase::Idle) {
-        if (TestRest(player, now) || TestTravel(player, now))
+        if (TestRest(player, now) || TestTravel(player, now) || CoopLamp(player, now, modal))
             return;
+        if (!boxes) {
+            VR::PublishLampBoxHidden(false); // (the game's own box answers it)
+            return;
+        }
         if (serial == seen)
             return;
         if (!lamp_box) {
@@ -799,7 +984,8 @@ void LampsSiteA(u8* player) {
             Refuse("unrecognised dialog selection");
             return;
         }
-        offer = {serial, lamp->ReturnPoint(), P::TravelPages(Flag), !PartnerHere()};
+        // (Rest for everyone since 2026-12-16; PlayerBlock let only a co-op host through.)
+        offer = {serial, lamp->ReturnPoint(), P::TravelPages(Flag), true, PartnerHere()};
         offered_serial = serial;
         offered_player = player;
         offered_dialog = dialog;
@@ -813,7 +999,7 @@ void LampsSiteA(u8* player) {
             first_page += (first_page.empty() ? "" : ",") + std::to_string(id);
         LOG_INFO(Core, "VR lamp: offer {} ({} travel pages, the first {}{})", lamp->name,
                  offer.pages.size(), first_page,
-                 offer.rest ? "" : "; the co-op host's: travel, no Rest");
+                 offer.partner ? "; the co-op host's: the partner follows" : "");
         return;
     }
     if (player != offered_player) {
@@ -824,8 +1010,68 @@ void LampsSiteA(u8* player) {
         Cancel("page cancelled or site-A heartbeat expired");
         return;
     }
-    if (phase == Phase::Offering || phase == Phase::Responding)
+    if (!direct && (phase == Phase::Offering || phase == Phase::Responding))
         VR::PublishLampBoxHidden(true); // the page answers the box: the game's own stays hidden
+    if (direct && phase == Phase::Offering) {
+        // The co-op host's own lamp: no box to answer. The page's choice warps from here.
+        if (!P::Mailbox().Presented(offered_serial) && now - started > 5'000'000'000) {
+            Cancel("lamp page was not visibly submitted");
+            return;
+        }
+        if (modal) {
+            Cancel("a game menu opened over the co-op lamp");
+            return;
+        }
+        P::Mailbox().Output(P::Pad::Neutral); // (the game sees nothing while the page is up)
+        auto pending = P::Mailbox().TakeRequest();
+        if (!pending)
+            return;
+        if (!P::ValidRequest(offer, *pending)) {
+            Cancel("stale action");
+            return;
+        }
+        if (pending->action == P::Action::Leave) {
+            Cancel("left the co-op lamp");
+            return;
+        }
+        if (pending->action == P::Action::Dream) {
+            // The game's own lamp warp to the Hunter's Dream (as the box's Yes; the seamless code's
+            // LampTravel sends a guest to his own the same way). The load into the Dream ends the
+            // session as in the game, and the partner goes to his own Dream; both bells bring them
+            // back together when the host leaves by a lamp (core/vr/bloodborne_seamless.cpp).
+            constexpr u32 DreamLamp = 2102950;
+            using LampWarpFn = void(PS4_SYSV_ABI*)(u32);
+            LOG_INFO(Core, "VR lamp: co-op host's own lamp: to the Hunter's Dream (lamp warp {})",
+                     DreamLamp);
+            Function<LampWarpFn>(0x13cdf30)(DreamLamp);
+            direct_warp_player = player;
+            direct_warp_at = now;
+            SoftSave::LanternUsed();
+            cleanup_arrival.Begin(reinterpret_cast<uintptr_t>(player),
+                                  P::ChangesMapForCleanup(P::Action::Dream, offered_lamp, true), now);
+            warp_player = player;
+            VR::PublishLampWarp(false);
+            Next(Phase::Warp, now);
+            return;
+        }
+        request = *pending;
+        LOG_INFO(Core, "VR lamp: co-op host's own lamp: action {} destination {}",
+                 static_cast<int>(request.action), request.destination);
+        if (!Warp(player)) {
+            Cancel("warp preflight or native call failed");
+            return;
+        }
+        direct_warp_player = player;
+        direct_warp_at = now;
+        cleanup_arrival.Begin(reinterpret_cast<uintptr_t>(player),
+                              P::ChangesMapForCleanup(request.action, offered_lamp, true,
+                                                      P::ByReturnPoint(request.destination)),
+                              now);
+        warp_player = player;
+        VR::PublishLampWarp(false);
+        Next(Phase::Warp, now);
+        return;
+    }
     if (phase == Phase::Offering) {
         if (!P::Mailbox().Presented(offered_serial) && now - started > 5'000'000'000) {
             Cancel("lamp page was not visibly submitted");
@@ -847,7 +1093,11 @@ void LampsSiteA(u8* player) {
                 return;
             }
             request = *pending;
-            sequence.Start(request.action, default_choice, now);
+            // (The pad at rest since the offer, the game shown it: no neutral stage of its own.)
+            const auto rest = P::Mailbox().Delivery();
+            const bool neutral_held = rest && rest->pad == P::Pad::Neutral &&
+                                      now - rest->applied_ns >= 150'000'000;
+            sequence.Start(request.action, default_choice, now, neutral_held);
             last_pad = P::Pad::Neutral;
             last_receipt_ns = 0;
             Next(Phase::Responding, now);

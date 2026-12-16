@@ -3,16 +3,17 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
-#include <chrono>
 #include <condition_variable>
 #include <cstring>
-#include <map>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#include "common/polyfill_thread.h"
 #include "common/types.h"
 #include "core/libraries/kernel/threads.h"
 #include "core/libraries/np/np_common.h"
@@ -23,11 +24,13 @@ namespace Libraries::Np::NpSignaling {
 
 extern NpCommon::OrbisNpCalloutContext g_callout_ctx;
 extern bool g_callout_ctx_active;
+bool DetachSignalingTimers();
 
 constexpr s64 kActivateCooldownUs = 6'000'000;
 constexpr s64 kActivateBudgetMaxUs = 600'000'000;
 constexpr u32 kSigRetryMs = 500;
 constexpr u32 kSigPingMs = 5'000;
+constexpr u32 kMaxSignalingContexts = 8;
 
 #pragma pack(push, 1)
 struct StunPing {
@@ -94,6 +97,7 @@ enum class HandshakeKind : u8 {
     Accept = 2,
     Check = 3,
     CheckAck = 4,
+    ConnectBack = 5, // friends only, never creates a connection
 };
 
 #pragma pack(push, 1)
@@ -105,6 +109,8 @@ struct SignalingControl {
     u8 online_id_to[16]{};
     u32 from_conn_id = 0;
     u32 mapped_addr = 0;
+    // Friends replies use this otherwise zero field for the recipient's
+    // 15-bit connection ID. Older builds send zero and ignore this field.
     u16 mapped_port = 0;
     u16 reason = 0;
 };
@@ -137,8 +143,12 @@ struct ConnectionInfo {
     OrbisNpSignalingConnectionId conn_id = 0;
     OrbisNpSignalingContextId ctx_id = 0;
 
+    // Friends can reconnect with the same name and UDP endpoint before an old Close arrives.
+    u32 peer_conn_id = 0;
+    u32 established_sender = 0;
     u32 addr = 0;
     u16 port = 0;
+    u16 provisional_recipient = 0; // Address an early Close without authorizing inbound controls.
 
     u32 local_addr = 0;
     u16 local_port = 0;
@@ -162,12 +172,20 @@ struct ConnectionInfo {
     bool established_fired = false;
     bool established_event_fired = false;
     bool peer_activated = false;
+    bool peer_knows_id = false;
+    bool established_addressed = false;
+    bool incoming_id_bound = false;
+    bool repeat_established = false;
     bool locally_activated = false;
     bool peer_activated_fired = false;
     bool peer_established = false;
     bool mutual_fired = false;
-    bool dead_fired = false;
     bool is_initiator = false;
+    bool resume_check = false;
+    bool route_change_logged = false;
+    u8 route_attempt = 0;
+    bool check_retried = false;
+    u64 check_nonce = 0;
     s64 last_handshake_send_us = 0;
 
     NpCommon::OrbisNpCalloutEntry timeout_callout{};
@@ -203,6 +221,16 @@ struct NpSignalingContext {
 
     s64 activate_budget_us{0};
     s64 activate_last_update_us{0};
+
+    // A quick rejoin may reuse both the name and UDP endpoint. Four slots
+    // cover two rounds of simultaneous departures in a three-player party.
+    struct RetiredPeer {
+        OrbisNpOnlineId name{};
+        u32 id{};
+        s64 until_us{};
+    };
+    std::array<RetiredPeer, 4> retired_peers{};
+    unsigned next_retired{};
 };
 
 struct CtxNpIdKey {
@@ -226,8 +254,6 @@ inline bool operator==(const CtxNpIdKey& lhs, const CtxNpIdKey& rhs) {
 }
 
 struct QueuedDispatch {
-    std::chrono::steady_clock::time_point fire_at{};
-    u32 delay_ms = 0;
     OrbisNpSignalingContextId ctx_id = 0;
     OrbisNpSignalingConnectionId conn_id = 0;
     u32 event_type = 0;
@@ -260,24 +286,25 @@ extern u32 g_peer_netinfo_next_id;
 extern u32 g_peak_connection_count;
 extern u32 g_last_assigned_context_id;
 extern u32 g_connection_id_seed;
-extern bool g_initialized;
+extern std::atomic<bool> g_initialized;
 
-extern Libraries::Kernel::PthreadMutexT g_mutex_storage;
-
-struct SignalingMutexGuard {
+// Game calls can enter even before initialization or after the last session.
+// Keep this private recursive lock alive across signaling restarts.
+class SignalingMutexGuard {
+public:
     SignalingMutexGuard();
-    ~SignalingMutexGuard();
-    SignalingMutexGuard(const SignalingMutexGuard&) = delete;
-    SignalingMutexGuard& operator=(const SignalingMutexGuard&) = delete;
+
+private:
+    std::lock_guard<std::recursive_mutex> lock;
 };
 
-void InitSignalingMutex();
-void DestroySignalingMutex();
-
-extern std::multimap<std::chrono::steady_clock::time_point, QueuedDispatch> g_dispatch_queue;
+extern std::deque<QueuedDispatch> g_dispatch_queue;
 extern std::mutex g_dispatch_mutex;
 extern std::condition_variable g_dispatch_cv;
 extern bool g_dispatch_stop;
+bool DispatchNext();
+bool TryStopDispatch();
+s32 DeleteSignalingContext(OrbisNpSignalingContextId ctx_id);
 
 long long NowMs();
 s64 NowUs();
@@ -293,7 +320,6 @@ bool IsContextValidLocked(OrbisNpSignalingContextId ctx_id);
 OrbisNpSignalingContextId AllocateContextIdLocked();
 OrbisNpSignalingConnectionId AllocateConnectionIdLocked();
 void RemoveConnectionLocked(OrbisNpSignalingConnectionId conn_id);
-void RemoveContextConnectionsLocked(OrbisNpSignalingContextId ctx_id);
 
 s32 ConnectionStateFromStatus(s32 status);
 
@@ -330,11 +356,10 @@ void DeactivateConnectionFaithful(OrbisNpSignalingConnectionId conn_id);
 
 void TerminateConnectionFaithful(OrbisNpSignalingConnectionId conn_id);
 
-void StartHandshakeInitiator(OrbisNpSignalingConnectionId conn_id);
 
 void QueueActivationLocked(OrbisNpSignalingConnectionId conn_id, std::string_view peer_online_id,
                            bool start_handshake = true);
-void ProcessPendingActivations();
+void ProcessPendingActivations(std::stop_token stop);
 
 void HandleHandshakePacket(u32 from_addr, u16 from_port, const SignalingHandshake& pkt);
 

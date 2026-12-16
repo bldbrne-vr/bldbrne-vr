@@ -15,6 +15,8 @@
 
 #include "common/types.h"
 #include "core/libraries/kernel/threads.h"
+#include "core/libraries/np/np_matching2/friends_handshake.h"
+#include "core/libraries/np/np_matching2/handshake_timer.h"
 #include "core/libraries/np/np_matching2/np_matching2.h"
 #include "core/libraries/np/np_types.h"
 
@@ -30,6 +32,11 @@ class SearchRoomReply;
 
 namespace Libraries::Np::NpMatching2 {
 
+// Protect the room cache and its peer records across membership callbacks,
+// UDP handshakes, local queries and context teardown. Acquire before Get().
+// Never wait for an address lookup or invoke guest callbacks with this held.
+inline std::mutex room_state_mutex;
+
 struct PeerInfo {
     u32 addr = 0;
     u16 port = 0;
@@ -37,12 +44,43 @@ struct PeerInfo {
     s32 conn_id = 0;
     s32 status = 0;
     Libraries::Np::OrbisNpOnlineId online_id{};
-    bool handshake_started = false;
-    bool sent_check = false;
+    bool handshake_timed_out = false;
+    unsigned route_attempt = 0;
+    HandshakeChecks checks{};
+    // A partner may still be waiting for our ACK after we became active.
+    enum class PortPhase : u8 { Original, VerifyReceipt, Moved, Fallback };
+    struct {
+        HandshakeTimer::Time until{};
+        HandshakeTimer::Time receipt_until{};
+        u64 request{};
+        u64 challenge{};
+        u32 addr{};
+        u16 port{};
+        u16 candidate{};
+        u8 verification_retries{};
+        bool move_confirmed{};
+        PortPhase phase{};
+
+        // Settling their route must not cancel our own outstanding receipt.
+        // A full reset on stop or seat replacement still clears both directions.
+        void SettleRoute() {
+            *this = {.receipt_until = receipt_until};
+        }
+    } rebind;
+    u64 lookup_id{};
+    u64 lookup_session{};
+    HandshakeTimer::Time lookup_until{};
+    struct {
+        HandshakeTimer::Time started{};
+        HandshakeTarget target{};
+        u64 nonce{};
+        unsigned step{};
+        u32 revision{};
+    } handoff;
     bool sent_established = false;
     u64 nonce = 0;
     u32 ping_us = 0;
-    std::chrono::steady_clock::time_point last_send{};
+    HandshakeTimer handshake;
     std::chrono::steady_clock::time_point last_check_send{};
 };
 
@@ -414,7 +452,7 @@ RequestCallbackInfo ConsumeRequestCallback(ContextObject* ctx);
 void* BuildCreateJoinRoomPayload(ContextObject& ctx, const shadnet::CreateJoinRoomResponse& resp);
 void* BuildCreateJoinRoomPayloadA(ContextObject& ctx, const shadnet::CreateJoinRoomResponse& resp);
 void* BuildLeaveRoomPayload(ContextObject& ctx, const shadnet::LeaveRoomReply& resp);
-void* BuildGetWorldInfoListPayload(ContextObject& ctx, const shadnet::GetWorldInfoListReply& resp);
+void* BuildGetWorldInfoListPayload(CallbackPayload& p, const shadnet::GetWorldInfoListReply& resp);
 void* BuildSearchRoomPayload(ContextObject& ctx, const shadnet::SearchRoomReply& resp);
 void* BuildSearchRoomPayloadA(ContextObject& ctx, const shadnet::SearchRoomReply& resp);
 void* BuildGetRoomDataExternalListPayload(ContextObject& ctx,

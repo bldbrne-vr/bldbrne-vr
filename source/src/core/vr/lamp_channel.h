@@ -13,7 +13,20 @@
 
 namespace VR::Lamps {
 inline std::atomic<bool> enabled{true}; // On by default (2026-10-13); vr.ini lamp_travel=0 turns it off.
-inline bool Enabled() { return enabled.load(std::memory_order_acquire); }
+// A gamepad play style sets our lamp page off for the headset (third person: the user,
+// 2026-11-09), over the player's own lamp_travel and never saved. The flat screen (no headset)
+// follows the player's own setting alone: on by default, off for the game's original lamp box
+// (the user, 2026-12-16: "I don't see the new lamp menu in flat"; "if people want to have the
+// original, they can have it"). flat_screen is set once at boot.
+inline std::atomic<bool> style_off{false};
+inline std::atomic<bool> flat_screen{false};
+inline bool Enabled() {
+    return enabled.load(std::memory_order_acquire) &&
+           (flat_screen.load(std::memory_order_acquire) ||
+            !style_off.load(std::memory_order_acquire));
+}
+inline void SetStyleOff(bool value) { style_off.store(value, std::memory_order_release); }
+inline void SetFlatScreen() { flat_screen.store(true, std::memory_order_release); }
 inline void SetEnabled(bool value) { enabled.store(value, std::memory_order_release); }
 inline std::int64_t NowNs() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -30,10 +43,13 @@ class Channel {
     Pad pad{Pad::Neutral};
     std::int64_t heartbeat{};
     std::optional<PadReceipt> receipt;
+    bool own{}; // the live offer is our own lamp (Offer::own): on whatever lamp_travel says
+    bool Allowed() const { return Enabled() || own; }
 
   public:
     void Publish(Offer value) {
         std::scoped_lock lock{mutex};
+        own = value.own;
         active = value.serial;
         offered = std::move(value);
         requested.reset();
@@ -60,7 +76,7 @@ class Channel {
     }
     bool Submit(Request request) {
         std::scoped_lock lock{mutex};
-        if (!Enabled() || !offered || !presented || submitted || active != request.serial ||
+        if (!Allowed() || !offered || !presented || submitted || active != request.serial ||
             !ValidRequest(*offered, request) || NowNs() - heartbeat > 1'000'000'000)
             return false;
         submitted = true;
@@ -79,13 +95,14 @@ class Channel {
             return;
         receipt.reset();
         active = 0;
+        own = false;
         offered.reset();
         requested.reset();
         pad = Pad::Neutral;
     }
     bool Active(std::uint64_t serial) {
         std::scoped_lock lock{mutex};
-        return serial && serial == active && Enabled() && NowNs() - heartbeat < 1'000'000'000;
+        return serial && serial == active && Allowed() && NowNs() - heartbeat < 1'000'000'000;
     }
     void Output(Pad value, bool new_command = false) {
         std::scoped_lock lock{mutex};
@@ -102,7 +119,7 @@ class Channel {
     // button onto the controller. The callback only applies a pad; it must not call this mailbox.
     template <class Apply> bool ApplyInput(Apply&& apply) {
         std::scoped_lock lock{mutex};
-        if (!active || !Enabled() || NowNs() - heartbeat > 1'000'000'000)
+        if (!active || !Allowed() || NowNs() - heartbeat > 1'000'000'000)
             return false;
         apply(pad);
         if (!receipt)
@@ -112,7 +129,7 @@ class Channel {
     // No heartbeat (load, lost player, crash): input automatically returns to normal.
     std::optional<Pad> Input() {
         std::scoped_lock lock{mutex};
-        if (!active || !Enabled() || NowNs() - heartbeat > 1'000'000'000)
+        if (!active || !Allowed() || NowNs() - heartbeat > 1'000'000'000)
             return {};
         return pad;
     }
@@ -120,5 +137,32 @@ class Channel {
 inline Channel& Mailbox() {
     static Channel channel;
     return channel;
+}
+// The flat screen's lamp page is up and reads the gamepad itself (vk_flat_lamp.cpp): the game's
+// pad reads get none of it (core/libraries/pad/pad.cpp), as the VR page's gate does.
+inline std::atomic<bool> g_flat_page_pad{false};
+inline bool FlatPageHasPad() {
+    return g_flat_page_pad.load(std::memory_order_acquire);
+}
+// Cross presses the game was given (pad.cpp, the press edges of what it reads, VR or gamepad):
+// the co-op host's own lamp opens on one at a lit lamp (bloodborne_lamps.cpp), where the game
+// shows no lamp prompt of its own with a partner in the world.
+inline std::atomic<std::uint32_t> g_interact_presses{0};
+inline void CountInteract() {
+    g_interact_presses.fetch_add(1, std::memory_order_acq_rel);
+}
+inline std::uint32_t InteractPresses() {
+    return g_interact_presses.load(std::memory_order_acquire);
+}
+// The co-op host stands at a lit lamp the game gives no prompt for: the flat screen shows its own.
+// (When it was last so: the lamp code says it every tick, and the prompt goes by itself within
+// half a second once nothing does, a load or the title.)
+inline std::atomic<std::int64_t> g_coop_lamp_near_ns{0};
+inline void SetCoopLampNear(bool is_near) {
+    g_coop_lamp_near_ns.store(is_near ? NowNs() : 0, std::memory_order_release);
+}
+inline bool CoopLampNear() {
+    const std::int64_t at = g_coop_lamp_near_ns.load(std::memory_order_acquire);
+    return at != 0 && NowNs() - at < 500'000'000;
 }
 } // namespace VR::Lamps

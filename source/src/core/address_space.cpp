@@ -12,7 +12,7 @@
 #include "core/emulator_settings.h"
 #include "core/memory.h"
 #include "libraries/error_codes.h"
-#ifdef __linux__
+#if defined(__linux__) && defined(ARCH_X86_64)
 #include "platform/linux/free_regions.h"
 #endif
 
@@ -678,10 +678,12 @@ struct AddressSpace::Impl {
         system_reserved_size = SystemReservedSize;
         user_size = UserSize;
 
+#if !(defined(__linux__) && defined(ARCH_X86_64))
         constexpr int protection_flags = PROT_READ | PROT_WRITE;
         int map_flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED; // compiler knows its constexpr
 #if !defined(__FreeBSD__)
         map_flags |= MAP_NORESERVE;
+#endif
 #endif
 
 #if defined(__APPLE__) && defined(ARCH_X86_64)
@@ -699,13 +701,19 @@ struct AddressSpace::Impl {
 #else
         const auto virtual_size = system_managed_size + system_reserved_size + user_size;
 #if defined(ARCH_X86_64) && defined(__linux__)
-        // Round what is mapped already, as on Windows.
-        for (const auto& region : Linux::ReserveGuestMemory(SYSTEM_MANAGED_MIN,
-                                                            SYSTEM_MANAGED_MIN + virtual_size)) {
+        // Leave gaps for host libraries and driver reservations, as on Windows.
+        const auto ranges = Linux::ReserveGuestMemory(
+            SYSTEM_MANAGED_MIN, SYSTEM_MANAGED_MIN + virtual_size, SYSTEM_RESERVED_MIN);
+        for (const auto& region : ranges) {
             usable_regions.insert({region.begin, region.end});
         }
-        system_managed_base = usable_regions.empty() ? static_cast<u8*>(MAP_FAILED)
-                                                     : reinterpret_cast<u8*>(SYSTEM_MANAGED_MIN);
+        if (usable_regions.empty()) {
+            system_managed_base = static_cast<u8*>(MAP_FAILED);
+        } else {
+            const VAddr first = usable_regions.begin()->lower();
+            system_managed_base = reinterpret_cast<u8*>(first);
+            system_managed_size = SYSTEM_RESERVED_MIN - first;
+        }
         system_reserved_base = reinterpret_cast<u8*>(SYSTEM_RESERVED_MIN);
         user_base = reinterpret_cast<u8*>(USER_MIN);
 #elif defined(ARCH_X86_64) && !defined(__FreeBSD__)
@@ -742,7 +750,7 @@ struct AddressSpace::Impl {
         LOG_INFO(Kernel_Vmm, "User virtual memory region: {} - {}", fmt::ptr(user_base),
                  fmt::ptr(user_base + user_size - 1));
 
-#ifndef __linux__
+#if !(defined(__linux__) && defined(ARCH_X86_64))
         const VAddr system_managed_addr = reinterpret_cast<VAddr>(system_managed_base);
         const VAddr system_reserved_addr = reinterpret_cast<VAddr>(system_managed_base);
         const VAddr user_addr = reinterpret_cast<VAddr>(user_base);
@@ -791,9 +799,23 @@ struct AddressSpace::Impl {
         }
     }
 
+#if defined(__linux__) && defined(ARCH_X86_64)
+    // Only a whole reserved span can be replaced. A bounds check against the
+    // outermost guest addresses alone would let MAP_FIXED cover a driver mapping.
+    void CheckReservation(VAddr addr, u64 size) const {
+        const auto it = usable_regions.find(addr);
+        if (it == usable_regions.end() || size > it->upper() - addr) {
+            LOG_CRITICAL(Kernel_Vmm, "Outside Linux guest reservation: {:#x} + {:#x}", addr, size);
+            throw std::bad_alloc{};
+        }
+    }
+#endif
+
     void* Map(VAddr virtual_addr, PAddr phys_addr, u64 size, PosixPageProtection prot,
               int fd = -1) {
-#ifndef __linux__
+#if defined(__linux__) && defined(ARCH_X86_64)
+        CheckReservation(virtual_addr, size);
+#else
         m_free_regions.subtract({virtual_addr, virtual_addr + size});
 #endif
 #ifdef __APPLE__
@@ -812,7 +834,8 @@ struct AddressSpace::Impl {
     }
 
     void Unmap(VAddr virtual_addr, u64 size) {
-#ifdef __linux__
+#if defined(__linux__) && defined(ARCH_X86_64)
+        CheckReservation(virtual_addr, size);
         // Exactly what was asked for (upstream #5189): joined with the free areas beside it, the
         // range could also reach memory that is not the guest's.
         void* ret = mmap(reinterpret_cast<void*>(virtual_addr), size, PROT_NONE,
@@ -840,6 +863,9 @@ struct AddressSpace::Impl {
     }
 
     void Protect(VAddr virtual_addr, u64 size, bool read, bool write, bool execute) {
+#if defined(__linux__) && defined(ARCH_X86_64)
+        CheckReservation(virtual_addr, size);
+#endif
         int flags = PROT_NONE;
         if (read) {
             flags |= PROT_READ;
@@ -864,7 +890,7 @@ struct AddressSpace::Impl {
     u64 system_reserved_size{};
     u8* user_base{};
     u64 user_size{};
-#ifdef __linux__
+#if defined(__linux__) && defined(ARCH_X86_64)
     boost::icl::interval_set<VAddr> usable_regions; // reserved for the guest
 #else
     boost::icl::interval_set<VAddr> m_free_regions;

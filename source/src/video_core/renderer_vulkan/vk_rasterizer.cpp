@@ -8492,7 +8492,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, bool is_indexed, u
         FastRender::BProfile::Scope b_extra{FastRender::BProfile::RecVrExtra};
         VrUiMaskReplay(pipeline, state, VrDrawCall::Of(issue));
     }
-    if (SkipNoopDraw(pipeline, state, is_indexed, ui_shadow)) {
+    if (SkipNoopDraw(pipeline, state, is_indexed, ui_shadow) ||
+        (!vr_warp && FlatLampUiSkip(pipeline, state))) {
         // Bit 54: no pass, pipeline or draw for a draw that cannot write memory.
         DebugState.IncDrawCall();
         if (vr_warp) {
@@ -8972,7 +8973,8 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
             VrUiMaskReplay(pipeline, state, VrDrawCall::Of(issue));
         }
     }
-    if (SkipNoopDraw(pipeline, state, is_indexed, ui_shadow)) {
+    if (SkipNoopDraw(pipeline, state, is_indexed, ui_shadow) ||
+        (!vr_warp && FlatLampUiSkip(pipeline, state))) {
         // Bit 54: no pass, pipeline or draw; the argument buffers' barriers are already recorded.
         DebugState.IncDrawCall();
         if (vr_warp) {
@@ -10297,17 +10299,19 @@ bool Rasterizer::BindResourcesFull(const Pipeline* pipeline) {
     // Bit 53 (vk_dispatch_eye_overlap.h): such a draw also keeps the next game dispatch's middle
     // eye barrier; noted under native stereo whatever the bit, so the bit may flip at any time.
     const bool small_read_direct = FastRender::On(VideoCore::BufferCache::SmallReadDirect);
-    const bool note_eye_writes = NativeStereo::Enabled() && !pipeline->IsCompute();
+    const auto* stereo_pipeline = NativeStereo::Enabled() && !pipeline->IsCompute()
+                                      ? static_cast<const GraphicsPipeline*>(pipeline)
+                                      : nullptr;
     const auto& stage_writes = pipeline->Writes();
     const bool writes_memory =
-        (small_read_direct || note_eye_writes) && (stage_writes.dma || stage_writes.buffers);
+        (small_read_direct || stereo_pipeline) && (stage_writes.dma || stage_writes.buffers);
     buffer_cache.SetSmallReadDirect(small_read_direct && !writes_memory);
     // Bit 53 also needs a draw's storage image writes (bit 33 does not: they are not buffers). An
     // image bound both sampled and written takes TransitTexture's force_general path, whose
     // tracked access (ShaderRead | ColorAttachment*) has no write flag, so a later game dispatch
     // binding it the same way gets no transition barrier: only the middle eye barrier then orders
     // the draw's layer-1 accesses before the right dispatch.
-    if (note_eye_writes && !eye_unordered_writes && (writes_memory || stage_writes.images)) {
+    if (stereo_pipeline && !eye_unordered_writes && (writes_memory || stage_writes.images)) {
         eye_unordered_writes = true;
     }
     if (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||
@@ -10391,7 +10395,7 @@ bool Rasterizer::BindResourcesFull(const Pipeline* pipeline) {
                          resource_prepare_verified);
         }
         stage->PushUd(binding, push_data);
-        BindBuffers(*stage, binding, push_data);
+        BindBuffers(*stage, binding, stereo_pipeline);
         if (perf_stats) {
             // Statistics only: BindTextures' wall time by the bind memo's state (perf_bind_memo
             // A/B inside one launch; logged every 5 s in PerfRefresh).
@@ -11868,7 +11872,7 @@ struct CbMemoStats {
 } // namespace
 
 void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
-                             Shader::PushData& push_data) {
+                             const GraphicsPipeline* stereo_pipeline) {
     FastRender::BProfile::Scope b_profile{FastRender::BProfile::Buffers};
     ScratchProfile::Cpu scratch_cpu(9, "Rasterizer::BindBuffers");
     buffer_bindings.clear();
@@ -12609,16 +12613,14 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
     // The final position comes from the hardware vertex stage, or from the geometry stage, which
     // may build it from what its export stage computed. Either may have read a paired camera:
     // the flags of all of them are combined, so neither the eye shift nor the remap is applied twice.
-    if (NativeStereo::Enabled() &&
+    if (stereo_pipeline &&
         (stage.stage == Shader::Stage::Vertex || stage.stage == Shader::Stage::Geometry ||
          stage.stage == Shader::Stage::Export)) {
+        const auto& inputs = stereo_pipeline->PositionFor(stage.stage);
         u32 flags = 0;
-        if (stage.native_camera_buffers &&
-            (stage.native_camera_buffers & native_paired_buffers) == stage.native_camera_buffers)
+        if (inputs.camera && (inputs.camera & native_paired_buffers) == inputs.camera)
             flags |= Shader::PushData::NativeCameraPaired;
-        if (stage.native_projection_buffers &&
-            (stage.native_projection_buffers & native_projected_buffers) ==
-                stage.native_projection_buffers)
+        if (inputs.projection && (inputs.projection & native_projected_buffers) == inputs.projection)
             flags |= Shader::PushData::NativeProjectionPaired;
         push_data.vr_hud = float(u32(push_data.vr_hud) | flags);
     }

@@ -27,6 +27,8 @@ class ShadNetClient;
 namespace Libraries::Np::Friends {
 
 [[nodiscard]] bool Enabled();
+// Our local game service runs (a password, or the community Chalice glyphs with no password).
+[[nodiscard]] bool ServiceOn();
 // Once, before anything online: the keys, the relays, the emulator's own web service.
 void Start();
 [[nodiscard]] const std::string& OnlineName();
@@ -38,11 +40,29 @@ void Start();
 // The in-game VR page's Co-op tab (core/vr/vr_page_runtime.cpp): friends_coop and
 // friends_password as vr.ini has them, with the page's changes this run.
 [[nodiscard]] std::string PageValue(const std::string& key);
+// Name that needs its profile tag again when a live password is saved.
+[[nodiscard]] std::string ProfileNameBase();
 // The page's change (the page saves it to vr.ini). A new password moves this run to its room at
 // once when it plays co-op with friends, else it counts from the next start. Returns the help
 // line to show ("" when nothing to say).
 std::string SetPageValue(const std::string& key, const std::string& value);
-void NoteDirectMember(u64 room, u32 member);
+// Only for first contact. Both address and port are in network byte order.
+bool KnownSignalSource(const std::string& name, u32 addr_nbo, u16 port_nbo);
+// Unanswered attempts only. Both values are in network byte order. A verified
+// shared-IP route, late STUN result or confirmed guest route may change the address.
+// Late discovery resets the retry count, never the handshake deadline.
+// Connection 0 selects a Matching2 candidate without starting negotiation.
+u16 RetryPort(const std::string& name, u32& addr_nbo, u16 port_nbo, unsigned& attempt, s32 connection);
+bool TakeReturnPath(const std::string& name, u32 addr_nbo, u16 port_nbo, s32 connection, u64 nonce);
+// Only for a pending native handoff. Keep a verified room connection pinned.
+struct GuestCandidate {
+    u32 addr_nbo{};
+    u16 port_nbo{};
+};
+u32 GuestRouteRevision();
+GuestCandidate AlternateGuestRoute(u64 room, u32 member, u64 joined_at, bool prefer_lan = true);
+void NoteDirectMember(u64 room, u32 member, u64 joined_at, u32 addr_nbo, u16 port_nbo);
+void NoteAlternateGuest(u64 room, u32 member, u64 joined_at, u32 addr_nbo, u16 port_nbo);
 // Seamless co-op notes between friends that need no game link (core/vr/bloodborne_seamless.cpp:
 // "dream_exit" = the lamp a host leaves his Hunter's Dream by, for his guest to meet him there).
 // Nothing when friends co-op is off. Any thread.
@@ -68,6 +88,7 @@ struct RejoinPresence {
     bool complete{};
 };
 [[nodiscard]] RejoinPresence DisconnectPresence(u64 origin, const RejoinLinks& links);
+void StartRouterMapping();
 void SignIn(const std::shared_ptr<ShadNet::ShadNetClient>& client);
 void SignOut(const std::shared_ptr<ShadNet::ShadNetClient>& client);
 

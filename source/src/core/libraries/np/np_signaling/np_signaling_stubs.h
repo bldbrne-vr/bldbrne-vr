@@ -4,6 +4,7 @@
 #pragma once
 
 #include <string_view>
+#include "common/polyfill_thread.h"
 #include "common/types.h"
 
 namespace Libraries::Np::NpSignaling::Stubs {
@@ -30,12 +31,13 @@ u16 ConfiguredPort();
 u32 AdvertisedAddr();
 bool EnsureTransport();
 
-using PeerResolver = bool (*)(std::string_view online_id, u32* out_addr, u16* out_port);
+using PeerResolver = bool (*)(std::string_view online_id, u32* out_addr, u16* out_port,
+                              std::stop_token stop);
 void SetPeerResolver(PeerResolver fn);
 void SetMatching2Enabled(bool enabled);
 void SetMmServerEndpoint(u32 addr, u16 udp_port);
 
-bool ResolvePeer(std::string_view online_id, u32* out_addr, u16* out_port);
+bool ResolvePeer(std::string_view online_id, u32* out_addr, u16* out_port, std::stop_token stop);
 bool Matching2Enabled();
 struct ServerEndpoint {
     u32 addr;

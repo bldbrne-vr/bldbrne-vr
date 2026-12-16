@@ -71,9 +71,9 @@ void SetMmServerEndpoint(u32 addr, u16 udp_port) {
     g_server_endpoint.store((static_cast<u64>(addr) << 16) | udp_port);
 }
 
-bool ResolvePeer(std::string_view online_id, u32* out_addr, u16* out_port) {
+bool ResolvePeer(std::string_view online_id, u32* out_addr, u16* out_port, std::stop_token stop) {
     const auto resolve = g_peer_resolver.load();
-    return resolve ? resolve(online_id, out_addr, out_port) : false;
+    return resolve ? resolve(online_id, out_addr, out_port, stop) : false;
 }
 
 bool Matching2Enabled() {

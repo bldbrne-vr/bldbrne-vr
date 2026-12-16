@@ -623,7 +623,7 @@ void PipelineCache::PrebuildList(const std::filesystem::path& dir, bool dlc) {
                         ++why["the driver refused it"];
                         continue;
                     }
-                    const u64 outputs = t.info->vertex_output_locations;
+                    const ShaderOutputs outputs{*t.info};
                     // Its own resources when they are not the program's (Program::Module::info),
                     // with its recording's SRT walker as a new program's gets.
                     std::shared_ptr<Shader::Info> own;
@@ -772,6 +772,7 @@ void PipelineCache::PrebuildList(const std::filesystem::path& dir, bool dlc) {
             stage_hash = module->id;
             job.infos[stage] = info_of(*module);
             job.runtime_infos[stage] = module->spec.runtime_info;
+            job.positions.Set(module->spec.runtime_info.stage, module->outputs.position);
             job.modules[stage] = module->module;
             if (module->spec.fetch_shader_data) {
                 job.fetch_shader = module->spec.fetch_shader_data;
@@ -881,7 +882,7 @@ void PipelineCache::PrebuildList(const std::filesystem::path& dir, bool dlc) {
             job.graphics = std::make_unique<GraphicsPipeline>(
                 instance, scheduler, desc_heap, profile, job.graphics_key, *pipeline_cache,
                 job.infos, job.runtime_infos, job.fetch_shader, job.modules, job.graphics_sdata,
-                true);
+                true, job.positions);
         }
         g_tolerate_pipeline_rejection = false;
     });

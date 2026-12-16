@@ -2334,8 +2334,9 @@ enum class InjectResult : u32 {
     Disabled,    // the hook disabled itself (sanity check failed); later gestures fall back
 };
 [[nodiscard]] const char* InjectResultName(InjectResult result);
-// Input thread: queues one injection. False while another request is outstanding.
-[[nodiscard]] bool RequestInject();
+// Input thread: queues one injection for self (zero) or the specified partner contact.
+// False while another request is outstanding.
+[[nodiscard]] bool RequestInject(u64 partner_token = 0);
 // Input thread: the answer to the last request (Pending until there is one). A request the
 // player update has not taken within the timeout is expired here and answered with Expired.
 [[nodiscard]] InjectResult PollInjectResult();
@@ -2355,7 +2356,7 @@ void NotePlayerUpdate();
 void SetRemoCutscene(bool playing);
 [[nodiscard]] bool RemoCutscenePlaying();
 // Takes the pending request; `expired` = it is older than the timeout (answer Expired).
-[[nodiscard]] bool TakeInjectRequest(bool& expired);
+[[nodiscard]] bool TakeInjectRequest(bool& expired, u64& partner_token);
 void FinishInjectRequest(InjectResult result);
 
 // ---- Heal feedback (the heal vignette) ------------------------------------------------

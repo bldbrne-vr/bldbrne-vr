@@ -24,6 +24,9 @@ namespace VR::Bloodborne {
 
 // OnEbootLoaded (VR enabled): remembers the eboot.
 void MenuEbootLoaded(VAddr base, u64 size);
+// OnEbootLoaded (the flat screen): the menu Open hook alone, so MenuIsMessageBox knows the lamp's
+// box there too (the lamp page on the flat screen). No VR tile, no MenuUpdate. Once.
+void MenuFlatEbootLoaded(VAddr base, u64 size);
 
 // Main player update (Site A): samples the flag and publishes it (VR::PublishGameMenu).
 void MenuUpdate(u8* player);

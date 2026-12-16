@@ -7,10 +7,9 @@
 
 namespace VR {
 
-// The graphics card's own memory in bytes (the largest dedicated memory of the system's hardware
-// adapters, as the launcher reads it: DXGI), asked once; 0 where it cannot be told (another
-// system, no adapter): the base tier (core/vr/card_tier.h). VR_CARD_GB=<n> (tests): as if the
-// card had n GiB.
+// Dedicated graphics memory in bytes, queried once. Windows uses the largest hardware
+// adapter reported by DXGI. The Linux launcher supplies the selected Vulkan adapter's
+// local heap via VR_CARD_GB (GiB). Unknown adapters keep the base tier.
 u64 CardMemoryBytes();
 
 } // namespace VR

@@ -74,7 +74,7 @@ bool NpHandler::ConnectUserById(s32 user_id) {
     const User* u = UserManagement.GetUserByID(user_id);
     if (!u)
         return false;
-    if (Friends::Enabled()) {
+    if (Friends::ServiceOn()) {
         // Co-op with a password and no server: player one signs in as the friends' name, with no
         // credentials and whatever the user's own online switch says.
         if (u->player_index != 1) {
@@ -116,7 +116,7 @@ void NpHandler::Initialize() {
         return;
     }
 
-    if (Friends::Enabled()) {
+    if (Friends::ServiceOn()) {
         Friends::Start();
         EmulatorSettings.SetShadNetWebApiSessionOverride(Friends::ServiceBase());
         // The sign-in waits for the friends' name (Friends::OnlineName: up to 4 s after the start):
@@ -230,7 +230,7 @@ bool NpHandler::ConnectUser(s32 user_id, const std::string& host, u16 port, cons
              host, port, ShadNet::SHAD_CONNECT_TIMEOUT_MS / 1000);
 
     std::unique_lock transition(friends_login_mutex, std::defer_lock);
-    if (Friends::Enabled()) {
+    if (Friends::ServiceOn()) {
         transition.lock();
         std::lock_guard lock(m_mutex_clients);
         if (!m_clients.empty()) {
@@ -266,7 +266,7 @@ bool NpHandler::ConnectUser(s32 user_id, const std::string& host, u16 port, cons
     // Seed the current Appear-Offline preference so the login packet carries it (the send
     // is suppressed pre-auth; it just caches on the client).
     client->SetAppearOffline(m_appear_offline.load());
-    if (Friends::Enabled()) {
+    if (Friends::ServiceOn()) {
         Friends::SignIn(client);
     } else {
         client->Start(host, port, npid, password, token);
@@ -325,6 +325,9 @@ bool NpHandler::ConnectUser(s32 user_id, const std::string& host, u16 port, cons
     Net::UPnPClient::Instance().SetP2PFeaturesEnabled(client->IsMatching2Enabled());
     if (client->IsMatching2Enabled() && EmulatorSettings.IsUPnPEnabled()) {
         Net::UPnPClient::Instance().Start();
+        if (client->IsLocal()) {
+            Friends::StartRouterMapping();
+        }
     }
 
     NpMatching2::SetMmShadNetClient(client, host, port);
@@ -392,7 +395,7 @@ void NpHandler::FailPendingRequests(s32 user_id, s32 error_code) {
 
 void NpHandler::DisconnectUser(s32 user_id) {
     std::unique_lock transition(friends_login_mutex, std::defer_lock);
-    if (Friends::Enabled()) {
+    if (Friends::ServiceOn()) {
         transition.lock();
     }
     std::shared_ptr<ShadNet::ShadNetClient> client;

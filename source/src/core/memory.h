@@ -233,6 +233,13 @@ public:
             return false;
         }
 
+#if defined(__linux__) && defined(ARCH_X86_64)
+        // The Linux driver may already own islands inside those outer bounds.
+        // Do not consult the mutable VMA map for single-address fast-path queries.
+        if (!driver_gaps.empty() && driver_gaps.find(virtual_addr) != driver_gaps.end()) [[unlikely]] {
+            return false;
+        }
+#endif
         // If size is zero and boundary checks succeed, then skip more robust checking
         if (size == 0) {
             return true;
@@ -456,6 +463,9 @@ private:
     // never written again (next to fields only the guest's mapping calls write).
     VAddr vma_lower{};
     VAddr vma_upper{};
+#if defined(__linux__) && defined(ARCH_X86_64)
+    boost::icl::interval_set<VAddr> driver_gaps;
+#endif
 
     struct PrtArea {
         VAddr start;

@@ -14,6 +14,7 @@
     // Both launchers sleep between events. ImGui's frame clock can lag behind
     // during that sleep, so expire this confirmation in real time.
     std::optional<std::chrono::steady_clock::time_point> password_copied_until;
+
     void OnlineTab() {
         const bool friends_on = VR::Ini::FriendsCoopOn(Value("friends_coop").value_or("1"));
         std::string password = Value("friends_password").value_or("");
@@ -36,8 +37,7 @@
                 "meet only players with the same password. To find each other the games leave small "
                 "locked notes on free public relays (ntfy.sh, EMQX, Mosquitto) and ask Google's and "
                 "Cloudflare's address services for your internet address; once summoned, the two "
-                "games talk to each other directly. It may also ask your router to open a port for the "
-                "game (UPnP), so friends can reach you. Off: the game's own online settings decide.", [&] {
+                "games talk to each other directly. Off: the game's own online settings decide.", [&] {
                     const int pick = Combo(friends_on ? "On" : "Off",
                                            {{"On", friends_on, true, ""}, {"Off", !friends_on, true, ""}});
                     if (pick == 0)
@@ -89,15 +89,31 @@
                     }
                 });
         }
+        if (Finds(nullptr, "online friends router port mapping multiplayer connection UPnP NAT-PMP PCP")) {
+            const bool mapping = Value("friends_port_mapping").value_or("1") != "0";
+            Row("Automatic port mapping",
+                "Auto only tries a temporary UDP port if a summon stalls. Restart to apply.",
+                "Auto asks your router to open the game's UDP port to the internet for up to "
+                "five minutes at a time. Uses UPnP, PCP or NAT-PMP. Choose Off on networks "
+                "you don't manage. Direct connections work with either setting.", [&] {
+                    const int pick = Combo(mapping ? "Auto" : "Off",
+                                           {{"Off", !mapping, true, ""}, {"Auto", mapping, true, ""}});
+                    if (pick == 0)
+                        Edit("friends_port_mapping", "0");
+                    else if (pick == 1)
+                        Edit("friends_port_mapping", std::nullopt);
+                });
+        }
         if (Finds(nullptr, "online community chalice dungeons glyphs noxde altar")) {
             // On by default (the user, 2026-12-14): off is friends_glyphs=0.
             const bool enabled = Value("friends_glyphs").value_or("1") != "0";
             Row("Community Chalice glyphs",
-                !friends_on || password.empty()
-                    ? "Turn on co-op and generate a private password, even for solo play."
-                    : "Enter a community glyph at a Ritual Altar. No partner needed.",
-                "Downloads Noxde's catalog from GitHub once and caches it on this PC. "
-                "Supports selected eight-character glyphs. Some dungeons are modified by "
+                !friends_on
+                    ? "Turn on co-op to search at a Ritual Altar. No password needed."
+                    : "Search at a Ritual Altar. No password or partner needed.",
+                "Includes four-character story glyphs and eight-character community glyphs. "
+                "Additional layouts from Noxde's catalog are downloaded once from GitHub "
+                "and cached on this PC. Some dungeons are modified by "
                 "players. Back up your save before exploring. Remove cummmfpk from the altar "
                 "before switching to an older build. Takes effect on restart.", [&] {
                     const int pick = Combo(enabled ? "On" : "Off",

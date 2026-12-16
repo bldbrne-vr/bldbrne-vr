@@ -124,6 +124,8 @@
 #include "core/vr/weapon_wall.h"
 #include "core/vr/ludwig_scrape.h"
 #include "core/vr/transform.h"
+#include "core/vr/bloodborne_lamps.h"
+#include "core/vr/lamp_channel.h"
 
 namespace VR::Bloodborne {
 
@@ -2541,6 +2543,8 @@ void SolidWeapons(PoseSide& s, const u8* chr, B::BodyInput& in, bool driven, int
     const WW::Meet meet = WW::MeetOf(bare[0], bare[1], wood[0], wood[1]);
     WW::Sample clash{};
     clash.dt = dt;
+    float clash_press = 0.0f; // m the two are pushed into each other (the grind's force)
+    float clash_apart = 0.0f; // world m Separate moved the two apart this update
     bool met = false;
     if (!(s.have_used && s.used.suppress_self_clash) &&
         mine[0] && mine[1] && solid[0] && solid[1] && clash_shape[0].line &&
@@ -2577,6 +2581,7 @@ void SolidWeapons(PoseSide& s, const u8* chr, B::BodyInput& in, bool driven, int
             // Each pushed only where the map lets it (never into a wall); one that cannot move
             // leaves the whole push to the other, else they stay where they were.
             std::array<B::Vec3, 2> push{pose[0].p - was[0].p, pose[1].p - was[1].p};
+            clash_apart = B::Length(push[C::Right] - push[C::Left]);
             // The weapon underneath, pressed far out along it, tips about its grip (below).
             S::GiveTurned tip{};
             int tipped = -1;
@@ -2644,6 +2649,11 @@ void SolidWeapons(PoseSide& s, const u8* chr, B::BodyInput& in, bool driven, int
             clash.contact = true;
             clash.normal = k.normal;
             clash.v = v;
+            // The grind's press: how far the hands hold the two into each other, the whole of
+            // what Separate moved them apart. (Not k.depth: with the fitted shapes that is the
+            // last small step from where they were solved, 1-2 cm at most however hard the
+            // press, a few mm in a rub: 2026-12-16 review.)
+            clash_press = clash_apart / scale;
             s.blade.solid_point = k.point;
             w.state.clash.steel = WW::SteelOnSteel(meet); // a bare hand, wood: no sparks
 
@@ -2667,6 +2677,7 @@ void SolidWeapons(PoseSide& s, const u8* chr, B::BodyInput& in, bool driven, int
     }
     s.blade.solid_fresh = feel;
     s.blade.solid = {clash.dt, clash.contact && meet != WW::Meet::Skin, clash.normal, clash.v};
+    s.blade.solid.press = clash_press;
     if (meet == WW::Meet::Wood) {
         s.blade.solid.surface = VR::BladeSound::ImpactSurface(B::Weapons::FamilyOf(s.left_weapon_id));
     }
@@ -2833,8 +2844,10 @@ void BladeSounds(PoseSide& s, const u8* chr, B::BodyInput& in, bool driven, int 
         bool grinding;
         s64 now;
         ~Publish() {
+            // (The loop's rate follows the grind's force: BladeSound::GrindRate.)
             VR::Grind::PublishGrind({now, grinding ? b.director.Grind() : 0.0f, b.grind_pan,
-                                     set.grind == 2 ? VR::Grind::LowPitch : 1.0f,
+                                     (set.grind == 2 ? VR::Grind::LowPitch : 1.0f) *
+                                         b.director.GrindRate(),
                                      set.grind_volume});
         }
     } publish{set, b, grinding, now};
@@ -2940,6 +2953,7 @@ void BladeSounds(PoseSide& s, const u8* chr, B::BodyInput& in, bool driven, int 
             sample.contact = true;
             sample.normal = normal;
             sample.v = motion(C::Right) - motion(C::Left);
+            sample.press = std::max(0.0f, reach - dist) / scale; // (the grind's press)
         }
         b.last = pose;
         b.have_last = true;
@@ -7074,6 +7088,9 @@ void PS4_SYSV_ABI OnPoseWrittenFlat(u8* chr) {
         CoopRemotePoseWritten(chr);
         return;
     }
+    // The lamp page on the flat screen (vk_flat_lamp.cpp): the lamp code's site, as the headset's
+    // player update hook runs it (the game thread, our own hunter).
+    LampsSiteA(chr);
     if (!C::Active()) {
         const char* why = "";
         if (u8* const pose = PoseNode(chr, why); pose != nullptr) {
@@ -7231,8 +7248,9 @@ bool CoopPlainPeer() {
 
 void InstallFlatCoop(u8* module, u64 size) {
     static bool tried = false;
-    // (Also for the flat screen's new graphics: its pose hook publishes the hunter and his area.)
-    if (tried || !(CoopArmsOn() || VR::GraphicsOn())) {
+    // (Also for the flat screen's new graphics: its pose hook publishes the hunter and his area;
+    // and for the flat screen's lamp page: its site runs there.)
+    if (tried || !(CoopArmsOn() || VR::GraphicsOn() || VR::Lamps::Enabled())) {
         return;
     }
     tried = true;

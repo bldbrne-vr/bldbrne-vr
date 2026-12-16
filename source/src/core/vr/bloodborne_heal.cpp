@@ -23,6 +23,8 @@
 #include "core/vr/bloodborne_enemy_bars.h"
 #include "core/vr/bloodborne_givekit.h"
 #include "core/vr/bloodborne_heal.h"
+#include "core/vr/bloodborne_seamless.h"
+#include "core/vr/coop_down.h"
 #include "core/vr/game_area.h"
 #include "core/vr/bloodborne_held.h"
 #include "core/vr/bloodborne_iframes.h"
@@ -155,6 +157,35 @@ constexpr u32 OffsetRowRecoverRate = 0x208; // transfusionHpRecoverRate (heal mu
 // SpEffects with this stateInfo (2150, 3954) make the game play the vial's fail animation.
 constexpr u16 StateInfoNoVial = 154;
 
+// The co-op gift (the user, 2026-12-14: one partner heals another with a Blood Vial): one vial out
+// of our inventory WITHOUT its heal. UseGoods's consume half (0x18F97CC..0x18F9876, after the
+// effect at 0x18C9160), called here by itself: the quick-slot lookup 0x14DEFF0 (the PlayerGameData
+// +0x3D0, the goods id), else the inventory lookup 0x14D9F60 (+0x328, the item id), the quantity's
+// change 0x14D0BE0 (+0x1D0, the entry, -1), then the HUD's refresh words. The whole block is
+// compared before each gift (a different eboot: no gift, the injection itself untouched).
+constexpr u64 ConsumeBlockRva = 0x18F97CC;
+constexpr std::array<u8, 170> ConsumeBlockSig = {
+    0x4D, 0x89, 0xE5, 0x49, 0x8D, 0xBD, 0xD0, 0x03, 0x00, 0x00, 0x44, 0x89, 0xFE, 0xE8, 0x12, 0x58,
+    0xBE, 0xFF, 0x85, 0xC0, 0x79, 0x20, 0x44, 0x89, 0xF8, 0x25, 0xFF, 0xFF, 0xFF, 0x0F, 0x0D, 0x00,
+    0x00, 0x00, 0x40, 0x89, 0x45, 0xC8, 0x49, 0x8D, 0xBD, 0x28, 0x03, 0x00, 0x00, 0x48, 0x8D, 0x75,
+    0xC8, 0xE8, 0x5E, 0x07, 0xBE, 0xFF, 0x31, 0xC9, 0x83, 0xF8, 0xFF, 0x74, 0x3D, 0x48, 0x8B, 0x93,
+    0xB0, 0x03, 0x00, 0x00, 0x48, 0x8B, 0x52, 0x20, 0x0F, 0xB7, 0x92, 0x00, 0x02, 0x00, 0x00, 0x81,
+    0xE2, 0x00, 0x02, 0x00, 0x00, 0x66, 0x85, 0xD2, 0x75, 0x20, 0x49, 0x8D, 0xBD, 0xD0, 0x01, 0x00,
+    0x00, 0xBA, 0xFF, 0xFF, 0xFF, 0xFF, 0x31, 0xC9, 0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9, 0x89, 0xC6,
+    0xE8, 0x9F, 0x73, 0xBD, 0xFF, 0x85, 0xC0, 0x0F, 0x9E, 0xC1, 0x41, 0xC7, 0x85, 0x58, 0x04, 0x00,
+    0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x48, 0x8B, 0x05, 0x20, 0x90, 0xC6, 0x03, 0xC7, 0x80, 0xC0, 0x01,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x88, 0x0D, 0xA2, 0x69, 0xC6, 0x03, 0xC6, 0x05, 0x9A, 0x69,
+    0xC6, 0x03, 0x01, 0xC6, 0x05, 0xDA, 0x73, 0xC8, 0x03, 0x01,
+};
+constexpr u64 QuickSlotFindRva = 0x14DEFF0;
+constexpr u64 InventoryFindRva = 0x14D9F60;
+constexpr u64 ChangeQuantityRva = 0x14D0BE0;
+constexpr u64 HudRefreshPtrRva = 0x5562878; // [ptr] +0x1C0 = 0
+constexpr u64 HudEmptyRva = 0x556020A;      // the vial count reached 0
+constexpr u64 HudDirtyRva = 0x5560209;
+constexpr u64 HudDirty2Rva = 0x5580C50;
+constexpr u32 OffsetVtableGameData = 0x1C8; // PlayerIns::GetPlayerGameData (virtual)
+
 constexpr s32 BloodVialGoodsId = 1000;
 constexpr u32 BloodVialItemId = 0x400003E8;
 constexpr s32 VialEffectId = 3010;
@@ -243,6 +274,11 @@ HitSignal g_hit{};
 
 using Hook::Plausible;
 using Hook::Read;
+// (The co-op vial's gift and heal only: the injection itself writes nothing.)
+template <typename T>
+void Write(u8* address, T value) {
+    std::memcpy(address, &value, sizeof(T));
+}
 
 u8* DataModule(const u8* player) {
     u8* const modules = Read<u8*>(player + OffsetChrModules);
@@ -756,6 +792,111 @@ void TestHurt(u8* player) {
     LOG_INFO(Core, "VR heal: TEST hurt hp {} -> {} of {}", hp, hurt, max_hp);
 }
 
+// One Blood Vial out of the inventory for a co-op partner, no heal of ours (ConsumeBlockSig).
+VR::InjectResult GiveVial(u8* player, u64 token) {
+    if (g_disabled) {
+        return VR::InjectResult::Disabled;
+    }
+    u8* const vtable = Read<u8*>(player);
+    if ((vtable != g_base + PlayerVtableRva && vtable != g_base + PlayerVtableRva2)) {
+        return Deny(VR::InjectResult::Blocked, "give: unexpected player vtable", 0, 0, 0);
+    }
+    u8* const module = DataModule(player);
+    if (module == nullptr || !Plausible(Read<u8*>(player + OffsetPlayerGameData))) {
+        LOG_INFO(Core, "VR heal: DENY give: no_player");
+        return VR::InjectResult::NoPlayer;
+    }
+    const s32 hp = Read<s32>(module + OffsetHp);
+    const s32 max_hp = Read<s32>(module + OffsetMaxHp);
+    const s32 vials = g_vial_count(player);
+    if (hp <= 0) {
+        return Deny(VR::InjectResult::Dead, "give: dead", hp, max_hp, vials);
+    }
+    if (vials <= 0 || vials > 999) {
+        return Deny(VR::InjectResult::NoVials, "give: no_vials", hp, max_hp, vials);
+    }
+    if (Read<s32>(player + OffsetItemUseState) != 0) {
+        return Deny(VR::InjectResult::Busy, "give: busy", hp, max_hp, vials);
+    }
+    if (std::memcmp(g_base + ConsumeBlockRva, ConsumeBlockSig.data(), ConsumeBlockSig.size()) != 0) {
+        return Deny(VR::InjectResult::Blocked, "give: the consume block does not match", hp, max_hp, vials);
+    }
+    // (His state as the co-op tick last read it: no character list walked from this thread.)
+    VR::CoopDown::PartnerBody target{};
+    if (!SeamlessGiveTarget(token, target)) {
+        return Deny(VR::InjectResult::NoPlayer, "give: no partner near", hp, max_hp, vials);
+    }
+    const bool down = target.down;
+    if (!down && target.full) {
+        return Deny(VR::InjectResult::FullHp, "give: the partner's HP is full", hp, max_hp, vials);
+    }
+    if (down && target.boss) {
+        return Deny(VR::InjectResult::Blocked, "give: the partner is down in a boss fight", hp, max_hp, vials);
+    }
+    using GameDataFn = u8*(PS4_SYSV_ABI*)(u8*);
+    using QuickFindFn = s32(PS4_SYSV_ABI*)(u8*, s32);
+    using InventoryFindFn = s32(PS4_SYSV_ABI*)(u8*, const u32*);
+    using ChangeFn = s32(PS4_SYSV_ABI*)(u8*, s32, s32, s32, s32, s32);
+    u8* const pgd = reinterpret_cast<GameDataFn>(Read<u8*>(vtable + OffsetVtableGameData))(player);
+    if (!Plausible(pgd)) {
+        return Deny(VR::InjectResult::NoPlayer, "give: no game data", hp, max_hp, vials);
+    }
+    s32 entry = reinterpret_cast<QuickFindFn>(g_base + QuickSlotFindRva)(pgd + 0x3D0, BloodVialGoodsId);
+    if (entry < 0) {
+        const u32 item = BloodVialItemId;
+        entry = reinterpret_cast<InventoryFindFn>(g_base + InventoryFindRva)(pgd + 0x328, &item);
+    }
+    if (entry < 0) {
+        return Deny(VR::InjectResult::NoVials, "give: no vial entry", hp, max_hp, vials); // (never free)
+    }
+    bool empty = false;
+    if ((Read<u16>(module + OffsetDebugFlags) & FlagNoGoodsConsume) == 0) {
+        empty = reinterpret_cast<ChangeFn>(g_base + ChangeQuantityRva)(pgd + 0x1D0, entry, -1, 0, 0, 0) <= 0;
+    }
+    Write<s32>(pgd + 0x458, -1);
+    if (u8* const hud = Read<u8*>(g_base + HudRefreshPtrRva); Plausible(hud)) {
+        Write<s32>(hud + 0x1C0, 0);
+    }
+    g_base[HudEmptyRva] = empty ? 1 : 0;
+    g_base[HudDirtyRva] = 1;
+    g_base[HudDirty2Rva] = 1;
+    const s32 after = g_vial_count(player);
+    LOG_INFO(Core, "VR heal: a Blood Vial given to the partner ({}): vials {} -> {} (entry {})",
+             down ? "down: 5 s off his countdown" : "his heal", vials, after, entry);
+    SeamlessSendVial(target);
+    QueueQuickUseSound(BloodVialGoodsId, 26);
+    return VR::InjectResult::Healed;
+}
+
+// A vial our partner gave us: the vial's own heal (UseGoods 1000) with the no-consume flag up for
+// the call, so nothing of ours is taken (UseGoods skips its consume half under that flag, 0x18F9824).
+// SeamlessTakeHeal keeps the vial queued while an item is in use.
+bool HealFromPartner(u8* player) {
+    u8* const module = DataModule(player);
+    if (module == nullptr || g_use_goods_any == nullptr) {
+        return true; // (dropped)
+    }
+    const s32 hp = Read<s32>(module + OffsetHp);
+    if (hp <= 0) {
+        return true;
+    }
+    if (Read<s32>(player + OffsetItemUseState) != 0) {
+        return false;
+    }
+    const s32 max_hp = Read<s32>(module + OffsetMaxHp);
+    const u16 flags = Read<u16>(module + OffsetDebugFlags);
+    Write<u16>(module + OffsetDebugFlags, static_cast<u16>(flags | FlagNoGoodsConsume));
+    const bool used = g_use_goods_any(player, BloodVialGoodsId, -1) != 0;
+    Write<u16>(module + OffsetDebugFlags, flags);
+    // (The heal itself lands within an update or two: the expected one, as the injection's log.)
+    LOG_INFO(Core, "VR heal: a Blood Vial from the partner: {} (hp {}/{}, expected +{}, nothing of ours used)",
+             used ? "healed" : "refused", hp, max_hp, ExpectedHeal(max_hp, RecoverRate(player)));
+    if (used) {
+        QueueQuickUseSound(BloodVialGoodsId, 26);
+    }
+    return true;
+}
+
 void OnMainPlayerUpdate(u8* player) {
     VR::NotePlayerUpdate();
     if (player != g_arrived_player) {
@@ -813,13 +954,21 @@ void OnMainPlayerUpdate(u8* player) {
             }
         }
         bool expired = false;
-        if (VR::TakeInjectRequest(expired)) {
+        u64 partner_token = 0;
+        if (VR::TakeInjectRequest(expired, partner_token)) {
             if (expired) {
                 LOG_INFO(Core, "VR heal: DENY expired (request older than the time-out)");
             }
-            VR::FinishInjectRequest(expired ? VR::InjectResult::Expired : TryInject(player));
+            const auto result = expired ? VR::InjectResult::Expired
+                                : partner_token ? GiveVial(player, partner_token)
+                                                : TryInject(player);
+            VR::FinishInjectRequest(result);
             injected = true;
         }
+    }
+    // A vial our partner gave us (one UseGoods per update: after the injection's).
+    if (!injected && SeamlessTakeHeal(player)) {
+        injected = HealFromPartner(player);
     }
     GiveKitSiteA(g_base, player);       // TEST/DEBUG kit (vr.ini give_kit, off by default)
     QuickItemsSiteA(player, !injected); // the quick-item slots and the arc's requests

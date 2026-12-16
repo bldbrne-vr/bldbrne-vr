@@ -9,6 +9,7 @@
 #include "core/libraries/network/sockets.h"
 #include "core/vr/bloodborne_coop.h"
 #include "core/vr/coop_pose.h"
+#include "core/vr/coop_down.h"
 #include "core/vr/messenger_gift.h"
 #include "core/vr/blacksky_eye.h"
 #include "core/vr/stored_item_fits.h"
@@ -6062,6 +6063,33 @@ void BuildVialDrain(F::List& list, const Mapping& map, const std::array<float, 1
         contact.grip_offset = VR::Body::Rotate(VR::Body::Conjugate(
             VR::Body::Normalize(contact.body.grip_q)), contact.tip-contact.body.grip_p);
     }
+    // A co-op partner near (coop_down.h): his body too, the same space, so a stab gives him the vial.
+    if (contact.valid) {
+        VR::CoopDown::WantPartner(now);
+    }
+    if (VR::CoopDown::PartnerBody partner{}; contact.valid && VR::CoopDown::LatestPartner(partner, now)) {
+        auto& pb = contact.partner;
+        pb.valid = true;
+        contact.partner_token = partner.token;
+        pb.ns = partner.ns;
+        pb.space = map.space_serial;
+        pb.scale = 1.0f;
+        for (std::size_t i = 0; 2 * i + 1 < pb.p.size(); ++i) {
+            if (static_cast<int>(i) < partner.count) {
+                const auto& c = partner.caps[i];
+                const auto a = map.ToTracking({c[0], c[1], c[2]});
+                const auto b = map.ToTracking({c[3], c[4], c[5]});
+                pb.p[2 * i] = {a.x, a.y, a.z};
+                pb.p[2 * i + 1] = {b.x, b.y, b.z};
+            } else {
+                pb.p[2 * i] = pb.p[2 * i + 1] = {1000.0f, 1000.0f, 1000.0f}; // (no capsule: far away)
+            }
+        }
+        pb.p.back() = {1000.0f, 1000.0f, 1000.0f};
+        contact.partner_down = partner.down;
+        contact.partner_fallback = partner.fallback;
+        contact.partner_full = partner.full || partner.boss; // (refused at the stab: no vial lost)
+    }
     if (contact.valid && contact.body.valid) Q::PublishVialContact(contact);
     static const bool contact_audit = std::getenv("VR_INJECT_AUDIT") != nullptr;
     static s64 last_contact_audit = 0;
@@ -8134,7 +8162,7 @@ void QuickItemsRenderTick(u64 record_id, const float* rows, const float* positio
     }
     {
         // The Great Cold One's sounds (core/vr/cold_one_audio.h): its hiss as it is opened (taken
-        // into the hand), the game's own swallow at each gulp, a fizz as it is shaken (each time
+        // into the hand), a different swallow at each gulp, a fizz as it is shaken (each time
         // its fizz has risen a step).
         namespace Beer = VR::ColdOne;
         static bool held = false;
@@ -8149,8 +8177,9 @@ void QuickItemsRenderTick(u64 record_id, const float* rows, const float* positio
             said_ns = now;
             LOG_INFO(Core, "VR Great Cold One: opened (its hiss)");
         } else if (holding) {
-            if (scene.cold_one_gulps > gulps) {
-                VR::ItemAudio::Play(VR::ItemAudio::Gulp, now);
+            if (scene.cold_one_gulps > gulps && scene.cold_one_gulps <= Beer::Swallows.size()) {
+                const auto& sip = Beer::Swallows[scene.cold_one_gulps - 1];
+                VR::ItemAudio::Play(VR::ItemAudio::BeerSip, now, sip.volume, sip.pitch);
                 LOG_INFO(Core, "VR Great Cold One: a swallow ({} of {}), {:.0f}% left",
                          scene.cold_one_gulps, Beer::BottleSips, 100.0f * scene.cold_one_level);
             }

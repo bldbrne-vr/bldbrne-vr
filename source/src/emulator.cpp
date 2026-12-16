@@ -57,6 +57,9 @@
 #include "core/vr/soft_save_paths.h"
 #include "core/vr/vr_session.h"
 #include "emulator.h"
+#ifdef __linux__
+#include "platform/linux/core_layout.h"
+#endif
 #include "core/vr/graphics_settings.h"
 #include "core/vr/graphics_restart.h"
 #include "video_core/cache_storage.h"
@@ -73,9 +76,6 @@
 #ifndef _WIN32
 #include <sys/wait.h>
 #include <unistd.h>
-#endif
-#ifdef __linux__
-#include "platform/linux/core_layout.h"
 #endif
 #include <core/file_format/npbind.h>
 
@@ -604,7 +604,8 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
 
     EmulatorSettings.Load(id);
     // Co-op with friends (a password in the launcher's Online tab): online for this run.
-    if (Libraries::Np::Friends::Enabled()) {
+    // (Also the local service alone, no password: Chalice glyphs with no internet.)
+    if (Libraries::Np::Friends::ServiceOn()) {
         EmulatorSettings.SetFriendsSession(true);
     }
     // Windows static guest red-zone protection
@@ -1139,12 +1140,13 @@ void Emulator::Restart(std::filesystem::path eboot_path,
     }
     argv.push_back(nullptr);
 
+#ifdef __linux__
+    // This process exits after fork. Don't pass the renderer's affinity to the new game.
+    Linux::ReleaseThisThread();
+#endif
     pid_t pid = fork();
     if (pid == 0) {
         // Child process - execute the new instance
-#ifdef __linux__
-        Linux::ReleaseThisThread();
-#endif
         execvp(executableName, argv.data());
         std::cerr << "Failed to restart game: execvp failed" << std::endl;
         std::quick_exit(1);

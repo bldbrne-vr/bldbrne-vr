@@ -125,6 +125,11 @@ SPDX-FileCopyrightText = "Brian MacIntosh and LFA"
 SPDX-License-Identifier = "CC0-1.0"
 
 [[annotations]]
+path = ["src/resources/vr/cold_one_sips.pcm"]
+SPDX-FileCopyrightText = "SGAK, sagetyrtle, Mikes-MultiMedia, Breviceps, Q.K. and FillSoko"
+SPDX-License-Identifier = "CC0-1.0"
+
+[[annotations]]
 path = ["src/resources/vr/beast_chain_clink.pcm"]
 SPDX-FileCopyrightText = "DenisChardonnet (BigSoundBank)"
 SPDX-License-Identifier = "CC0-1.0"
@@ -145,6 +150,7 @@ path = [
     "src/resources/vr/shaman_blade.dds",
     "src/resources/vr/tool_empty.pcm",
     "src/resources/vr/chikage_scabbard.dds",
+    "src/resources/vr/silencing_blank.dds",
 ]
 SPDX-FileCopyrightText = "2026 BB-VR contributors"
 SPDX-License-Identifier = "AGPL-3.0-or-later OR LicenseRef-GPTL-1.0"

@@ -13,6 +13,7 @@
 #include "video_core/amdgpu/regs_primitive.h"
 #include "video_core/renderer_vulkan/vk_pipeline_common.h"
 #include "video_core/renderer_vulkan/vr_eye_spec_variants.h"
+#include "video_core/renderer_vulkan/vr_position_inputs.h"
 
 namespace VideoCore {
 class BufferCache;
@@ -149,8 +150,13 @@ public:
                      std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
                      std::optional<const Shader::Gcn::FetchShaderData> fetch_shader,
                      std::span<const vk::ShaderModule> modules, SerializationSupport& sdata,
-                     bool preloading, u64 vertex_output_locations = 0);
+                     bool preloading, GraphicsPositionInputs positions,
+                     u64 vertex_output_locations = 0);
     ~GraphicsPipeline();
+
+    const PositionInputs& PositionFor(Shader::Stage stage) const {
+        return position_inputs.For(stage);
+    }
 
     const std::optional<const Shader::Gcn::FetchShaderData>& GetFetchShader() const noexcept {
         return fetch_shader;
@@ -189,6 +195,7 @@ private:
 
 private:
     GraphicsPipelineKey key;
+    const GraphicsPositionInputs position_inputs;
     bool vr_motion{};
     bool vr_capture{};
     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader{};

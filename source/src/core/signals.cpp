@@ -27,7 +27,6 @@ static constexpr DWORD MS_VC_EXCEPTION = 0x406D1388;
 #include <pthread.h>
 #ifdef ARCH_X86_64
 #include <Zydis/Formatter.h>
-#include "video_core/native_stereo/speculative_read.h"
 #endif
 #endif
 
@@ -319,9 +318,6 @@ static s32 NativeSiCodeToGuest(s32 sig, s32 code) {
 }
 
 void SignalHandler(int sig, siginfo_t* info, void* raw_context) {
-#if defined(__linux__) && defined(ARCH_X86_64)
-    ScratchDraw::RecoverSpeculativeRead(sig, raw_context); // does not return from a guarded read
-#endif
     using namespace Libraries::Kernel;
     auto* thread = g_curthread;
     const auto* signals = Signals::Instance();

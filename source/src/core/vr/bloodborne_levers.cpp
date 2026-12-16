@@ -2732,7 +2732,7 @@ void InstallLeverProbe(VAddr base, u64 size) {
     if ((!runtime_enabled && !diagnostics) || g_code || !base) {
         return;
     }
-#if !defined(_WIN32) && !defined(__linux__)
+#ifndef _WIN32
     LOG_WARNING(Core, "VR lever probe: safe diagnostic reads currently require Windows");
     return;
 #endif

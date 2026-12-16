@@ -349,7 +349,7 @@ static HostOverrideState LoadHostOverrideState() {
         LOG_INFO(Lib_Http, "loaded {} host override entries from {}", s.entries.size(),
                  path.string());
     }
-    if (Libraries::Np::Friends::Enabled() && !Libraries::Np::Friends::ServiceBase().empty()) {
+    if (Libraries::Np::Friends::ServiceOn() && !Libraries::Np::Friends::ServiceBase().empty()) {
         // Co-op with a password: every game web address goes to the emulator's own service.
         for (auto& [k, v] : ParseHostOverridesJson(Libraries::Np::Friends::HostOverridesJson())) {
             s.entries[k] = v;

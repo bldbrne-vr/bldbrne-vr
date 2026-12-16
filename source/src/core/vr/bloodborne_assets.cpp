@@ -983,12 +983,20 @@ void LoadGameFont(Loader& l) {
     LOG_WARNING(Core, "VR assets: no game font ({}); labels use Noto Sans", why);
 }
 
-// Replace only s11012's surface atlas; geometry and existing GPU material path stay intact.
-bool RegalMusicBox(Model& model) {
+// Both atlases use the Music Box's 1024-square BC1 layout with a full mip chain.
+// The Silencing Blank artwork is baked onto s11401's native UVs.
+bool ApplyItemAtlas(Model& model) {
     namespace MB = VR::MusicBox;
-    const auto file=cmrc::res::get_filesystem().open("src/resources/vr/music_box_regal.dds");
-    if (!MB::RegalDdsValid({file.begin(),file.size()})) return false;
-    if (!MB::ApplyRegalUVs(model.vertices,model.indices)) return false;
+    const bool box = model.id == 11012;
+    if (!box && (model.id != 11401 || model.vertices.size() != 632 || model.indices.size() != 2937))
+        return false;
+    const auto fs = cmrc::res::get_filesystem();
+    const std::string path = box ? "src/resources/vr/music_box_regal.dds"
+                                 : "src/resources/vr/silencing_blank.dds";
+    if (!fs.is_file(path)) return false;
+    const auto file = fs.open(path);
+    if (!MB::RegalDdsValid({file.begin(), file.size()})) return false;
+    if (box && !MB::ApplyRegalUVs(model.vertices, model.indices)) return false;
     ModelTexture texture{};
     texture.format=ModelTexture::Format::Bc1;
     texture.width=texture.height=MB::RegalSize;
@@ -1114,6 +1122,11 @@ void LoadModels(Loader& l, s32 wanted) {
                     LOG_WARNING(Core, "VR assets: s11012 crank layout unrecognized; using fallback box");
                     continue;
                 }
+                if (id == 11401 && ApplyItemAtlas(*model)) {
+                    // Skip fetching and decoding the original 128-square texture.
+                    loaded[id] = model;
+                    continue;
+                }
                 if (!texture.empty()) {
                     texture_names.push_back(texture + ".tpf");
                     texture_of[id] = texture + ".tpf";
@@ -1143,7 +1156,7 @@ void LoadModels(Loader& l, s32 wanted) {
         if (loaded.size() == ids.size()) break;
     }
     if (const auto it=loaded.find(11012); it!=loaded.end()) {
-        if (!RegalMusicBox(*it->second))
+        if (!ApplyItemAtlas(*it->second))
             LOG_WARNING(Core, "VR assets: music box regal atlas invalid; keeping native material");
     }
     if (const auto it = loaded.find(VR::PoisonKnife::Model); it != loaded.end()) {

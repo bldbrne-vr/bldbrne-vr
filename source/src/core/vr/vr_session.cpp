@@ -412,8 +412,9 @@ struct State {
     std::atomic<float> main_aspect{16.0f / 9.0f};
 
     // Instant injection hand-off (input thread <-> game thread). Request word:
-    // sequence << 48 | request time in ms << 2 | phase (idle, pending, taken).
+    // sequence << 48 | request time in ms << 2 | phase (idle, preparing, pending, taken).
     std::atomic<u64> inject_request{0};
+    u64 inject_partner{}; // written only while preparing, read only while taken
     std::atomic<u64> inject_awaited{0}; // the request word the input thread waits for
     std::atomic<u32> inject_result{0};  // sequence << 8 | InjectResult
     std::atomic<u32> inject_sequence{0};
@@ -520,6 +521,7 @@ const CameraRecord& DrawFrameRecordLocked(const State& st) {
 constexpr u64 InjectIdle = 0;
 constexpr u64 InjectPending = 1;
 constexpr u64 InjectTaken = 2;
+constexpr u64 InjectPreparing = 3;
 constexpr u64 InjectPhaseMask = 3;
 constexpr u64 InjectTimeMask = (u64{1} << 46) - 1;
 constexpr u64 InjectTimeoutMs = 300;
@@ -3865,6 +3867,12 @@ void LoadSettings() {
         style != PlayStyle::Style::Motion) {
         int count = 0;
         PlayStyle::ForEach(style, [&](std::string_view key, std::string_view value) {
+            if (key == "lamp_travel") {
+                // (The headset's only; the flat screen keeps the player's own: lamp_channel.h.)
+                Lamps::SetStyleOff(value == "0");
+                ++count;
+                return;
+            }
             try {
                 ParseSettingsLine(loaded, std::string{key}, std::string{value});
                 ++count;
@@ -7041,7 +7049,7 @@ const char* InjectResultName(InjectResult result) {
     return "unknown";
 }
 
-bool RequestInject() {
+bool RequestInject(u64 partner_token) {
     auto& st = S();
     u64 current = st.inject_request.load(std::memory_order_acquire);
     if ((current & InjectPhaseMask) != InjectIdle) {
@@ -7049,10 +7057,14 @@ bool RequestInject() {
     }
     const u32 sequence = st.inject_sequence.fetch_add(1, std::memory_order_relaxed) % 0xFFFF + 1;
     const u64 word = (static_cast<u64>(sequence) << 48) | (InjectNowMs() << 2) | InjectPending;
-    if (!st.inject_request.compare_exchange_strong(current, word, std::memory_order_acq_rel)) {
+    // Reserve the request before publishing its recipient. A Busy return must
+    // never retarget the injection already waiting on the player update.
+    if (!st.inject_request.compare_exchange_strong(current, InjectPreparing, std::memory_order_acq_rel)) {
         return false;
     }
+    st.inject_partner = partner_token;
     st.inject_awaited.store(word, std::memory_order_release);
+    st.inject_request.store(word, std::memory_order_release);
     return true;
 }
 
@@ -7120,7 +7132,7 @@ bool RemoCutscenePlaying() {
     return g_remo_cutscene.load(std::memory_order_acquire);
 }
 
-bool TakeInjectRequest(bool& expired) {
+bool TakeInjectRequest(bool& expired, u64& partner_token) {
     auto& st = S();
     u64 current = st.inject_request.load(std::memory_order_acquire);
     if ((current & InjectPhaseMask) != InjectPending) {
@@ -7130,6 +7142,7 @@ bool TakeInjectRequest(bool& expired) {
     if (!st.inject_request.compare_exchange_strong(current, taken, std::memory_order_acq_rel)) {
         return false; // withdrawn by the input thread
     }
+    partner_token = st.inject_partner;
     expired = InjectAgeMs(current) > InjectTimeoutMs;
     return true;
 }

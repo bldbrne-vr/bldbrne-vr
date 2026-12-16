@@ -369,7 +369,7 @@ inline View MakeView(const Model& m, const Page::Glyphs& glyphs, std::string not
     v.hover = m.Hover();
     v.help = !notice.empty() ? std::move(notice)
              : v.purpose == Purpose::Glyph
-                 ? "Type the eight characters of a Chalice Glyph, then Done."
+                 ? "Enter a 4- or 8-character glyph, then select Done."
                  : "Friends who type the same password play together.";
     v.glyphs = glyphs;
     v.guide = {{Page::KeyGlyph::DpadUD, "Select"},

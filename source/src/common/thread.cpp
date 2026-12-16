@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -25,6 +26,8 @@
 #include <windows.h>
 #include "video_core/native_stereo/reusable_sleep.h"
 #include "common/string_util.h"
+#include "common/render_cpu_layout.h"
+#include "common/render_diagnostic.h"
 #else
 #if defined(__Bitrig__) || defined(__DragonFly__) || defined(__FreeBSD__) || defined(__OpenBSD__)
 #include <pthread_np.h>
@@ -32,15 +35,13 @@
 #include <pthread.h>
 #endif
 #include <sched.h>
+#ifdef __linux__
+#include "platform/linux/core_layout.h"
+#include "platform/linux/thread.h"
+#endif
 #endif
 #ifndef _WIN32
 #include <unistd.h>
-#endif
-#ifdef __linux__
-#include <mutex>
-#include <SDL3/SDL_error.h>
-#include "platform/linux/core_layout.h"
-#include "platform/linux/thread.h"
 #endif
 
 #ifdef __FreeBSD__
@@ -149,7 +150,101 @@ int DisableProcessPowerThrottling() {
                : 0;
 }
 
-int PreferPerformanceCores() {
+namespace {
+struct WorkerLayout {
+    RenderCpu::Plan ids{};
+    DWORD_PTR mask{};
+};
+
+const WorkerLayout& RenderLayout() {
+    static const WorkerLayout layout = []() -> WorkerLayout {
+        // BBVR_RENDER_L3=1 on, =0 off; unset: on only where the cores sit on more than one L3
+        // and there are at least eight of them (RenderCpu::AutoEligible, below), the user
+        // 2026-12-16: "set that option ON only for CPUs that would benefit from it".
+        // (Only "0" turns it off: another value, or an empty one, leaves the automatic choice.)
+        const char* requested = std::getenv("BBVR_RENDER_L3");
+        const bool forced = requested && std::string_view(requested) == "1";
+        if (requested && std::string_view(requested) == "0") return {};
+        const char* any = std::getenv("VR_ANY_CORE");
+        const char* reserve = std::getenv("FAST_STAGE_B_CORE_RESERVE");
+        if ((any && *any == '1') || (reserve && *reserve == '0')) return {};
+        HANDLE process = GetCurrentProcess();
+        DWORD_PTR mask{}, system{};
+        ULONG count{};
+        if (GetActiveProcessorGroupCount() != 1 ||
+            !GetProcessAffinityMask(process, &mask, &system) || mask != system ||
+            !GetProcessDefaultCpuSets(process, nullptr, 0, &count) || count != 0) return {};
+
+        std::array<SYSTEM_CPU_SET_INFORMATION, 64> sets{};
+        std::array<RenderCpu::Cpu, 64> cpus{};
+        ULONG bytes{};
+        if (!GetSystemCpuSetInformation(sets.data(), sizeof(sets), &bytes, process, 0) ||
+            bytes > sizeof(sets) || bytes % sizeof(sets[0]) != 0) return {};
+        const std::size_t n = bytes / sizeof(sets[0]);
+        DWORD_PTR seen{};
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto& entry = sets[i];
+            const auto& cpu = entry.CpuSet;
+            if (entry.Size != sizeof(entry) || entry.Type != CpuSetInformation || cpu.Group ||
+                cpu.Parked || cpu.Allocated || cpu.RealTime ||
+                cpu.LogicalProcessorIndex >= sizeof(seen) * 8) return {};
+            const auto bit = DWORD_PTR{1} << cpu.LogicalProcessorIndex;
+            if (seen & bit) return {};
+            seen |= bit;
+            cpus[i] = {cpu.Id, cpu.CoreIndex, cpu.LastLevelCacheIndex,
+                       cpu.NumaNodeIndex, cpu.EfficiencyClass};
+        }
+        if (seen != system) return {};
+        if (!forced && !RenderCpu::AutoEligible({cpus.data(), n})) return {};
+        const auto plan = RenderCpu::Choose({cpus.data(), n});
+        if (!forced) {
+            // (A split L3 the plan refuses: cores of two speeds, fewer than six cores, no three
+            // sharing one L3. Parked cores, a 7950X3D's second chiplet in Game Mode, refuse above.)
+            RENDER_DIAGNOSTIC_ONCE("{}", plan ? "Render L3: on by itself (the cores sit on more than "
+                                                "one L3)"
+                                              : "Render L3: the cores sit on more than one L3, but "
+                                                "no usable three-core group: default placement");
+        }
+        return plan ? WorkerLayout{*plan, system} : WorkerLayout{};
+    }();
+    if (!layout.mask) {
+        const char* requested = std::getenv("BBVR_RENDER_L3");
+        if (requested && std::string_view(requested) == "1") {
+            RENDER_DIAGNOSTIC_ONCE("Render L3: topology or affinity ineligible, using default placement");
+        }
+    }
+    return layout;
+}
+} // namespace
+
+bool RenderL3Enabled() {
+    return RenderLayout().mask != 0;
+}
+
+int PreferPerformanceCores(RenderWorker worker) {
+    const bool try_layout = worker != RenderWorker::Other && RenderL3Enabled();
+    if (try_layout) {
+        const auto& layout = RenderLayout();
+        const auto index = static_cast<unsigned>(worker) - 1;
+        GROUP_AFFINITY affinity{};
+        ULONG count{};
+        HANDLE thread = GetCurrentThread();
+        if (index < layout.ids.size() && GetThreadGroupAffinity(thread, &affinity) &&
+            !affinity.Group && affinity.Mask == layout.mask &&
+            GetThreadSelectedCpuSets(thread, nullptr, 0, &count) && count == 0) {
+            const ULONG id = layout.ids[index];
+            if (SetThreadSelectedCpuSets(thread, &id, 1)) {
+                // One startup record per opted-in worker, including in release builds.
+                try {
+                    RenderDiagnostic::Write(fmt::format("Render L3: {} prefers CPU set {}",
+                                                        GetCurrentThreadName(), id));
+                } catch (...) {}
+                return 1;
+            }
+        }
+        RENDER_DIAGNOSTIC_ONCE("Render L3: a worker has custom affinity or rejected its CPU set");
+        return 0;
+    }
     // The fastest cores, read once: the CPU sets with the highest efficiency class. Empty when
     // every core has the same class, so nothing is preferred.
     // VR_ANY_CORE=1: no preference, for A/B tests.
@@ -238,37 +333,18 @@ int DisableProcessPowerThrottling() {
     return 0;
 }
 
-int PreferPerformanceCores() {
+int PreferPerformanceCores(RenderWorker) {
     return 0;
 }
 
+void SetCurrentThreadPriority(ThreadPriority new_priority) {
 #ifdef __linux__
-void SetCurrentThreadPriority(ThreadPriority new_priority) {
-    const int level = [&] {
-        switch (new_priority) {
-        case ThreadPriority::Low:
-            return 5;
-        case ThreadPriority::High:
-            return -5;
-        case ThreadPriority::VeryHigh:
-            return -10;
-        case ThreadPriority::Critical:
-            return -15;
-        default:
-            return 0;
-        }
-    }();
-    if (!Linux::SetThisThreadNice(level) && level < 0) {
-        static std::once_flag once;
-        std::call_once(once, [] {
-            LOG_WARNING(Common, "The system gives no thread a higher priority ({}): the frame's "
-                                "threads run like any other program's",
-                        SDL_GetError());
-        });
-    }
-}
+    // Best effort only. Do not ask a service for elevated privileges on the frame path.
+    const int level = new_priority == ThreadPriority::Low ? 5 :
+                      new_priority == ThreadPriority::Normal ? 0 :
+                      new_priority == ThreadPriority::High ? -5 : -10;
+    Linux::SetThisThreadNice(level);
 #else
-void SetCurrentThreadPriority(ThreadPriority new_priority) {
     pthread_t this_thread = pthread_self();
 
     const auto scheduling_type = SCHED_OTHER;
@@ -284,8 +360,8 @@ void SetCurrentThreadPriority(ThreadPriority new_priority) {
     }
 
     pthread_setschedparam(this_thread, scheduling_type, &params);
-}
 #endif
+}
 
 bool AccurateSleep(const std::chrono::nanoseconds duration, std::chrono::nanoseconds* remaining,
                    const bool interruptible) {

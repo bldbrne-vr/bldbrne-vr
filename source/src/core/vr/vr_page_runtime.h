@@ -89,12 +89,15 @@ public:
     // Any thread: seconds since the last RequestOpen (huge when none yet). The game draws 1-4
     // frames of its menu without the menu right after the A; the UI layer holds them.
     [[nodiscard]] double SecondsSinceRequest() const;
-    // Frame thread, every XR frame: takes a pending request (opens the page; true then).
-    bool PollOpen();
+    // Frame thread. True once per opening, including a replacement on the same frame.
+    // A failed layer still needs to answer native offers so the game can continue.
+    bool PollOpen(bool layer_failed = false);
     // Any thread (the game's pad reads keep the gamepad from the game while it is open).
     [[nodiscard]] bool IsOpen() const;
     // The page's layer is up (open, or fading out after a close).
     [[nodiscard]] bool Visible() const;
+    // Only a modal page dims the underlying menu and holds its placement.
+    [[nodiscard]] bool CoversMenu() const;
     // Frame thread: this page pauses game frames; present it independently through fade-out.
     [[nodiscard]] bool RequiresLivePresentation() const;
     void Close(const char* why);
@@ -104,6 +107,9 @@ public:
     void Tick(float dt);
     // 0..1: the page layer's opacity (the game's page fade-in / fade-out, 0.2 s).
     [[nodiscard]] float Opacity() const;
+    // The co-op countdown (coop_down.h): drawn small and below the sightline, so a downed player
+    // still watches the fight (the full page was 67 x 46 deg). Kept through its fade-out.
+    [[nodiscard]] bool Compact() const;
     // The page's slide while it fades in (stage px down; 0 in VR: it appears in place).
     [[nodiscard]] float SlideStagePx() const;
     // The selection glow's pulse (the game's cursor: 1 -> 0.4 -> 1 over a second).

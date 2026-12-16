@@ -443,7 +443,7 @@ void Liverpool::ProcessCommands() {
 
 void Liverpool::Process(std::stop_token stoken) {
     Common::SetCurrentThreadName("shadPS4:GpuCommandProcessor");
-    Common::PreferPerformanceCores();
+    Common::PreferPerformanceCores(Common::RenderWorker::CommandProcessor);
     // The command processor is the frame's critical path:
     // keep it ahead of the game's own worker threads and background load
     // (VR_CP_NORMAL_PRIORITY=1: the old normal priority, for A/B tests).

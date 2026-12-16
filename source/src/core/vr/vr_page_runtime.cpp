@@ -12,6 +12,7 @@
 #include "core/vr/lamp_channel.h"
 #include "core/vr/lamp_page.h"
 #include "core/vr/soft_save_channel.h"
+#include "core/vr/coop_down.h"
 #include "core/vr/soft_save_page.h"
 #include "core/vr/lamp_presentation.h"
 #include "core/vr/gun_settings.h"
@@ -58,6 +59,8 @@
 #include "core/vr/vr_session.h"
 
 namespace VR::Page {
+
+using CoopDown::PageMode;
 
 namespace {
 
@@ -441,6 +444,14 @@ public:
         if (key.starts_with("friends_")) {
             // Password and opt-in are independent settings.
             notice = Libraries::Np::Friends::SetPageValue(key, value);
+            if (key == "friends_password" && !value.empty()) {
+                // Rejoin under the same ID after a restart. Leave the launcher's
+                // chosen name untouched. Changing it makes the marker obsolete.
+                const auto base = Libraries::Np::Friends::ProfileNameBase();
+                if (!base.empty()) {
+                    SaveSetting("friends_profile_name", base);
+                }
+            }
             SaveSetting(key, value);
             return;
         }
@@ -611,11 +622,26 @@ void DrawDump(const Assets& assets, const std::filesystem::path& dir,
              dir.string());
 }
 
+// Compact co-op countdown or passive rejoin notice, with no choices.
+Page::View DownPage(CoopDown::Kind kind, const std::string& text, const Page::Glyphs& glyphs) {
+    Page::View view;
+    view.glyphs = glyphs;
+    view.single_column = true;
+    view.notice = true;
+    view.headers[0] = CoopDown::Title(kind, text);
+    view.big = CoopDown::Big(kind, text);
+    view.help = CoopDown::Help(kind);
+    return view;
+}
+
 } // Anonymous namespace
 
 struct Runtime::Impl {
     std::optional<Lamps::Model> lamp;
     u64 death{}, death_revision{}, death_presented{};
+    // Keep the displayed notice through fade-out. Controller ownership ends immediately.
+    CoopDown::Kind notice{CoopDown::Kind::None};
+    std::string down_text; // its line as last drawn
     s64 death_offer_ns{}; // the death choice's offer (steady clock): back escapes a stalled page
     bool live_presentation{}; // latched for the page session, including its closing fade
     int death_focus{};
@@ -629,7 +655,9 @@ struct Runtime::Impl {
     // (SecondsSinceRequest: the UI layer holds the game's menu-less frames after the A).
     std::atomic<s64> request_ns{0};
     u32 handled{0};
-    std::atomic_bool open{false}; // set on the frame thread; the game's pad reads check it
+    std::atomic<PageMode> mode{PageMode::Closed};
+    // Includes the passive line. Runtime::IsOpen only reports controller ownership.
+    bool Open() const { return mode.load(std::memory_order_acquire) != PageMode::Closed; }
     bool closing{false};
     float opacity{0.0f};
     float slide{0.0f};
@@ -643,7 +671,6 @@ struct Runtime::Impl {
     // or alone for the game's glyph box (its serial, keyboard_channel.h).
     std::optional<Keyboard::Model> keyboard;
     u64 keyboard_serial{0};
-    std::optional<Keyboard::Offer> keyboard_pending; // taken, shown when the page opens
     std::optional<Keyboard::View> keyboard_view;
 
     // Show VR controls (core/vr/controls_view.h), over the page while it is up.
@@ -866,7 +893,15 @@ struct Runtime::Impl {
             cv.notify_all();
             return;
         }
-        view = death ? SoftSave::DeathPage(death_focus, glyphs, death_hover, SoftSave::Mailbox().When()) : lamp ? LampView() : MakeView(model, glyphs);
+        if (death) {
+            view = SoftSave::DeathPage(death_focus, glyphs, death_hover, SoftSave::Mailbox().When());
+        } else if (lamp) {
+            view = LampView();
+        } else if (notice != CoopDown::Kind::None) {
+            view = DownPage(notice, down_text, glyphs);
+        } else {
+            view = MakeView(model, glyphs);
+        }
         boxes = HitBoxes(view, VR::Assets::GetPageFont());
         const u64 lamp_revision = death ? (++death_revision | (u64{1} << 63)) : lamp ? lamp_presentation.Update(*lamp) : 0;
         {
@@ -1353,45 +1388,91 @@ double Runtime::SecondsSinceRequest() const {
     return static_cast<double>(now - t) * 1e-9;
 }
 
-bool Runtime::PollOpen() {
-    if (auto offer = SoftSave::Mailbox().TakeOffer()) {
-        if (impl->open) Close("death choice");
-        impl->death = *offer;
+bool Runtime::PollOpen(bool layer_failed) {
+    if (layer_failed) {
+        // Failure is sticky. Resolve each real offer as Close would, without ever
+        // opening a page or queuing a redraw for a persistent co-op notice.
+        if (impl->Open())
+            Close("page layer unavailable");
+        if (impl->closing) {
+            impl->opacity = 0.0f;
+            impl->closing = false;
+        }
+        impl->handled = impl->requests.load(std::memory_order_acquire);
+        if (auto death = SoftSave::Mailbox().TakeOffer())
+            SoftSave::Mailbox().Choose(*death, false);
+        if (auto keyboard = Keyboard::Mailbox().TakeOffer())
+            Keyboard::Mailbox().Reply(keyboard->serial, false, {});
+        if (auto lamp = Lamps::Mailbox().TakeOffer())
+            Lamps::Mailbox().Cancel(lamp->serial);
+        return false;
+    }
+
+    using CoopDown::Kind;
+    const Kind status = CoopDown::Current();
+    // Release a finished countdown even if a rejoin is already waiting underneath it.
+    const auto previous = impl->mode.load(std::memory_order_acquire);
+    if (CoopDown::Compact(previous) && previous != CoopDown::SelectPage(status, false, false)) {
+        Close("co-op notice ended");
+    }
+
+    // Take real offers first. A passive line has no lamp or death serial to cancel.
+    std::optional<Keyboard::Offer> keyboard;
+    if (auto death = SoftSave::Mailbox().TakeOffer()) {
+        if (impl->Open()) Close("death choice");
+        impl->death = *death;
         impl->death_focus = 0;
         impl->death_hover = {};
         impl->death_presented = 0;
-        impl->death_offer_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                   std::chrono::steady_clock::now().time_since_epoch())
-                                   .count();
+        impl->death_offer_ns = CoopDown::Now();
         RequestOpen();
-    }
-    // The game's Chalice Glyph box (keyboard_channel.h): the keys alone, over whatever is up.
-    if (auto offer = Keyboard::Mailbox().TakeOffer()) {
-        if (impl->open) {
-            Close("the game's text box opened");
+    } else if (!impl->death) {
+        keyboard = Keyboard::Mailbox().TakeOffer();
+        if (keyboard) {
+            if (impl->Open()) Close("the game's text box opened");
+            RequestOpen();
         }
-        impl->keyboard_pending = *offer;
-        RequestOpen();
     }
-    if (auto offer = Lamps::Mailbox().TakeOffer()) {
-        if (impl->open) {
-            Lamps::Mailbox().Cancel(offer->serial);
-            return false;
+    if (auto lamp = Lamps::Mailbox().TakeOffer()) {
+        if (impl->death || keyboard || IsOpen()) {
+            Lamps::Mailbox().Cancel(lamp->serial);
+        } else {
+            if (impl->Open()) Close("lamp replaces rejoin notice");
+            impl->lamp_presentation.Reset();
+            impl->lamp.emplace(std::move(*lamp));
+            impl->lamp_hover = {};
+            RequestOpen();
         }
-        impl->lamp_presentation.Reset();
-        impl->lamp.emplace(std::move(*offer));
-        impl->lamp_hover = {};
-        RequestOpen();
     }
+
     const u32 r = impl->requests.load(std::memory_order_acquire);
-    if (r == impl->handled) {
+    const bool requested = r != impl->handled;
+    if (requested) {
+        impl->handled = r;
+        if (previous == PageMode::Passive && impl->Open())
+            Close("VR menu replaces rejoin notice");
+    }
+    if (impl->Open()) {
+        if (previous == PageMode::Countdown) {
+            auto text = CoopDown::Text(CoopDown::Now(), status);
+            if (status != impl->notice || text != impl->down_text) {
+                impl->notice = status;
+                impl->down_text = std::move(text);
+                impl->Redraw();
+            }
+        }
         return false;
     }
-    impl->handled = r;
-    if (impl->open) {
+
+    // Notifications never enqueue menu requests. The chosen mode determines
+    // both the view and the input handler, including on the first frame.
+    const auto mode = CoopDown::SelectPage(status, requested, impl->death || impl->lamp || keyboard);
+    if (mode == PageMode::Closed)
         return false;
-    }
-    impl->open = true;
+    impl->notice = CoopDown::Compact(mode) ? status : Kind::None;
+    if (Compact())
+        impl->down_text = CoopDown::Text(CoopDown::Now(), status);
+    impl->mode.store(mode, std::memory_order_release);
     impl->closing = false;
     impl->live_presentation = impl->death != 0;
     impl->opacity = 0.0f;
@@ -1408,12 +1489,8 @@ bool Runtime::PollOpen() {
         return std::string_view(tab.name) != "Co-op" || VR::Bloodborne::GameOnlineMode();
     };
     impl->model.Reset();
-    if (impl->keyboard_pending) {
-        const Keyboard::Offer offer = *impl->keyboard_pending;
-        impl->keyboard_pending.reset();
-        if (Keyboard::Mailbox().Active(offer.serial)) {
-            impl->OpenKeyboard(offer.purpose, offer.text, offer.max_len, offer.serial);
-        }
+    if (keyboard && Keyboard::Mailbox().Active(keyboard->serial)) {
+        impl->OpenKeyboard(keyboard->purpose, keyboard->text, keyboard->max_len, keyboard->serial);
     }
     // VR_PAGE_TEST_OPEN=<tab>[,<page>] (tests: the mock's view of each tab): the page opens on that
     // tab (its name as in Tabs()) and page (0 = the first).
@@ -1448,11 +1525,19 @@ bool Runtime::PollOpen() {
 }
 
 bool Runtime::IsOpen() const {
-    return impl->open;
+    return CoopDown::TakesInput(impl->mode.load(std::memory_order_acquire));
 }
 
 bool Runtime::Visible() const {
-    return impl->open || impl->opacity > 0.0f;
+    return impl->Open() || impl->opacity > 0.0f;
+}
+
+bool Runtime::CoversMenu() const {
+    return impl->notice != CoopDown::Kind::Rejoin && Visible();
+}
+
+bool Runtime::Compact() const {
+    return impl->notice != CoopDown::Kind::None;
 }
 
 bool Runtime::RequiresLivePresentation() const {
@@ -1460,10 +1545,10 @@ bool Runtime::RequiresLivePresentation() const {
 }
 
 void Runtime::Close(const char* why) {
-    if (!impl->open) {
+    if (!impl->Open()) {
         return;
     }
-    impl->open = false;
+    impl->mode.store(PageMode::Closed, std::memory_order_release);
     impl->closing = true;
     if (impl->keyboard) {
         impl->CloseKeyboard(false, why); // (a glyph box answered Cancel)
@@ -1494,13 +1579,15 @@ void Runtime::Close(const char* why) {
 }
 
 void Runtime::GameMenuClosed() {
-    if (impl->open) {
+    // Native offers can arrive after the presenter sampled the menu. They and
+    // the countdown have their own lifetimes, independent of the Options grid.
+    if (impl->Open() && !Compact() && !impl->death && !impl->lamp && !impl->keyboard_serial) {
         Close("the game's menu closed");
     }
 }
 
 Event Runtime::HandleInput(const Input& in) {
-    if (!impl->open) {
+    if (!impl->Open() || Compact()) {
         return Event::None;
     }
     if (impl->death) {
@@ -1719,7 +1806,7 @@ Event Runtime::HandleInput(const Input& in) {
 }
 
 void Runtime::SetNotice(const std::string& text) {
-    if (!impl->open) {
+    if (!impl->Open()) {
         return;
     }
     impl->model.SetNotice(text);
@@ -1730,7 +1817,8 @@ void Runtime::SetNotice(const std::string& text) {
 
 void Runtime::Tick(float dt) {
     if (impl->death && !SoftSave::Mailbox().Active(impl->death)) Close("soft save context ended");
-    if (impl->open && !impl->death && !impl->lamp && std::string_view(impl->model.CurrentTab().name) == "Save") {
+    if (impl->Open() && !Compact() && !impl->death && !impl->lamp &&
+        std::string_view(impl->model.CurrentTab().name) == "Save") {
         const auto status = SoftSave::Mailbox().Status();
         if (impl->model.GetState().notice != status) SetNotice(status);
     }
@@ -1745,9 +1833,9 @@ void Runtime::Tick(float dt) {
         std::scoped_lock lk{impl->mutex};
         fresh = impl->serial > impl->opened_serial;
     }
-    if (impl->open && !fresh) {
+    if (impl->Open() && !fresh) {
         // Open, its first image still being drawn: nothing shown yet.
-    } else if (impl->open) {
+    } else if (impl->Open()) {
         impl->opacity = std::min(1.0f, impl->opacity + dt / FadeInS);
         impl->slide = SlidePx * (1.0f - impl->opacity);
     } else if (impl->opacity > 0.0f) {
@@ -1781,7 +1869,7 @@ void Runtime::SetGlyphs(const Glyphs& glyphs) {
         return;
     }
     impl->glyphs = glyphs;
-    if (impl->open) {
+    if (impl->Open()) {
         impl->Redraw();
     }
 }
@@ -1795,13 +1883,13 @@ void Runtime::SetController(const std::string& profile, bool dpad, std::string_v
     impl->dpad = dpad;
     impl->family = family;
     impl->store.controller_parts = ControlsView::PartsOf(family, profile, dpad);
-    if (impl->open) {
+    if (impl->Open()) {
         impl->Redraw();
     }
 }
 
 bool Runtime::ControlsOpen() const {
-    return impl->open && impl->controls_open;
+    return impl->Open() && impl->controls_open;
 }
 
 bool Runtime::TakeImage(u64& serial, std::shared_ptr<const Image>& page,

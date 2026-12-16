@@ -316,6 +316,67 @@ void SelectionBand(Canvas& c, float cx_stage, float cy_stage, float half_w_stage
     }
 }
 
+namespace {
+// View::notice: the game's frame (PageArt::Frame) as a card CardH stage px tall, centred where the
+// page's frame is: its top band (the panel's top edge, the top ornament) moved down, its bottom
+// band (the bottom edge, the bottom ornament) moved up, the panel's middle cut to fit; no tab
+// strip, rules, texture or column divider. Title, the big number and the help centred.
+void RenderNotice(const Assets& assets, const View& v, Canvas& page) {
+    using PageArt::Piece;
+    constexpr float CardH = 330.0f;
+    constexpr float FrameH = PageArt::FrameY1 - PageArt::FrameY0;
+    constexpr float Down = 0.5f * (FrameH - CardH); // the card's top below the frame's top
+    constexpr float Up = FrameH - CardH;            // the bottom band moved up by this
+    const auto place = [](int i, Piece& p, float& oy) {
+        const bool top = i == 0 || i == 3 || i == 6 || (i >= 41 && i <= 45);
+        const bool middle = i == 1 || i == 4 || i == 7;
+        const bool bottom = i == 2 || i == 5 || i == 8 || (i >= 46 && i <= 50);
+        oy = bottom ? Down - Up : Down;
+        if (middle) {
+            p.y1 -= Up; // a uniform stretch vertically: cut, not moved
+        }
+        return top || middle || bottom;
+    };
+    const int n = static_cast<int>(std::size(PageArt::Frame));
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int i = 0; i < (pass == 0 ? PageArt::FrameBackdropCount : n); ++i) {
+            Piece p = PageArt::Frame[i];
+            float oy = 0.0f;
+            if (!place(i, p, oy)) {
+                continue;
+            }
+            if (pass == 0) {
+                DrawPiece(page, assets, p, 0.0f, oy, false, PageArt::ScreenDimAlpha, 1e9f, true,
+                          PanelOpaque());
+            } else {
+                DrawPiece(page, assets, p, 0.0f, oy, false, 1.0f);
+            }
+        }
+    }
+    const GameText::GameFont* font = assets.font;
+    const float top = PageArt::FrameY0 + Down;
+    const float room = HelpRoom;
+    const auto fit = [&](const std::string& text, float size) {
+        const float w = TextWidth(font, text, size);
+        return w > room ? std::max(size * room / w, 17.0f) : size;
+    };
+    const std::string& title = v.headers[0];
+    if (v.big.empty()) {
+        DrawText(page, font, title, HelpCentreX, top + 150.0f, Align::Centre, HeaderTeal, 1.0f,
+                 fit(title, 40.0f));
+    } else {
+        DrawText(page, font, title, HelpCentreX, top + 108.0f, Align::Centre, HeaderTeal, 1.0f,
+                 fit(title, 36.0f));
+        DrawText(page, font, v.big, HelpCentreX, top + 190.0f, Align::Centre, TitleGold, 1.0f,
+                 72.0f);
+    }
+    if (!v.help.empty()) {
+        DrawText(page, font, v.help, HelpCentreX, top + 246.0f, Align::Centre, HelpKhaki, 1.0f,
+                 fit(v.help, 24.0f));
+    }
+}
+} // namespace
+
 bool Render(const Assets& assets, const View& v, Image& page_out, Image& glow_out) {
     if (!assets.Ready()) {
         return false;
@@ -323,6 +384,12 @@ bool Render(const Assets& assets, const View& v, Image& page_out, Image& glow_ou
     const GameText::GameFont* font = assets.font;
     Canvas page;
     Canvas glow;
+    if (v.notice) {
+        RenderNotice(assets, v, page);
+        page.ToImage(page_out);
+        glow.ToImage(glow_out);
+        return true;
+    }
 
     // 1. The frame (the same for every view: drawn once per atlas and copied).
     {

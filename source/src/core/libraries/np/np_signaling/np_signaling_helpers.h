@@ -29,6 +29,7 @@ void ShutdownRuntime();
 
 namespace Libraries::Np::NpSignaling {
 
+bool IsDispatchThread();
 void RegisterRuntimeHooks();
 
 }

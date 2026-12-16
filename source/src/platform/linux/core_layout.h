@@ -5,22 +5,21 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
+#include <utility>
+#include <unistd.h>
 #include <string>
 #include <string_view>
 #include <vector>
 #include <sched.h>
 
-// A core for each of the renderer's three threads, on processors whose cores share their last cache
-// in groups (Ryzen: three or four cores each). These threads pass every draw to each other and are
-// busy all the time. Moved to another group, as the scheduler does some hundred times a second,
-// they begin with a cold cache; here they keep one group to themselves, the game's own two main
-// threads keep to a second one, and everything else stays out of the first.
-// (Ryzen 9 3900X, Yharnam, 3640 draws a frame, 2026-12-13: 88 -> 99 fps, p99 14.2 -> 12.1 ms.)
-// VR_CORE_LAYOUT=0: off, for A/B tests.
+// Opt-in layout for CPUs with at least three separate last-level cache groups.
+// Keep the rendering workers together, with the game on a different cache.
 namespace Linux {
 struct CoreLayout {
     std::array<cpu_set_t, 3> render{}; // one core (its two hardware threads) each
     cpu_set_t main{};                  // the game's main threads
+    cpu_set_t original{};
     cpu_set_t rest{};                  // every other thread
 };
 
@@ -34,8 +33,12 @@ inline bool MakeCoreLayout(const std::vector<std::vector<std::vector<int>>>& gro
     }
     out = {};
     for (std::size_t g = 0; g < groups.size(); ++g) {
+        if (groups[g].empty()) return false;
         for (std::size_t c = 0; c < groups[g].size(); ++c) {
+            if (groups[g][c].empty()) return false;
             for (const int cpu : groups[g][c]) {
+                if (cpu < 0 || cpu >= CPU_SETSIZE || CPU_ISSET(cpu, &out.original)) return false;
+                CPU_SET(cpu, &out.original);
                 if (g == 0) {
                     // (Larger groups: the cores past the third are left to the third thread.)
                     CPU_SET(cpu, &out.render[std::min<std::size_t>(c, 2)]);
@@ -66,7 +69,8 @@ inline std::vector<std::vector<std::vector<int>>> ReadCoreGroups() {
         return std::string{text};
     };
     cpu_set_t allowed;
-    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0 ||
+        CPU_COUNT(&allowed) != sysconf(_SC_NPROCESSORS_ONLN)) {
         return {};
     }
     struct Group {
@@ -76,17 +80,18 @@ inline std::vector<std::vector<std::vector<int>>> ReadCoreGroups() {
     };
     std::vector<Group> groups;
     for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (!CPU_ISSET(cpu, &allowed)) continue;
         const std::string core = read(cpu, "topology/thread_siblings_list");
-        if (core.empty()) { // past the last one, or switched off
-            continue;
+        if (core.empty() || core.back() != '\n') {
+            return {};
         }
         const std::string cache = read(cpu, "cache/index3/shared_cpu_list");
-        if (cache.empty() || !CPU_ISSET(cpu, &allowed)) {
+        if (cache.empty() || cache.back() != '\n' || read(cpu, "cache/index3/level") != "3\n") {
             return {};
         }
         auto group = std::ranges::find(groups, cache, &Group::cache);
         if (group == groups.end()) {
-            group = groups.insert(groups.end(), Group{cache});
+            group = groups.insert(groups.end(), Group{cache, 0, {}});
         }
         // What the firmware says the core can reach; the same for all where it says nothing.
         group->best = std::max(group->best, std::atol(read(cpu, "acpi_cppc/highest_perf").c_str()));
@@ -108,33 +113,45 @@ inline std::vector<std::vector<std::vector<int>>> ReadCoreGroups() {
     return out;
 }
 
-// Puts the calling thread where its name belongs. Called as each thread takes its name, first by
-// the main thread, so the ones it starts begin outside the reserved group.
-inline void PlaceThisThread(std::string_view name) {
+inline const CoreLayout* Layout() {
     static const CoreLayout* const layout = []() -> const CoreLayout* {
-        const char* const value = std::getenv("VR_CORE_LAYOUT");
+        const char* const value = std::getenv("BBVR_RENDER_L3");
+        const char* const any = std::getenv("VR_ANY_CORE");
+        if (!value || std::string_view(value) != "1" || (any && *any == '1')) return nullptr;
         static CoreLayout made;
-        return !(value && *value == '0') && MakeCoreLayout(ReadCoreGroups(), made) ? &made : nullptr;
+        return MakeCoreLayout(ReadCoreGroups(), made) ? &made : nullptr;
     }();
-    if (layout == nullptr) {
-        return;
-    }
-    name = name.substr(0, 15); // as the system shows it: longer names are cut
-    const cpu_set_t& set = name == "fast:StageB"                           ? layout->render[0]
-                           : name == "shadPS4:GpuComm"                     ? layout->render[1]
-                           : name == "fast:Recorder"                       ? layout->render[2]
-                           : name == "Game:Main" || name == "GXRenderThread" ? layout->main
-                                                                           : layout->rest;
-    sched_setaffinity(0, sizeof(set), &set);
+    return layout;
 }
 
-// Every core again, for a program this thread is about to become.
-inline void ReleaseThisThread() {
-    cpu_set_t all;
-    CPU_ZERO(&all);
-    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
-        CPU_SET(cpu, &all);
+// Leave a custom thread affinity alone, including on graphics restart.
+// New threads inherit their creator's mask, so recognize our own subsets.
+inline bool HasLayoutMask(const CoreLayout& layout, bool allow_original) {
+    cpu_set_t current{};
+    if (sched_getaffinity(0, sizeof(current), &current) != 0) return false;
+    if ((allow_original && CPU_EQUAL(&current, &layout.original)) ||
+        CPU_EQUAL(&current, &layout.rest) || CPU_EQUAL(&current, &layout.main)) return true;
+    for (const auto& set : layout.render) {
+        if (CPU_EQUAL(&current, &set)) return true;
     }
-    sched_setaffinity(0, sizeof(all), &all); // (the kernel leaves out those that do not exist)
+    return false;
+}
+
+inline void PlaceThisThread(std::string_view name) {
+    const auto* layout = Layout();
+    if (!layout || !HasLayoutMask(*layout, true)) return;
+    const cpu_set_t* set = &layout->rest;
+    if (name == "fast:StageB") set = &layout->render[0];
+    else if (name == "shadPS4:GpuCommandProcessor") set = &layout->render[1];
+    else if (name == "fast:Recorder") set = &layout->render[2];
+    else if (name == "Game:Main" || name == "GXRenderThread") set = &layout->main;
+    sched_setaffinity(0, sizeof(*set), set);
+}
+
+inline void ReleaseThisThread() {
+    const auto* layout = Layout();
+    if (layout && HasLayoutMask(*layout, false)) {
+        sched_setaffinity(0, sizeof(layout->original), &layout->original);
+    }
 }
 } // namespace Linux

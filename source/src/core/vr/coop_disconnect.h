@@ -8,6 +8,114 @@
 
 namespace VR::Coop {
 
+// If the host starts loading during the guest's three-second wipe confirmation,
+// allow time for his lamp update. Silence alone never establishes a wipe.
+inline constexpr s64 WipeWaitNs = 90'000'000'000;
+inline bool WithinDeathGrace(s64 unseen_ns, bool waiting_for_lamp, bool confirming_wipe) {
+    // Once waiting for the lamp, WipeTick enforces the deadline from wipe_at.
+    return waiting_for_lamp || unseen_ns < (confirming_wipe ? WipeWaitNs : 45'000'000'000);
+}
+
+// A wipe or a host's Rest must reload the world even in the current map. Only
+// settle the host's trip after that reload and the usual position check.
+struct GuestFollow {
+    static constexpr s64 Second = 1'000'000'000;
+    s64 next_try{};
+    s64 requested_at{};
+    u32 loading_map{}; // nonzero only while a load is outstanding
+    u8 followed{};     // last host load count for which we confirmed our position
+    u8 trip{};         // host load count being attempted
+    u8 tries{};
+    bool have_base{};
+    bool needs_reload{};
+    bool exhausted{};
+    // The host load count our last arrived load was for (Next's reload_always: one load per host
+    // load, then the usual position check, never a second load for the same one).
+    u8 loaded{};
+    bool loaded_valid{};
+
+    void BeginWipe(u8 previous, u8 current) {
+        *this = {};
+        have_base = true;
+        followed = previous;
+        trip = current;
+        needs_reload = true;
+    }
+
+    void RequestLoad(u32 map, s64 now, bool accepted) {
+        ++tries;
+        next_try = now + 3 * Second;
+        if (accepted) {
+            loading_map = map;
+            requested_at = now;
+        }
+    }
+
+    bool Due(u8 current, s64 now) const {
+        return current != followed && !loading_map && now >= next_try &&
+               (!exhausted || current != trip);
+    }
+
+    // Called only while standing, with a fresh host update and no load in flight.
+    enum class Action { Wait, Load, Position, Exhausted };
+    // reload_always: a host load in our map is loaded here too (his lamp's Rest or Travel reset
+    // his world; only our own load resets ours), once per host load.
+    Action Next(u8 current, s64 now, bool same_map, bool reload_always = false) {
+        if (!Due(current, now)) {
+            return Action::Wait;
+        }
+        if (current != trip) {
+            // The host may travel again while our wipe reload is pending. A
+            // new destination gets fresh attempts, but still needs a fresh world.
+            trip = current;
+            tries = 0;
+            exhausted = false;
+        }
+        if (tries >= 3) {
+            exhausted = true;
+            return Action::Exhausted;
+        }
+        // Before the loading flag rises, the old hunter is still standing in the
+        // destination map. Require the same fresh load end as a wipe in that case.
+        if (reload_always && same_map && !(loaded_valid && loaded == current)) {
+            needs_reload = true;
+        }
+        return needs_reload || !same_map ? Action::Load : Action::Position;
+    }
+
+    void PositionResult(bool placed, s64 now) {
+        if (placed) {
+            followed = trip;
+            tries = 0;
+        } else {
+            ++tries;
+            next_try = now + 2 * Second;
+        }
+    }
+
+    enum class Arrival { Waiting, Retry, Ready };
+    Arrival CheckArrival(s64 now, s64 load_end, bool settled, u32 map) {
+        // A slow load can still succeed. Never abandon it while the game is
+        // loading or the new character has yet to stand.
+        if (!settled || !loading_map) {
+            return Arrival::Waiting;
+        }
+        if (map == loading_map && (!needs_reload || load_end > requested_at)) {
+            loading_map = 0;
+            needs_reload = false;
+            tries = 0;
+            loaded = trip;
+            loaded_valid = true;
+            return Arrival::Ready;
+        }
+        if (load_end > requested_at || now - requested_at > 90 * Second) {
+            loading_map = 0;
+            return Arrival::Retry;
+        }
+        return Arrival::Waiting;
+    }
+};
+
 inline Libraries::Np::Friends::RejoinLinks RejoinHellos(
     const Libraries::Np::NpMatching2::RoomRoster& room, const std::array<u16, 8>& ids,
     std::span<const SeamlessSeen> seen, s64 now) {

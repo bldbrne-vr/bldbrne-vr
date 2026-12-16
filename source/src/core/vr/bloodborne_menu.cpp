@@ -497,6 +497,23 @@ void MenuEbootLoaded(VAddr base, u64 size) {
     VrTileEbootLoaded(base, size);
 }
 
+void MenuFlatEbootLoaded(VAddr base, u64 size) {
+    static bool done = false;
+    if (done) {
+        return;
+    }
+    done = true;
+    g_base = reinterpret_cast<u8*>(base);
+    g_size = size;
+    g_enabled = VR::GetSettings().menu_mode && size > MenuSystemCopyRva + 8;
+    LOG_INFO(Core, "VR menu: flat screen: {}",
+             g_enabled ? "the menu Open hook only (the lamp's box is known by its job)"
+                       : "menu_mode=0 or unknown eboot (off)");
+    if (g_enabled) {
+        InstallMenuOpenHook();
+    }
+}
+
 void MenuUpdate(u8* /*player*/) {
     if (!g_enabled) {
         return;

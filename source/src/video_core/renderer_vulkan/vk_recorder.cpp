@@ -15,7 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <type_traits>
-#if !defined(__clang__) && !defined(__GNUC__)
+#if (defined(__linux__) && defined(__x86_64__)) || (!defined(__clang__) && !defined(__GNUC__))
 #include <xmmintrin.h>
 #endif
 #include "common/assert.h"
@@ -603,7 +603,7 @@ void CommandRecorder::Publish() {
 void CommandRecorder::Run() {
     Common::SetCurrentThreadName("fast:Recorder");
     Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
-    Common::PreferPerformanceCores();
+    Common::PreferPerformanceCores(Common::RenderWorker::Recorder);
     FastRender::g_on_recorder = true;
     FastRender::RegisterThread(FastRender::Role::Recorder);
     // FAST_RECORDER_SPIN_US, else 50 us with 8 or more CPUs to run on and none with fewer: there

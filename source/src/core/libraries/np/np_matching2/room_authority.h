@@ -26,11 +26,14 @@ struct RoomAuthority {
 struct RoomPartner {
     u32 addr{};
     u16 port{};
-    s64 since_ns{};
+    s64 since_ns{};       // current endpoint
+    s64 joined_ns{since_ns}; // current membership, stable through a port change
 };
 
 struct RoomRoster : RoomAuthority {
     std::array<RoomPartner, 8> partners{}; // The transport exposes at most eight peers.
+    u16 local_member{};
+    s64 local_since{};
     bool AcceptsHello(u32 addr, u16 port, s64 received_ns) const {
         if (!addr || !port || partner_count > partners.size()) {
             return false;
@@ -65,7 +68,12 @@ struct RoomAuthorityState {
 
     RoomRoster Snapshot(std::array<u16, 8>* member_ids = nullptr) const {
         RoomRoster result{current};
-        result.partner_count = members.size() - members.count(self);
+        const auto local = members.find(self);
+        if (local != members.end()) {
+            result.local_member = self;
+            result.local_since = local->second.joined_ns;
+        }
+        result.partner_count = members.size() - (local != members.end());
         if (result.partner_count <= result.partners.size()) {
             size_t index = 0;
             for (const auto& [member, endpoint] : members) {
@@ -92,7 +100,9 @@ struct RoomAuthorityState {
             (it->second.addr == addr && it->second.port == port)) {
             return;
         }
-        it->second = {addr, port, now};
+        it->second.addr = addr;
+        it->second.port = port;
+        it->second.since_ns = now;
         ++current.revision;
         if (current.owner_member == member) {
             current.addr = addr;

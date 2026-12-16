@@ -28,9 +28,6 @@
 #include "video_core/renderer_vulkan/vr_nvidia_profile.h"
 #include "video_core/renderer_vulkan/vr_overlay_guard.h"
 #include "core/vr/vr_session.h"
-#ifdef __linux__
-#include "platform/linux/vulkan_surface.h"
-#endif
 
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -447,8 +444,19 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
                vk::to_string(instance_result));
 
     VULKAN_HPP_DEFAULT_DISPATCHER.init(*instance);
-#ifdef __linux__
-    Linux::LoadSurfaceFunctions(VULKAN_HPP_DEFAULT_DISPATCHER, *instance);
+#if defined(__linux__) && defined(VK_USE_PLATFORM_XLIB_KHR) && defined(VK_USE_PLATFORM_WAYLAND_KHR)
+    // Other translation units can instantiate Vulkan-Hpp's inline dispatcher
+    // initialization without either window system. Resolve the one we need here.
+    auto& dispatch = VULKAN_HPP_DEFAULT_DISPATCHER;
+    if (window_type == Frontend::WindowSystemType::X11) {
+        dispatch.vkCreateXlibSurfaceKHR = reinterpret_cast<PFN_vkCreateXlibSurfaceKHR>(
+            dispatch.vkGetInstanceProcAddr(*instance, "vkCreateXlibSurfaceKHR"));
+        ASSERT_MSG(dispatch.vkCreateXlibSurfaceKHR, "Vulkan driver has no Xlib surface entry point");
+    } else if (window_type == Frontend::WindowSystemType::Wayland) {
+        dispatch.vkCreateWaylandSurfaceKHR = reinterpret_cast<PFN_vkCreateWaylandSurfaceKHR>(
+            dispatch.vkGetInstanceProcAddr(*instance, "vkCreateWaylandSurfaceKHR"));
+        ASSERT_MSG(dispatch.vkCreateWaylandSurfaceKHR, "Vulkan driver has no Wayland surface entry point");
+    }
 #endif
 
     return std::move(instance);

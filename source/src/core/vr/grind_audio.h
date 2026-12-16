@@ -108,9 +108,12 @@ public:
         const float pan = std::isfinite(state.pan) ? std::clamp(state.pan, -1.0f, 1.0f) : 0.0f;
         const float left = std::sqrt(0.5f * (1.0f - pan));
         const float right = std::sqrt(0.5f * (1.0f + pan));
-        const float pitch =
+        // The rate follows the grind's force (BladeSound::GrindRate): eased a buffer at a time, so
+        // a harder press speeds the loop up without a step.
+        const float wanted =
             std::isfinite(state.pitch) ? std::clamp(state.pitch, 0.5f, 2.0f) : 1.0f;
-        const double step = 24000.0 / rate * pitch;
+        pitch_ = gain_ == 0.0f ? wanted : pitch_ + (wanted - pitch_) * 0.35f;
+        const double step = 24000.0 / rate * pitch_;
         const float attack = 1.0f - std::exp(-1.0f / (AttackS * static_cast<float>(rate)));
         const float release = 1.0f - std::exp(-1.0f / (ReleaseS * static_cast<float>(rate)));
         // The filter follows the eased level, once a buffer (a few ms).
@@ -174,6 +177,7 @@ private:
     std::span<const char> pcm_;
     double pos_{0.0};
     float gain_{0.0f};
+    float pitch_{1.0f};
     float lp_{0.0f};
     std::uint32_t seed_{0x2545F491u};
 };

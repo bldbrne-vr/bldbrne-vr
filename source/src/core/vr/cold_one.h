@@ -137,12 +137,28 @@ private:
 };
 
 // Drinking: the bottle's own mouth within SipZoneM of yours, and tipped far enough for the beer
-// to reach it; SipNs there for each swallow (held there, it is drunk down swallow after swallow),
-// BottleSips of them to empty it. Taken out again it is full (the user's own bottle is
-// bottomless, as the packet of Kos Lights is).
+// to reach it. A fresh drink always takes SipNs to start. Taken out again it is full.
 inline constexpr float SipZoneM = 0.09f;
 inline constexpr std::int64_t SipNs = 550'000'000;
 inline constexpr int BottleSips = 8;
+// A few quick swallows, a breath, then a quieter finish. Keep the same 4.4 s per bottle.
+// Each beat drives the waterline, haptic and sound together. The recordings rotate
+// independently so the first sip doesn't always sound the same after putting it away.
+struct Swallow {
+    std::int64_t wait_ns;
+    float volume, pitch;
+};
+inline constexpr std::array<Swallow, BottleSips> Swallows{{
+    {SipNs,       0.94f, 0.975f},
+    {490'000'000, 0.81f, 1.025f},
+    {530'000'000, 0.89f, 0.990f},
+    {650'000'000, 0.98f, 0.950f},
+    {505'000'000, 0.87f, 1.010f},
+    {480'000'000, 0.76f, 1.035f},
+    {610'000'000, 0.91f, 0.965f},
+    {585'000'000, 0.70f, 1.015f},
+}};
+
 // How far it must be tipped: the up part of its neck's direction (1 standing, 0 lying flat, -1
 // upside down) at or under which the beer reaches the mouth. Full, the beer stands in the neck:
 // a little short of flat does; the emptier, the further over.
@@ -161,17 +177,19 @@ public:
             return false;
         }
         last_ = now;
-        if (level_ <= 0.0f || gap > SipZoneM || tip > PourTip(level_)) {
+        if (gulps_ >= Swallows.size() || gap > SipZoneM || tip > PourTip(level_)) {
             since_ = 0;
             return false;
         }
         if (since_ == 0) {
             since_ = now;
+            continuous_ = false;
         }
-        if (now - since_ < SipNs) {
+        if (now - since_ < (continuous_ ? Swallows[gulps_].wait_ns : SipNs)) {
             return false;
         }
         since_ = now;
+        continuous_ = true;
         ++gulps_;
         level_ = gulps_ >= static_cast<std::uint32_t>(BottleSips)
                      ? 0.0f
@@ -192,6 +210,7 @@ private:
     std::int64_t since_{}, last_{};
     float level_{1.0f};
     std::uint32_t gulps_{};
+    bool continuous_{};
 };
 
 // ---- Where it hides -----------------------------------------------------------------------------

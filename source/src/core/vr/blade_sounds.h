@@ -63,16 +63,71 @@ constexpr float ScrapeRepeatM = 0.10f;
 // came in this fast after hardly moving in (2026-10-13: a second tap was silent "for a while").
 constexpr float RestrikeFromSpeed = 0.15f;
 constexpr float GlitchSpeed = 40.0f; // a blade "moving" faster: a jump (a recenter), nothing
+// A clink in the middle of a grind (the user, 2026-12-16: "I like the clinks I just don't want
+// them to fire so often"). Rubbing one blade on the other with some force, the hands wobble in and
+// out (2 cm in 30 ms is TapSpeed already) and a light rub loses the other blade for a moment and
+// meets it again: each of those was a tap. In a rub, and for GrindClinkHoldS after it, a tap takes
+// a real knock (GrindClinkSpeed into the blade, twice TapSpeed) and comes no sooner than
+// GrindClinkGapS after the last one.
+// A rub is a slide that lasts: GrindClinkRubS of sliding lately (the count goes up with the time
+// slid and down at GrindClinkRubFade of the time not). One update of sideways motion is none: a
+// blow that leaves the blade at an angle, a glance, two blades resting on each other in shaking
+// hands, blows struck fast one after the other (each touches for 3 or 4 updates): those clink
+// exactly as before, as do two blades that meet after being apart or still.
+constexpr float GrindClinkRubS = 0.10f;
+constexpr float GrindClinkRubFade = 0.5f;
+constexpr float GrindClinkHoldS = 0.33f;
+constexpr float GrindClinkSpeed = 1.2f;
+constexpr float GrindClinkGapS = 0.5f;
 // The grind (vr.ini blade_grind, core/vr/grind_audio.h): a blade sliding along the other grinds on
 // at this level, silent from GrindFromSpeed, full at GrindFullSpeed (the auditions' curve, the
 // user's 2026-10-14 pick). With it the strokes ring once each (no ScrapeRepeatS re-ring).
 constexpr float GrindFromSpeed = 0.12f;
 constexpr float GrindFullSpeed = 1.32f;
 
-inline float GrindLevel(float along) {
-    const float u = std::clamp((along - GrindFromSpeed) / (GrindFullSpeed - GrindFromSpeed), 0.0f,
-                               1.0f);
-    return u > 0.0f ? std::pow(u, 0.8f) : 0.0f;
+// The force of a grind (the user, 2026-12-16: "less loud when it's a weak slow grind, and faster
+// if they are rubbed with force (pressed against each other a lot, or fast grind)"):
+//  - how fast it slides, 0..1 over GrindFromSpeed..GrindFullSpeed (as before);
+//  - how hard the two are pressed, 0..1: how far the hands push them into each other past the
+//    first GrindPressFromM (a touch), full at GrindPressFullM (solid weapons: how far Separate
+//    moved the two apart; the lines alone: how far inside each other's thickness).
+// Loudness: the slide's own, now much softer when slow (u^1.6; u^0.8 until then: a lazy rub at
+// 0.4 m/s played at 31%, now 10%) and unchanged at full speed, lifted by a firm press (up to
+// x1.9), never louder than the grind was at that speed before (the user, after the demo: "it
+// shouldn't be louder than before at max loudness"). Rate: how fast the loop plays, 0.90 for a
+// lazy rub to 1.12 for a hard or fast one (1.0 until then), never outside those ("the max pitch
+// change should be capped").
+constexpr float GrindPressFromM = 0.01f;
+constexpr float GrindPressFullM = 0.08f;
+constexpr float GrindSlowPower = 1.6f;
+constexpr float GrindPressLift = 0.9f;
+constexpr float GrindRateLazy = 0.90f;
+constexpr float GrindRateHard = 1.12f;
+constexpr float GrindWasPower = 0.8f; // the loudness curve until 2026-12-16: today's ceiling
+
+inline float GrindSlide(float along) {
+    return std::clamp((along - GrindFromSpeed) / (GrindFullSpeed - GrindFromSpeed), 0.0f, 1.0f);
+}
+inline float GrindPress(float press_m) {
+    return std::isfinite(press_m)
+               ? std::clamp((press_m - GrindPressFromM) / (GrindPressFullM - GrindPressFromM),
+                            0.0f, 1.0f)
+               : 0.0f;
+}
+inline float GrindLevel(float along, float press_m = 0.0f) {
+    const float u = GrindSlide(along);
+    return u > 0.0f ? std::min(std::pow(u, GrindWasPower),
+                               std::pow(u, GrindSlowPower) *
+                                   (1.0f + GrindPressLift * GrindPress(press_m)))
+                    : 0.0f;
+}
+// The loop's rate for that force (silent: the lazy one).
+inline float GrindRate(float along, float press_m = 0.0f) {
+    const float u = GrindSlide(along);
+    const float force = u > 0.0f ? std::clamp(0.65f * u + 0.5f * GrindPress(press_m), 0.0f, 1.0f)
+                                 : 0.0f;
+    return std::clamp(GrindRateLazy + (GrindRateHard - GrindRateLazy) * force, GrindRateLazy,
+                      GrindRateHard);
 }
 
 // A pool of the game's SoundType 1 ids (at most Max; vr.ini: comma separated).
@@ -250,6 +305,7 @@ struct Sample {
     Vec3 normal{};
     Vec3 v{};
     Surface surface{Surface::Steel};
+    float press{0.0f}; // m the two are pushed into each other (0: not known, a bare touch)
 };
 
 struct Out {
@@ -257,6 +313,7 @@ struct Out {
     std::int32_t id{-1}; // the sound to play now (-1: none)
     float speed{0.0f};   // m/s: into the blade (tap), along it (scrape)
     float grind{0.0f};   // 0..1: the grind's level now (GrindLevel; 0: not sliding)
+    float grind_rate{1.0f}; // the loop's rate for its force (GrindRate)
 };
 
 // Each kind's pool in turn, never the one just played (unless it is the only one).
@@ -292,15 +349,20 @@ public:
     Out Step(const Sample& s, const Settings& set, bool grinding = false) {
         Out out = Decide(s, set, grinding);
         out.grind = grind;
+        out.grind_rate = grind_rate;
         return out;
     }
     float Grind() const { return grind; }
+    float GrindRate() const { return grind_rate; }
 
 private:
     Out Decide(const Sample& s, const Settings& set, bool grinding) {
         Out out{};
         since_sound += s.dt;
         since_stroke += s.dt;
+        since_rub += s.dt;
+        since_tap += s.dt;
+        rub = std::max(0.0f, rub - GrindClinkRubFade * s.dt);
         if (s.surface != Surface::Steel) {
             grind = 0.0f;
         }
@@ -343,18 +405,30 @@ private:
         const float came_in = prev_into;
         prev_into = into;
         // Sliding along it (not struck into it): it grinds.
-        grind = along >= SlideSpeed && along >= into ? GrindLevel(along) : 0.0f;
+        const bool sliding = along >= SlideSpeed && along >= into;
+        grind = sliding ? GrindLevel(along, s.press) : 0.0f;
+        // In the middle of a rub (GrindClinkRubS): a clink is a real knock, and not one right
+        // after the last (GrindClinkSpeed, GrindClinkGapS).
+        const bool rubbing = since_rub <= GrindClinkHoldS;
+        if (sliding) {
+            grind_rate = BladeSound::GrindRate(along, s.press); // (held through a brief gap)
+            rub = std::min(rub + (1.0f + GrindClinkRubFade) * s.dt, GrindClinkRubS);
+            if (rub >= GrindClinkRubS) {
+                since_rub = 0.0f;
+            }
+        }
+        const bool tap = into >= TapSpeed && into >= TapIntoPerAlong * along &&
+                         (!rubbing || (into >= GrindClinkSpeed && since_tap >= GrindClinkGapS));
         if (fresh) {
             EndStroke();
             if (along >= GlanceSpeed && along > into) {
                 // A hit that glances off along the blade: a scrape at once.
                 return Stroke(set, along, dir);
             }
-            if (into >= TapSpeed && into >= TapIntoPerAlong * along) {
+            if (tap) {
                 return Play(Kind::Tap, set.tap, into, false);
             }
-        } else if (into >= TapSpeed && came_in < RestrikeFromSpeed &&
-                   into >= TapIntoPerAlong * along) {
+        } else if (tap && came_in < RestrikeFromSpeed) {
             // Still touching, struck again: a tap (not a slide's jitter: into the blade).
             return Play(Kind::Tap, set.tap, into, false);
         }
@@ -414,6 +488,9 @@ private:
         if (stroke) {
             since_stroke = 0.0f;
         }
+        if (k == Kind::Tap) {
+            since_tap = 0.0f;
+        }
         return out;
     }
     void EndStroke() {
@@ -434,7 +511,11 @@ private:
     float gap{0.0f};
     float since_sound{10.0f};
     float since_stroke{10.0f};
+    float rub{0.0f};         // s of sliding lately (GrindClinkRubS: a rub)
+    float since_rub{10.0f};  // s since the two were last in a rub (GrindClinkHoldS)
+    float since_tap{10.0f};   // s since the last tap (GrindClinkGapS)
     float grind{0.0f}; // the grind's level (held through a brief gap)
+    float grind_rate{1.0f}; // ... and its loop's rate
 };
 
 } // namespace VR::BladeSound

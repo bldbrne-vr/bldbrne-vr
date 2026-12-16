@@ -3,7 +3,10 @@
 
 #pragma once
 
+#include <array>
+#include <atomic>
 #include <mutex>
+#include <string>
 #include "common/types.h"
 
 namespace Libraries::Net {
@@ -22,7 +25,7 @@ private:
     std::string default_gateway{};
     std::string netmask{};
     std::string ip{};
-    u32 external_ip{0};
+    std::atomic<u32> external_ip{0};
     u32 nat_type{0};
     std::mutex m_mutex;
 

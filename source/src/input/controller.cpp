@@ -131,6 +131,11 @@ PadLayers::Physical GameController::Physical() {
     return m_layers.PhysicalNow();
 }
 
+std::uint32_t GameController::InjectedButtons() {
+    std::lock_guard lock{m_state_mutex};
+    return m_layers.inj_buttons;
+}
+
 void GameController::SetPhysicalMirrorX(bool on) {
     std::lock_guard lock{m_state_mutex};
     if (!m_layers.SetMirrorX(on)) {

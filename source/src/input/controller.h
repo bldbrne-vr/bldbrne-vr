@@ -107,6 +107,9 @@ public:
     // The gamepad's and the keyboard's own buttons and sticks, without the presenter's, in one
     // read (any thread).
     PadLayers::Physical Physical();
+    // The injected layer's buttons now (the VR presenter's presses; on the flat screen only the
+    // tests' scripted pad, VR_COOP_PAD_FILE). Any thread.
+    std::uint32_t InjectedButtons();
     // Left-handed play's gameplay (the VR presenter): the gamepad's and the keyboard's (and the
     // mouse's) sideways stick values reach the game mirrored, as the world is (PadLayers::Shown);
     // off on menus and pages, which are never flipped. Any thread.

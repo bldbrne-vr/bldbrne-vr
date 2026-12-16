@@ -22,20 +22,9 @@ On first launch, Play shows the upscaler or reduced far shadows selected for you
 
 ## Building
 
-On Arch Linux:
+Build the emulator with the repository's Linux SDL build instructions and populated submodules. Build the launcher and benchmark runtime separately.
 
 ```sh
-sudo pacman -S --needed base-devel clang cmake ninja git python tk openal sndio alsa-lib libpulse \
-    libx11 libxext libxcursor libxi libxss libxtst libxrandr libusb util-linux-libs \
-    vulkan-headers vulkan-icd-loader fontconfig
-git submodule update --init --recursive --depth 1
-```
-
-Run these from the `source` folder. They build the emulator, then the launcher and the benchmark runtime.
-
-```sh
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
-cmake --build build --target shadps4 --parallel
 cmake -S launcher -B build-launcher -DCMAKE_BUILD_TYPE=Release
 cmake --build build-launcher --parallel
 cmake --install build-launcher --prefix "$PWD/linux-launcher"
@@ -44,43 +33,6 @@ cmake --build build-mock --target benchmark_xr --parallel
 python3 launcher/linux/smoke_test.py linux-launcher
 xvfb-run -a python3 launcher/linux/smoke_pointer.py linux-launcher
 ```
-
-### Faster play build
-
-`linux-play` leaves out the log file and links with ThinLTO (it needs `lld`). It also runs without PGO; with a profile of your own it is faster still. The renderer's hottest code is arranged by what the training run did, so play through a few areas while it records:
-
-```sh
-cmake --preset linux-pgo-train && cmake --build Build/linux-pgo-train --target shadps4
-# Run Build/linux-pgo-train/shadps4 in place of the package's shadps4 with these two set, and play
-# until the time is over: LLVM_PROFILE_FILE=$PWD/train-%p.profraw VR_PGO_DUMP_AFTER_S=300
-llvm-profdata merge -o linux.profdata train-*.profraw
-cmake --preset linux-pgo && cmake --build Build/linux-pgo --target shadps4
-```
-
-A profile fits the source and the options it was made with. Make a new one after larger changes. PGO needs Clang's profile runtime (Arch: `compiler-rt`).
-
-### For older systems
-
-A program needs at least the glibc it was linked with. To build on a new distribution for older ones, unpack an older one's headers and libraries into a folder and use the toolchain file. No container is needed and nothing is installed:
-
-```sh
-scripts/linux_sysroot.py ../linux-sysroot      # Ubuntu 22.04's, checked against its package lists
-cmake --preset linux-play -B build --toolchain cmake/LinuxPortable.cmake -DBBVR_LINUX_SYSROOT=$(realpath ../linux-sysroot)
-cmake --build build --target shadps4 --parallel
-```
-
-The result runs with glibc 2.35 and later (Ubuntu 22.04, Debian 12, Fedora 36) and has the C++ library in it. The launcher, the benchmark runtime and the upscaler bridges take the same two options. The script needs `bsdtar` (libarchive).
-
-### Where the Linux code is
-
-| Place | What |
-|---|---|
-| `src/platform/linux/` | The emulator's own Linux code. Shared files reach it through small `__linux__` blocks |
-| `launcher/linux/` | The launcher and packaging |
-| `tools/linux_checks/` | Small stand-alone checks, also run by `.github/workflows/linux.yml` |
-| `cmake/CMakeLinuxPresets.json`, `cmake/LinuxPortable.cmake`, `scripts/linux_sysroot.py` | The presets and the build for older systems |
-
-### Portable archive
 
 Use `python3 launcher/linux/package.py --help` for the portable packaging inputs. Use the same release fixture and license directory as the Windows packaging job. Packaging uses GNU readelf from binutils to record binary requirements. The packager verifies the benchmark save manifest and the pinned upstream Linux Real-ESRGAN archive. Set `-DBBVR_VERSION=<release>` when configuring the launcher for distribution.
 
@@ -93,3 +45,19 @@ The launcher smoke test uses disposable game metadata and a recording executable
 Fetch the pinned NVIDIA SDK with `python3 tools/upscalers/fetch_temporal_dependencies.py --provider dlss-linux`. Configure the project's `adapted/dlss_bridge` with `DLSS_SDK_ROOT` pointing to the verified `local/dependencies/dlss-linux` tree and `VR_DLSS_PROJECT_ID=912f2bf4-a4f6-52b1-ab87-390c03f12ff9`. Build `adapted/fsr4_bridge` against Linux Vulkan headers and loader. Both source directories are under `tools/upscalers`. Pass the resulting shared libraries, verified SDK tree, and the Windows release's FSR shader manifest to the packager. It checks the shader assets against that manifest and includes the guarded pass 11 for every preset and height tier.
 
 For FSR 3.1.5 use FireBurn/FSR-Vulkan at c64f093404125e960813f95f1996c14780f0dd69. Set `FSR31_SOURCE` to that checkout, put DXC and spirv-val on PATH and run `adapted/fsr31_bridge/build_ldr.py` using Python. Configure `adapted/fsr31_bridge` with `-DFSR31_SOURCE=<checkout> -DFSR31_PRODUCTION=ON`, build and run ctest. The package takes the resulting shared library and the release FSR 3.1.5 license directory.
+
+## Runtime checks and CPU placement
+
+This tree selectively adapts mkooner’s [Linux improvements](https://github.com/bldbrne-vr/bldbrne-vr/pull/49), [tracking recovery](https://github.com/bldbrne-vr/bldbrne-vr/pull/51) and [Sense controller fix](https://github.com/bldbrne-vr/bldbrne-vr/pull/52). The reviewed heads were `b54d9fb4`, `b9acb1a3` and `0e0a6a35`.
+
+- On Linux with Monado, a grip with a valid pose and tracked orientation can bridge up to 350 ms of missing tracking using successive positions. Set `BBVR_HAND_RECOVERY=0` to compare against native samples alone. Check each hand, loss of tracking, refocus, recentering and the first movement after the hand becomes visible again.
+- Test PS VR2 Sense controllers connected both before and during startup. In VR, SDL should ignore the two Sense gamepad IDs. A separate gamepad should still turn normally. Flat mode keeps the original SDL behavior.
+- Check startup on X11 and Wayland, native stereo and DIBR, a graphics restart, and two launches sharing a shader folder. The second process should fall back to memory if the first still holds the lock after three seconds.
+- Linux Clang builds can opt into `BBVR_PGO=GENERATE` and `USE` with a Linux-trained `BBVR_PGO_PROFILE`. Profile use requires LLD. Release builds do not turn this on automatically.
+
+For a CPU comparison, completely exit the launcher before each run. Keep the headset rate, resolution, route and warm shader cache the same. Alternate baseline and experiment runs. Compare CPU frame times, slow frames and missed refreshes.
+
+- On Windows, start the launcher from PowerShell with `$env:BBVR_RENDER_L3='1'`. Look for three `Render L3:` lines in `user/log/render-diagnostics.txt` with different CPU set IDs for Stage B, the command processor and the recorder. The selected cores share a last-level cache and NUMA node. Windows can still schedule other work there. Hybrid, restricted and unsupported topologies retain normal scheduling. Set `$env:BBVR_RENDER_L3='0'` for the baseline.
+- On Linux, use `BBVR_RENDER_L3=1 ./Bldbrne-VR` to test affinity on a CPU with at least three L3 groups. The renderer shares one group, the main game threads use another, and other named threads stay outside the renderer group. A restricted CPU mask or missing topology data disables this experiment. Omit the variable for the baseline.
+
+To run the portable logic checks from the repository root, use `clang++ -std=c++23 -I src tests/test_vr_port_standalone.cpp -o /tmp/bbvr-layout-test && /tmp/bbvr-layout-test`. This exercises the controller and CPU decisions without changing thread affinity.

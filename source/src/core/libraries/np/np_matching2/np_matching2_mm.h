@@ -8,6 +8,7 @@
 #include <string_view>
 #include <vector>
 
+#include "common/polyfill_thread.h"
 #include "common/types.h"
 #include "core/libraries/np/np_matching2/np_matching2.h"
 
@@ -91,6 +92,9 @@ s32 MmKickoutRoomMember(OrbisNpMatching2ContextId ctx_id, OrbisNpMatching2Reques
 u32 GetMmServerAddr();
 u16 GetMmServerUdpPort();
 
-bool RequestSignalingInfos(std::string_view target_online_id, u32* out_addr, u16* out_port);
+struct PeerInfo;
+void RequestPeerAddress(PeerInfo& peer, std::string_view name);
+bool RequestSignalingInfos(std::string_view target_online_id, u32* out_addr, u16* out_port,
+                           std::stop_token stop = {});
 
 } // namespace Libraries::Np::NpMatching2

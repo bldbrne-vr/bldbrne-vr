@@ -63,6 +63,13 @@ std::string Game();
 // can send it when two PCs do not connect (the user, 2026-12-13). A new file each launch, the
 // last one's kept as coop.previous.txt; never the password. Independent of NO_LOGS.
 void WriteCoop(std::string_view message) noexcept;
+// Internet (IPv4) addresses in `text` masked for logs players share (the user, 2026-12-14:
+// "we should obfuscate the IPs in the logs"): "73.x.x.x~5c1e", the tag a hash of the whole address
+// with a salt picked fresh each run (one log can still tell two addresses apart or match them;
+// the address cannot be read back and two runs cannot be linked). Home-network, loopback, link-local
+// and the providers' shared 100.64/10 addresses stay as they are (nothing personal; they show a
+// second router or a shared address in front).
+std::string MaskAddresses(std::string_view text);
 // log/headset.json: the size each eye's image the headset asks for, written at every start (the
 // launcher warns when it is too large to render). Replaces the previous launch's file.
 void WriteHeadset(std::string_view system, unsigned width0, unsigned height0, unsigned width1,

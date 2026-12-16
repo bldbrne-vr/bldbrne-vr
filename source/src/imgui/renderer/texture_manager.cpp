@@ -47,6 +47,12 @@ RefCountedTexture RefCountedTexture::DecodePngFile(std::filesystem::path path) {
     return RefCountedTexture(core);
 }
 
+RefCountedTexture RefCountedTexture::FromRgba(std::vector<u8> rgba, u32 width, u32 height) {
+    const auto core = new Inner;
+    Core::TextureManager::UploadRgba(std::move(rgba), width, height, core);
+    return RefCountedTexture(core);
+}
+
 RefCountedTexture::RefCountedTexture() : inner(nullptr) {}
 
 RefCountedTexture::RefCountedTexture(const RefCountedTexture& other) : inner(other.inner) {
@@ -103,6 +109,8 @@ struct Job {
     Inner* core;
     std::vector<u8> data;
     std::filesystem::path path;
+    u32 raw_width = 0; // non-zero: `data` is raw RGBA8 of raw_width x raw_height, no PNG
+    u32 raw_height = 0;
 };
 
 struct UploadJob {
@@ -148,12 +156,26 @@ void WorkerLoop() {
                 g_job_list_mtx.unlock();
                 break;
             }
-            auto [core, png_raw, path] = std::move(g_job_list.front());
+            auto [core, png_raw, path, raw_width, raw_height] = std::move(g_job_list.front());
             g_job_list.pop_front();
             g_job_list_mtx.unlock();
 
             if (EmulatorSettings.IsVkCrashDiagnosticEnabled()) {
                 // FIXME: Crash diagnostic hangs when building the command buffer here
+                continue;
+            }
+
+            if (raw_width != 0 && raw_height != 0 &&
+                png_raw.size() == static_cast<size_t>(raw_width) * raw_height * 4) {
+                auto texture = Vulkan::UploadTexture(png_raw.data(), vk::Format::eR8G8B8A8Unorm,
+                                                     raw_width, raw_height, png_raw.size());
+                core->upload_data = texture;
+                core->width = raw_width;
+                core->height = raw_height;
+                std::unique_lock upload_lk{g_upload_mtx};
+                g_upload_list.emplace_back(UploadJob{
+                    .core = core,
+                });
                 continue;
             }
 
@@ -217,6 +239,19 @@ void DecodePngFile(std::filesystem::path path, Inner* core) {
     Job job{
         .core = core,
         .path = std::move(path),
+    };
+    std::unique_lock lk{g_job_list_mtx};
+    g_job_list.push_back(std::move(job));
+    g_worker_cv.notify_one();
+}
+
+void UploadRgba(std::vector<u8> rgba, u32 width, u32 height, Inner* core) {
+    ++core->count;
+    Job job{
+        .core = core,
+        .data = std::move(rgba),
+        .raw_width = width,
+        .raw_height = height,
     };
     std::unique_lock lk{g_job_list_mtx};
     g_job_list.push_back(std::move(job));

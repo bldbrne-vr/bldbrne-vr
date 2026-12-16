@@ -27,8 +27,14 @@ inline Page::View MakePage(const Model& m, const Page::Glyphs& glyphs = {},
             v.rows[i] = {true,        dest ? dest->name : "Unavailable", "", Widget::Action, 0, 0.f,
                          m.focus == i};
         }
-        v.help = m.Count() ? "Travel and refill. Grips change destination pages."
-                           : "No available destinations.";
+        // (The grips in VR; a gamepad's own tab buttons, L1 / R1 or LB / RB, on the flat screen.)
+        const bool grips = glyphs.prev == "LG" || glyphs.prev == "RG";
+        v.help = !m.Count() ? "No available destinations."
+                 : grips    ? "Travel and refill. Grips change destination pages."
+                            : "Travel and refill. " + glyphs.prev + " / " + glyphs.next +
+                                  " change destination pages.";
+        if (m.Count() && m.offer.partner)
+            v.help = "Travel and refill. Your partner comes too.";
     } else {
         constexpr std::array<const char*, 4> labels{"Rest", "Travel", "Hunter's Dream", "Leave"};
         constexpr std::array<const char*, 4> help{
@@ -38,9 +44,18 @@ inline Page::View MakePage(const Model& m, const Page::Glyphs& glyphs = {},
         for (int i = 0; i < 4; ++i)
             v.rows[i] = {true, labels[i], "", Widget::Action, 0, 0.f, m.focus == i, m.Enabled(i)};
         v.help = help[m.focus];
-        // (The host of a co-op with friends: no Rest, see Offer::rest.)
-        if (!m.offer.rest && m.focus == 1)
-            v.help = "Travel to a lit lamp. Your partner comes too. No Rest in co-op.";
+        // (The host of a co-op with friends: the partner follows a Rest and a Travel; after the
+        // Dream he is brought back in when the host comes out.)
+        if (m.offer.partner && m.focus == 0)
+            v.help = "Refill, restore health and respawn enemies. Your partner comes too.";
+        else if (m.offer.partner && m.focus == 1)
+            v.help = "Travel to a lit lamp. Your partner comes too.";
+        else if (m.offer.partner && m.offer.dream && m.focus == 2)
+            v.help = "Each goes to their own Dream. Leave by a lamp to meet again.";
+        else if (!m.offer.rest && m.focus == 1)
+            v.help = "Travel to a lit lamp. No Rest here.";
+        else if (!m.offer.dream && m.focus == 3)
+            v.help = "Leave the lamp. The Hunter's Dream is closed here.";
     }
     v.keys = {{KeyGlyph::DpadUD, "Select"}, {KeyGlyph::Confirm, "OK"}, {KeyGlyph::Back, "Return"}};
     return v;

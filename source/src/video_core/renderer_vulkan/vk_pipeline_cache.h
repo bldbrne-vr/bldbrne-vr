@@ -64,6 +64,18 @@ namespace MergedEyes {
 class Compiler;
 }
 
+// Capture before sharing the descriptor layout and its flattened user data.
+// The output locations and position dependencies belong to the translation.
+struct ShaderOutputs {
+    u64 locations{};
+    PositionInputs position{};
+
+    ShaderOutputs() = default;
+    explicit ShaderOutputs(const Shader::Info& info)
+        : locations{info.vertex_output_locations},
+          position{info.native_camera_buffers, info.native_projection_buffers} {}
+};
+
 struct Program {
     struct Module {
         vk::ShaderModule module;
@@ -72,7 +84,7 @@ struct Program {
         // hash, its meta's and binary's name; never 0, unique in the program. The index in
         // `modules` is only where the lookups find it.
         u64 id{};
-        u64 vertex_output_locations{};
+        ShaderOutputs outputs{};
         std::shared_ptr<const Shader::Gcn::FetchShaderSnapshot> fetch_snapshot;
         u32 fetch_snapshot_tries{}; // failed snapshot lookups: retried every 64th selection
         // Its own resources, when its translation declared others than the program's `info`
@@ -125,20 +137,20 @@ struct Program {
         : info{stage, l_stage, params} {}
 
     void AddPermut(vk::ShaderModule module, Shader::StageSpecialization&& spec, u64 id,
-                   u64 vertex_output_locations, std::shared_ptr<Shader::Info> own = {}) {
+                   ShaderOutputs outputs, std::shared_ptr<Shader::Info> own = {}) {
         spec.info = own ? own.get() : &info;
-        modules.emplace_back(module, std::move(spec), id, vertex_output_locations);
+        modules.emplace_back(module, std::move(spec), id, outputs);
         modules.back().info = std::move(own);
         PerfMemo::BumpShaderPermutationEpoch();
     }
 
     void InsertPermut(vk::ShaderModule module, Shader::StageSpecialization&& spec,
-                      size_t perm_idx, u64 id, u64 vertex_output_locations,
+                      size_t perm_idx, u64 id, ShaderOutputs outputs,
                       std::shared_ptr<Shader::Info> own = {}) {
         // The deserializer's temporary Program may be destroyed as soon as this returns.
         spec.info = own ? own.get() : &info;
         modules.resize(std::max(modules.size(), perm_idx + 1)); // <-- beware of realloc
-        modules[perm_idx] = {module, std::move(spec), id, vertex_output_locations};
+        modules[perm_idx] = {module, std::move(spec), id, outputs};
         modules[perm_idx].info = std::move(own);
         PerfMemo::BumpEpoch();
     }
@@ -179,6 +191,7 @@ struct PipelineSelection {
     std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
     GraphicsPipelineKey graphics_key{};
     u64 vertex_output_locations{};
+    GraphicsPositionInputs positions{};
     u32 vr_probe_mode{};
     Shader::VrMotion vr_motion{};
     u32 vr_fs_cut{};
@@ -187,6 +200,13 @@ struct PipelineSelection {
     std::optional<u64> prepared_vertex_hash;
     // Preparation workers only: their camera (null: VR::DrawFrameRecord, as before).
     const VR::CameraRecord* camera{};
+
+    void SetOutputs(Shader::Stage stage, Shader::LogicalStage logical, const ShaderOutputs& outputs) {
+        if (logical == Shader::LogicalStage::Vertex) {
+            vertex_output_locations = outputs.locations;
+        }
+        positions.Set(stage, outputs.position);
+    }
 };
 
 // An owned stage request. Runtime values are supplied by the draw selector, including
@@ -222,7 +242,6 @@ struct PrepProgramResult {
     vk::ShaderModule module{};
     std::optional<Shader::Gcn::FetchShaderData> fetch;
     std::shared_ptr<const Shader::Gcn::FetchShaderSnapshot> fetch_source;
-    u64 vertex_output_locations{};
 };
 // One preparation worker's reusable whole-draw selection state (steady state allocates
 // nothing per draw except the StageSpecialization's fetch copy).
@@ -622,7 +641,9 @@ private:
                            const Shader::RuntimeInfo& runtime,
                            const Shader::Backend::Bindings& start);
     static u64 PrepVerifyInterval();
-    std::optional<PrepProgramResult> PrepareProgramLocked(const PrepStageRequest& request, PrepWorker& worker);
+    std::optional<PrepProgramResult> PrepareProgramLocked(const PrepStageRequest& request,
+                                                         PrepWorker& worker,
+                                                         PipelineSelection* selected);
     bool PrepareGraphicsStage(PipelineSelection& selection, Shader::Stage stage, Shader::LogicalStage logical,
                               Shader::Backend::Bindings& binding, u32 view_mask, PrepGraphicsContext& prep);
 
@@ -757,6 +778,7 @@ private:
         std::array<Shader::RuntimeInfo, MaxShaderStages> runtime_infos{};
         std::array<vk::ShaderModule, MaxShaderStages> modules{};
         std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
+        GraphicsPositionInputs positions{};
         GraphicsPipeline::SerializationSupport graphics_sdata{};
         ComputePipeline::SerializationSupport compute_sdata{};
         std::unique_ptr<GraphicsPipeline> graphics{};

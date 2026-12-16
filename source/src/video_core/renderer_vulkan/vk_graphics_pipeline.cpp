@@ -40,8 +40,9 @@ GraphicsPipeline::GraphicsPipeline(
     std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader_,
     std::span<const vk::ShaderModule> modules, SerializationSupport& sdata, bool preloading,
-    u64 vertex_output_locations)
+    GraphicsPositionInputs positions, u64 vertex_output_locations)
     : Pipeline{instance, scheduler, desc_heap, profile, pipeline_cache}, key{key_},
+      position_inputs{positions},
       fetch_shader{std::move(fetch_shader_)} {
     // A motion variant: its fragment permutation's flag, compiled or preloaded (the warm-up
     // passes the loaded permutations' own runtime infos). Without a fragment program that slot

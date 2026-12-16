@@ -44,6 +44,13 @@ struct Sample {
     bool grip_local{};
     Vec3 grip_offset{};
     Anatomy body{};
+    // A co-op partner's body (coop_down.h PartnerBody, in tracking space): his capsule ends in
+    // point pairs 2i, 2i+1 (PartnerCapsules), unused pairs far away. A stab there gives him the vial.
+    Anatomy partner{};
+    std::uint64_t partner_token{};
+    bool partner_down{};
+    bool partner_full{};
+    bool partner_fallback{};
 };
 struct Capsule { int a,b; float radius; VialZones::Zone zone; const char* label; float width{}, depth{}; float margin{.02f}; };
 inline constexpr std::array<Capsule, 23> Capsules{{
@@ -91,6 +98,21 @@ inline constexpr std::array<Capsule, 15> LeftArmCapsules{{
     {27,28,.08f,VialZones::Zone::Lap,"seated left thigh / knee"},
     {29,30,.08f,VialZones::Zone::Lap,"seated right thigh / knee"},
 }};
+// The partner's body: one table of his capsules' ends (their own radii vary, 5-20 cm: 12 cm with
+// the margin is a touch of the body, as the hunter's own torso).
+inline constexpr std::array<Capsule, 15> PartnerCapsules{{
+    {0,1,.12f,VialZones::Zone::Body,"partner"},{2,3,.12f,VialZones::Zone::Body,"partner"},
+    {4,5,.12f,VialZones::Zone::Body,"partner"},{6,7,.12f,VialZones::Zone::Body,"partner"},
+    {8,9,.12f,VialZones::Zone::Body,"partner"},{10,11,.12f,VialZones::Zone::Body,"partner"},
+    {12,13,.12f,VialZones::Zone::Body,"partner"},{14,15,.12f,VialZones::Zone::Body,"partner"},
+    {16,17,.12f,VialZones::Zone::Body,"partner"},{18,19,.12f,VialZones::Zone::Body,"partner"},
+    {20,21,.12f,VialZones::Zone::Body,"partner"},{22,23,.12f,VialZones::Zone::Body,"partner"},
+    {24,25,.12f,VialZones::Zone::Body,"partner"},{26,27,.12f,VialZones::Zone::Body,"partner"},
+    {28,29,.12f,VialZones::Zone::Body,"partner"},
+}};
+// No pose or direction of fall. With the default 2 cm margin this gives
+// 48 cm horizontally and 30 cm vertically, centred on the fallback point.
+inline constexpr Capsule DownedPartnerFallback{0,1,.28f,VialZones::Zone::Body,"partner",.46f,.46f};
 inline Vec3 Nearest(Vec3 p, Vec3 a, Vec3 b) {
     const Vec3 d=b-a;
     return a+d*std::clamp(Body::Dot(p-a,d)/std::max(Body::Dot(d,d),1e-9f),0.f,1.f);
@@ -194,7 +216,7 @@ private:
 };
 // The stab gate over one capsule table (Capsules: the left hand's Blood Vial; LeftArmCapsules:
 // the right hand's empty syringe).
-template <const auto& Table>
+template <const auto& Table, bool IsPartner = false>
 class GateFor {
 public:
     void Reset() { const auto until=cooldown_until_; *this={}; cooldown_until_=until; }
@@ -214,7 +236,10 @@ public:
         const float dt=float(s.ns-last_.ns)*1e-9f;
         const bool initialize=!last_.valid || dt<=0 || dt>.25f || last_.space!=s.space ||
                               Body::Length(s.tip-last_.tip)>.5f;
-        const bool resume=interrupted_ && !initialize;
+        // A change of shape must not turn a stationary vial into a new contact.
+        const bool flat=IsPartner && s.partner_down && s.partner_fallback;
+        const bool shape_changed=IsPartner && flat!=(last_.partner_down && last_.partner_fallback);
+        const bool resume=(interrupted_ || shape_changed) && !initialize;
         interrupted_=false;
         if(initialize) { needs_exit_={}; outside_={}; approach_ns_={}; }
         if(resume) { outside_={}; approach_ns_={}; }
@@ -223,12 +248,15 @@ public:
         const float inv_dt=dt>0 ? 1.f/dt : 0.f;
         const Vec3 own=motion*inv_dt-velocity_[4];
         const float speed=Body::Length(own);
-        const auto [x,y,z]=GetTorsoAxes(s.body);
+        // Partner points are capsule pairs, not skeleton joints. Keep the flat target level.
+        const auto [x,y,z]=IsPartner ? TorsoAxes{} : GetTorsoAxes(s.body);
+        const Capsule* shapes=flat ? &DownedPartnerFallback : Table.data();
+        const std::size_t count=flat ? 1 : Table.size();
         std::array<bool,VialZones::ZoneCount> outside_zone{};
         outside_zone.fill(true);
         margin_scale=std::clamp(margin_scale,.5f,2.f);
-        for(std::size_t i=0;i<Table.size();++i) {
-            const auto& c=Table[i];
+        for(std::size_t i=0;i<count;++i) {
+            const auto& c=shapes[i];
             if(c.zone==VialZones::Zone::Lap && !s.body.seated) continue;
             const float margin=c.margin*margin_scale;
             // Skin padding and the headset/lap envelope are measured in room metres.
@@ -312,5 +340,6 @@ private:
     std::array<float,Table.size()> approach_speed_{};
 };
 using Gate = GateFor<Capsules>;
+using PartnerGate = GateFor<PartnerCapsules, true>;
 using LeftArmGate = GateFor<LeftArmCapsules>;
 } // namespace VR::VialContact

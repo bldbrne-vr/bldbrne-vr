@@ -91,6 +91,37 @@ template <class ReadFlag> bool Available(const Lamp& lamp, ReadFlag&& flag) {
     const std::optional<bool> lit = flag(lamp.Lit()), blocked = flag(lamp.Blocked());
     return lit && *lit && blocked && !*blocked;
 }
+// Scanning all map objects is expensive. If none of the lamps were loaded yet,
+// retry once automatically, then only on an explicit interaction.
+struct CoopLampSearch {
+    std::int64_t first{}, scanned{};
+    std::array<float, 3> at{};
+    bool retried_empty{};
+
+    // Called with a valid position and no known lamp in reach.
+    bool BeginIfDue(std::int64_t now, const std::array<float, 3>& pos, bool empty, bool pressed) {
+        if (!scanned) {
+            if (now - first < 3'000'000'000)
+                return false;
+        } else if (now - scanned < 2'000'000'000) {
+            return false;
+        } else if (empty) {
+            if (retried_empty && !pressed)
+                return false;
+        } else {
+            if (!pressed)
+                return false;
+            const float dx = pos[0] - at[0], dy = pos[1] - at[1], dz = pos[2] - at[2];
+            if (dx * dx + dy * dy + dz * dz <= 15.0f * 15.0f)
+                return false;
+        }
+        retried_empty = scanned != 0 && empty;
+        scanned = now;
+        at = pos;
+        return true;
+    }
+};
+
 inline constexpr int RowsPerPage = 5;
 struct TravelPage {
     Group group;
@@ -185,10 +216,21 @@ struct Offer {
     std::uint64_t serial{};
     int current{};
     std::vector<TravelPage> pages;
-    // Off for the host of a co-op with friends (core/vr/bloodborne_seamless.cpp keeps the partner
-    // through the travel; the user, 2026-12-13): a Rest brings every enemy back, which the game
-    // never allows with a partner in the world. Travel, the Dream and Leave stay.
+    // Whether the Rest row can be chosen. On for everyone since 2026-12-16 (the user: "allow rest
+    // as well (both in vr and flat - for the host - and to have the world reset/enemies etc)"):
+    // the host of a co-op with friends rests too, the world resets, and the partner follows the
+    // load (core/vr/bloodborne_seamless.cpp). Off greys the row (kept for a future block).
     bool rest{true};
+    // A partner is in the world (the co-op host's lamp): the help says the partner comes along.
+    bool partner{false};
+    // Whether the Hunter's Dream row can be chosen (on for every lamp today; kept for a future
+    // block). The co-op host's Dream: each player to their own, back together from a lamp.
+    bool dream{true};
+    // Our own lamp, no game box (the co-op host's: the game shows no lamp prompt with a partner
+    // here). It works whatever lamp_travel says: the gamepad third-person play style sets that off
+    // for the game's own lamp, which co-op never shows (the user, 2026-12-16: "make the co-op lamp
+    // work in VR third person too").
+    bool own{false};
 };
 // No guest pointers cross threads.
 class Model {
@@ -206,8 +248,10 @@ class Model {
                                           : static_cast<int>(offer.pages[page].destinations.size()))
                    : 4;
     }
-    // Every row but the Rest row with a partner in the world.
-    bool Enabled(int row) const { return travel || row != 0 || offer.rest; }
+    // Every row but a Rest or a Hunter's Dream the offer has off.
+    bool Enabled(int row) const {
+        return travel || (row == 0 ? offer.rest : row == 2 ? offer.dream : true);
+    }
     void Move(int delta) {
         const int n = Count();
         if (!n)
@@ -254,8 +298,10 @@ class Model {
 inline bool ValidRequest(const Offer& offer, const Request& request) {
     if (!offer.serial || request.serial != offer.serial)
         return false;
-    if (request.action == Action::Dream || request.action == Action::Leave)
+    if (request.action == Action::Leave)
         return true;
+    if (request.action == Action::Dream)
+        return offer.dream;
     if (request.action == Action::Rest)
         return offer.rest && request.destination == offer.current && ByReturnPoint(request.destination);
     if (request.action != Action::Travel)

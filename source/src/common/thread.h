@@ -29,11 +29,19 @@ void SetCurrentThreadPriority(ThreadPriority new_priority);
 /// Returns what Windows accepted: 2 speed and timers, 1 speed only, 0 nothing.
 int DisableProcessPowerThrottling();
 
+enum class RenderWorker { Other, StageB, CommandProcessor, Recorder };
+
 /// Windows: on CPUs with cores of different speed (Intel 12th generation and later), asks that the
 /// calling thread run on the fastest cores. A preference, not a pin: Windows still uses the other
 /// cores when the fast ones are busy. Where every core is the same (AMD, older Intel) nothing
-/// changes. Returns how many cores the thread now prefers, 0 when nothing changed.
-int PreferPerformanceCores();
+/// changes, except on a CPU of eight or more cores on more than one L3 (two-chiplet AMD): there the
+/// three workers get separate cores sharing one L3 (BBVR_RENDER_L3=1 forces that anywhere, =0 never).
+/// Returns how many cores the thread now prefers, 0 when nothing changed.
+int PreferPerformanceCores(RenderWorker worker = RenderWorker::Other);
+#ifdef _WIN32
+// True when the three-worker placement is on (split L3, or forced) with a usable CPU layout.
+bool RenderL3Enabled();
+#endif
 
 void SetCurrentThreadName(const char* name);
 
@@ -44,7 +52,7 @@ bool AccurateSleep(std::chrono::nanoseconds duration, std::chrono::nanoseconds* 
 
 /// Sleeps until `deadline` with sub-millisecond accuracy whatever the process's timer resolution:
 /// on Windows a high-resolution waitable timer (one per thread) to `spin` before it, then a spin;
-/// elsewhere sleep_until. (2026-11-21: a plain sleep here can overshoot by a 15.6 ms timer tick.)
+/// on Linux sleep with reduced timer slack then spin for the tail. Elsewhere use sleep_until.
 void PreciseSleepUntil(std::chrono::steady_clock::time_point deadline,
                        std::chrono::nanoseconds spin = std::chrono::microseconds(300));
 

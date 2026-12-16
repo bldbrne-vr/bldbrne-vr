@@ -165,8 +165,8 @@ void MntPoints::Mount(const std::filesystem::path& host_folder, const std::strin
     ASSERT_MSG(base, "Mount: base path does not resolve to a backend: {}", host_folder.string());
     stack.push_back(std::move(base));
 
-    m_mnt_pairs.push_back(std::make_shared<const MntPair>(
-        host_folder, guest_folder_sanitized, read_only, std::move(stack), first_game_backend));
+    m_mnt_pairs.push_back(std::make_shared<const MntPair>(MntPair{
+        host_folder, guest_folder_sanitized, read_only, std::move(stack), first_game_backend}));
 }
 
 void MntPoints::Unmount(const std::filesystem::path& host_folder, const std::string& guest_folder) {

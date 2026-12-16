@@ -158,6 +158,7 @@ struct Job {
     GraphicsPipelineKey key{};
     u64 hash{};
     u64 vertex_output_locations{};
+    GraphicsPositionInputs positions{};
     std::array<const Shader::Info*, MaxShaderStages> infos{}; // the programs' shared Info
     std::array<Shader::RuntimeInfo, MaxShaderStages> runtime_infos{};
     std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
@@ -400,6 +401,7 @@ struct PipelineCache::AsyncPipelines {
         job->infos = selection.infos;
         job->runtime_infos = selection.runtime_infos;
         job->vertex_output_locations = selection.vertex_output_locations;
+        job->positions = selection.positions;
         job->fetch_shader = selection.fetch_shader;
         job->modules = selection.modules;
         for (u32 stage = 0; stage < MaxShaderStages; ++stage) {
@@ -904,7 +906,7 @@ struct PipelineCache::AsyncPipelines {
         auto pipeline = std::make_unique<GraphicsPipeline>(
             cache.instance, cache.scheduler, cache.desc_heap, cache.profile, job.key,
             *cache.pipeline_cache, job.infos, job.runtime_infos, job.fetch_shader, job.modules,
-            job.sdata, false, job.vertex_output_locations);
+            job.sdata, false, job.positions, job.vertex_output_locations);
         job.compile_ns = AsyncDetail::NowNs() - start;
         g_tolerate_pipeline_rejection = tolerate;
         compile_ns.fetch_add(job.compile_ns, std::memory_order_relaxed);
@@ -1276,6 +1278,7 @@ void PipelineCache::KickPreparedPipeline(const PrepGraphicsContext& context, u64
     job->hash = key_hash;
     job->runtime_infos = selected.runtime_infos;
     job->vertex_output_locations = selected.vertex_output_locations;
+    job->positions = selected.positions;
     job->fetch_shader = selected.fetch_shader;
     job->generation = context.generation;
     job->speculative = true;

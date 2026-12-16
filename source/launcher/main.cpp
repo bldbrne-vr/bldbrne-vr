@@ -1880,6 +1880,14 @@ struct App {
                     SaveIni();
                 SaveProfile();
                 updater->WaitExitThenApplyUpdates(*available);
+                // The updater cannot wait on this process (every update in
+                // velopack_Bldbrne-VR.log: "Failed to wait for process ... Access is denied"),
+                // so it starts swapping current\ about 3 s later whether we are gone or not. A
+                // launcher still closing (std::async tasks block their destructors) held current\
+                // open, the swap was refused for 10 s and the update gave up, reopening the old
+                // launcher (the user's 0.9.85 -> 0.9.86, 2026-12-15: two of three tries).
+                // Settings and paths are saved above: end now, current\ is free long before.
+                TerminateProcess(GetCurrentProcess(), 0);
                 quit = true;
             });
         ImGui::EndDisabled();

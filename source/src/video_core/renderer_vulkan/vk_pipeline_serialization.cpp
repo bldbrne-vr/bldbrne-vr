@@ -72,9 +72,11 @@ static const u32 OtherNamingKeyVersion = Vulkan::PipelineCachePolicy::PipelineKe
 static u32 ShaderBinaryVersionOf(const Shader::RuntimeInfo& runtime_info) {
     using namespace Vulkan::PipelineCachePolicy;
     const bool fragment = runtime_info.stage == Shader::Stage::Fragment;
-    // The geometry stage runs the vertex epilogue before every EmitVertex.
+    // Geometry runs the vertex epilogue before every EmitVertex. Native export
+    // shaders also contribute position masks to the draw's stereo flags.
     const bool epilogue = runtime_info.stage == Shader::Stage::Vertex ||
-                          runtime_info.stage == Shader::Stage::Geometry;
+                          runtime_info.stage == Shader::Stage::Geometry ||
+                          (runtime_info.native_stereo && runtime_info.stage == Shader::Stage::Export);
     // VR_EYE_SPEC (shader_recompiler/eye_spec.h): a native stereo graphics module made with the
     // eye-spec markers is another binary; a session with the switch neither loads one made
     // without them (correct, but no variant could share anything) nor the other way round.
@@ -220,7 +222,7 @@ void RegisterPipelineData(const GraphicsPipelineKey& key, u64 hash,
 void RegisterShaderMeta(const Shader::Info& info,
                         const std::optional<Shader::Gcn::FetchShaderData>& fetch_shader_data,
                         const Shader::StageSpecialization& spec, u64 perm_id, size_t perm_idx,
-                        u64 vertex_output_locations) {
+                        ShaderOutputs outputs) {
     if (!Storage::DataBase::Instance().IsOpened()) {
         return;
     }
@@ -243,7 +245,9 @@ void RegisterShaderMeta(const Shader::Info& info,
 
     spec.Serialize(ar);
     auto serialized_info = info;
-    serialized_info.vertex_output_locations = vertex_output_locations;
+    serialized_info.vertex_output_locations = outputs.locations;
+    serialized_info.native_camera_buffers = outputs.position.camera;
+    serialized_info.native_projection_buffers = outputs.position.projection;
     serialized_info.Serialize(ar);
 
     Storage::DataBase::Instance().Save(Storage::BlobType::ShaderMeta,
@@ -604,11 +608,13 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
         job.runtime_infos = load_runtime_infos;
         job.modules = selection.modules;
         job.fetch_shader = selection.fetch_shader;
+        job.positions = selection.positions;
         job.graphics_sdata = std::move(sdata);
     } else {
         it.value() = std::make_unique<GraphicsPipeline>(
             instance, scheduler, desc_heap, profile, selection.graphics_key, *pipeline_cache, selection.infos,
-            load_runtime_infos, selection.fetch_shader, selection.modules, sdata, true);
+            load_runtime_infos, selection.fetch_shader, selection.modules, sdata, true,
+            selection.positions);
     }
 
     selection.infos.fill(nullptr);
@@ -863,7 +869,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
 
     vk::ShaderModule module{};
 
-    const u64 vertex_output_locations = program->info.vertex_output_locations;
+    const ShaderOutputs outputs{program->info};
     std::shared_ptr<Shader::Info> own;
     std::unique_lock program_lock(programs_mutex);
     auto [it_pgm, new_program] = program_cache.try_emplace(program->info.pgm_hash);
@@ -907,10 +913,11 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
     }
     ++programs_generation;
     // Like a compile's selection: the pipeline is created with its stages' own runtime infos.
+    selection.positions.Set(spec.runtime_info.stage, outputs.position);
     load_runtime_infos[stage] = spec.runtime_info;
     load_starts[stage] = spec.start;
     it_pgm.value()->InsertPermut(module, std::move(spec), perm_idx, expected_id,
-                                vertex_output_locations, own);
+                                outputs, own);
 
     selection.infos[stage] = own ? own.get() : &it_pgm.value()->info;
     selection.modules[stage] = module;
@@ -1099,7 +1106,7 @@ void PipelineCache::WarmUp() {
             job.graphics = std::make_unique<GraphicsPipeline>(
                 instance, scheduler, desc_heap, profile, job.graphics_key, *pipeline_cache,
                 job.infos, job.runtime_infos, job.fetch_shader, job.modules, job.graphics_sdata,
-                true);
+                true, job.positions);
         }
         g_tolerate_pipeline_rejection = false;
     }); // joined between batches, with a short rest

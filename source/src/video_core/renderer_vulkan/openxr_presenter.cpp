@@ -8,6 +8,7 @@
 // https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
 // and meet the conditions of the licence you choose.
 
+#include "core/vr/coop_down.h"
 #include "core/vr/bloodborne_coop.h"
 #include "core/vr/graphics_settings.h"
 #include "core/vr/eye_distance.h"
@@ -217,8 +218,11 @@
 
 #ifdef ENABLE_OPENXR
 #ifdef __linux__
+#include "platform/linux/held_hand.h"
 #include <time.h>
+#ifndef XR_USE_TIMESPEC
 #define XR_USE_TIMESPEC
+#endif
 #endif
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
@@ -1998,6 +2002,12 @@ struct OpenXRPresenter::Impl {
                                      "runtime shares the graphics queue, as before");
         }
         xr_runtime = VrXrQueuePolicy::Classify(runtime.runtime_name);
+#ifdef __linux__
+        const auto* recovery = std::getenv("BBVR_HAND_RECOVERY");
+        recover_grips = runtime.runtime_name.find("Monado") != std::string::npos &&
+                        !(recovery && *recovery == '0');
+        ResetGripHistory();
+#endif
         runtime_y_menu = VR::YMenu::RuntimeUsesY(runtime.runtime_name);
         swapchain_mips = VrXrQueuePolicy::SwapchainMips(
             xr_runtime, std::getenv("VR_UI_NO_MIPS"), std::getenv("VR_SWAPCHAIN_MIPS"));
@@ -2257,7 +2267,7 @@ struct OpenXRPresenter::Impl {
         auto& runtime = Runtime();
         PFN_xrConvertTimespecTimeToTimeKHR convert{};
         if (!runtime.has_timespec_time ||
-            XR_FAILED(runtime.LoadFunction("xrConvertTimespecTimeToTimeKHR", convert))) {
+            XR_FAILED(runtime.LoadFunction("xrConvertTimespecTimeToTimeKHR", convert)) || !convert) {
             LOG_INFO(Render_Vulkan, "VR: XrTime offset vs steady_clock: not measured (the runtime "
                                     "has no XR_KHR_convert_timespec_time); XrTime taken as the "
                                     "steady clock");
@@ -2267,7 +2277,7 @@ struct OpenXRPresenter::Impl {
         for (auto& sample : samples) {
             timespec at{};
             sample.steady_before = SteadyNs();
-            clock_gettime(CLOCK_MONOTONIC, &at);
+            if (clock_gettime(CLOCK_MONOTONIC, &at) != 0) return;
             sample.steady_after = SteadyNs();
             XrTime time{};
             if (const XrResult r = convert(runtime.instance, &at, &time); XR_FAILED(r)) {
@@ -2979,6 +2989,9 @@ struct OpenXRPresenter::Impl {
                 const auto& changed =
                     *reinterpret_cast<const XrEventDataSessionStateChanged*>(&event);
                 session_state = changed.state;
+#ifdef __linux__
+                ResetGripHistory();
+#endif
                 state_since = std::chrono::steady_clock::now();
                 LOG_INFO(Render_Vulkan, "OpenXR session state {}",
                          SessionStateName(session_state));
@@ -3061,6 +3074,9 @@ struct OpenXRPresenter::Impl {
                 // Relearn them while preserving the smoothed pose through the transition.
                 finger_senses = {};
                 LogInteractionProfiles();
+#ifdef __linux__
+                ResetGripHistory();
+#endif
                 haptic_hz_refused = {};
                 RefreshHapticHz();
             } else if (event.type == XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB) {
@@ -3314,6 +3330,9 @@ struct OpenXRPresenter::Impl {
     // kept across frames moves or is dropped, and the camera tick is told (recenter_serial: the
     // new space serial).
     void ChangeSpace(const VR::Space::Shift& shift, XrSpace space) {
+#ifdef __linux__
+        ResetGripHistory();
+#endif
         if (space != XR_NULL_HANDLE && space != local_space) {
             if (retired_space != XR_NULL_HANDLE) {
                 xrDestroySpace(retired_space); // the one before: nothing holds it any more
@@ -4335,8 +4354,23 @@ struct OpenXRPresenter::Impl {
             sample.steady_ns - filter_weapon.ns < 250'000'000 &&
             VR::Body::Tremor::FlexibleWhip(filter_weapon.variation / 10, filter_weapon.form_b);
         std::array<VR::Body::TrackedHand,2> raw_hands{}, filtered_hands{};
+#ifdef __linux__
+        std::array<bool, 2> recovered{};
+        std::array<Linux::HeldHand::Vector, 2> recovered_velocity{};
+#endif
         for (size_t i = 0; i < spaces.size(); ++i) {
             LocateGrip(spaces[i], time, sample.hand[i]);
+#ifdef __linux__
+            if (recover_grips) {
+                const auto& h = sample.hand[i];
+                const bool usable = h.position_valid && h.orientation_valid &&
+                    h.orientation_tracked && VR::Body::IsFinite(h.q) &&
+                    VR::Body::Dot(h.q, h.q) > 0.5f && sample.head_valid &&
+                    session_state == XR_SESSION_STATE_FOCUSED;
+                recovered[i] = body_grips[i].Estimate(time, {h.p.x, h.p.y, h.p.z}, usable,
+                    h.position_tracked, h.velocity_valid, recovered_velocity[i]);
+            }
+#endif
             if (trace_filter) raw_hands[i] = sample.hand[i];
             sample.hand[i].trigger = body_analog[i]; // the previous XR frame's input sync
             sample.hand[i].grip = body_analog[2 + i];
@@ -4377,6 +4411,20 @@ struct OpenXRPresenter::Impl {
         ApplyMusicBoxHand(sample);
         ApplyFingerRig(sample, time);
         ApplyPhysicalLever(sample);
+#ifdef __linux__
+        // Only restore a live grip for arm rendering and swing motion. Keep the original
+        // tracking flags for gun reloads, two-hand grabs, bow, levers and finger gestures.
+        if (recover_grips) {
+            for (size_t i = 0; i < recovered.size(); ++i) {
+                auto& h = sample.hand[i];
+                if (!recovered[i] || (h.position_tracked && h.velocity_valid) ||
+                    (i == 1 && grip_adjust.Frozen()) || physical_lever_out.owns_grip[i]) continue;
+                const auto& v = recovered_velocity[i];
+                h.v = {v[0], v[1], v[2]};
+                h.velocity_valid = h.position_tracked = true;
+            }
+        }
+#endif
         const auto intent_hand = sample.hand[1];
         ApplyWeaponWeight(sample);
         if (weapon_weight_active) {
@@ -4474,6 +4522,17 @@ struct OpenXRPresenter::Impl {
         }
         if (++hand_filter_trace_frames%90==0) std::fflush(hand_filter_trace_file);
     }
+
+#ifdef __linux__
+    // The body and the controls locate at different XrTimes. Keep both histories
+    // on the XR thread, before handedness and weapon smoothing are applied.
+    bool recover_grips{};
+    std::array<Linux::HeldHand, 2> body_grips{}, swing_grips{};
+    void ResetGripHistory() {
+        body_grips = {};
+        swing_grips = {};
+    }
+#endif
 
     void LocateGrip(XrSpace space, XrTime time, VR::Body::TrackedHand& hand) {
         if (space == XR_NULL_HANDLE) {
@@ -4695,6 +4754,36 @@ struct OpenXRPresenter::Impl {
         // orientation itself).
         XrVector3f angular{};
         bool angular_valid{false};
+#ifdef __linux__
+        bool orientation_tracked{};
+        bool estimated_swing{};
+        XrVector3f swing_velocity{};
+        void RecoverSwing(Linux::HeldHand& history, XrTime time, bool usable) {
+            Linux::HeldHand::Vector v;
+            const VR::Body::Quat q{orientation.x, orientation.y, orientation.z, orientation.w};
+            const bool pose_ok = usable && pose_valid && orientation_tracked &&
+                                 VR::Body::IsFinite(q) && VR::Body::Dot(q, q) > 0.5f;
+            estimated_swing = history.Estimate(time, {position.x, position.y, position.z},
+                                               pose_ok, position_tracked, valid, v);
+            if (estimated_swing) swing_velocity = {v[0], v[1], v[2]};
+        }
+#endif
+        // Keep inferred motion out of grabs, menus, locomotion and other gestures.
+#ifdef __linux__
+        bool Measured() const { return valid && !estimated_swing; }
+        HandState ForSwing() const {
+            if (estimated_swing && !valid) {
+                auto result = *this;
+                result.velocity = swing_velocity;
+                result.valid = true;
+                return result;
+            }
+            return *this;
+        }
+#else
+        bool Measured() const { return valid; }
+        const HandState& ForSwing() const { return *this; }
+#endif
     };
 
     // Head pose and timing for motion gestures (LOCAL space, at the predicted display time).
@@ -4730,6 +4819,9 @@ struct OpenXRPresenter::Impl {
         const bool has_velocity = (velocity.velocityFlags & XR_SPACE_VELOCITY_LINEAR_VALID_BIT);
         hand.position_tracked = (location.locationFlags & tracked) == tracked;
         hand.valid = hand.position_tracked && has_velocity;
+#ifdef __linux__
+        hand.orientation_tracked = (location.locationFlags & XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT) != 0;
+#endif
         hand.orientation = location.pose.orientation;
         hand.orientation_valid =
             (location.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0;
@@ -5853,9 +5945,11 @@ struct OpenXRPresenter::Impl {
             page_test_opened = true;
             page.RequestOpen();
         }
-        if (page.PollOpen() && page_layer.Failed()) {
-            page.Close("its layer failed earlier"); // never an invisible page owning the input
-        } else if (page.IsOpen() && !page_input_owned) {
+        if (page.PollOpen(page_layer.Failed())) {
+            // A notice can give way to a full page without an intervening hidden frame.
+            ResetPagePlacement();
+        }
+        if (page.IsOpen() && !page_input_owned) {
             page_input_owned = true;
             // A gamepad play style opens on the gamepad's button names (the death choice opens
             // by itself, before any press could tell which controller is in your hands).
@@ -5872,11 +5966,10 @@ struct OpenXRPresenter::Impl {
             page_point_pace = page_other_pace = page_grip_l_pace = page_grip_r_pace = {};
             page_armed = false;
             page_dir = -1;
-            page_placed_logged = false;
             page_pointer_active = page_ray_seen = false;
             SwitchContext(raw, "VR page", true);
         }
-        if (page.IsOpen() && !VR::SoftSave::Mailbox().Prompt() && !menu_open && menu_closed_time > 0.3f) {
+        if (page.IsOpen() && !menu_open && menu_closed_time > 0.3f) {
             page.GameMenuClosed(); // the game left its menu under the page
         }
         if (!page.IsOpen() && (page_input_owned || page_close_all)) {
@@ -5982,14 +6075,21 @@ struct OpenXRPresenter::Impl {
         const VR::Vec3 forward =
             head_ok ? VR::Rotate(FromXr(head.pose).orientation, VR::Vec3{0.0f, 0.0f, -1.0f})
                     : VR::Vec3{0.0f, 0.0f, -1.0f};
-        const HandState left =
+        HandState left =
             LocateHand(actions.grip_space_left != XR_NULL_HANDLE ? actions.grip_space_left
                                                                  : actions.aim_space_left,
                        time);
-        const HandState right =
+        HandState right =
             LocateHand(actions.grip_space_right != XR_NULL_HANDLE ? actions.grip_space_right
                                                                   : actions.aim_space_right,
                        time);
+#ifdef __linux__
+        if (recover_grips) {
+            const bool usable = head_ok && session_state == XR_SESSION_STATE_FOCUSED;
+            left.RecoverSwing(swing_grips[0], time, usable && actions.grip_space_left != XR_NULL_HANDLE);
+            right.RecoverSwing(swing_grips[1], time, usable && actions.grip_space_right != XR_NULL_HANDLE);
+        }
+#endif
         GestureFrame gesture{};
         gesture.time = time;
         gesture.head_ok = head_ok;
@@ -7722,13 +7822,26 @@ struct OpenXRPresenter::Impl {
         }
     }
 
-    // The canvas (the game's grid) and its HUD behind the page: dimmed to 10% while the page is
+    // Forget only the old geometry. Submitted frames still own their bake images.
+    void ResetPagePlacement() {
+        page_surface_valid = false;
+        page_anchor_valid = false;
+        page_yaw_set = false;
+        page_piece_count = 0;
+        page_placed_logged = false;
+    }
+
+    // The canvas (the game's grid) and its HUD behind the page: dimmed to 10% while a modal page is
     // up (the game's own settings pages dim what is behind them; through the page's 70% panel
     // the grid would otherwise show). 10% as seen: the colour scale works in linear light on the
     // sRGB swapchains, so the perceived level is decoded (0.10 -> 0.010; a plain 0.1 showed the
     // grid and the HUD clusters at about 35%).
     float PageCanvasDim() const {
-        const float seen = 1.0f - 0.9f * VR::Page::Runtime::Get().Opacity();
+        const auto& page = VR::Page::Runtime::Get();
+        const float opacity = page.Opacity();
+        if (opacity <= 0.0f || !page.CoversMenu())
+            return 1.0f;
+        const float seen = 1.0f - 0.9f * opacity;
         return seen <= 0.04045f ? seen / 12.92f : std::pow((seen + 0.055f) / 1.055f, 2.4f);
     }
 
@@ -7882,9 +7995,8 @@ struct OpenXRPresenter::Impl {
         page_tick = now;
         page.Tick(dt);
         if (!page.Visible()) {
-            page_surface_valid = false;
-            page_anchor_valid = false;
-            page_yaw_set = false;
+            if (page_anchor_valid)
+                ResetPagePlacement();
             return 0;
         }
         // The newest image, staged before the lock (PreparePage): copied in now.
@@ -7904,7 +8016,7 @@ struct OpenXRPresenter::Impl {
         }
         if (page_layer.Failed()) {
             page.Close("its layer failed");
-            page_surface_valid = false;
+            ResetPagePlacement();
             return 0;
         }
         if (!page_layer.HasImage()) {
@@ -7930,7 +8042,10 @@ struct OpenXRPresenter::Impl {
         if (!page_anchor_valid) {
             return 0;
         }
-        const float deg_per_px = s.ui_dialog_em_deg / (24.0f * VR::Page::PageScale);
+        // (The co-op countdown: 0.45 of the size, its centre 24 deg below where the page would sit.)
+        const bool compact = page.Compact();
+        const float deg_per_px =
+            s.ui_dialog_em_deg / (24.0f * VR::Page::PageScale) * (compact ? 0.45f : 1.0f);
         const float w_px = static_cast<float>(page_layer.Width());
         const float h_px = static_cast<float>(page_layer.Height());
         const float width = w_px * deg_per_px / RadToDeg;
@@ -7973,7 +8088,8 @@ struct OpenXRPresenter::Impl {
             page_yaw_set = true;
         }
         const float anchor_yaw = page_yaw + page_yaw_offset;
-        const float anchor_pitch = VR::Page::PagePitch(page_pitch, page_view_pitch);
+        const float anchor_pitch = compact ? page_pitch - 24.0f / RadToDeg
+                                           : VR::Page::PagePitch(page_pitch, page_view_pitch);
         // (Left-handed play: the offset to the other side, so the page, reflected back with its
         // picture unflipped, has its frame on the anchor as in right-handed play.)
         const float yaw = anchor_yaw - (mirror_world ? -dx_px : dx_px) * deg_per_px / RadToDeg;
@@ -10013,6 +10129,7 @@ struct OpenXRPresenter::Impl {
                 vial_time = 0.0f;
                 vial_reach_age = 10.0f;
                 vial_gate.Reset();
+                vial_partner_gate.Reset();
                 vial_belt = !x_arm;
                 vial_grip_hold.Reset();
                 if (vial_belt && grip_release >= 0.0f)
@@ -10127,6 +10244,24 @@ struct OpenXRPresenter::Impl {
         } else if (r.stab) {
             LogVialStab("VR inject: STAB", r.hit);
             InjectVial(r.hit.label);
+            return;
+        }
+        // A co-op partner's body (the user, 2026-12-14: one partner heals another with a vial, or
+        // takes 5 s off his countdown when he is down): the same stab, into him.
+        if (vial_partner_token != contact.partner_token) {
+            vial_partner_gate.Reset(); // never carry a stroke across a change of hunter
+            vial_partner_token = contact.partner_token;
+        }
+        VR::VialContact::Sample partner_contact = contact;
+        partner_contact.body = contact.partner;
+        const auto rp = vial_partner_gate.Update(partner_contact, contact_now, recenter_serial,
+            contact.partner.valid && VR::Body::IsTracked(grip_left_located), false,
+            VR::GetSettings().vial_zone_scale);
+        if (rp.stab && vial_time < stab_grace) {
+            vial_partner_gate.Unfire();
+        } else if (rp.stab) {
+            LogVialStab("VR inject: STAB into the partner", rp.hit);
+            GiveVial(contact.partner_down, contact.partner_full, contact.partner_token);
         }
     }
 
@@ -10289,6 +10424,7 @@ struct OpenXRPresenter::Impl {
         vial_armed = false;
         vial_grip_hold.Reset();
         vial_gate.Reset();
+        vial_partner_gate.Reset();
         vial_reach_age = 10.0f;
         haptics[0].sustain = 0.0f;
     }
@@ -13064,8 +13200,24 @@ struct OpenXRPresenter::Impl {
         return game;
     }
 
-    void InjectVial(const char* zone) {
+    // The vial into a co-op partner: the injection's request with the gift word (coop_down.h), the
+    // same plunge, THUMP and draining vial when the game took it; a partner at full HP is refused
+    // here (the vial would only be lost), as is one down in a boss fight (down until it falls).
+    void GiveVial(bool down, bool full, u64 token) {
+        if (!token) return;
+        if (full) { // (partner_full: full HP, or down in a boss fight)
+            DisarmVial();
+            inject_zone = "partner";
+            inject_give = true;
+            FinishInject(VR::InjectResult::FullHp);
+            return;
+        }
+        InjectVial(down ? "partner (down)" : "partner", token);
+    }
+
+    void InjectVial(const char* zone, u64 partner_token = 0) {
         DisarmVial();
+        inject_give = partner_token != 0;
         inject_zone = zone;
         inject_wait = 0.0f;
         // Before the request, so an immediate Busy shows as the plunge and the refusal shake.
@@ -13077,7 +13229,7 @@ struct OpenXRPresenter::Impl {
             return;
         }
         inject_hold = VR::GetSettings().vial_inject_hold_s; // the game's vial stays at the wrist
-        if (!VR::RequestInject()) {
+        if (!VR::RequestInject(partner_token)) {
             FinishInject(VR::InjectResult::Busy);
             return;
         }
@@ -13110,8 +13262,10 @@ struct OpenXRPresenter::Impl {
         const bool healed =
             result == VR::InjectResult::Healed || result == VR::InjectResult::DryRun;
         vial_events |= healed ? VrOverlay::VialEventInjectHealed : VrOverlay::VialEventInjectDenied;
-        if (healed) {
+        if (healed && !inject_give) {
             heal_trigger = "injection"; // the heal vignette (DrawOverlay)
+        }
+        if (healed) {
             vial_rearm_wait = VialRearmS; // X's next vial waits (UpdateVial); the pouch's does not
             haptics[0].Play(InjectThump(InjectThumpStab));
             haptics[1].Play(InjectThump(InjectThumpOther));
@@ -15239,6 +15393,10 @@ struct OpenXRPresenter::Impl {
             physical_right.position = {h.p.x,h.p.y,h.p.z};
             physical_right.orientation = {h.q.x,h.q.y,h.q.z,h.q.w};
             physical_right.velocity = {h.v.x,h.v.y,h.v.z};
+#ifdef __linux__
+            if (physical_right.estimated_swing && h.velocity_valid)
+                physical_right.swing_velocity = physical_right.velocity;
+#endif
             physical_right.angular = {h.w.x,h.w.y,h.w.z};
             physical_right.angular_valid = h.angular_valid;
         }
@@ -15470,9 +15628,10 @@ struct OpenXRPresenter::Impl {
         input.ori_valid = right.orientation_valid;
         input.q = {right.orientation.x, right.orientation.y, right.orientation.z,
                    right.orientation.w};
-        input.pos_valid = right.valid;
+        const auto& swing_hand = right.ForSwing();
+        input.pos_valid = swing_hand.valid;
         input.p = {right.position.x, right.position.y, right.position.z};
-        input.v = {right.velocity.x, right.velocity.y, right.velocity.z};
+        input.v = {swing_hand.velocity.x, swing_hand.velocity.y, swing_hand.velocity.z};
         if (two_hand_combat) {
             const auto& blade = two_hand_intent_blade;
             input.pos_valid = input.ori_valid = two_hand_intent_blade.valid &&
@@ -15571,7 +15730,7 @@ struct OpenXRPresenter::Impl {
                 VR::Melee::GetMeleeSettings().haptics,
             two_hand_blade.speed, dt, two_settings.swing_hum);
         UpdateWeaponHum(physical, RightTipSpeed(physical_right, physical_gesture, config), dt);
-        UpdateLeftMelee(left, gesture, config,
+        UpdateLeftMelee(left.ForSwing(), gesture, config,
                         physical && left_swings && !chikage_hand_held && !physical_lever_out.owns_grip[0], dt);
         if (!physical) {
             UpdateBladeShots(physical_right, physical_gesture, trigger, blade_shot, swings, dt); // (its end)
@@ -15602,7 +15761,7 @@ struct OpenXRPresenter::Impl {
                 arm_owns, physical_right.valid && bow_trigger_active[1] && std::isfinite(body_analog[1]),
                 latch_trigger_r.on, trigger);
             UpdatePhysicalMelee(
-                physical_right, physical_gesture, out, config,
+                physical_right.ForSwing(), physical_gesture, out, config,
                 swings &&
                     !(stake_melee && trigger && !discharge &&
                       !(melee_window.Current().open && melee_window.Current().powered)),
@@ -15929,7 +16088,7 @@ struct OpenXRPresenter::Impl {
         ti.stroke_live = melee_left.StrokeLive();
         ti.stroke = melee_left.CurrentStroke();
         ti.cocked = melee_left.CurrentCocked();
-        ti.hand_tracked = input.pos_valid && input.head_ok;
+        ti.hand_tracked = left.Measured() && input.head_ok;
         ti.stroke_hand_lost = melee_left.CurrentHandLost();
         ti.result_hand_lost = out.stats.travel_est;
         ti.recovery = melee_left.Recovery();
@@ -18355,7 +18514,7 @@ struct OpenXRPresenter::Impl {
         ti.heavy_speed = melee_heavy_speed;
         ti.stroke_hand_peak = melee.CurrentHandPeak();
         ti.stroke_hand_lost = melee.CurrentHandLost();
-        ti.hand_tracked = right.valid && gesture.head_ok;
+        ti.hand_tracked = right.Measured() && gesture.head_ok;
         ti.result_hand_lost = out.stats.travel_est;
         ti.fired_hand_peak = out.fired ? out.stats.vpeak : 0.0f;
         ti.armed_speed = melee_armed_speed;
@@ -27177,7 +27336,7 @@ struct OpenXRPresenter::Impl {
                              : UiCanvasText({0.0f, 0.0f, VR::Ui::StageWidth, VR::Ui::StageHeight},
                                             VR::Ui::CanvasKind::Whole),
                          s.ui_menu_distance_m, UiCurved() ? ", curved" : ", flat");
-            } else if (ui_canvas.valid && VR::Page::Runtime::Get().Visible()) {
+            } else if (ui_canvas.valid && VR::Page::Runtime::Get().CoversMenu()) {
                 // The VR page is up on the canvas: it stays where it is while you look around
                 // (at the world while Height changes it; the play test of 2026-10-09: a look
                 // down for 1 s slid the page 30 deg down, to the canvas's -30 deg limit).
@@ -28011,7 +28170,9 @@ struct OpenXRPresenter::Impl {
         //    opened).
         float canvas_w_deg = 0.0f; // the canvas as shown (deg): where the menu's HUD goes
         float canvas_h_deg = 0.0f;
+        float canvas_dim = 1.0f;
         if (ui_alpha[2] > 0.004f && ui_canvas.valid) {
+            canvas_dim = PageCanvasDim();
             // Every crop within the view both eyes share (VR::Ui::CanvasDegPerPx).
             const VR::Ui::CanvasLimits limits = UiCanvasLimits();
             const bool crop =
@@ -28027,7 +28188,7 @@ struct OpenXRPresenter::Impl {
                 const s32 y1 = std::clamp(static_cast<s32>(std::ceil(f[3])), y0 + 1, bh);
                 const VR::Ui::StageRect rect{x0 / k, y0 / k, x1 / k, y1 / k};
                 const float dpp = VR::Ui::CanvasDegPerPx(rect, VR::Ui::CanvasKind::Menu, limits);
-                arc(ui_alpha[2] * PageCanvasDim(), XrRect2Di{{x0, y0}, {x1 - x0, y1 - y0}}, ui_canvas.now.yaw,
+                arc(ui_alpha[2] * canvas_dim, XrRect2Di{{x0, y0}, {x1 - x0, y1 - y0}}, ui_canvas.now.yaw,
                     ui_canvas.now.pitch, ui_canvas.now.origin, s.ui_menu_distance_m,
                     rect.Width() * dpp, local_space);
                 canvas_w_deg = rect.Width() * dpp;
@@ -28040,13 +28201,13 @@ struct OpenXRPresenter::Impl {
                 const s32 y1 = std::clamp(static_cast<s32>(std::ceil(cr.cy + cr.hh)), y0 + 1, bh);
                 const VR::Ui::StageRect rect{x0 / k, y0 / k, x1 / k, y1 / k};
                 const float dpp = VR::Ui::CanvasDegPerPx(rect, VR::Ui::CanvasKind::Dialog, limits);
-                arc(ui_alpha[2] * PageCanvasDim(), XrRect2Di{{x0, y0}, {x1 - x0, y1 - y0}}, ui_canvas.now.yaw,
+                arc(ui_alpha[2] * canvas_dim, XrRect2Di{{x0, y0}, {x1 - x0, y1 - y0}}, ui_canvas.now.yaw,
                     ui_canvas.now.pitch, ui_canvas.now.origin, s.ui_menu_distance_m,
                     rect.Width() * dpp, local_space);
             } else {
                 const VR::Ui::StageRect rect{0.0f, 0.0f, VR::Ui::StageWidth, VR::Ui::StageHeight};
                 const float dpp = VR::Ui::CanvasDegPerPx(rect, VR::Ui::CanvasKind::Whole, limits);
-                arc(ui_alpha[2] * PageCanvasDim(), XrRect2Di{{0, 0}, {bw, bh}}, ui_canvas.now.yaw,
+                arc(ui_alpha[2] * canvas_dim, XrRect2Di{{0, 0}, {bw, bh}}, ui_canvas.now.yaw,
                     ui_canvas.now.pitch, ui_canvas.now.origin, s.ui_menu_distance_m,
                     rect.Width() * dpp, local_space);
                 canvas_w_deg = rect.Width() * dpp;
@@ -28068,7 +28229,7 @@ struct OpenXRPresenter::Impl {
                 const XrRect2Di rect =
                     UiSheetRect(c, seg.rect, &VR::Ui::Slots::Layout::status)
                         .value_or(stage_rect(seg.rect, bh));
-                arc(ui_alpha[3] * PageCanvasDim(), rect,
+                arc(ui_alpha[3] * canvas_dim, rect,
                     ui_canvas.now.yaw - seg.yaw_deg / RadToDeg,
                     ui_canvas.now.pitch + seg.row_pitch_deg / RadToDeg, ui_canvas.now.origin,
                     s.ui_menu_distance_m, seg.WidthDeg(), local_space);
@@ -28406,7 +28567,7 @@ struct OpenXRPresenter::Impl {
                          : std::string{"black (the runtime cannot dim layers)"});
             return;
         }
-        if (VR::Page::Runtime::Get().Visible()) {
+        if (VR::Page::Runtime::Get().CoversMenu()) {
             panel_off_time = 0.0f; // the VR page on it stays put while you look around
         } else if (s.menu_follow_deg > 0.0f) {
             const VR::Vec3 view = VR::Rotate(head.head.orientation, VR::Vec3{0.0f, 0.0f, -1.0f});
@@ -29705,6 +29866,10 @@ struct OpenXRPresenter::Impl {
     float vial_time{0.0f};
     s64 vial_contact_log_ns{0};
     VR::VialContact::Gate vial_gate{}; // syringe hub against posed anatomy
+    // ... and against a co-op partner's body (his capsules, coop_down.h): a stab gives him the vial.
+    VR::VialContact::PartnerGate vial_partner_gate{};
+    u64 vial_partner_token{};
+    bool inject_give{false}; // the pending injection is a vial given to the partner
     float vial_reach_age{10.0f}; // since the vial hand last reached for the arm (VialReaching)
     bool inject_waiting{false};  // a request is with the game thread
     float inject_wait{0.0f};

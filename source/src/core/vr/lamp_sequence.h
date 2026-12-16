@@ -18,11 +18,14 @@ class Sequence {
         Pad pad{Pad::Neutral};
         const char* reason{};
     };
-    void Start(Action value, int selection, std::int64_t now) {
+    // neutral_held: the pad has already shown the game nothing for the neutral stage's 150 ms (the
+    // page was up: the lamp had the pad at rest all along), so the answer goes out at once (the
+    // user, 2026-12-16: "if we can make it even 100ms faster that would be good").
+    void Start(Action value, int selection, std::int64_t now, bool neutral_held = false) {
         ++command;
         action = value;
         select_yes = selection == 1 && value == Action::Dream;
-        stage = Stage::Neutral;
+        stage = !neutral_held ? Stage::Neutral : select_yes ? Stage::SelectYes : Stage::Respond;
         started = since = now;
         clear_since = 0;
         response_delivered = false;

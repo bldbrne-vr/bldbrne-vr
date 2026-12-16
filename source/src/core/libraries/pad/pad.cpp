@@ -10,6 +10,7 @@
 #include "core/libraries/pad/pad_errors.h"
 #include "core/user_settings.h"
 #include "core/vr/bloodborne_menu.h"
+#include "core/vr/lamp_channel.h"
 #include "core/vr/menu_exit_input.h"
 #include "core/vr/pad_menu.h"
 #include "core/vr/page_pad.h"
@@ -427,6 +428,36 @@ int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num,
         page_has_pad =
             page_gate.Update(VR::Page::Runtime::Get().IsOpen() && menu_taken, physical_held);
     }
+    // The lamp on the flat screen (no headset presenter to do it): while the lamp's mailbox is
+    // live the game sees only the lamp's own presses, the box's Back, OK or Left (Yes), as the
+    // presenter plays them in VR (core/vr/lamp_channel.h ApplyInput: applied and acknowledged in
+    // one step), nothing of the gamepad's.
+    u32 lamp_mask = 0;
+    const bool lamp_owns =
+        !VR::IsEnabled() && VR::Lamps::Mailbox().ApplyInput([&](VR::Lamps::Pad lamp_pad) {
+            const auto native = VR::PagePad::NativeMenuButtons(EmulatorSettings.IsCircleEnter());
+            lamp_mask = lamp_pad == VR::Lamps::Pad::Back  ? native.back
+                        : lamp_pad == VR::Lamps::Pad::Yes ? native.confirm
+                        : lamp_pad == VR::Lamps::Pad::Left ? VR::PagePad::Bit::Left
+                                                            : 0u;
+        });
+    // ... and after it: only the buttons held while the lamp had the pad stay hidden from the game
+    // until each is let go (the Circle that left the page is no dodge, the Cross that chose is no
+    // new lamp box). The sticks are the game's again at once: the VR page's rule, everything let go
+    // first, kept a player who walked off with the stick held frozen (the user, 2026-12-16: "a long
+    // pause before controls are enabled after closing the menu").
+    u32 flat_lamp_drop = 0;
+    if (!VR::IsEnabled()) {
+        static std::mutex flat_lamp_mutex;
+        static u32 flat_lamp_held = 0;
+        std::scoped_lock lock{flat_lamp_mutex};
+        if (lamp_owns) {
+            flat_lamp_held = physical.buttons;
+        } else {
+            flat_lamp_held &= physical.buttons;
+            flat_lamp_drop = flat_lamp_held;
+        }
+    }
     VR::PagePad::SetGateShut(page_has_pad);
     // The menus' item buttons (the grips: Triangle, Square) are not shown to the game from a
     // press that can close its menu until the menu is gone, and nothing the presenter held in
@@ -536,8 +567,38 @@ int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num,
                 pData[i].touchData = {};
             }
         }
+        if (flat_lamp_drop != 0) {
+            pData[i].buttons &= ~static_cast<OrbisPadButtonDataOffset>(flat_lamp_drop);
+            if (flat_lamp_drop & VR::PagePad::Bit::L2) {
+                pData[i].analogButtons.l2 = 0;
+            }
+            if (flat_lamp_drop & VR::PagePad::Bit::R2) {
+                pData[i].analogButtons.r2 = 0;
+            }
+        }
+        if (lamp_owns) {
+            pData[i].buttons = static_cast<OrbisPadButtonDataOffset>(lamp_mask);
+            pData[i].leftStick = {128, 128};
+            pData[i].rightStick = {128, 128};
+            pData[i].analogButtons = {};
+            pData[i].touchData = {};
+        }
         if (menu_taken && !(injected & VR::PagePad::Bit::Options)) {
             pData[i].buttons &= ~OrbisPadButtonDataOffset::Options;
+        }
+    }
+    // The press edges of the Cross the game gets (its interact): the co-op host's own lamp opens
+    // on one (core/vr/lamp_channel.h CountInteract). Never one the lamp or a page holds.
+    {
+        static std::mutex interact_mutex;
+        static bool cross_was = false;
+        std::scoped_lock lock{interact_mutex};
+        for (s32 i = 0; i < num; ++i) {
+            const bool cross = !lamp_owns && !page_has_pad && pData[i].connected &&
+                               (static_cast<u32>(pData[i].buttons) & VR::PagePad::Bit::Cross) != 0;
+            if (cross && !cross_was)
+                VR::Lamps::CountInteract();
+            cross_was = cross;
         }
     }
 

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
 // SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 #pragma once
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -32,9 +33,18 @@ inline std::vector<HostRegion> FreeHostRegions(std::uintptr_t begin, std::uintpt
     };
     char* line = nullptr;
     std::size_t capacity = 0;
-    while (next < end && getline(&line, &capacity, maps) >= 0) { // sorted by address
+    int error = 0;
+    while (next < end) { // sorted by address
+        if (getline(&line, &capacity, maps) < 0) {
+            if (!std::feof(maps)) error = errno ? errno : EIO;
+            break;
+        }
         unsigned long long low{}, high{};
-        if (std::sscanf(line, "%llx-%llx", &low, &high) != 2 || high <= next) {
+        if (std::sscanf(line, "%llx-%llx", &low, &high) != 2 || high <= low) {
+            error = EINVAL;
+            break;
+        }
+        if (high <= next) {
             continue;
         }
         if (low >= end) {
@@ -45,11 +55,14 @@ inline std::vector<HostRegion> FreeHostRegions(std::uintptr_t begin, std::uintpt
         }
         next = high;
     }
-    if (next < end) {
-        add(end);
-    }
     std::free(line);
     std::fclose(maps);
+    if (error) {
+        errno = error;
+        return {};
+    }
+    if (next < end) add(end);
+    if (free.empty()) errno = ENOMEM;
     return free;
 }
 
@@ -57,13 +70,29 @@ inline std::vector<HostRegion> FreeHostRegions(std::uintptr_t begin, std::uintpt
 // is free or a reservation fails (errno). Never MAP_FIXED: over the whole range it destroyed the
 // NVIDIA driver's code and the addresses DLSS had it reserve (PrepareDriverAddressSpace), a crash
 // at the driver's next call.
-inline std::vector<HostRegion> ReserveGuestMemory(std::uintptr_t begin, std::uintptr_t end) {
+inline std::vector<HostRegion> ReserveGuestMemory(std::uintptr_t begin, std::uintptr_t end,
+                                                   std::uintptr_t managed_end) {
     const auto regions = FreeHostRegions(begin, end);
+    if (regions.empty()) return {};
+    if (regions.front().begin >= managed_end) {
+        errno = ENOMEM;
+        return {};
+    }
     for (const HostRegion& region : regions) {
         void* const at = reinterpret_cast<void*>(region.begin);
         const std::size_t size = region.end - region.begin;
-        if (mmap(at, size, PROT_READ | PROT_WRITE,
-                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0) != at) {
+        void* const result = mmap(at, size, PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE |
+                                      MAP_FIXED_NOREPLACE, -1, 0);
+        if (result != at) {
+            // Older kernels can ignore NOREPLACE and return an unrelated address.
+            const int error = result == MAP_FAILED ? errno : EEXIST;
+            if (result != MAP_FAILED) munmap(result, size);
+            for (const auto& previous : regions) {
+                if (previous.begin == region.begin) break;
+                munmap(reinterpret_cast<void*>(previous.begin), previous.end - previous.begin);
+            }
+            errno = error;
             return {};
         }
         madvise(at, size, MADV_HUGEPAGE);

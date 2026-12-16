@@ -6,15 +6,59 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <span>
 #include <vector>
 
-// The Great Cold One's own sound (core/vr/cold_one.h): the hiss of a bottle opened, and of a
-// shaken beer fizzing (played again, higher and quieter). Made here, no recording: noise with
-// its low end taken out, a short pop as the cap lets go, then gas escaping, dying away. 24 kHz
-// mono S16, as the item clips are (core/vr/item_audio.h); FizzMs long. Its swallow is the game's
-// own (ItemAudio::Gulp).
+#include "core/vr/item_audio.h"
+
 namespace VR::ColdOne {
 
+// Eight distinct recordings, edited offline (CREDITS.md). One embedded bank, one
+// voice. The beer's event ID survives refills and is independent of other items.
+inline constexpr std::size_t SipTakes = 8;
+inline constexpr std::size_t SipBytes = 320 * 24 * sizeof(std::int16_t);
+std::span<const char> SipBank();
+
+inline std::span<const char> SipTake(std::span<const char> bank, std::uint64_t id) {
+    if (!id || bank.size() != SipBytes * SipTakes)
+        return {};
+    // Shift the starting take after each full round, so consecutive bottles
+    // sound different while every round still plays all eight takes once.
+    const auto index = id - 1;
+    const auto take = (index % SipTakes + 3 * (index / SipTakes)) % SipTakes;
+    return bank.subspan(take * SipBytes, SipBytes);
+}
+
+class SipMixer {
+public:
+    using Fallback = std::span<const char> (*)();
+    explicit SipMixer(std::span<const char> bank, Fallback fallback = nullptr)
+        : bank_(bank), fallback_(fallback) {}
+
+    void Mix(void* buffer, std::size_t frames, unsigned channels, unsigned rate, bool is_float,
+             ClipAudio::Frame cue, std::int64_t now) {
+        if (cue.id != last_) {
+            last_ = cue.id;
+            // A stalled audio thread can miss the end of the previous take. Start
+            // cleanly on the latest one even when the old player is still active.
+            const auto pcm = SipTake(bank_, cue.id);
+            voice_ = ItemAudio::Mixer(ItemAudio::BeerSip);
+            voice_.SetPcm(pcm.empty() && fallback_ ? fallback_() : pcm);
+        } else if (!voice_.Playing()) {
+            return;
+        }
+        voice_.Mix(buffer, frames, channels, rate, is_float, cue, now);
+    }
+
+private:
+    std::span<const char> bank_;
+    Fallback fallback_;
+    std::uint64_t last_{};
+    ItemAudio::Mixer voice_{ItemAudio::BeerSip};
+};
+
+// The hiss of a bottle opened, and of a shaken beer fizzing (higher and quieter).
+// A short pop as the cap lets go, then gas escaping, dying away. 24 kHz mono S16.
 inline constexpr int FizzRate = 24000, FizzMs = 700;
 // The shaken beer fizzes aloud each time its fizz has risen this much, FizzSayNs apart at least.
 inline constexpr float FizzSayStep = 0.07f;

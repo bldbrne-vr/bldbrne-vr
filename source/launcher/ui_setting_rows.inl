@@ -200,6 +200,7 @@
             Edit("coop_enemy_hp_pct", std::nullopt);
             Edit("coop_seamless", std::nullopt);
             Edit("friends_glyphs", std::nullopt);
+            Edit("friends_port_mapping", std::nullopt);
             Edit("friends_coop", std::nullopt); // (on; the password stays)
         }
         if (name == "Graphics") {

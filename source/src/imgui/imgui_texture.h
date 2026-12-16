@@ -31,6 +31,9 @@ public:
 
     static RefCountedTexture DecodePngFile(std::filesystem::path path);
 
+    // Straight-alpha RGBA8 pixels, width * height * 4 bytes (uploaded on the texture worker).
+    static RefCountedTexture FromRgba(std::vector<u8> rgba, u32 width, u32 height);
+
     RefCountedTexture();
 
     RefCountedTexture(const RefCountedTexture& other);

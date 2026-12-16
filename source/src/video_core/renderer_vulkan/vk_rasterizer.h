@@ -139,6 +139,11 @@ public:
     }
 
     bool DrainDrawPipe(u32 reason = 7, u32 opcode = 256);
+    // The flat screen's lamp page (FlatLampUiSkip): a flip ends the frame's UI phase. Called by the
+    // presenter right after the flip's drain, so every draw of the frame is behind it.
+    void FlatUiNewFrame() {
+        flat_ui_marker.store(false, std::memory_order_relaxed);
+    }
     bool IsDrawTaskPending(u64 ticket) const;
     bool DrawWorkerActive() const {
         return worker_active;
@@ -1141,7 +1146,7 @@ private:
     bool FilterDraw();
 
     void BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
-                     Shader::PushData& push_data);
+                     const GraphicsPipeline* stereo_pipeline);
     // BindTextures' parts shared by the full path and the bind memo's path (perf_bind_memo).
     void BindSamplers(const Shader::Info& stage, Shader::Backend::Bindings& binding);
     void TransitTexture(VideoCore::Image& image, bool is_storage,
@@ -1176,6 +1181,16 @@ private:
     void VrProbeEndFrame();
     void VrBeforeDraw(const GraphicsPipeline* pipeline);
     void VrAfterDraw(const GraphicsPipeline* pipeline, const RenderState& state);
+    // The flat screen (no headset) while our lamp page answers the lamp's box (VR::IsLampBoxHidden,
+    // and 0.35 s after it: the box's own close): the game's UI draws, those after the frame's final
+    // composite into the image the UI is drawn into, are left out, so neither the box nor the HUD shows
+    // under the page (the user, 2026-12-16: "I still see 'return to hunter's dream' when I close
+    // or open the menu in flat"). The headset leaves its UI layer out instead. True: skip the draw.
+    bool FlatLampUiSkip(const GraphicsPipeline* pipeline, const RenderState& state);
+    std::atomic<bool> flat_ui_marker{false}; // the frame's composite was drawn: its UI follows
+    u32 flat_ui_target{~0u};                 // ... into this image (the first target after it)
+    s64 flat_ui_hidden_ns{};                 // the last time the lamp's box was to be hidden
+    s64 flat_ui_hidden_since_ns{};           // ... and when that stretch of hiding began
     // `depth`: also the scene depth candidates (DIBR frames).
     void VrTrackTargets(const GraphicsPipeline* pipeline, const RenderState& state, bool depth);
     // The camera update the frame's main-view draws really use: the one whose render position and

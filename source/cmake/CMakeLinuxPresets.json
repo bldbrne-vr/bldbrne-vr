@@ -16,42 +16,6 @@
         "CMAKE_CXX_COMPILER": "clang++",
         "CMAKE_INSTALL_PREFIX": "${sourceDir}/Build/${presetName}"
       }
-    },
-    {
-      "name": "linux-play",
-      "displayName": "Linux play build (ThinLTO, no logs)",
-      "inherits": [
-        "x64-Clang-Base"
-      ],
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release",
-        "CMAKE_EXE_LINKER_FLAGS": "-fuse-ld=lld",
-        "BBVR_THINLTO": "ON",
-        "BBVR_NO_LOGS": "ON",
-        "ENABLE_UPDATER": "OFF",
-        "ENABLE_DISCORD_RPC": "OFF"
-      }
-    },
-    {
-      "name": "linux-pgo-train",
-      "displayName": "Linux play build that records a PGO profile",
-      "inherits": [
-        "linux-play"
-      ],
-      "cacheVariables": {
-        "BBVR_PGO": "GENERATE"
-      }
-    },
-    {
-      "name": "linux-pgo",
-      "displayName": "Linux play build with a PGO profile (linux.profdata)",
-      "inherits": [
-        "linux-play"
-      ],
-      "cacheVariables": {
-        "BBVR_PGO": "USE",
-        "BBVR_PGO_PROFILE": "${sourceDir}/linux.profdata"
-      }
     }
   ]
 }

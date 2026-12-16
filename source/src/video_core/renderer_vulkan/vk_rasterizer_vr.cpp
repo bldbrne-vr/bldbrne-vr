@@ -744,6 +744,64 @@ void ReportBreakdown() {
 }
 } // namespace
 
+// Bloodborne's last pass of a frame: the finished image (the UI in it) copied out for the flip.
+// Never a UI draw, and never left out (the picture would stop).
+static constexpr u64 FlatFinalPassVs = 0x89d08bf3db3;
+
+bool Rasterizer::FlatLampUiSkip(const GraphicsPipeline* pipeline, const RenderState& state) {
+    if (!flat_ui_marker.load(std::memory_order_relaxed)) {
+        // The frame's final composite (drawn as ever): the game's UI follows it until the flip.
+        if (VertexHash(pipeline) == VR::GetSettings().hud_after_vs) {
+            flat_ui_target = ~0u;
+            flat_ui_marker.store(true, std::memory_order_relaxed);
+        }
+        return false;
+    }
+    if (state.num_color_attachments == 0 || !cb_descs[0].first) {
+        return false; // depth/stencil only (Scaleform's masks)
+    }
+    const u32 target = cb_descs[0].first.index;
+    const u64 vs = VertexHash(pipeline);
+    if (flat_ui_target == ~0u) {
+        // The image the UI is drawn into: the first colour target after the composite (as the
+        // headset's UI layer learns it), never the last pass's.
+        if (vs == FlatFinalPassVs) {
+            return false;
+        }
+        flat_ui_target = target;
+    }
+    if (target != flat_ui_target || vs == FlatFinalPassVs) {
+        return false; // (other images: the UI's own off-screen work, the frame's last pass)
+    }
+    const bool hidden = VR::IsLampBoxHidden();
+    if (!hidden && flat_ui_hidden_ns == 0) {
+        return false; // (nothing hidden, nothing lately: no clock read)
+    }
+    const s64 now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count();
+    if (hidden) {
+        if (flat_ui_hidden_ns == 0) {
+            flat_ui_hidden_since_ns = now;
+            LOG_INFO(Render_Vulkan,
+                     "VR lamp: flat screen: the game's own UI draws ({}x{}, image {}) left out "
+                     "while the lamp page is up",
+                     state.width, state.height, target);
+        }
+        flat_ui_hidden_ns = now;
+        return true;
+    }
+    // The box's own close, after a page that was really up. A message box that is not the lamp's
+    // is hidden for its first frames only (bloodborne_menu.cpp: until the lamp site has read its
+    // message): no tail for those, or the HUD would blink off at every Yes / No box.
+    const bool was_page = flat_ui_hidden_ns - flat_ui_hidden_since_ns >= 300'000'000;
+    if (was_page && now - flat_ui_hidden_ns < 350'000'000) {
+        return true;
+    }
+    flat_ui_hidden_ns = 0;
+    return false;
+}
+
 void Rasterizer::VrAfterDraw(const GraphicsPipeline* pipeline, const RenderState& state) {
     if (g_draw_breakdown) [[unlikely]] {
         u32 cell = 0;

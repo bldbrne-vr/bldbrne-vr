@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <cstring>
-#include <vector>
+#include <mutex>
+#include <optional>
 
 #include "common/logging/log.h"
 #include "common/singleton.h"
@@ -14,6 +15,7 @@
 #include "core/libraries/np/np_common.h"
 #include "core/libraries/np/np_handler.h"
 #include "core/libraries/np/np_manager.h"
+#include "core/libraries/np/friends/friends_coop.h"
 #include "core/libraries/np/np_signaling/np_signaling.h"
 #include "core/libraries/np/np_signaling/np_signaling_helpers.h"
 #include "core/libraries/np/np_signaling/np_signaling_state.h"
@@ -23,13 +25,22 @@ namespace Libraries::Np::NpSignaling {
 
 using Libraries::Net::sceNetNtohs;
 
+// Teardown releases the signaling lock so workers can finish. Keep an
+// overlapping initialize/terminate from reusing their handles or heap.
+// Workers and ordinary signaling calls never acquire this mutex.
+static std::mutex g_lifecycle_mutex;
+
+// Protected by SignalingMutexGuard. Context creation releases that lock for
+// transport setup, which can outlive a complete terminate/initialize cycle.
+static u64 g_session_generation = 0;
+
 s32 PS4_SYSV_ABI sceNpSignalingInitialize(s64 memorySize, s32 threadPriority, s32 cpuAffinityMask,
                                           s64 threadStackSize) {
-    if (g_initialized) {
+    std::unique_lock lifecycle(g_lifecycle_mutex, std::try_to_lock);
+    if (!lifecycle.owns_lock() || g_initialized) {
         return ORBIS_NP_SIGNALING_ERROR_ALREADY_INITIALIZED;
     }
-    InitSignalingMutex();
-    SignalingMutexGuard lock;
+    std::optional<SignalingMutexGuard> lock{std::in_place};
 
     u32 app_type_4 = 0;
     const s32 app_type_rc = Helpers::CheckInitializeAppType(&app_type_4);
@@ -76,41 +87,45 @@ s32 PS4_SYSV_ABI sceNpSignalingInitialize(s64 memorySize, s32 threadPriority, s3
         return rc;
     }
 
-    const s32 echo_rc = Helpers::StartEchoRuntime(threadPriority, cpuAffinityMask);
-    if (echo_rc < 0) {
-        g_initialized = false;
-        Helpers::ShutdownRuntime();
-        Helpers::ShutdownSignalingHeap();
-        return echo_rc;
+    s32 result = Helpers::StartEchoRuntime(threadPriority, cpuAffinityMask);
+    if (result >= 0) {
+        result = NpCommon::sceNpCalloutInitCtx(
+            &g_callout_ctx, "SceNpSignalingCallout", static_cast<u64>(threadStackSize),
+            threadPriority, static_cast<u64>(cpuAffinityMask));
     }
-
-    const s32 callout_rc = NpCommon::sceNpCalloutInitCtx(
-        &g_callout_ctx, "SceNpSignalingCallout", static_cast<u64>(threadStackSize), threadPriority,
-        static_cast<u64>(cpuAffinityMask));
-    if (callout_rc < 0) {
+    if (result < 0) {
         g_initialized = false;
+        // The workers started above can be waiting for this exact lock.
+        // As on normal termination, release it before joining any of them.
+        lock.reset();
         Helpers::ShutdownRuntime();
         Helpers::ShutdownSignalingHeap();
-        return callout_rc;
+        return result;
     }
     g_callout_ctx_active = true;
+    ++g_session_generation;
     return ORBIS_OK;
 }
 
 s32 PS4_SYSV_ABI sceNpSignalingTerminate() {
-    if (!g_initialized) {
+    // A game callback cannot synchronously join the worker invoking it.
+    if (IsDispatchThread())
+        return ORBIS_NP_SIGNALING_ERROR_PROHIBITED_TO_USE;
+    std::unique_lock lifecycle(g_lifecycle_mutex, std::try_to_lock);
+    if (!lifecycle.owns_lock() || !g_initialized) {
         return ORBIS_NP_SIGNALING_ERROR_NOT_INITIALIZED;
     }
     {
         SignalingMutexGuard lock;
+        if (!TryStopDispatch())
+            return ORBIS_NP_SIGNALING_ERROR_CONN_IN_PROGRESS;
         g_initialized = false;
     }
 
     Helpers::ShutdownRuntime();
 
-    if (g_callout_ctx_active) {
+    if (DetachSignalingTimers()) {
         NpCommon::sceNpCalloutTermCtx(&g_callout_ctx);
-        g_callout_ctx_active = false;
     }
 
     Helpers::ShutdownSignalingHeap();
@@ -123,19 +138,19 @@ s32 PS4_SYSV_ABI sceNpSignalingTerminate() {
         g_peer_netinfo_results.clear();
     }
 
-    DestroySignalingMutex();
-
     LOG_INFO(Lib_NpSignaling, "cleared all state");
     return ORBIS_OK;
 }
 
 s32 PS4_SYSV_ABI sceNpSignalingCreateContext(const void* npId, void* callback, void* callbackArg,
                                              OrbisNpSignalingContextId* outContextId) {
+    u64 session;
     {
         SignalingMutexGuard lock;
         if (!g_initialized) {
             return ORBIS_NP_SIGNALING_ERROR_NOT_INITIALIZED;
         }
+        session = g_session_generation;
     }
     if (!npId || !outContextId) {
         return ORBIS_NP_SIGNALING_ERROR_INVALID_ARGUMENT;
@@ -152,7 +167,7 @@ s32 PS4_SYSV_ABI sceNpSignalingCreateContext(const void* npId, void* callback, v
     s32 ctx_id = 0;
     {
         SignalingMutexGuard lock;
-        if (!g_initialized) {
+        if (!g_initialized || session != g_session_generation) {
             return ORBIS_NP_SIGNALING_ERROR_NOT_INITIALIZED;
         }
 
@@ -187,11 +202,13 @@ s32 PS4_SYSV_ABI sceNpSignalingCreateContext(const void* npId, void* callback, v
 
 s32 PS4_SYSV_ABI sceNpSignalingCreateContextA(s32 userId, void* callback, void* callbackArg,
                                               OrbisNpSignalingContextId* outContextId) {
+    u64 session;
     {
         SignalingMutexGuard lock;
         if (!g_initialized) {
             return ORBIS_NP_SIGNALING_ERROR_NOT_INITIALIZED;
         }
+        session = g_session_generation;
     }
     if (userId == -1 || !outContextId) {
         return ORBIS_NP_SIGNALING_ERROR_INVALID_ARGUMENT;
@@ -210,7 +227,7 @@ s32 PS4_SYSV_ABI sceNpSignalingCreateContextA(s32 userId, void* callback, void* 
     s32 ctx_id = 0;
     {
         SignalingMutexGuard lock;
-        if (!g_initialized) {
+        if (!g_initialized || session != g_session_generation) {
             return ORBIS_NP_SIGNALING_ERROR_NOT_INITIALIZED;
         }
 
@@ -245,35 +262,8 @@ s32 PS4_SYSV_ABI sceNpSignalingCreateContextA(s32 userId, void* callback, void* 
 }
 
 s32 PS4_SYSV_ABI sceNpSignalingDeleteContext(OrbisNpSignalingContextId ctxId) {
-    std::vector<s32> active_conns;
-    {
-        SignalingMutexGuard lock;
-        if (!g_initialized) {
-            return ORBIS_NP_SIGNALING_ERROR_NOT_INITIALIZED;
-        }
-
-        LOG_INFO(Lib_NpSignaling, "ctxId={}", ctxId);
-
-        for (const auto& [cid, ci] : g_connections) {
-            if (ci.ctx_id == ctxId && ci.status != ORBIS_NP_SIGNALING_CONN_STATUS_INACTIVE) {
-                active_conns.push_back(cid);
-            }
-        }
-    }
-
-    for (const s32 cid : active_conns) {
-        CloseConnectionAndDispatchDead(cid, ORBIS_NP_SIGNALING_ERROR_TERMINATED_BY_PEER);
-    }
-
-    {
-        SignalingMutexGuard lock;
-        RemoveContextConnectionsLocked(ctxId);
-        for (auto it = g_peer_netinfo_results.begin(); it != g_peer_netinfo_results.end();) {
-            it = (it->second.ctx_id == ctxId) ? g_peer_netinfo_results.erase(it) : std::next(it);
-        }
-        g_contexts.erase(ctxId);
-    }
-    return ORBIS_OK;
+    LOG_INFO(Lib_NpSignaling, "ctxId={}", ctxId);
+    return DeleteSignalingContext(ctxId);
 }
 
 s32 PS4_SYSV_ABI sceNpSignalingActivateConnection(OrbisNpSignalingContextId ctxId,
@@ -298,6 +288,31 @@ s32 PS4_SYSV_ABI sceNpSignalingActivateConnection(OrbisNpSignalingContextId ctxI
         return ORBIS_NP_SIGNALING_ERROR_INVALID_ARGUMENT;
     }
     const std::string peer_online_id_str = OnlineIdToString(peer_online_id);
+
+    // Co-op with friends (12-15): a connection we deactivated lingers 60 s, as on PS4. After a
+    // dropped link both games deactivate theirs; a summon that then reused ours sent the peer no
+    // fresh request, so its game dropped the summon until the linger ran out (a 25 s blip took
+    // about 3.5 minutes to rejoin). Retire our lingering connection and start a fresh handshake.
+    if (Libraries::Np::Friends::Enabled()) {
+        s32 stale = 0;
+        {
+            SignalingMutexGuard lock;
+            const auto key_it = g_npid_to_conn.find(MakeCtxNpIdKey(ctxId, peer_npid));
+            if (key_it != g_npid_to_conn.end()) {
+                const auto conn_it = g_connections.find(key_it->second);
+                if (conn_it != g_connections.end() && conn_it->second.ctx_id == ctxId &&
+                    conn_it->second.state == ConnState::Established &&
+                    conn_it->second.deactivate_lingering) {
+                    stale = key_it->second;
+                }
+            }
+        }
+        if (stale != 0) {
+            LOG_INFO(Lib_NpSignaling, "ctxId={} peer='{}' connId={}: lingering after our deactivate, "
+                     "retired for a fresh handshake", ctxId, peer_online_id_str, stale);
+            CloseConnectionAndDispatchDead(stale, ORBIS_NP_SIGNALING_ERROR_TERMINATED_BY_MYSELF);
+        }
+    }
 
     s32 cid = 0;
     bool reused_established = false;

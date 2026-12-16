@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "core/libraries/np/friends/friends_coop.h"
+#include "core/libraries/np/friends/chalice_catalog.h"
 #include "core/libraries/np/friends/community_glyphs.h"
+#include "core/libraries/np/friends/friends_discovery.h"
 #include "core/libraries/np/friends/rejoin_party.h"
+#include "core/libraries/np/friends/peer_probe.h"
 
 #include <algorithm>
 #include <array>
@@ -16,6 +19,8 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -26,11 +31,13 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 #include <openssl/evp.h>
+#include <fmt/ranges.h>
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
 
@@ -38,9 +45,11 @@
 #include "common/path_util.h"
 #include "common/render_diagnostic.h"
 #include "common/singleton.h"
+#include "core/libraries/network/net_upnp.h"
 #include "core/libraries/network/net_util.h"
 #include "core/libraries/network/sockets.h"
 #include "core/libraries/np/np_types2.h"
+#include "core/libraries/np/np_signaling/np_signaling_state.h"
 #include "core/vr/vr_ini.h"
 #include "shadnet.pb.h"
 #include "shadnet/client.h"
@@ -267,6 +276,14 @@ Keys KeysNow(u32* generation = nullptr) {
 
 // ---- state --------------------------------------------------------------------------------------
 struct Peer {
+    std::string sender;
+    s64 started_ms{};
+    u64 address_seq{};
+    Probe::Route route;
+    Probe::ReturnPath back;
+    bool supports_back{};
+    bool probe_reported{};
+    bool correction_reported{};
     u64 account{};
     std::string pub;  // its internet address (STUN), dotted; empty: not known
     u16 pub_port{};   // ... and port there (host order)
@@ -275,8 +292,7 @@ struct Peer {
     bool strict{};    // its router gave two STUN servers two ports: direct connections may fail
     s64 seen_ms{};
 };
-constexpr s64 SignRefreshMs = 30'000;
-constexpr s64 SignLifetimeMs = 3 * SignRefreshMs;
+constexpr s64 SignLifetimeMs = SignRefresh::LifetimeMs;
 constexpr s64 ClaimRetryMs = 45'000; // Allow for discovery and the 16 s seat request.
 
 struct Sign {
@@ -287,13 +303,25 @@ struct Sign {
     std::string bell;
     bool claimed{};
     std::string name;
+    u64 recovery{};
 };
+// Display names are unique within a room, but discovery can move to another
+// password while the room stays alive. Keep the host's process IDs with the
+// exact roster revision that supplied them.
+struct GuestOwner {
+    std::string sender;
+    std::string alternate;
+    u16 port{};
+    bool lan{};
+};
+using GuestOwners = std::map<std::string, GuestOwner>;
 struct RemoteRoom {
     std::string owner;
     shadnet::CreateJoinRoomResponse details; // as its owner has it
     s64 seen_ms{};
     u64 revision{};
     std::string sender;
+    GuestOwners owners{};
 };
 
 struct Login {
@@ -315,23 +343,52 @@ struct Seat {
     u32 id{}; // zero once the guest leaves, so delayed requests cannot re-open it
 };
 
+// A changed lease can arrive after Matching2 finished. The timer only needs
+// to notice the change, all seat data still lives under g.mutex.
+std::atomic<u32> guest_route_revision{};
+
 struct GuestMembership {
     std::string name;
     u64 joined_at{};
+    // Matching2 proofs belong to this incarnation of the seat only.
+    u32 confirmed_addr_nbo{};
+    u16 confirmed_port_nbo{};
+    u32 verified_lan_nbo{};
+    u16 verified_lan_port_nbo{};
+    u32 previous_addr_nbo{};
+    u16 previous_port_nbo{};
+    u16 replacement_port_nbo{};
+};
+
+// A native teardown precedes the game thread's drop decision. Keep only the
+// last split party's exact process IDs, for the same 120 s as DropNoteWindowNs.
+struct RecoveryPeer {
+    u64 room;
+    Keys keys;
+    std::string name;
+    s64 until;
+    bool host;
+    bool listen;
 };
 
 struct State {
+    std::map<std::string, RecoveryPeer> recovery;
+    std::optional<Keys> pending_route;
+
     LoginPtr login;
     std::map<std::string, Seat> seats; // host-owned, keyed by the guest process ID
     u64 next_join{}, pending_join{}, pending_room{}, joined_ticket{};
     std::optional<shadnet::CreateJoinRoomResponse> seat_reply;
+    GuestOwners seat_owners, joined_owners;
     bool seat_full{};
     u64 hosted_revision{}, seat_revision{}, joined_revision{};
     bool joined_delivered{};
     std::array<GuestMembership, 33> joined_members; // indexed by the game's member ID
     std::mutex mutex;
     bool started{false};
+    bool router_ready{}; // the signed-in client allowed router discovery
     std::string name;
+    std::string profile_name_base; // name tagged before signing in without discovery
     std::string name_typed;      // as the player chose it (a clash with a friend's adds digits)
     s64 start_ms{};              // this run's start: a friend who started earlier keeps a shared name
     bool name_settled{false};    // signed in under `name`: it no longer changes
@@ -343,16 +400,19 @@ struct State {
     std::string me;              // this run's sender id
     u64 seq{};
     std::string service_base;
-    // Where we are: the home network address and the game's port; the internet address and port
-    // two STUN servers see (empty until they answer).
-    std::string lan;
-    u16 lan_port{};
-    std::string pub;
-    u16 pub_port{};
-    bool strict{};
+    DiscoveryRoute route;
+    Clock::time_point summon_discovery_until{};
+    bool mapping_enabled{};
+    u16 mapped_port{};
+    s64 mapped_until{};
+    std::condition_variable_any mapping_changed;
     bool announce{false};       // a newcomer: say who we are soon
     bool room_changed{false};
-    s64 sign_sent_ms{};
+    PasswordEdits passwords;
+    std::string active_password; // normalized, so saving the same value leaves a live bell alone
+    std::string switching_to; // remains set while the worker derives this password
+    bool Switching() const { return !switching_to.empty(); }
+    SignRefresh sign_refresh;
     // Learned from the relays.
     std::map<std::string, Peer> peers;              // by online name
     std::map<std::string, Sign> signs;              // by SessionId:UserId
@@ -379,10 +439,86 @@ struct State {
     shadnet::CreateJoinRoomResponse room;           // the room we own
     u64 joined_room{};                              // the room we joined as a guest
     std::string joined_host, pending_host;
+    // Only seats whose original password differs from discovery need a pinned route.
+    // Host entries live exactly as long as the corresponding member ID.
+    std::map<u32, Keys> host_routes;
+    std::optional<Keys> guest_route;
     s64 joined_seen_ms{};
     u32 joined_member{};
 };
 State g;
+
+// Called under g.mutex on a real summon or seat change, never on repeated
+// presence packets. The guest already in the room needs a route too.
+void PrioritizeDiscovery() {
+    if (g.route.pub.empty())
+        g.summon_discovery_until = Clock::now() + std::chrono::seconds(10);
+}
+
+// A seamless rejoin under way (SetSeamlessRejoin, refreshed every tick while a rejoin bell rings):
+// our search ignores the map block and region, for our last partner's sign only. It lapses by
+// itself 3 s after the last refresh (a quit to the title mid-rejoin leaves no tick to clear it).
+std::atomic<s64> g_rejoin_any_until{0};
+u64 g_rejoin_origin{}; // with g.mutex, as are all lookups of eligible signs
+bool g_rejoin_same_area{};
+bool RejoinAnyArea() {
+    return UnixMs() < g_rejoin_any_until.load(std::memory_order_relaxed);
+}
+
+// Under g.mutex. Passive listeners accept only a late drop notice. A
+// matchmaking exchange on this route requires an explicit native rejoin.
+const Keys* RecoveryRoute(const std::string& sender) {
+    if (g.recovery.empty() || !g_rejoin_origin || !RejoinAnyArea())
+        return nullptr;
+    const auto it = g.recovery.find(sender);
+    if (it != g.recovery.end() && it->second.room == g_rejoin_origin && it->second.listen)
+        return &it->second.keys;
+    return nullptr;
+}
+
+const Keys& PeerKeys(const Peer& peer) {
+    if (g.guest_route && peer.sender == g.host_from)
+        return *g.guest_route;
+    if (!g.host_routes.empty()) {
+        const auto seat = g.seats.find(peer.sender);
+        if (seat != g.seats.end()) {
+            const auto route = g.host_routes.find(seat->second.id);
+            if (route != g.host_routes.end())
+                return route->second;
+        }
+    }
+    if (const auto* route = RecoveryRoute(peer.sender))
+        return *route;
+    return g_keys_now;
+}
+
+// Membership outlives a password edit. Use the process that owns the seat,
+// never just the display name (two password groups can use the same name).
+bool LivePeer(const Peer& p) {
+    if (g.joined_room && p.sender == g.host_from)
+        return true;
+    const auto seat = g.seats.find(p.sender);
+    return g.hosting && seat != g.seats.end() && seat->second.id;
+}
+
+bool OtherOwner(const std::string& name, const std::string& from, bool split_only = false) {
+    if (g.joined_room && name == g.joined_host && (!split_only || g.guest_route))
+        return from != g.host_from;
+    if (g.joined_room && !split_only && !g.joined_owners.empty()) {
+        if (const auto it = g.joined_owners.find(name); it != g.joined_owners.end())
+            return from != it->second.sender;
+    }
+    if (g.hosting) {
+        for (const auto& member : g.room.members()) {
+            if (member.npid() == name && member.member_id() > 1 &&
+                (!split_only || g.host_routes.contains(member.member_id()))) {
+                const auto seat = g.seats.find(from);
+                return seat == g.seats.end() || seat->second.id != member.member_id();
+            }
+        }
+    }
+    return false;
+}
 
 // Our online name and what the game's own server would derive from it (the caller holds g.mutex).
 void SetName(const std::string& name) {
@@ -452,12 +588,59 @@ void PostForLogin(const LoginPtr& login, std::chrono::milliseconds delay, F job)
 //    bans addresses that keep asking: no polling, and our own sends are rationed).
 //  - MQTT over a secure WebSocket (wss://broker.emqx.io:8084/mqtt, wss://test.mosquitto.org:8081/
 //    mqtt): one connection, the topic bbvr/<room>, QoS 0.
-void Dispatch(const json& m, u32 generation);
+// Called with g.mutex held. A party can span multiple password edits.
+std::vector<Keys> HostRoutes() {
+    std::vector<Keys> routes;
+    for (const auto& [_, keys] : g.host_routes) {
+        if (std::none_of(routes.begin(), routes.end(), [&](const auto& k) { return k.topic == keys.topic; }))
+            routes.push_back(keys);
+    }
+    return routes;
+}
 
-bool Deliver(std::string_view sealed) {
+std::vector<std::string> TopicsNow() {
+    std::lock_guard lock(g.mutex);
+    std::vector<std::string> topics{g_keys_now.topic};
+    for (const auto& keys : HostRoutes())
+        topics.push_back(keys.topic);
+    if (g.guest_route && std::find(topics.begin(), topics.end(), g.guest_route->topic) == topics.end())
+        topics.push_back(g.guest_route->topic);
+    for (const auto& [_, peer] : g.recovery) {
+        if (peer.listen && std::find(topics.begin(), topics.end(), peer.keys.topic) == topics.end())
+            topics.push_back(peer.keys.topic);
+    }
+    return topics;
+}
+
+// Borrow only while holding g.mutex. In the ordinary case there are no retained keys.
+const Keys* PartyRoute(std::string_view topic) {
+    if (g.guest_route && topic == g.guest_route->topic)
+        return &*g.guest_route;
+    for (const auto& [_, route] : g.host_routes) {
+        if (topic == route.topic)
+            return &route;
+    }
+    for (const auto& [_, peer] : g.recovery) {
+        if (peer.listen && peer.keys.topic == topic)
+            return &peer.keys;
+    }
+    return nullptr;
+}
+
+void Dispatch(const json& m, u32 generation, const Keys& keys);
+
+bool Deliver(std::string_view topic, std::string_view sealed) {
     std::string plain;
     u32 generation;
-    if (!Open(KeysNow(&generation), sealed, plain)) {
+    auto keys = KeysNow(&generation);
+    if (keys.topic != topic) {
+        std::lock_guard lock(g.mutex);
+        const auto* route = PartyRoute(topic);
+        if (!route)
+            return false;
+        keys = *route;
+    }
+    if (!Open(keys, sealed, plain)) {
         return false; // (not ours, or tampered with)
     }
     const json m = json::parse(plain, nullptr, false);
@@ -465,7 +648,7 @@ bool Deliver(std::string_view sealed) {
         // (A field of the wrong type, from a friend's other build or a bad message, makes
         // json::value() throw; on a relay thread that would end the game.)
         try {
-            Dispatch(m, generation);
+            Dispatch(m, generation, keys);
         } catch (const json::exception& e) {
             LOG_WARNING(Lib_NpMatching2, "friends: a message we could not read was dropped ({})", e.what());
         }
@@ -475,6 +658,7 @@ bool Deliver(std::string_view sealed) {
 
 struct Relay {
     std::string url;
+    s64 refreshed_ms{0}; // its last (re)connect's discovery refresh (LeaseMs, under g.mutex)
     std::atomic<int> notes{0}; // coop.txt: connect / close lines written for this relay
     // (One that drops at once and comes back every few seconds, test.mosquitto.org since 12-10,
     // fills coop.txt: its first two connects and closes are written, then one line that says so.)
@@ -494,11 +678,19 @@ struct Relay {
     // MQTT: the open connection.
     std::atomic<std::shared_ptr<httplib::ws::WebSocketClient>> ws;
     std::mutex subscription_mutex;
+    std::vector<std::string> subscribed;
+    u16 packet_id{};
+    bool refresh_topics{}; // under mutex, consumed by this relay's sender
     std::condition_variable outbound_cv;
-    struct Message { std::string topic, text; };
+    enum class Scope { Discovery, Party, Withdrawal };
+    struct Message {
+        std::string topic, text;
+        Scope scope{};
+    };
     std::deque<Message> outbound;
-    // ntfy: the open stream (with `mutex`), stopped when the room changes (Rekey).
+    // ntfy: the open stream and its subscription revision, under mutex.
     httplib::Client* stream{nullptr};
+    u32 stream_revision{};
 
     bool Take() {
         std::lock_guard lock(mutex);
@@ -513,6 +705,8 @@ struct Relay {
     }
 };
 std::vector<std::unique_ptr<Relay>> g_relays;
+std::atomic<bool> g_live_password{false};
+void StartDiscovery();
 
 std::string HostOf(const std::string& url) {
     const size_t s = url.find("://");
@@ -539,8 +733,103 @@ std::string MqttPacket(u8 head, const std::string& body) {
     PutLength(out, body.size());
     return out + body;
 }
-std::string MqttTopic() {
-    return "bbvr/" + KeysNow().topic;
+// Serialize with connection setup, never with room state or another relay's I/O.
+bool SyncSubscriptions(Relay* r, httplib::ws::WebSocketClient& ws) {
+    const auto wanted = TopicsNow();
+    const auto change = [&](const std::string& topic, bool add) {
+        if (!++r->packet_id)
+            ++r->packet_id;
+        std::string body;
+        body += static_cast<char>(r->packet_id >> 8);
+        body += static_cast<char>(r->packet_id);
+        PutString(body, "bbvr/" + topic);
+        if (add)
+            body += '\x00'; // QoS 0
+        const auto packet = MqttPacket(add ? 0x82 : 0xA2, body);
+        return ws.send(packet.data(), packet.size());
+    };
+    for (const auto& topic : wanted) {
+        if (std::find(r->subscribed.begin(), r->subscribed.end(), topic) == r->subscribed.end() &&
+            !change(topic, true))
+            return false;
+    }
+    for (const auto& topic : r->subscribed) {
+        if (std::find(wanted.begin(), wanted.end(), topic) == wanted.end() && !change(topic, false))
+            return false;
+    }
+    r->subscribed = wanted;
+    return true;
+}
+
+std::atomic<u32> g_stream_revision{0};
+
+// No network I/O on the game thread. Coalesce rapid edits and seat retirements.
+void RefreshSubscriptions() {
+    ++g_stream_revision;
+    for (auto& r : g_relays) {
+        {
+            std::lock_guard lock(r->mutex);
+            if (!r->mqtt) {
+                if (r->stream && r->stream_revision != g_stream_revision.load())
+                    r->stream->stop();
+                continue;
+            }
+            r->refresh_topics = true;
+        }
+        r->outbound_cv.notify_one();
+    }
+}
+
+// With g.mutex held. A new login, a different party or expiry retires
+// the route. Removing a duplicate subscription is handled by the relay.
+void ClearRecovery() {
+    if (!g.recovery.empty()) {
+        g.recovery.clear();
+        g_worker.Post(std::chrono::milliseconds(0), RefreshSubscriptions);
+    }
+}
+
+void RememberRoute(const std::string& sender, const std::string& name, u64 room,
+                   const Keys& keys, bool host, bool listen) {
+    if (!g.login || !room || sender.empty() || name.empty())
+        return;
+    if (!g.recovery.empty() && g.recovery.begin()->second.room != room) {
+        if (g_rejoin_origin && RejoinAnyArea() && g.recovery.begin()->second.room == g_rejoin_origin)
+            return; // A partial replacement must not erase the other guest.
+        ClearRecovery();
+    }
+    if (g.recovery.size() < 31 || g.recovery.contains(sender))
+        g.recovery.insert_or_assign(sender, RecoveryPeer{room, keys, name, LeaseMs() + RoomLeaseMs, host, listen});
+}
+
+// With g.mutex held. Coalesce connection events until the next heartbeat.
+void RefreshDiscovery() {
+    g.announce = true;
+    if (!g.my_bell.empty() && g.my_claim.empty()) {
+        g.sign_refresh.requested = true;
+    }
+}
+
+// A relay's (re)connect: the refresh above, at most once in 30 s. (A relay that drops and comes back
+// every few seconds, test.mosquitto.org, sent a "here" and a sign each time to every relay, emptying
+// ntfy's 20-message allowance, refilled one per 6 s: a friend on ntfy alone missed summons and room
+// notes. Review 12-15.) A key change, a newcomer or a first ring still refresh at once.
+// With g.mutex held (Relay::refreshed_ms is read and written only under it).
+void RefreshOnConnect(Relay* r) {
+    const s64 now = LeaseMs();
+    if (r->refreshed_ms != 0 && now - r->refreshed_ms < 30'000) {
+        return; // (this relay's quick reconnect: its first connect refreshed already)
+    }
+    r->refreshed_ms = now;
+    RefreshDiscovery();
+}
+
+void ForgetSign() {
+    g.my_bell.clear();
+    g.my_claim.clear();
+    g.my_sign_key.clear();
+    g.sign_refresh = {};
+    g.claim_retry_ms = 0;
 }
 
 void MqttRun(Relay* r) {
@@ -563,14 +852,16 @@ void MqttRun(Relay* r) {
             // A live password edit must see this connection if it used the old topic.
             // Serialize the initial subscription and publication of ws with live resubscription.
             std::unique_lock subscription(r->subscription_mutex);
-            std::string sub;
-            sub += '\x00', sub += '\x01'; // packet id 1
-            PutString(sub, MqttTopic());
-            sub += '\x00'; // QoS 0
-            const std::string c = MqttPacket(0x10, connect), s = MqttPacket(0x82, sub);
-            if (ws->send(c.data(), c.size()) && ws->send(s.data(), s.size())) {
+            r->subscribed.clear();
+            const auto c = MqttPacket(0x10, connect);
+            if (ws->send(c.data(), c.size()) && SyncSubscriptions(r, *ws)) {
                 r->ws = ws;
                 subscription.unlock();
+                // Either player can ring before the first subscription is ready.
+                {
+                    std::lock_guard lock(g.mutex);
+                    RefreshOnConnect(r);
+                }
                 backoff = 5;
                 LOG_INFO(Lib_NpMatching2, "friends: relay {} connected (MQTT)", HostOf(r->url));
                 if (r->Noted()) {
@@ -611,7 +902,9 @@ void MqttRun(Relay* r) {
                         if (type == 3 && body.size() >= 2) { // PUBLISH (QoS 0: no packet id)
                             const size_t tlen = (static_cast<u8>(body[0]) << 8) | static_cast<u8>(body[1]);
                             if (body.size() >= 2 + tlen) {
-                                Deliver(std::string_view(body).substr(2 + tlen));
+                                const auto topic = std::string_view(body).substr(2, tlen);
+                                if (topic.starts_with("bbvr/"))
+                                    Deliver(topic.substr(5), std::string_view(body).substr(2 + tlen));
                             }
                         }
                     }
@@ -651,29 +944,46 @@ void NtfyRun(Relay* r) {
         bool opened = false; // (coop.txt: the stream answered)
         const auto t0 = Clock::now();
         // A new room (Rekey) ends this stream; the next one asks for the new room at once.
-        const u32 gen = g_keys_gen.load();
+        const u32 gen = g_stream_revision.load();
+        const auto topics = TopicsNow();
+        const auto path = fmt::format("{}/{}/json?since={}", prefix, fmt::join(topics, ","), since);
         {
             std::lock_guard lock(r->mutex);
+            if (gen != g_stream_revision.load()) {
+                since = std::to_string(UnixMs() / 1000 - 45);
+                continue;
+            }
+            r->stream_revision = gen;
             r->stream = &cli;
         }
-        const auto res = cli.Get(prefix + "/" + KeysNow().topic + "/json?since=" + since,
+        const auto res = cli.Get(path,
                                  [&](const char* data, size_t len) {
-                                     if (g_keys_gen.load() != gen) {
+                                     if (g_stream_revision.load() != gen) {
                                          return false;
                                      }
                                      if (!opened) {
                                          opened = true;
+                                         {
+                                             std::lock_guard lock(g.mutex);
+                                             RefreshOnConnect(r);
+                                         }
                                          COOP_NOTE(LOG_INFO, "relay {} connected (ntfy)", HostOf(r->url));
                                      }
                                      partial.append(data, len);
                                      size_t nl;
                                      while ((nl = partial.find('\n')) != std::string::npos) {
-                                         const json ev = json::parse(partial.substr(0, nl), nullptr, false);
+                                         json ev = json::parse(partial.substr(0, nl), nullptr, false);
                                          partial.erase(0, nl + 1);
-                                         if (ev.is_object() && ev.value("event", "") == "message") {
-                                             since = ev.value("id", since);
-                                             Deliver(ev.value("message", ""));
-                                         }
+                                         if (!ev.is_object() || ev["event"] != "message" ||
+                                             !ev["message"].is_string())
+                                             continue;
+                                         if (ev["id"].is_string())
+                                             since = ev["id"].get<std::string>();
+                                         const auto& text = ev["message"].get_ref<const std::string&>();
+                                         if (ev["topic"].is_string())
+                                             Deliver(ev["topic"].get_ref<const std::string&>(), text);
+                                         else if (topics.size() == 1)
+                                             Deliver(topics.front(), text);
                                      }
                                      return true;
                                  });
@@ -681,7 +991,7 @@ void NtfyRun(Relay* r) {
             std::lock_guard lock(r->mutex);
             r->stream = nullptr;
         }
-        if (g_keys_gen.load() != gen) {
+        if (g_stream_revision.load() != gen) {
             since = std::to_string(UnixMs() / 1000 - 45);
             backoff = 5;
             continue;
@@ -705,12 +1015,24 @@ void RelaySender(Relay* r) {
         Relay::Message m;
         {
             std::unique_lock lock(r->mutex);
-            r->outbound_cv.wait(lock, [&] { return !r->outbound.empty(); });
+            r->outbound_cv.wait(lock, [&] { return r->refresh_topics || !r->outbound.empty(); });
+            if (r->refresh_topics) {
+                r->refresh_topics = false;
+                lock.unlock();
+                std::lock_guard subscription(r->subscription_mutex);
+                if (auto ws = r->ws.load())
+                    SyncSubscriptions(r, *ws);
+                continue;
+            }
             m = std::move(r->outbound.front());
             r->outbound.pop_front();
         }
-        if (m.topic != KeysNow().topic) {
-            continue;
+        if (m.scope != Relay::Scope::Withdrawal && m.topic != KeysNow().topic) {
+            if (m.scope != Relay::Scope::Party)
+                continue;
+            std::lock_guard lock(g.mutex);
+            if (!PartyRoute(m.topic))
+                continue;
         }
         if (r->mqtt) {
             if (auto ws = r->ws.load()) {
@@ -759,18 +1081,33 @@ bool TestCut() {
     return at >= cut.first && at < cut.second;
 }
 
-void Publish(json msg, bool mqtt_only = false) {
-    if (TestCut()) {
-        return;
+// Allocate the sequence under g.mutex. A later cancellation will always
+// outrank an earlier sign, even if encryption completes out of order.
+void Stamp(json& msg) {
+    // Here() messages can be queued for several seconds. Snapshot the route
+    // with the sequence so a retried claim or seat request cannot supersede
+    // a newer STUN announcement with its original LAN-only address.
+    if (auto lan = msg.find("lan"); lan != msg.end()) {
+        const bool mapped = g.mapped_until > LeaseMs();
+        *lan = g.route.lan;
+        msg["lan_port"] = g.route.lan_port;
+        msg["pub"] = g.route.pub;
+        msg["pub_port"] = mapped ? g.mapped_port : g.route.pub_port;
+        msg["strict"] = g.route.strict;
+        if (mapped)
+            msg["mapped"] = true;
+        const Probe::PublicPorts ports{g.route.pub_port, g.route.alternate_port};
+        if (const u16 backup = ports.Backup(mapped ? g.mapped_port : g.route.pub_port))
+            msg["alt_port"] = backup;
     }
-    const Keys keys = KeysNow();
-    {
-        std::lock_guard lock(g.mutex);
-        msg["v"] = 1;
-        msg["from"] = g.me;
-        msg["seq"] = ++g.seq;
-        msg["t"] = UnixMs();
-    }
+    msg["v"] = 1;
+    msg["from"] = g.me;
+    msg["seq"] = ++g.seq;
+    msg["t"] = UnixMs();
+}
+
+void SendToRelays(const Keys& keys, const json& msg, bool mqtt_only,
+                  Relay::Scope scope = Relay::Scope::Discovery) {
     const auto text = Seal(keys, msg.dump());
     if (text.empty()) {
         return;
@@ -788,102 +1125,127 @@ void Publish(json msg, bool mqtt_only = false) {
             if (r->outbound.size() >= 64) {
                 continue;
             }
-            r->outbound.push_back({keys.topic, text});
+            r->outbound.push_back({keys.topic, text, scope});
         }
         r->outbound_cv.notify_one();
     }
 }
 
-// A new password while the game runs (the in-game VR page): the new room's key (on a thread of its
-// own: the key takes a moment to make), the relays moved to the new room, and what was heard in
-// the old one forgotten. We then say who we are there (and our room or sign) as a newcomer would.
-// The game's own connections (a friend already in our world) are not touched.
-void ApplyRoomKeys(const Keys& k) {
-    std::string old_topic;
+void PublishParty(json msg, const std::vector<Keys>& routes) {
+    if (!Enabled() || TestCut())
+        return;
     {
         std::lock_guard lock(g.mutex);
+        Stamp(msg);
+    }
+    for (const auto& keys : routes)
+        SendToRelays(keys, msg, false, Relay::Scope::Party);
+}
+
+void Publish(json msg, bool mqtt_only = false, std::optional<u32> generation = {},
+             const std::string& recipient = {}) {
+    if (!Enabled() || TestCut()) {
+        return;
+    }
+    Keys keys;
+    auto scope = Relay::Scope::Discovery;
+    {
+        std::lock_guard lock(g.mutex);
+        // Stop queued matchmaking retries as soon as the edit is submitted.
+        if (generation && (g.Switching() || *generation != g_keys_gen.load(std::memory_order_relaxed))) {
+            return;
+        }
+        if (const auto* route = recipient.empty() ? nullptr : RecoveryRoute(recipient)) {
+            keys = *route;
+            scope = Relay::Scope::Party;
+        } else {
+            keys = g_keys_now;
+        }
+        if (!recipient.empty() && g_rejoin_origin && RejoinAnyArea())
+            msg["rejoin"] = g_rejoin_origin;
+        Stamp(msg);
+    }
+    SendToRelays(keys, msg, mqtt_only, scope);
+}
+
+// Discovery moves immediately. Each live seat keeps its admission route through
+// subsequent edits, including when the host admits someone from the new group.
+void ApplyRoomKeys(const Keys& k, u64 revision, std::string password) {
+    std::string old_topic;
+    bool start_mapping = false;
+    {
+        std::lock_guard lock(g.mutex);
+        if (revision != g.passwords.revision) {
+            return; // The player replaced or cleared this password during derivation.
+        }
+        g.active_password = std::move(password);
+        g.switching_to.clear();
         {
             std::lock_guard keys_lock(g_keys_mutex);
             old_topic = g_keys_now.topic;
             if (k.topic == old_topic) {
                 return;
             }
+            if (g.joined_room && !g.guest_route)
+                g.guest_route = g_keys_now;
+            if (g.guest_route && g.guest_route->topic == k.topic)
+                g.guest_route.reset();
+            for (const auto& [_, seat] : g.seats) {
+                if (seat.id)
+                    g.host_routes.try_emplace(seat.id, g_keys_now);
+            }
+            std::erase_if(g.host_routes, [&](const auto& entry) { return entry.second.topic == k.topic; });
             g_keys_now = k;
             g_keys_gen.fetch_add(1, std::memory_order_relaxed);
         }
-        g.peers.clear();
+        std::erase_if(g.peers, [](const auto& e) { return !LivePeer(e.second); });
+        if (g.peers.empty())
+            g.mapped_until = 0;
+        g.mapping_changed.notify_all();
+        ClearRecovery();
         g.signs.clear();
-        g.rooms.clear();
+        std::erase_if(g.rooms, [](const auto& e) { return e.first != g.joined_room; });
         g.closed_rooms.clear();
         g.last_sign.clear();
-        g.my_claim.clear();
-        g.my_bell.clear();
-        g.announce = true;
+        // The old bell was retired at submission. A bell rung since then
+        // belongs to these keys, even if the game never polls it again.
+        RefreshDiscovery();
         g.room_changed = true;
-        g.sign_sent_ms = 0;
-    }
-    for (auto& rp : g_relays) {
-        Relay* r = rp.get();
-        if (r->mqtt) {
-            // The new room's subscription on the open connection, the old one's dropped.
-            std::lock_guard subscription(r->subscription_mutex);
-            if (auto ws = r->ws.load()) {
-                std::string sub;
-                sub += '\x00', sub += '\x02'; // packet id 2
-                PutString(sub, "bbvr/" + k.topic);
-                sub += '\x00'; // QoS 0
-                std::string unsub;
-                unsub += '\x00', unsub += '\x03'; // packet id 3
-                PutString(unsub, "bbvr/" + old_topic);
-                const std::string a = MqttPacket(0x82, sub), b = MqttPacket(0xA2, unsub);
-                ws->send(a.data(), a.size());
-                ws->send(b.data(), b.size());
-            }
-        } else {
-            std::lock_guard lock(r->mutex);
-            if (r->stream != nullptr) {
-                r->stream->stop();
-            }
+        if (old_topic.empty()) {
+            // The local glyph service is already signed in. Publish the first real
+            // keys before allowing any requests to leave this machine.
+            g_live_password.store(true, std::memory_order_release);
+            start_mapping = g.router_ready;
         }
     }
+    if (old_topic.empty()) {
+        std::thread(StartDiscovery).detach();
+        if (start_mapping)
+            StartRouterMapping();
+        return;
+    }
+    RefreshSubscriptions();
     LOG_INFO(Lib_NpMatching2, "friends: a new password from the VR page: room {}...",
              k.topic.substr(0, 10));
 }
 
-// Only one worker can change subscriptions. Rapid edits replace the pending value without
-// making the game thread wait for key derivation, a relay write, or the previous edit.
-void Rekey(const std::string& typed) {
-    static std::mutex mutex;
-    static std::string pending;
-    static bool running = false;
-    std::lock_guard lock(mutex);
-    pending = typed;
-    if (running) {
-        return;
-    }
-    std::thread([] {
-        std::unique_lock next(mutex);
-        while (!pending.empty()) {
-            std::string password;
-            password.swap(pending);
-            next.unlock();
-            auto keys = DeriveKeys(password);
-            next.lock();
-            if (pending.empty()) {
-                next.unlock();
-                ApplyRoomKeys(keys);
-                next.lock();
-            }
+void RunPasswordEdits() {
+    for (;;) {
+        std::unique_lock lock(g.mutex);
+        auto [revision, password] = g.passwords.Take();
+        lock.unlock();
+        if (password.empty()) {
+            return;
         }
-        running = false;
-    }).detach();
-    running = true;
+        const auto keys = DeriveKeys(password);
+        ApplyRoomKeys(keys, revision, std::move(password));
+    }
 }
 
 // ---- where we can be reached (STUN, RFC 5389) ----------------------------------------------------
 struct StunAsk {
     std::array<u8, 12> txn{};
-    std::string server;
+    u32 destination{};
     std::string mapped;
     u16 mapped_port{};
     bool done{};
@@ -897,7 +1259,39 @@ std::string Dotted(u32 addr_nbo) {
     return fmt::format("{}.{}.{}.{}", b[0], b[1], b[2], b[3]);
 }
 
-void OnStun(u32, u16, const u8* d, size_t n) {
+// Never stall the game socket behind relay handling. A missed probe is retried.
+void OnStun(u32 addr, u16 port, const u8* d, size_t n) {
+    if (Probe::Sequence(std::span<const u8>{d, n})) {
+        std::unique_lock lock(g.mutex, std::try_to_lock);
+        if (!lock || g.route.pub.empty()) {
+            return;
+        }
+        Probe::Packet packet;
+        std::memcpy(packet.data(), d, packet.size());
+        const auto ip = Dotted(addr);
+        const auto now = LeaseMs();
+        for (auto& [name, p] : g.peers) {
+            const bool lan = p.pub == g.route.pub && ip == p.lan && ntohs(port) == p.lan_port;
+            const auto path = lan ? Probe::Path::Lan : p.pub == g.route.pub ? Probe::Path::SharedWan
+                                                                      : Probe::Path::Internet;
+            if ((!lan && p.pub != ip) || !p.pub_port ||
+                !p.route.Accept(packet, PeerKeys(p).key, p.sender, g.me, ntohs(port), now, path))
+                continue;
+            if (lan)
+                break;
+            const bool changed = p.route.port != p.pub_port;
+            if (!p.probe_reported || (changed && !p.correction_reported)) {
+                p.probe_reported = true;
+                p.correction_reported |= changed;
+                g_worker.Post(std::chrono::milliseconds(0), [peer = name, changed] {
+                    COOP_NOTE(LOG_INFO, "verified UDP probe from {} ({})", peer,
+                              changed ? "observed port differs from advertised port" : "advertised port matches");
+                });
+            }
+            break;
+        }
+        return;
+    }
     if (n < 20 || d[0] != 0x01 || d[1] != 0x01) {
         return; // only a Binding success response
     }
@@ -921,11 +1315,15 @@ void OnStun(u32, u16, const u8* d, size_t n) {
                     port ^= 0x2112;
                     ip ^= 0x2112A442u;
                 }
-                a.mapped = fmt::format("{}.{}.{}.{}", ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255);
-                a.mapped_port = port;
-                a.done = true;
-                if (type == 0x0020) {
-                    break; // (the XOR form wins)
+                // A private mapping cannot replace a usable result from the
+                // other server or stop retries when neither found a public IP.
+                const Net::Router::Ip address{u8(ip >> 24), u8(ip >> 16), u8(ip >> 8), u8(ip)};
+                if (port && Net::Router::PublicCandidate(address)) {
+                    a.mapped = Dotted(htonl(ip));
+                    a.mapped_port = port;
+                    a.done = true;
+                    if (type == 0x0020)
+                        break; // Prefer a usable XOR-MAPPED-ADDRESS.
                 }
             }
             at += 4 + ((len + 3u) & ~3u);
@@ -956,17 +1354,20 @@ void CloseUdp(decltype(::socket(0, 0, 0)) s) {
 }
 
 // The home network address: the one this PC would send to the internet from (nothing is sent).
-std::string LanAddress() {
+std::string LanAddress(u32 destination) {
     const auto s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == static_cast<net_socket>(-1))
+        return {};
     sockaddr_in to{};
     to.sin_family = AF_INET;
     to.sin_port = htons(53);
-    to.sin_addr.s_addr = htonl(0x08080808);
-    std::string out = "127.0.0.1";
+    to.sin_addr.s_addr = destination ? destination : htonl(0x08080808);
+    std::string out;
     if (::connect(s, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == 0) {
         sockaddr_in me{};
         socklen_t len = sizeof(me);
-        if (::getsockname(s, reinterpret_cast<sockaddr*>(&me), &len) == 0 && me.sin_addr.s_addr != 0) {
+        if (::getsockname(s, reinterpret_cast<sockaddr*>(&me), &len) == 0 &&
+            me.sin_addr.s_addr != 0 && (ntohl(me.sin_addr.s_addr) >> 24) != 127) {
             out = Dotted(me.sin_addr.s_addr);
         }
     }
@@ -990,17 +1391,14 @@ std::vector<std::string> StunServers() {
 
 // Asks each STUN server from the game's own UDP port (a separate socket on one-PC tests, where the
 // game's port is bound to 127.0.0.1 and cannot reach the internet: then only the address counts).
-void AskStun() {
+bool AskStun() {
     const bool loopback = Net::P2PIsLoopbackOnly();
     const std::vector<std::string> servers = StunServers();
     {
         std::lock_guard lock(g_stun_mutex);
-        g_stun_asks.clear();
-        for (const auto& s : servers) {
-            StunAsk a;
-            a.server = s;
+        g_stun_asks.assign(servers.size(), {});
+        for (auto& a : g_stun_asks) {
             RAND_bytes(a.txn.data(), static_cast<int>(a.txn.size()));
-            g_stun_asks.push_back(a);
         }
     }
     const auto own = loopback ? ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) : decltype(::socket(0, 0, 0)){};
@@ -1019,6 +1417,7 @@ void AskStun() {
         std::array<u8, 20> req{0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4, 0x42};
         {
             std::lock_guard lock(g_stun_mutex);
+            g_stun_asks[i].destination = addr;
             std::memcpy(req.data() + 8, g_stun_asks[i].txn.data(), 12);
         }
         for (int k = 0; k < 2; ++k) {
@@ -1064,90 +1463,212 @@ void AskStun() {
         std::unique_lock lock(g_stun_mutex);
         g_stun_cv.wait_for(lock, std::chrono::seconds(2), all_done);
     }
-    std::string pub;
-    u16 pub_port = 0;
+    DiscoveryRoute route;
+    Probe::PublicPorts candidates;
+    u32 destination = 0;
     std::set<u16> ports;
     int answered = 0;
     {
         std::lock_guard lock(g_stun_mutex);
         for (const auto& a : g_stun_asks) {
-            if (a.done) {
+            if (a.done && a.destination) {
                 ++answered;
-                pub = a.mapped;
-                pub_port = a.mapped_port;
+                destination = a.destination;
+                candidates.Add(a.mapped_port, route.pub == a.mapped);
+                route.pub = a.mapped;
                 ports.insert(a.mapped_port);
             }
         }
     }
-    const std::string lan = loopback ? std::string{"127.0.0.1"} : LanAddress();
-    const u16 lan_port = Net::GetP2PConfiguredPort();
+    if (!destination) {
+        std::lock_guard lock(g.mutex);
+        destination = g.route.stun_addr; // keep the same route on a transient timeout
+    }
+    route.lan = loopback ? std::string{"127.0.0.1"} : LanAddress(destination);
+    route.lan_port = Net::GetP2PConfiguredPort();
+    const bool have_lan = !route.lan.empty();
+    if (answered) {
+        route.stun_addr = destination;
+        route.pub_port = loopback ? route.lan_port : candidates.primary;
+        route.alternate_port = loopback ? 0 : candidates.alternate;
+        route.strict = !loopback && ports.size() > 1;
+    }
+    u16 mapped_port = 0;
     {
         std::lock_guard lock(g.mutex);
-        g.lan = lan;
-        g.lan_port = lan_port;
-        if (answered > 0) {
-            g.pub = pub;
-            g.pub_port = loopback ? lan_port : pub_port;
-            g.strict = !loopback && ports.size() > 1;
+        const auto change = route.Reconcile(g.route);
+        if (change.reset_paths) {
+            // A delayed mapping request belongs to the old network.
+            for (auto& [_, peer] : g.peers) {
+                if (!g.route.pub.empty())
+                    peer.back = {};
+                peer.route.ForgetPaths();
+            }
+            g.mapped_until = 0;
         }
+        if (change.announce)
+            RefreshDiscovery();
+        g.route = route;
+        if (change.wake_mapping)
+            g.mapping_changed.notify_all();
+        if (g.mapped_until > LeaseMs())
+            mapped_port = g.mapped_port;
     }
+    // Report the same endpoint as Stamp, including a live router lease. Keep
+    // formatting and log I/O outside the lock, using this round's snapshot.
     COOP_NOTE(LOG_INFO,
-             "STUN: {} of {} servers answered: on the internet we are {}:{}{}; on the home "
-             "network {}:{}{}",
-             answered, servers.size(), pub.empty() ? "?" : pub, loopback ? lan_port : pub_port,
-             ports.size() > 1 ? " (two servers saw two ports: a strict router, direct connections may fail)" : "",
-             lan, lan_port, loopback ? " (the game's port is this PC only: a test)" : "");
+              "STUN: {} of {} servers answered: on the internet we are {}:{}{}{}{}; on the home "
+              "network {}:{}{}{}",
+              answered, servers.size(), route.pub.empty() ? "?" : route.pub.c_str(),
+              mapped_port ? mapped_port : route.pub_port,
+              !answered && !route.pub.empty() ? " (cached IP)" : "",
+              mapped_port ? " (mapped port)" : "",
+              route.strict ? " (strict router, direct connections may fail)" : "",
+              route.lan.empty() ? "?" : route.lan.c_str(), route.lan_port,
+              !have_lan && !route.lan.empty() ? " (cached IP)" : "",
+              loopback ? " (the game's port is this PC only: a test)" : "");
+    return answered != 0 && !route.lan.empty();
 }
 
-// Where a friend's game should be reached from here: in the same home (the same internet address,
-// or one side has none) by his home address, else by his internet address.
-std::pair<std::string, u16> Reach(const Peer& p) {
-    if (p.pub.empty() || g.pub.empty() || p.pub == g.pub) {
+// Prefer LAN on a shared public IP until a signed probe proves another path.
+std::pair<std::string, u16> Reach(const Peer& p, unsigned attempt = 0) {
+    const auto now = LeaseMs();
+    if (p.pub.empty() || g.route.pub.empty())
+        return {p.lan, p.lan_port};
+    if (p.pub == g.route.pub) {
+        if (p.route.SharedWan(now) && attempt % 4 != 3)
+            return {p.pub, p.route.Current(now)};
         return {p.lan, p.lan_port};
     }
-    return {p.pub, p.pub_port};
+    return {p.pub, p.route.Destination(now, p.pub_port, attempt)};
 }
 
 std::pair<std::string, u16> OurAddress() {
     Net::EnsureP2PTransport();
     std::lock_guard lock(g.mutex);
-    if (g.lan.empty()) {
+    if (g.route.lan.empty()) {
         return {"127.0.0.1", Net::GetP2PConfiguredPort()};
     }
-    return {g.lan, g.lan_port};
+    return {g.route.lan, g.route.lan_port};
 }
 
 // ---- opening our router to a friend's game ------------------------------------------------------
 // The user's two-PC test (2026-12-13): a Mac's summon reached this PC over the relays, but the
 // Mac's game's activation, sent straight to this PC's internet address, never arrived: a home
 // router lets in only what answers something sent out first, and a guest's game sends nothing
-// before that activation. So each game sends first: a STUN Binding request (20 bytes) from the
-// game's own port to the friend's address (Reach). The friend's game drops it (p2p_sockets.cpp
-// takes anything with the STUN cookie as STUN; OnStun keeps answers only); our router now lets the
-// friend's packets in, and theirs, sending to us, does the same the other way. Not on one PC
-// (the game's port is this PC only there).
+// before that activation. Send from the game port. A verified incoming probe can
+// reveal a different port on the public IP that this peer announced.
 // Send immediately, then retry at these offsets. Keep the first two seconds of a
 // summon dense and back off through the same 9.5 s window. Signaling retries separately.
 constexpr int DiscoveryRetriesMs[] = {300, 600};
 constexpr int SummonRetriesMs[] = {500, 1000, 1500, 2000, 3500, 5000, 6500, 8000, 9500};
 constexpr s64 PunchIntervalMs = 10'000;
 
-void PunchTo(const std::string& addr, u16 port, std::span<const int> retries_ms = {}) {
-    if (addr.empty() || port == 0 || addr == "127.0.0.1" || Net::P2PIsLoopbackOnly()) {
-        return;
+struct ProbeTarget {
+    u32 addr{};
+    u16 port{};
+    u32 generation{};
+    Probe::Packet packet{};
+    u32 size{};
+
+    void Send() const {
+        if (size && generation == g_keys_gen.load(std::memory_order_relaxed) &&
+            !Net::P2PIsLoopbackOnly()) {
+            Net::P2PSendRaw(packet.data(), size, addr, port);
+        }
     }
-    const u32 to = Resolve(addr); // (a dotted address: no lookup)
-    if (to == 0) {
-        return;
+};
+
+// Caller holds g.mutex. The target must still belong to the exact bell we
+// claimed (host), or the exact claim we accepted (guest).
+bool HasCurrentBell(const Peer& p, s64 now) {
+    // The game can withdraw the sign as it joins. Keep the same peer eligible
+    // during that handoff only while the corresponding room still knows them.
+    if (p.back.bell.empty() || now >= p.back.until)
+        return false;
+    if (p.back.sign_key.empty()) {
+        if (!g.my_bell.empty())
+            return !g.my_claim.empty() && p.back.Live(g.my_bell, now);
+        if (g.joined_room && g.host_from == p.sender)
+            return true;
+        const auto room = g.rooms.find(g.pending_room);
+        return g.pending_join && room != g.rooms.end() && room->second.sender == p.sender;
     }
-    const auto send = [to, port] {
-        std::array<u8, 20> req{0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4, 0x42};
-        RAND_bytes(req.data() + 8, 12);
-        Net::P2PSendRaw(req.data(), 20, to, htons(port));
-    };
-    send();
+    const auto it = g.signs.find(p.back.sign_key);
+    if (it != g.signs.end())
+        return it->second.claimed && it->second.from == p.sender &&
+               p.back.Live(it->second.bell, now);
+    const auto seat = g.seats.find(p.sender);
+    return g.hosting && seat != g.seats.end() && seat->second.id;
+}
+
+// Caller holds g.mutex. Never resolve a hostname supplied through a relay.
+ProbeTarget PrepareProbe(const Peer& p, unsigned attempt = 0, bool summon = false) {
+    auto [addr, port] = Reach(p, attempt);
+    // Reuse a few scheduled summon probes. Discovery and idle LAN traffic
+    // never test the public address. Don't send game packets there on spec.
+    const bool shared = !g.route.pub.empty() && p.pub == g.route.pub;
+    if (shared && summon && attempt >= 2 && attempt % 2 == 0 &&
+        !p.back.contacted && p.pub_port >= 1024) {
+        const auto now = LeaseMs();
+        Net::Router::Ip ip{};
+        if (now >= p.route.lan_until && HasCurrentBell(p, now) &&
+            inet_pton(AF_INET, p.pub.c_str(), ip.data()) == 1 && Net::Router::PublicCandidate(ip)) {
+            addr = p.pub;
+            port = p.route.Destination(now, p.pub_port, attempt);
+        }
+    }
+    in_addr to{};
+    if (!port || addr == "127.0.0.1" || inet_pton(AF_INET, addr.c_str(), &to) != 1 || !to.s_addr) {
+        return {};
+    }
+    static u64 seq = 0; // protected by g.mutex, across room changes
+    ProbeTarget target{to.s_addr, htons(port), g_keys_gen.load(std::memory_order_relaxed)};
+    if (!g.route.pub.empty() && (shared || addr == p.pub) &&
+        Probe::Encode(target.packet, PeerKeys(p).key, g.me, p.sender, ++seq)) {
+        target.size = static_cast<u32>(target.packet.size());
+    } else {
+        target.packet = {0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42};
+        RAND_bytes(target.packet.data() + 8, 12);
+        target.size = 20;
+    }
+    return target;
+}
+
+// Recheck on retries so a newly learned port takes effect during the same summon.
+enum class ProbeBurst { Discovery, Summon };
+
+void PunchTo(const std::string& name, const Peer& p, ProbeBurst burst) {
+    const std::span<const int> retries_ms = burst == ProbeBurst::Summon
+        ? std::span<const int>(SummonRetriesMs) : std::span<const int>(DiscoveryRetriesMs);
+    const auto first = PrepareProbe(p);
+    if (!first.size && (burst != ProbeBurst::Summon || g.route.pub.empty() || p.pub != g.route.pub))
+        return;
+    first.Send();
+    if (first.size && burst == ProbeBurst::Summon) {
+        const char* route = Dotted(first.addr) == p.lan ? "LAN"
+                            : p.route.Current(LeaseMs()) ? "verified inbound probe"
+                                                         : "advertised port, no fresh verified probe";
+        COOP_NOTE(LOG_INFO, "summon UDP destination for {} is {}:{} ({})", name, Dotted(first.addr),
+                  ntohs(first.port), route);
+    }
+    unsigned attempt = 0;
     for (int delay_ms : retries_ms) {
-        g_worker.Post(std::chrono::milliseconds(delay_ms), send);
+        ++attempt;
+        g_worker.Post(std::chrono::milliseconds(delay_ms),
+                      [name, sender = p.sender, generation = first.generation, attempt, burst] {
+            ProbeTarget target;
+            {
+                std::lock_guard lock(g.mutex);
+                const auto it = g.peers.find(name);
+                if (generation != g_keys_gen.load(std::memory_order_relaxed) ||
+                    it == g.peers.end() || it->second.sender != sender) {
+                    return;
+                }
+                target = PrepareProbe(it->second, attempt, burst == ProbeBurst::Summon);
+            }
+            target.Send();
+        });
     }
 }
 
@@ -1162,7 +1683,7 @@ void PunchTo(const std::string& addr, u16 port, std::span<const int> retries_ms 
 // project's notes and code (GPL-3; nothing of it is copied here).
 struct Dungeon {
     u64 id{};
-    std::string word;    // the glyph, 8 characters
+    std::string word;    // 8 characters for shared dungeons, 4 for built-in story glyphs
     json fields;         // HolyGrailTypeId, RitualLevel, FixedOrGeneral, SubFeatureFlag, WishMaterialList
     std::string form;    // the layout (base64, as the game sent it); empty: a story dungeon
     u32 user{};          // who made it (the game's UserId)
@@ -1427,6 +1948,300 @@ void RaiseMemberEvent(ShadNet::ShadNetClient* client, u32 ctx, u64 room, u32 eve
                       const shadnet::MatchingRoomMemberData& m, u32 cause);
 void LoseHostedRoom(u64 room, u32 cause);
 
+bool PublicGuestAddress(const std::string& address) {
+    Net::Router::Ip ip{};
+    return address.size() <= 15 && address.find('\0') == std::string::npos &&
+           inet_pton(AF_INET, address.c_str(), ip.data()) == 1 && Net::Router::PublicCandidate(ip);
+}
+
+bool GuestLanEndpoint(const std::string& address, u32 port) {
+    Net::Router::Ip ip{};
+    return port >= 1024 && port <= 65535 && address.size() <= 15 &&
+           address.find('\0') == std::string::npos &&
+           inet_pton(AF_INET, address.c_str(), ip.data()) == 1 &&
+           (Net::Router::Private(ip) || (address == "127.0.0.1" && g.route.lan == address));
+}
+
+bool GuestOnLan(const shadnet::MatchingRoomMemberData& member) {
+    return GuestLanEndpoint(member.addr(), member.port());
+}
+
+// All lookups and uses of the returned peer are under g.mutex.
+Peer* FindPeer(const std::string& name) {
+    const auto it = g.peers.find(name);
+    return it == g.peers.end() ? nullptr : &it->second;
+}
+
+// Refresh only the published roster. The host's own connection may be using
+// a different, peer-specific NAT mapping, which stays pinned.
+void RefreshGuestRoute(const std::string& name, const Peer& peer) {
+    const auto seat = g.seats.find(peer.sender);
+    if (seat == g.seats.end() || !seat->second.id || peer.pub_port < 1024 ||
+        !PublicGuestAddress(peer.pub))
+        return;
+    for (auto& m : *g.room.mutable_members()) {
+        if (m.member_id() != seat->second.id || m.npid() != name)
+            continue;
+        if (!GuestOnLan(m)) {
+            m.set_addr(peer.pub);
+            m.set_port(peer.pub_port);
+        } else if (GuestLanEndpoint(peer.lan, peer.lan_port)) {
+            m.set_addr(peer.lan);
+            m.set_port(peer.lan_port);
+        }
+        // For a LAN member, AddGuestRoutes publishes the changed WAN alternative.
+        ++g.hosted_revision;
+        g.room_changed = true;
+        return;
+    }
+}
+
+// Optional relay metadata only. Two-player rooms already know the host and
+// guest from their handshake. Never include departed seats or their tickets.
+void AddGuestRoutes(json& msg) {
+    if (g.room.members_size() < 3)
+        return;
+    for (const auto& [sender, seat] : g.seats) {
+        if (!seat.id || sender.size() != 16)
+            continue;
+        const auto slot = std::to_string(seat.id);
+        msg["owners"][slot] = sender;
+        // Forward only advertised alternatives, never a NAT port learned
+        // specifically for traffic between the host and this guest.
+        const auto& members = g.room.members();
+        const auto guest = std::find_if(members.begin(), members.end(), [&](const auto& member) {
+            return member.member_id() == seat.id;
+        });
+        if (guest == members.end())
+            continue;
+        const auto* peer = FindPeer(guest->npid());
+        if (!peer || peer->sender != sender || !PublicGuestAddress(peer->pub))
+            continue;
+        const auto& p = *peer;
+        if (GuestOnLan(*guest) && p.pub_port >= 1024) {
+            msg["guest_wan"][slot] = {p.pub, p.pub_port};
+        } else if (guest->addr() == p.pub && GuestLanEndpoint(p.lan, p.lan_port)) {
+            // Two guests can share a router even when the host lives elsewhere.
+            // Only include a private alternative if another live seat needs it.
+            for (const auto& other : members) {
+                if (other.member_id() <= 1 || other.member_id() == seat.id)
+                    continue;
+                const auto* partner = FindPeer(other.npid());
+                if (partner && partner->pub == p.pub && LivePeer(*partner)) {
+                    msg["guest_lan"][slot] = {p.lan, p.lan_port};
+                    break;
+                }
+            }
+        }
+    }
+}
+
+GuestOwners ReadGuestRoutes(const json& msg, const shadnet::CreateJoinRoomResponse& details) {
+    GuestOwners owners;
+    const auto field = msg.find("owners");
+    if (field == msg.end() || !field->is_object() || details.members_size() > 32)
+        return owners; // Older hosts send only the original roster.
+    for (const auto& member : details.members()) {
+        if (member.member_id() < 2 || member.member_id() > 32 || member.npid() == g.name ||
+            member.npid().empty() || member.npid().size() > 16)
+            continue;
+        const auto slot = std::to_string(member.member_id());
+        const auto it = field->find(slot);
+        if (it == field->end() || !it->is_string())
+            continue;
+        const auto& sender = it->get_ref<const std::string&>();
+        if (sender.size() != 16 || sender.find_first_not_of("0123456789abcdef") != std::string::npos)
+            continue;
+        const auto [owner, inserted] = owners.try_emplace(member.npid(), GuestOwner{sender, {}});
+        // Save both options even if our own STUN reply hasn't arrived yet.
+        const bool local = GuestOnLan(member);
+        const auto routes = msg.find(local ? "guest_wan" : "guest_lan");
+        if (!inserted || routes == msg.end() || !routes->is_object())
+            continue;
+        const auto route = routes->find(slot);
+        if (route == routes->end() || !route->is_array() || route->size() != 2 ||
+            !(*route)[0].is_string() || !(*route)[1].is_number_unsigned())
+            continue;
+        const auto& address = (*route)[0].get_ref<const std::string&>();
+        const auto port = (*route)[1].get<u64>();
+        if (port < 1024 || port > 65535)
+            continue;
+        const bool valid = local ? PublicGuestAddress(address)
+                                 : PublicGuestAddress(member.addr()) &&
+                                       GuestLanEndpoint(address, static_cast<u16>(port));
+        if (!valid)
+            continue;
+        owner->second.alternate = address;
+        owner->second.port = static_cast<u16>(port);
+        owner->second.lan = !local;
+    }
+    return owners;
+}
+
+// Pending connections can still be using the preceding public port. A
+// revision for an unrelated seat must not overwrite that retry destination.
+void RememberReplacedRoutes(const RemoteRoom& before, const shadnet::CreateJoinRoomResponse& after,
+                            const GuestOwners& owners) {
+    if (owners.empty() || before.owners.empty())
+        return;
+    for (const auto& old : before.details.members()) {
+        const auto slot = old.member_id();
+        if (slot < 2 || slot >= g.joined_members.size())
+            continue;
+        auto& seat = g.joined_members[slot];
+        if (old.npid() != seat.name || old.join_date() != seat.joined_at)
+            continue;
+        const auto prior = before.owners.find(seat.name);
+        const auto next = owners.find(seat.name);
+        if (prior == before.owners.end() || next == owners.end() ||
+            prior->second.sender != next->second.sender)
+            continue;
+        const auto& members = after.members();
+        const auto match = std::find_if(members.begin(), members.end(), [&](const auto& m) {
+            return m.member_id() == slot && m.npid() == seat.name && m.join_date() == seat.joined_at;
+        });
+        if (match == members.end())
+            continue;
+        const bool local = GuestOnLan(old);
+        const auto& ip = local ? prior->second.alternate : old.addr();
+        const auto port = local ? prior->second.port : old.port();
+        const bool new_local = GuestOnLan(*match);
+        const auto& new_ip = new_local ? next->second.alternate : match->addr();
+        const auto new_port = new_local ? next->second.port : match->port();
+        // A first public address or a late LAN alternative also warrants
+        // another proof window, even when there is no old port to retain.
+        const bool changed_wan = new_port != port || new_ip != ip;
+        if (changed_wan || old.addr() != match->addr() || old.port() != match->port() ||
+            prior->second.alternate != next->second.alternate || prior->second.port != next->second.port)
+            guest_route_revision.fetch_add(1, std::memory_order_relaxed);
+        in_addr previous{};
+        if (changed_wan && PublicGuestAddress(ip) &&
+            port >= 1024 && port <= 65535 && inet_pton(AF_INET, ip.c_str(), &previous) == 1) {
+            seat.previous_addr_nbo = previous.s_addr;
+            seat.previous_port_nbo = htons(static_cast<u16>(port));
+            seat.replacement_port_nbo = 0;
+        }
+    }
+}
+
+// Before deriving any native addresses, evict a cached namesake. The
+// confirmed host endpoint then supplies the fallback until the real peer
+// announces itself. Matching peers retain their learned ports and probes.
+void BindGuestOwners(const GuestOwners& owners) {
+    g.joined_owners = owners;
+    for (const auto& [name, owner] : owners) {
+        const auto peer = g.peers.find(name);
+        if (peer != g.peers.end() && peer->second.sender != owner.sender)
+            g.peers.erase(peer);
+    }
+}
+
+// Borrowed from the room under g.mutex.
+struct GuestEndpoint {
+    const std::string& address;
+    u32 port;
+
+    bool Matches(const std::string& ip, u16 port_nbo) const {
+        return port == ntohs(port_nbo) && address == ip;
+    }
+};
+
+struct GuestRoutes {
+    GuestEndpoint selected;
+    std::optional<GuestEndpoint> other{};
+    bool probe_shared{};
+    bool confirmed{};
+    bool verified_lan{};
+    const GuestMembership* seat{};
+    u16 advertised_port{};
+
+    bool HasReplacement() const {
+        return confirmed && seat && seat->previous_port_nbo && advertised_port &&
+               advertised_port != selected.port;
+    }
+
+    bool VerifiedReplacement() const {
+        return HasReplacement() && seat->replacement_port_nbo == htons(advertised_port);
+    }
+
+    const GuestEndpoint* SharedLan() const {
+        if (!other || selected.address == other->address)
+            return nullptr;
+        if (selected.address == g.route.pub)
+            return &*other;
+        return other->address == g.route.pub ? &selected : nullptr;
+    }
+};
+
+// The host can put either endpoint first, depending on its own network.
+// A shared public IP suggests LAN, but doesn't prove the guests can reach it.
+GuestRoutes SelectGuestRoutes(const shadnet::MatchingRoomMemberData& member,
+                              const GuestOwners& owners, const GuestMembership* seat = nullptr) {
+    const GuestEndpoint original{member.addr(), member.port()};
+    if (owners.empty() || g.route.pub.empty())
+        return {original};
+    const auto& name = member.npid();
+    const auto it = owners.find(name);
+    const auto bound = g.joined_owners.find(name);
+    if (it == owners.end() || bound == g.joined_owners.end() ||
+        bound->second.sender != it->second.sender)
+        return {original};
+
+    const auto& route = it->second;
+    const GuestEndpoint alternate{route.alternate, route.port};
+    const auto lan = route.lan ? alternate : original;
+    const auto wan = route.lan || !route.port ? original : alternate;
+    if (!PublicGuestAddress(wan.address) || wan.port < 1024 || wan.port > 65535)
+        return {original};
+    const bool paired = route.port && GuestLanEndpoint(lan.address, lan.port);
+    const bool shared = paired && wan.address == g.route.pub;
+    if (seat && seat->confirmed_port_nbo) {
+        const auto ip = Dotted(seat->confirmed_addr_nbo);
+        // A peer-specific NAT port is usable only after a round trip on that
+        // exact endpoint, and only on this seat's advertised public address.
+        if (ip == wan.address && ntohs(seat->confirmed_port_nbo) >= 1024) {
+            const GuestEndpoint proven{wan.address, ntohs(seat->confirmed_port_nbo)};
+            if (shared) {
+                const bool verified = seat->verified_lan_port_nbo &&
+                    lan.Matches(Dotted(seat->verified_lan_nbo), seat->verified_lan_port_nbo);
+                return {proven, lan, false, true, verified};
+            }
+            return {proven, paired ? std::optional{lan} : std::nullopt, false, true};
+        }
+        if (shared && lan.Matches(ip, seat->confirmed_port_nbo))
+            return {lan, wan, false, true};
+    }
+    if (!shared)
+        return paired && !route.lan ? GuestRoutes{wan, lan} : GuestRoutes{original};
+    return {lan, wan, true};
+}
+
+bool RemoteAddress(const std::string& address, u32 port) {
+    return !g.route.pub.empty() && address != g.route.pub && port >= 1024 && port <= 65535 &&
+           PublicGuestAddress(address);
+}
+
+void SetGuestEndpoint(shadnet::MatchingRoomMemberData& member) {
+    const auto* peer = FindPeer(member.npid());
+    if (!peer || peer->pub.empty()) {
+        const auto routes = SelectGuestRoutes(member, g.joined_owners);
+        if (routes.other) {
+            if (routes.selected.address != member.addr()) {
+                member.set_addr(routes.selected.address);
+                member.set_port(routes.selected.port);
+            }
+            return;
+        }
+        // The host may already have the public address in the roster itself.
+        if (!peer || (g.joined_owners.contains(member.npid()) &&
+                      RemoteAddress(member.addr(), member.port())))
+            return;
+    }
+    const auto [addr, port] = Reach(*peer);
+    member.set_addr(addr);
+    member.set_port(port);
+}
+
 // Called under the Friends mutex. A guest that was already playing needs a native
 // member event to establish its gameplay link to a later guest. Compare only newer
 // snapshots from the host that admitted us, after the game received its join reply.
@@ -1463,10 +2278,13 @@ void SyncGuestMembers(u64 room, const RemoteRoom& ad) {
         return;
     }
     g.joined_seen_ms = LeaseMs();
+    if (auto host = g.peers.find(ad.owner); host != g.peers.end() && host->second.sender == ad.sender)
+        host->second.seen_ms = UnixMs();
     if (ad.revision == g.joined_revision) {
         return;
     }
     g.joined_revision = ad.revision;
+    BindGuestOwners(ad.owners);
     const auto notify = [room](u32 event, shadnet::MatchingRoomMemberData member) {
         PostForLogin(g.login, std::chrono::milliseconds(0),
                      [room, ticket = g.joined_ticket, ctx = g.ctx_id, event,
@@ -1497,12 +2315,9 @@ void SyncGuestMembers(u64 room, const RemoteRoom& ad) {
             old = {};
         }
         if (next) {
+            PrioritizeDiscovery();
             auto peer = *next;
-            if (const auto p = g.peers.find(peer.npid()); p != g.peers.end()) {
-                const auto [addr, port] = Reach(p->second);
-                peer.set_addr(addr);
-                peer.set_port(port);
-            }
+            SetGuestEndpoint(peer);
             old = {peer.npid(), peer.join_date()};
             notify(NpMatching2::ORBIS_NP_MATCHING2_ROOM_EVENT_MEMBER_JOINED, std::move(peer));
         }
@@ -1510,28 +2325,43 @@ void SyncGuestMembers(u64 room, const RemoteRoom& ad) {
 }
 
 // Called with the room locked, after admission. Only the guest's view changes its own member ID.
-void SendSeatReply(const std::string& to, u64 ticket, u32 id) {
+json SeatReply(const std::string& to, u64 ticket, u32 id) {
     json ack{{"kind", "seat"}, {"room", g.room.room_data().room_id()}, {"name", g.name},
              {"to", to}, {"ticket", ticket}, {"full", id == 0}, {"revision", g.hosted_revision}};
     if (id) {
+        AddGuestRoutes(ack);
         auto details = g.room;
         details.set_me_member_id(id);
         const auto bytes = details.SerializeAsString();
         ack["details"] = ToB64(reinterpret_cast<const u8*>(bytes.data()), bytes.size());
     }
-    g_worker.Post(std::chrono::milliseconds(0), [ack = std::move(ack)]() mutable {
-        Publish(std::move(ack));
+    return ack;
+}
+
+void SendSeatReply(const std::string& to, u64 ticket, u32 id) {
+    auto ack = SeatReply(to, ticket, id);
+    const auto generation = g_keys_gen.load(std::memory_order_relaxed);
+    g_worker.Post(std::chrono::milliseconds(0), [ack = std::move(ack), generation, to]() mutable {
+        Publish(std::move(ack), false, generation, to);
     });
 }
 
 // The room mutex protects both the wire roster and its native member notifications.
-void RemoveGuest(u32 member_id, u32 cause) {
+void RemoveGuest(u32 member_id, u32 cause, const std::string& sender) {
     auto* members = g.room.mutable_members();
     const auto it = std::find_if(members->begin(), members->end(), [member_id](const auto& member) {
         return member.member_id() == member_id;
     });
     if (it == members->end() || member_id < 2 || member_id > 32) {
         return;
+    }
+    if (auto route = g.host_routes.extract(member_id)) {
+        RememberRoute(sender, it->npid(), g.room.room_data().room_id(), route.mapped(), false, false);
+        // Its old start timestamp must not shadow a legitimate namesake in
+        // the new group after the original seat has actually been released.
+        g.peers.erase(it->npid());
+        if (!PartyRoute(route.mapped().topic))
+            g_worker.Post(std::chrono::milliseconds(0), RefreshSubscriptions);
     }
     auto member = *it;
     members->erase(it);
@@ -1547,15 +2377,28 @@ void RemoveGuest(u32 member_id, u32 cause) {
     });
 }
 
+void ReleaseGuestRoute() {
+    g.joined_owners.clear();
+    if (g.guest_route) {
+        RememberRoute(g.host_from, g.joined_host, g.joined_room, *g.guest_route, true, true);
+        g.peers.erase(g.joined_host);
+        g.guest_route.reset();
+        g_worker.Post(std::chrono::milliseconds(0), RefreshSubscriptions);
+    }
+}
+
 void LoseHostedRoom(u64 room, u32 cause) {
     g.rooms.erase(room);
-    if (g.pending_room == room) {
+    if (!g.Switching() && g.pending_room == room) {
         g.pending_join = g.pending_room = 0;
+        g.pending_route.reset();
         g.seat_reply.reset();
+        g.seat_owners.clear();
     }
     if (g.joined_room != room) {
         return;
     }
+    ReleaseGuestRoute();
     g.joined_room = g.joined_ticket = g.joined_member = 0;
     g.joined_host.clear();
     PostForLogin(g.login, std::chrono::milliseconds(0), [ctx = g.ctx_id, room, cause](auto& client) {
@@ -1564,9 +2407,15 @@ void LoseHostedRoom(u64 room, u32 cause) {
     });
 }
 
+void QueueWithdrawal(json msg, Keys keys);
+
 void CloseHostedRoom() {
     if (!g.hosting) {
         return;
+    }
+    for (auto& [_, peer] : g.peers) {
+        if (!peer.back.sign_key.empty())
+            peer.back = {};
     }
     const auto room = g.room.room_data().room_id();
     // (The party a rejoin rings for: the guests of this room as it closes, the host's Dream trip
@@ -1579,25 +2428,39 @@ void CloseHostedRoom() {
     // still looks for them. A room someone joined replaces it, empty when all left long ago.)
     if (!g.room_guests.empty()) {
         g.party.Remember(room, g.room_guests, UnixMs());
+        for (const auto& [sender, seat] : g.seats) {
+            const auto route = g.host_routes.find(seat.id);
+            const auto guest = g.room_guests.find(sender);
+            if (route != g.host_routes.end() && guest != g.room_guests.end()) {
+                RememberRoute(sender, guest->second.name, room, route->second, false, true);
+                g.peers.erase(guest->second.name);
+            }
+        }
+        bool wake = false;
+        for (auto& [sender, peer] : g.recovery) {
+            if (peer.room == room && !peer.listen && g.party.recent.contains(sender)) {
+                peer.listen = true;
+                wake = true;
+            }
+        }
+        if (wake)
+            g_worker.Post(std::chrono::milliseconds(0), RefreshSubscriptions);
         g.room_guests.clear();
     }
     g.hosting = false;
     g.room.Clear();
     g.seats.clear();
     g.last_admission_ns = 0;
-    g_worker.Post(std::chrono::milliseconds(0), [room, name = g.name] {
-        Publish({{"kind", "room_closed"}, {"room", room}, {"name", name}});
-    });
-}
-
-// A seamless rejoin under way (SetSeamlessRejoin, refreshed every tick while a rejoin bell rings):
-// our search ignores the map block and region, for our last partner's sign only. It lapses by
-// itself 3 s after the last refresh (a quit to the title mid-rejoin leaves no tick to clear it).
-std::atomic<s64> g_rejoin_any_until{0};
-u64 g_rejoin_origin{}; // with g.mutex, as are all lookups of eligible signs
-bool g_rejoin_same_area{};
-bool RejoinAnyArea() {
-    return UnixMs() < g_rejoin_any_until.load(std::memory_order_relaxed);
+    // Capture every route before releasing it. A subsequent password edit must
+    // neither discard the close nor forward it to another group.
+    const json close{{"kind", "room_closed"}, {"room", room}, {"name", g.name}};
+    QueueWithdrawal(close, g_keys_now);
+    if (!g.host_routes.empty()) {
+        for (const auto& route : HostRoutes())
+            QueueWithdrawal(close, route);
+        g.host_routes.clear();
+        g_worker.Post(std::chrono::milliseconds(0), RefreshSubscriptions);
+    }
 }
 
 // A restarted process may take its original online ID once the previous ticket has left
@@ -1608,6 +2471,10 @@ bool EligibleGuest(const std::string& sender, const std::string& name, u64 origi
     }
     if (!origin) {
         return true;
+    }
+    for (const auto& [original, peer] : g.recovery) {
+        if (peer.room == origin && peer.name == name && original != sender && LeaseMs() < peer.until)
+            return false;
     }
     for (const auto& member : g.room.members()) {
         if (member.npid() == name) {
@@ -1630,7 +2497,8 @@ void SeamlessNoteIn(const std::string& from, const std::string& host, u64 trip, 
     if (event.empty() || event.size() > 32) {
         return;
     }
-    if (host.empty() || from != host) {
+    // ("drop" from any friend: a booted guest tells his host too; the receiver checks the room.)
+    if (event != "drop" && (host.empty() || from != host)) {
         LOG_INFO(Lib_NpMatching2, "friends: a seamless note ({} {}) from a friend who is not our host: "
                                   "not ours", event, value);
         return;
@@ -1645,7 +2513,99 @@ void SeamlessNoteIn(const std::string& from, const std::string& host, u64 trip, 
     LOG_INFO(Lib_NpMatching2, "friends: a seamless note from a friend: {} {}", event, value);
 }
 
-void Dispatch(const json& m, u32 generation) {
+// The route to the first working STUN server can select a different adapter.
+// Remember only the LAN candidate this bell started with, never an inbound alias.
+void ArmSummon(Peer& p, const std::string& bell, const std::string& key) {
+    PrioritizeDiscovery();
+    in_addr initial{};
+    if (p.pub.empty() || g.route.pub.empty())
+        inet_pton(AF_INET, p.lan.c_str(), &initial);
+    p.back.Arm(bell, key, LeaseMs(), initial.s_addr);
+}
+
+bool ActiveSummon(const Peer& p, s64 now, bool require_back = true) {
+    if (!g.login || (require_back && !p.supports_back) || p.pub.empty() ||
+        p.pub == g.route.pub || g.route.pub.empty() || !p.pub_port || p.sender.size() != 16)
+        return false;
+    Net::Router::Ip address{};
+    if (inet_pton(AF_INET, p.pub.c_str(), address.data()) != 1 ||
+        !Net::Router::PublicCandidate(address))
+        return false;
+    return HasCurrentBell(p, now);
+}
+
+// Under g.mutex. An authenticated bell must still match the local summon.
+// Only the mapping worker can touch the gateway.
+void RequestMapping(Peer& peer, s64 now) {
+    if (g.mapping_enabled && g.mapped_until <= now && ActiveSummon(peer, now, false) &&
+        peer.back.RequestMapping(now))
+        g.mapping_changed.notify_all();
+}
+
+// No guest signaling context is synthesized. Only the initiator with the
+// outstanding nonce can respond, using the game's normal activation packet.
+void ReturnKnock(const std::string& name, const Peer& p, u64 nonce, unsigned attempt) {
+    const auto [ip, port] = Reach(p, attempt);
+    in_addr addr{};
+    NpSignaling::SignalingHandshake pkt{};
+    if (!port || !nonce || name.empty() || name.size() > sizeof(pkt.online_id_to) ||
+        g.name.size() > sizeof(pkt.online_id_from) || inet_pton(AF_INET, ip.c_str(), &addr) != 1 ||
+        !addr.s_addr || Net::P2PIsLoopbackOnly())
+        return;
+    pkt.kind = static_cast<u8>(NpSignaling::HandshakeKind::ConnectBack);
+    std::memcpy(pkt.online_id_from, g.name.data(), g.name.size());
+    std::memcpy(pkt.online_id_to, name.data(), name.size());
+    pkt.nonce = nonce;
+    Net::P2PSignalingSendTo(&pkt, sizeof(pkt), addr.s_addr, htons(port));
+}
+
+// Accept a delayed drop only from the original process for that exact room.
+// Old-group bell traffic is allowed only while both games are recovering it.
+bool RecoveryMessage(const json& m, const std::string& from, std::string_view kind,
+                     std::string_view topic) {
+    const auto it = g.recovery.find(from);
+    if (it == g.recovery.end() || !it->second.listen)
+        return false;
+    const auto& peer = it->second;
+    if (peer.keys.topic != topic || peer.name != m.value("name", ""))
+        return false;
+    if (kind == "seamless")
+        return m.value("event", "") == "drop" && m.value("value", 0ull) == peer.room &&
+               LeaseMs() < peer.until;
+    if (g_rejoin_origin != peer.room || !RejoinAnyArea() || m.value("rejoin", 0ull) != peer.room)
+        return false;
+    if (kind == "connect_back")
+        return true;
+    return peer.host ? kind == "claim" || kind == "seat"
+                     : kind == "sign" || kind == "unsign" || kind == "join_request";
+}
+
+// An old password is never a second matchmaking group. Revalidate the route
+// after decryption, before touching discovery, peer addresses or replay state.
+bool PartyMessage(const json& m, const std::string& from, std::string_view kind, std::string_view topic) {
+    if (g.joined_room && g.guest_route && topic == g.guest_route->topic &&
+        from == g.host_from && m.value("name", "") == g.joined_host) {
+        return kind == "room" || kind == "party_room" || kind == "seamless" ||
+               (kind == "room_closed" && m.value("room", 0ull) == g.joined_room);
+    }
+    if (!g.hosting || (kind != "here" && kind != "left" && kind != "seamless" &&
+                       kind != "join_request"))
+        return false;
+    const auto seat = g.seats.find(from);
+    if (seat == g.seats.end() || !seat->second.id)
+        return false;
+    const auto route = g.host_routes.find(seat->second.id);
+    const auto guest = g.room_guests.find(from);
+    if (route == g.host_routes.end() || route->second.topic != topic ||
+        guest == g.room_guests.end() || guest->second.name != m.value("name", ""))
+        return false;
+    return kind == "seamless" ||
+           (m.value("ticket", 0ull) == seat->second.ticket &&
+            m.value(kind == "here" ? "guest_room" : "room", 0ull) == g.room.room_data().room_id());
+}
+
+void Dispatch(const json& m, u32 generation, const Keys& keys) {
+    const auto& topic = keys.topic;
     if (Net::PacketLogOn()) {
         Net::PacketLogLine("RELAY IN ", m.dump());
     }
@@ -1655,18 +2615,22 @@ void Dispatch(const json& m, u32 generation) {
     const s64 now = UnixMs();
     std::string kind = m.value("kind", "");
     std::unique_lock lock(g.mutex);
-    if (generation != g_keys_gen.load(std::memory_order_relaxed)) {
-        return; // The old room's packet finished decrypting during a password change.
-    }
+    const bool party_only = topic != g_keys_now.topic;
+    const bool recovering = party_only && RecoveryMessage(m, from, kind, topic);
+    if (party_only && !recovering && !PartyMessage(m, from, kind, topic))
+        return;
+    if (!party_only && generation != g_keys_gen.load(std::memory_order_relaxed))
+        return;
     // Our name from someone else: an earlier run of ours (this PC's address and game port, sent
     // before we started: ignored below), or a friend who chose the same name. Of two friends the
     // one who started later takes digits, before signing in (OnlineName waits for this): two
     // players under one name would never see each other.
-    if (!from.empty() && from != g.me && m.value("name", "") == g.name && std::abs(now - t) <= 120'000) {
+    if (!party_only && !from.empty() && from != g.me && m.value("name", "") == g.name &&
+        std::abs(now - t) <= 120'000) {
         const std::string pub = m.value("pub", "");
-        const bool earlier_run = t < g.start_ms && m.value("lan", "") == g.lan &&
-                                 m.value("lan_port", 0) == g.lan_port &&
-                                 (pub.empty() || g.pub.empty() || pub == g.pub);
+        const bool earlier_run = t < g.start_ms && m.value("lan", "") == g.route.lan &&
+                                 m.value("lan_port", 0) == g.route.lan_port &&
+                                 (pub.empty() || g.route.pub.empty() || pub == g.route.pub);
         if (!earlier_run) {
             const s64 their_start = m.value("since", 0ll);
             if (!g.name_settled && (their_start < g.start_ms || (their_start == g.start_ms && from < g.me))) {
@@ -1686,20 +2650,134 @@ void Dispatch(const json& m, u32 generation) {
         !g.seen.insert({from, seq}).second) {
         return; // ours (this run, or an earlier one under our name), stale, or a second copy
     }
-    if (const std::string name = m.value("name", ""); !name.empty() && m.contains("lan")) {
+    if (party_only && !recovering && kind == "join_request") {
+        // PartyMessage matched the retained topic, process, name, room and
+        // live ticket. Only repeat the existing confirmation on that route.
+        // Never enter admission, refresh the lease or change the peer address.
+        const auto& seat = g.seats.at(from);
+        auto ack = SeatReply(from, seat.ticket, seat.id);
+        Stamp(ack);
+        lock.unlock();
+        if (Enabled() && !TestCut())
+            SendToRelays(keys, ack, false, Relay::Scope::Party);
+        return;
+    }
+    // A restarted game may advertise while the old seat expires, but it
+    // cannot replace the live endpoint or claim the seat before release.
+    const bool conflict = (kind == "join_request" || kind == "joined" || m.contains("lan")) &&
+                          OtherOwner(m.value("name", ""), from);
+    if (conflict && kind != "sign") {
+        if (kind == "join_request" && !g.Switching() && g.hosting &&
+            m.value("room", 0ull) == g.room.room_data().room_id() &&
+            m.value("ticket", 0ull))
+            SendSeatReply(from, m.value("ticket", 0ull), 0);
+        return;
+    }
+    if (kind == "party_room" && (!g.joined_room || from != g.host_from || m.value("name", "") != g.joined_host))
+        return;
+    if (kind == "connect_back") {
+        const auto name = m.value("name", "");
+        const auto bell = m.value("bell", "");
+        if (!m.contains("nonce") || !m.at("nonce").is_number_unsigned())
+            return;
+        const auto nonce = m.at("nonce").get<u64>();
+        const auto it = g.peers.find(name);
+        if (!nonce || m.value("to", "") != g.me || it == g.peers.end() ||
+            it->second.sender != from || it->second.back.bell != bell ||
+            it->second.back.answered || !ActiveSummon(it->second, LeaseMs()))
+            return;
+        it->second.back.answered = true;
+        it->second.back.return_nonce = nonce;
+        // The passive side may have no native connection yet. Give both the
+        // reverse knock and the initiator's own fallback time to work.
+        if (g.mapping_enabled && !it->second.back.contacted) {
+            g_worker.Post(std::chrono::milliseconds(6'500), [name, from, generation, bell] {
+                std::lock_guard guard(g.mutex);
+                const auto peer = g.peers.find(name);
+                if (generation == g_keys_gen.load(std::memory_order_relaxed) &&
+                    peer != g.peers.end() && peer->second.sender == from &&
+                    peer->second.back.bell == bell && peer->second.back.answered)
+                    RequestMapping(peer->second, LeaseMs());
+            });
+        }
+        COOP_NOTE(LOG_INFO, "opening return path to {}", name);
+        ReturnKnock(name, it->second, nonce, 0);
+        // One backup packet to the advertised port if the observed route differs.
+        g_worker.Post(std::chrono::milliseconds(350), [name, from, generation, bell, nonce] {
+            std::lock_guard guard(g.mutex);
+            const auto peer = g.peers.find(name);
+            if (generation == g_keys_gen.load(std::memory_order_relaxed) &&
+                peer != g.peers.end() && peer->second.sender == from &&
+                peer->second.back.bell == bell && ActiveSummon(peer->second, LeaseMs()))
+                ReturnKnock(name, peer->second, nonce, 3);
+        });
+        return;
+    }
+    if (const std::string name = m.value("name", ""); !conflict && !name.empty() && m.contains("lan") &&
+        (!party_only || recovering || kind == "room" || kind == "party_room" || kind == "here")) {
         Peer& p = g.peers[name];
-        p.account = m.value("account", 0ull);
-        p.pub = m.value("pub", "");
-        p.pub_port = static_cast<u16>(m.value("pub_port", 0));
-        p.lan = m.value("lan", "");
-        p.lan_port = static_cast<u16>(m.value("lan_port", 0));
-        p.strict = m.value("strict", false);
-        if (p.seen_ms == 0) {
+        const s64 started = m.value("since", 0ll);
+        const bool fresh = p.sender != from;
+        if (fresh && p.started_ms && started && started < p.started_ms) {
+            return; // delayed relay message from a superseded run of this player
+        }
+        // A delayed summon still matters, but must not undo a newer address.
+        if (fresh || seq > p.address_seq) {
+            const auto pub = m.value("pub", "");
+            if (fresh) {
+                p = {};
+                p.sender = from;
+                p.started_ms = started;
+            } else if (p.pub != pub) {
+                if (!p.pub.empty())
+                    p.back = {};
+                p.route.ForgetPaths();
+                p.probe_reported = p.correction_reported = false;
+            }
+            p.address_seq = seq;
+            p.account = m.value("account", 0ull);
+            const bool changed_ip = p.pub != pub;
+            p.pub = pub;
+            const auto read_port = [&](const char* key) -> u16 {
+                const auto it = m.find(key);
+                if (it == m.end() || !it->is_number_unsigned())
+                    return 0;
+                const u64 value = it->get<u64>();
+                return value <= 65535 ? static_cast<u16>(value) : 0;
+            };
+            const u16 pub_port = read_port("pub_port");
+            const bool changed_wan = changed_ip || p.pub_port != pub_port;
+            p.pub_port = pub_port;
+            const u16 alternate = read_port("alt_port");
+            p.route.alternate = alternate >= 1024 && alternate != p.pub_port ? alternate : 0;
+            const auto lan = m.value("lan", "");
+            const u16 lan_port = read_port("lan_port");
+            const bool changed_lan = lan != p.lan || lan_port != p.lan_port;
+            if (changed_lan)
+                p.route.lan_until = 0;
+            p.lan = lan;
+            p.lan_port = lan_port;
+            if (g.hosting && (changed_wan || changed_lan))
+                RefreshGuestRoute(name, p);
+            p.strict = m.value("strict", false);
+            const auto capability = m.find("back");
+            p.supports_back = capability != m.end() && capability->is_boolean() && capability->get<bool>();
+            // The original reply may have bounced off the initiator's NAT.
+            // Answer its challenge once at the newly advertised port, even
+            // if the mapping preserved the port number.
+            const auto mapped = m.find("mapped");
+            if (p.back.return_nonce && !p.back.contacted && mapped != m.end() &&
+                mapped->is_boolean() && mapped->get<bool>() && ActiveSummon(p, LeaseMs())) {
+                ReturnKnock(name, p, p.back.return_nonce, 3);
+                p.back.return_nonce = 0;
+            }
+        }
+        if (fresh) {
             const auto [a, port] = Reach(p);
-            PunchTo(a, port, DiscoveryRetriesMs);
-            COOP_NOTE(LOG_INFO, "{} is here (reached at {}:{}{})", name, a, port,
-                     p.strict ? "; a strict router: direct connections may fail" : "");
-            g.announce = true; // (so a newcomer hears of us without waiting)
+            PunchTo(name, p, ProbeBurst::Discovery);
+            COOP_NOTE(LOG_INFO, "{} is here (advertised at {}:{}{})", name, a, port,
+                      p.strict ? "; STUN saw different ports" : "");
+            RefreshDiscovery(); // the newcomer may have missed our existing sign
         }
         p.seen_ms = now;
     }
@@ -1711,6 +2789,8 @@ void Dispatch(const json& m, u32 generation) {
         const auto seat = g.seats.find(from);
         if (seat != g.seats.end() && seat->second.id && seat->second.ticket == m.value("ticket", 0ull)) {
             seat->second.seen_ms = LeaseMs();
+            if (auto peer = g.peers.find(m.value("name", "")); peer != g.peers.end() && peer->second.sender == from)
+                peer->second.seen_ms = now;
         }
     }
     if (kind == "sign" || kind == "unsign") {
@@ -1727,15 +2807,16 @@ void Dispatch(const json& m, u32 generation) {
             const std::string key = obj.value("SessionId", "") + ":" + std::to_string(obj.value("UserId", 0ll));
             if (!g.signs.count(key)) {
                 COOP_NOTE(LOG_INFO, "a summon sign from {}", m.value("name", "?"));
-                if (const auto it = g.peers.find(m.value("name", "")); it != g.peers.end()) {
-                    const auto [a, port] = Reach(it->second);
-                    PunchTo(a, port, DiscoveryRetriesMs);
+                if (const auto it = g.peers.find(m.value("name", ""));
+                    it != g.peers.end() && it->second.sender == from) {
+                    PunchTo(it->first, it->second, ProbeBurst::Discovery);
                 }
             }
             const auto bell = m.value("bell", "");
             auto& sign = g.signs[key];
             const bool claimed = sign.claimed && sign.from == from && sign.bell == bell;
-            sign = {raw, obj, from, now, bell, claimed, m.value("name", "")};
+            sign = {raw, obj, from, now, bell, claimed, m.value("name", ""),
+                    recovering ? g_rejoin_origin : 0};
         }
     } else if (kind == "unsign") {
         const auto it = g.signs.find(m.value("key", ""));
@@ -1745,7 +2826,7 @@ void Dispatch(const json& m, u32 generation) {
     } else if (kind == "claim") {
         const std::string key = m.value("key", "");
         const auto bell = m.value("bell", "");
-        if (key != g.my_sign_key || bell.empty() || bell != g.my_bell) {
+        if (g.Switching() || key != g.my_sign_key || bell.empty() || bell != g.my_bell) {
             return;
         }
         // (A rejoin's sign is for our last partner: another group's host sharing the password who
@@ -1761,15 +2842,17 @@ void Dispatch(const json& m, u32 generation) {
             COOP_NOTE(LOG_INFO, "{} summons us", m.value("name", "?"));
             // (His game's activation is on its way to us: our router must let it in.)
             if (const auto it = g.peers.find(m.value("name", "")); it != g.peers.end()) {
-                const auto [a, port] = Reach(it->second);
-                PunchTo(a, port, SummonRetriesMs);
-                COOP_NOTE(LOG_INFO, "opening our router to {} at {}:{}", m.value("name", "?"), a, port);
+                PunchTo(it->first, it->second, ProbeBurst::Summon);
             }
         }
         if (!g.my_claim.empty()) {
             return;
         }
         g.my_claim = m.value("raw", "");
+        if (auto it = g.peers.find(m.value("name", "")); it != g.peers.end() &&
+            it->second.sender == from && !g.my_claim.empty()) {
+            ArmSummon(it->second, bell, {});
+        }
         g.claim_retry_ms = 0;
         std::vector<u8> bytes;
         shadnet::CreateJoinRoomResponse details;
@@ -1801,13 +2884,14 @@ void Dispatch(const json& m, u32 generation) {
             (known != g.rooms.end() && known->second.sender != from)) {
             return;
         }
-        g.closed_rooms[{room, name}] = now;
+        if (!party_only)
+            g.closed_rooms[{room, name}] = now;
         if ((room == g.joined_room && name == g.joined_host) ||
             (known != g.rooms.end() && known->second.owner == name) ||
             (room == g.pending_room && g.seat_reply && name == g.pending_host)) {
             LoseHostedRoom(room, NpMatching2::ORBIS_NP_MATCHING2_EVENT_CAUSE_LEAVE_ACTION);
         }
-    } else if (kind == "room") {
+    } else if (kind == "room" || kind == "party_room") {
         std::vector<u8> bytes;
         shadnet::CreateJoinRoomResponse details;
         if (FromB64(m.value("details", ""), bytes) && details.ParseFromArray(bytes.data(), static_cast<int>(bytes.size()))) {
@@ -1818,18 +2902,25 @@ void Dispatch(const json& m, u32 generation) {
                 return;
             }
             const auto revision = m.value("revision", 0ull);
+            if ((party_only || kind == "party_room") && id != g.joined_room)
+                return; // Only the joined room can refresh through a retained route.
             auto& ad = g.rooms[id];
             if ((!ad.sender.empty() && (ad.sender != from || revision < ad.revision)) ||
                 (id == g.joined_room && revision < g.joined_revision)) {
                 return;
             }
-            ad = {name, std::move(details), now, revision, from};
+            GuestOwners owners;
+            if (id == g.joined_room || id == g.pending_room)
+                owners = ReadGuestRoutes(m, details);
+            if (id == g.joined_room && revision > ad.revision)
+                RememberReplacedRoutes(ad, details, owners);
+            ad = {name, std::move(details), now, revision, from, std::move(owners)};
             if (id == g.joined_room) {
                 SyncGuestMembers(id, ad);
             }
         }
     } else if (kind == "seat") {
-        if (!g.pending_join || m.value("to", "") != g.me ||
+        if (g.Switching() || !g.pending_join || g.seat_reply || g.seat_full || m.value("to", "") != g.me ||
             m.value("ticket", 0ull) != g.pending_join || m.value("room", 0ull) != g.pending_room) {
             return;
         }
@@ -1853,9 +2944,15 @@ void Dispatch(const json& m, u32 generation) {
             g.pending_host = m.value("name", "");
             g.seat_from = from;
             g.seat_revision = m.value("revision", 0ull);
+            g.seat_owners = ReadGuestRoutes(m, details);
             g.seat_reply = std::move(details);
         }
     } else if (kind == "join_request" || kind == "joined" || kind == "left") {
+        // Until the new keys are ready we still hear the old group's requests.
+        // Let existing guests leave, but don't give out new seats there.
+        if (g.Switching() && kind != "left") {
+            return;
+        }
         // Only the room's owner raises the event; a guest learns of others from the owner's room.
         const u64 room = m.value("room", 0ull);
         std::vector<u8> bytes;
@@ -1901,17 +2998,12 @@ void Dispatch(const json& m, u32 generation) {
                 return;
             }
             if (it != members->end() && (seat.id != id || seat.ticket != ticket)) {
-                // A restarted peer can reclaim the same name. Retire its previous ticket.
-                for (auto& [sender, prior] : g.seats) {
-                    if (sender != from && prior.id == id) {
-                        if (const auto guest = g.room_guests.find(sender); guest != g.room_guests.end()) {
-                            guest->second.at_ms = now;
-                        }
-                        prior.id = 0;
-                        prior.seen_ms = LeaseMs();
-                    }
+                // Only a newer ticket from this same process can replace its seat.
+                if (seat.id != id) {
+                    SendSeatReply(from, ticket, 0);
+                    return;
                 }
-                RemoveGuest(id, NpMatching2::ORBIS_NP_MATCHING2_EVENT_CAUSE_MEMBER_DISAPPEARED);
+                RemoveGuest(id, NpMatching2::ORBIS_NP_MATCHING2_EVENT_CAUSE_MEMBER_DISAPPEARED, from);
                 it = members->end();
             }
             if (it != members->end()) {
@@ -1920,6 +3012,10 @@ void Dispatch(const json& m, u32 generation) {
                 return;
             }
             seat = {ticket, LeaseMs(), id};
+            if (recovering)
+                g.host_routes.insert_or_assign(id, keys);
+            if (g.mapped_until)
+                g.mapping_changed.notify_all();
             member.set_member_id(id);
             member.set_is_owner(false);
         } else if (kind == "left" && ticket) {
@@ -1952,12 +3048,22 @@ void Dispatch(const json& m, u32 generation) {
             auto* rd = g.room.mutable_room_data();
             rd->set_joined_slot_mask(rd->joined_slot_mask() | (1u << (member.member_id() - 1)));
             rd->set_open_public_slots(rd->open_public_slots() > 0 ? rd->open_public_slots() - 1 : 0);
-            if (const auto p = g.peers.find(member.npid()); p != g.peers.end()) {
-                const auto [a, port] = Reach(p->second);
+            if (const auto p = g.peers.find(member.npid());
+                p != g.peers.end() && p->second.sender == from) {
+                const auto& peer = p->second;
+                const auto [a, port] = Reach(peer);
                 member.set_addr(a);
                 member.set_port(port);
-                members->rbegin()->set_addr(a);
-                members->rbegin()->set_port(port);
+                // The host's native event keeps its proven NAT port. Other
+                // guests need the published port, not the host-specific one.
+                auto& published = *members->rbegin();
+                if (a == peer.pub && peer.pub_port >= 1024 && PublicGuestAddress(a)) {
+                    published.set_addr(a);
+                    published.set_port(peer.pub_port);
+                } else {
+                    published.set_addr(peer.lan);
+                    published.set_port(peer.lan_port);
+                }
             }
             if (kind == "join_request") {
                 SendSeatReply(from, ticket, member.member_id());
@@ -1969,6 +3075,7 @@ void Dispatch(const json& m, u32 generation) {
             std::erase_if(g.party.recent, [now](const auto& e) { return now - e.second.at_ms > HostParty::LifetimeMs; });
             g.party.recent[from] = {member.npid(), now};
             g.room_guests[from] = {member.npid(), 0};
+            PrioritizeDiscovery();
             g.last_admission_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                       Clock::now().time_since_epoch()).count();
             g.admission_ns[member.member_id() - 1] = g.last_admission_ns;
@@ -1979,16 +3086,55 @@ void Dispatch(const json& m, u32 generation) {
                 RaiseMemberEvent(&client, ctx, room, NpMatching2::ORBIS_NP_MATCHING2_ROOM_EVENT_MEMBER_JOINED, member, 0);
             });
         } else if (kind == "left" && it != members->end()) {
-            RemoveGuest(it->member_id(), NpMatching2::ORBIS_NP_MATCHING2_EVENT_CAUSE_LEAVE_ACTION);
+            RemoveGuest(it->member_id(), NpMatching2::ORBIS_NP_MATCHING2_EVENT_CAUSE_LEAVE_ACTION, from);
         }
     }
 }
 
 json Here() {
-    OurAddress();
+    Net::EnsureP2PTransport();
     std::lock_guard lock(g.mutex);
-    return json{{"name", g.name}, {"account", g.account}, {"lan", g.lan}, {"lan_port", g.lan_port},
-                {"pub", g.pub}, {"pub_port", g.pub_port}, {"strict", g.strict}, {"since", g.start_ms}};
+    // Stamp fills the LAN marker and all other route fields on each send.
+    return {{"name", g.name}, {"account", g.account}, {"lan", nullptr},
+            {"since", g.start_ms}, {"back", true}};
+}
+
+// An empty native body means a discovery refresh. Recheck after Here() as a
+// claim, a Silencing Blank or a room change can race either send path.
+void PublishSign(const std::string& bell, const std::string& native = {}) {
+    if (!Enabled() || TestCut()) {
+        return;
+    }
+    json sign = Here();
+    sign["kind"] = "sign";
+    sign["bell"] = bell;
+    if (!native.empty()) {
+        sign["raw"] = native;
+    }
+    Keys keys;
+    bool pinned = false;
+    {
+        std::lock_guard lock(g.mutex);
+        if (g.Switching() || bell != g.my_bell || !g.my_claim.empty()) {
+            return;
+        }
+        if (native.empty()) {
+            if (!g.sign_refresh.TakeRefresh(LeaseMs())) {
+                return;
+            }
+            sign["raw"] = g.sign_refresh.body;
+        }
+        if (g_rejoin_origin && RejoinAnyArea())
+            sign["rejoin"] = g_rejoin_origin;
+        if (const auto* route = RecoveryRoute(g.host_from)) {
+            keys = *route;
+            pinned = true;
+        } else {
+            keys = g_keys_now;
+        }
+        Stamp(sign);
+    }
+    SendToRelays(keys, sign, false, pinned ? Relay::Scope::Party : Relay::Scope::Discovery);
 }
 
 std::string RoomBlob() {
@@ -1996,9 +3142,13 @@ std::string RoomBlob() {
 }
 
 // Sends only what changed, and who we are now and then: the public relays ration requests.
-void Heartbeat() {
-    s64 here_ms = 0, room_ms = 0, stun_ms = UnixMs();
-    const s64 start_ms = stun_ms;
+void Heartbeat(bool discovered) {
+    s64 here_ms = 0, room_ms = 0;
+    const s64 start_ms = UnixMs();
+    Probe::StunBackoff backoff;
+    auto last_stun = Clock::now();
+    auto next_stun = last_stun + backoff.Next(discovered);
+    std::future<bool> lookup;
     s64 next_note_ms = start_ms + 60'000;
     for (;;) {
         const s64 now = UnixMs();
@@ -2021,34 +3171,49 @@ void Heartbeat() {
         if (now - punch_ms >= PunchIntervalMs) {
             // (Keeps our router open to friends heard of lately, whoever summons whom.)
             punch_ms = now;
-            std::vector<std::pair<std::string, u16>> to;
+            std::vector<ProbeTarget> targets;
             {
                 std::lock_guard lock(g.mutex);
                 for (const auto& [name, p] : g.peers) {
                     if (name != g.name && p.seen_ms != 0 && now - p.seen_ms < 120'000) {
-                        to.push_back(Reach(p));
+                        targets.push_back(PrepareProbe(p));
                     }
                 }
             }
-            for (const auto& [a, port] : to) {
-                PunchTo(a, port);
+            for (const auto& target : targets) {
+                target.Send();
             }
         }
-        if (now - stun_ms > 120'000) {
-            stun_ms = now;
-            AskStun(); // (keeps the router's mapping of the game's port alive, too)
+        // A failed DNS lookup or a silent server must not stall presence or
+        // room leases. Only one round can own the STUN transaction table.
+        if (lookup.valid() && lookup.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            discovered = lookup.get();
+            last_stun = Clock::now();
+            next_stun = last_stun + backoff.Next(discovered);
         }
         u64 guest_room = 0, ticket = 0;
+        std::optional<Keys> guest_route;
+        std::vector<Keys> host_routes;
+        json room_fields;
+        u32 generation;
         bool here = false;
         u64 revision = 0;
-        std::string details;
+        std::string details, refresh_bell;
+        auto stun_due = next_stun;
         {
             std::lock_guard lock(g.mutex);
+            // Backoff can reach 30 s while idle. During a join, cap a failed
+            // round's wait at 3 s without resetting backoff or overlapping probes.
+            if (!discovered && g.login && g.route.pub.empty() &&
+                Clock::now() < g.summon_discovery_until)
+                stun_due = std::min(next_stun, last_stun + std::chrono::seconds(3));
             here = g.announce || now - here_ms > 30'000;
             g.announce = false;
-            guest_room = g.joined_room;
-            ticket = g.joined_ticket;
+            generation = g_keys_gen.load(std::memory_order_relaxed);
             const auto lease_now = LeaseMs();
+            if (g.sign_refresh.Due(lease_now) && g.my_claim.empty()) {
+                refresh_bell = g.my_bell;
+            }
             for (auto& [sender, seat] : g.seats) {
                 if (seat.id && lease_now - seat.seen_ms > RoomLeaseMs) {
                     if (const auto guest = g.room_guests.find(sender); guest != g.room_guests.end()) {
@@ -2056,7 +3221,7 @@ void Heartbeat() {
                     }
                     COOP_NOTE(LOG_INFO, "a guest of ours went unheard for {} s: the link is lost",
                              RoomLeaseMs / 1000);
-                    RemoveGuest(seat.id, NpMatching2::ORBIS_NP_MATCHING2_EVENT_CAUSE_MEMBER_DISAPPEARED);
+                    RemoveGuest(seat.id, NpMatching2::ORBIS_NP_MATCHING2_EVENT_CAUSE_MEMBER_DISAPPEARED, sender);
                     seat.id = 0;
                     seat.seen_ms = LeaseMs();
                 }
@@ -2066,43 +3231,82 @@ void Heartbeat() {
                          RoomLeaseMs / 1000);
                 LoseHostedRoom(g.joined_room, NpMatching2::ORBIS_NP_MATCHING2_EVENT_CAUSE_MEMBER_DISAPPEARED);
             }
+            if (here && g.joined_room) {
+                guest_room = g.joined_room;
+                ticket = g.joined_ticket;
+                guest_route = g.guest_route;
+            }
             if (g.hosting && (g.room_changed || now - room_ms > 30'000)) {
+                host_routes = HostRoutes();
+                AddGuestRoutes(room_fields);
                 details = RoomBlob();
                 revision = g.hosted_revision;
                 g.room_changed = false;
             }
+            if (!g.recovery.empty() && std::erase_if(g.recovery, [lease_now](const auto& e) {
+                    return lease_now >= e.second.until &&
+                           !(e.second.room == g_rejoin_origin && RejoinAnyArea());
+                }))
+                g_worker.Post(std::chrono::milliseconds(0), RefreshSubscriptions);
             std::erase_if(g.closed_rooms, [now](const auto& r) { return now - r.second > 120'000; });
-            std::erase_if(g.rooms, [now](const auto& r) { return now - r.second.seen_ms > 90'000; });
+            std::erase_if(g.rooms, [now](const auto& r) { return r.first != g.joined_room && now - r.second.seen_ms > 90'000; });
             std::erase_if(g.signs, [now](const auto& s) { return now - s.second.seen_ms >= SignLifetimeMs; });
             std::erase_if(g.seats, [lease_now](const auto& s) {
                 return !s.second.id && lease_now - s.second.seen_ms > RoomLeaseMs;
             });
             std::erase_if(g.last_sign, [now](const auto& s) { return now - s.second.second > 120'000; });
-            std::erase_if(g.peers, [now](const auto& p) { return now - p.second.seen_ms > 120'000; });
+            std::erase_if(g.peers, [now](const auto& p) { return now - p.second.seen_ms > 120'000 && !LivePeer(p.second); });
             if (g.seen.size() > 4096) {
                 g.seen.clear();
             }
+        }
+        if (!lookup.valid() && Clock::now() >= stun_due)
+            lookup = std::async(std::launch::async, AskStun);
+        if (!refresh_bell.empty()) {
+            PublishSign(refresh_bell);
         }
         if (here) {
             here_ms = now;
             json h = Here();
             h["kind"] = "here";
-            if (guest_room) {
+            if (guest_route) {
+                auto presence = h;
+                presence["guest_room"] = guest_room;
+                presence["ticket"] = ticket;
+                PublishParty(std::move(presence), {*guest_route});
+            } else if (guest_room) {
                 h["guest_room"] = guest_room;
                 h["ticket"] = ticket;
             }
-            Publish(h);
+            Publish(std::move(h), false, generation);
         }
         if (!details.empty()) {
             room_ms = now;
             json r = Here();
+            for (auto& [key, value] : room_fields.items())
+                r[key] = std::move(value);
             r["kind"] = "room";
             r["details"] = details;
             r["revision"] = revision;
-            Publish(r);
+            if (!host_routes.empty()) {
+                r["kind"] = "party_room";
+                PublishParty(r, host_routes);
+                r["kind"] = "room";
+            }
+            Publish(std::move(r), false, generation);
         }
         std::this_thread::sleep_for(std::chrono::seconds(1));
     }
+}
+
+// One discovery loop per process, started at boot or on the first in-game password.
+void StartDiscovery() {
+    const bool discovered = AskStun();
+    for (auto& r : g_relays) {
+        std::thread(RelaySender, r.get()).detach();
+        std::thread(r->mqtt ? MqttRun : NtfyRun, r.get()).detach();
+    }
+    std::thread(Heartbeat, discovered).detach();
 }
 
 // ---- the matchmaking requests --------------------------------------------------------------------
@@ -2185,110 +3389,201 @@ shadnet::MatchingRoomMemberData Member(u32 id, bool owner, u32 team,
     return m;
 }
 
-void LeaveNotice(u64 room, u64 ticket, u32 member_id, std::string name) {
+// Under g.mutex, stamp the cancellation after any previous advertisement.
+// Seal and send off-thread. Only these withdrawals can follow a retired topic,
+// always encrypted with its original key, even if the relay queue is stalled.
+void QueueWithdrawal(json msg, Keys keys = KeysNow()) {
+    if (!Enabled() || TestCut())
+        return;
+    Stamp(msg);
+    g_worker.Post(std::chrono::milliseconds(0), [keys = std::move(keys), msg = std::move(msg)] {
+        SendToRelays(keys, msg, false, Relay::Scope::Withdrawal);
+    });
+}
+
+void WithdrawSign(bool ring_again = false) {
+    if (!g.Switching() && !g.my_bell.empty()) {
+        const auto* route = RecoveryRoute(g.host_from);
+        QueueWithdrawal({{"kind", "unsign"}, {"key", g.my_sign_key}, {"bell", g.my_bell},
+                         {"name", g.name}, {"rejoin", g_rejoin_origin}}, route ? *route : g_keys_now);
+    }
+    // Keep the game's current search, never another hunter's claim. Rotate
+    // the ID so a late answer cannot take the new bell, even on A -> B -> A.
+    // Only the game can extend the original validity window.
+    if (ring_again && !g.my_bell.empty() && (g.my_claim.empty() || g.pending_join) && !g.joined_room &&
+        !g.hosting && !g.sign_refresh.body.empty() && LeaseMs() < g.sign_refresh.expires) {
+        g.my_claim.clear();
+        g.claim_retry_ms = 0;
+        g.my_bell = g.me + "/" + std::to_string(++g.next_bell);
+        g.sign_refresh.requested = true;
+    } else {
+        ForgetSign();
+    }
+}
+
+void LeaveNotice(u64 room, u64 ticket, u32 member_id, const std::string& name, Keys keys = KeysNow()) {
     shadnet::MatchingRoomMemberData member;
     member.set_npid(name);
     member.set_member_id(member_id);
     const auto blob = member.SerializeAsString();
-    Publish({{"name", name}, {"kind", "left"}, {"ticket", ticket}, {"room", room},
-             {"member", ToB64(reinterpret_cast<const u8*>(blob.data()), blob.size())}});
+    QueueWithdrawal({{"name", name}, {"kind", "left"}, {"ticket", ticket}, {"room", room},
+                     {"member", ToB64(reinterpret_cast<const u8*>(blob.data()), blob.size())}},
+                    std::move(keys));
+}
+
+// Leave on the group where the host last confirmed this seat, even after
+// several edits. Never publish the old ticket to an unrelated group.
+void LeaveGuestRoom() {
+    if (g.joined_room && g.joined_ticket) {
+        LeaveNotice(g.joined_room, g.joined_ticket, g.joined_member, g.name,
+                    g.guest_route ? *g.guest_route : KeysNow());
+    }
+    g.rooms.erase(g.joined_room);
+    ReleaseGuestRoute();
+    g.joined_room = g.joined_member = g.joined_ticket = 0;
+}
+
+// Keep the reservation cancellable through the reply delay. Commit only at
+// dispatch, under the same lock as password edits. No client callback runs
+// under that lock, and roster events still follow the game's join reply.
+void DeliverSeat(ShadNet::ShadNetClient& client, u64 pkt_id, u64 room, u64 ticket) {
+    using C = ShadNet::CommandType;
+    using E = ShadNet::ErrorType;
+    std::optional<shadnet::CreateJoinRoomResponse> details;
+    {
+        std::unique_lock lock(g.mutex);
+        if (g.pending_join != ticket || g.pending_room != room || !g.seat_reply) {
+            lock.unlock();
+            if (client.onAsyncReply)
+                client.onAsyncReply(C::JoinRoom, pkt_id, E::RoomMissing, {});
+            return;
+        }
+        g.pending_join = g.pending_room = 0;
+        auto route = std::exchange(g.pending_route, std::nullopt);
+        auto owners = std::move(g.seat_owners);
+        details.swap(g.seat_reply);
+        if (!client.onAsyncReply) {
+            LeaveNotice(room, ticket, 0, g.name, route.value_or(g_keys_now));
+            return;
+        }
+        const u32 id = details->me_member_id();
+        const auto& members = details->members();
+        if (id < 2 || id > 32 || std::none_of(members.begin(), members.end(), [&](const auto& m) {
+                return m.member_id() == id && m.npid() == g.name;
+            })) {
+            LeaveNotice(room, ticket, 0, g.name, route.value_or(g_keys_now));
+            lock.unlock();
+            client.onAsyncReply(C::JoinRoom, pkt_id, E::Malformed, {});
+            return;
+        }
+        BindGuestOwners(owners);
+        // Cache direct-only routes across password edits, but keep both
+        // host-supplied candidates intact until after we copy the roster.
+        for (auto& member : *details->mutable_members()) {
+            const auto it = owners.find(member.npid());
+            if (it == owners.end() || !it->second.port)
+                SetGuestEndpoint(member);
+        }
+        g.joined_members.fill({});
+        for (const auto& m : members) {
+            if (m.member_id() < g.joined_members.size()) {
+                g.joined_members[m.member_id()] = {m.npid(), m.join_date()};
+            }
+        }
+        // The seat may beat the first advertisement. Keep the authenticated
+        // roster available to native owner and signaling lookups immediately.
+        auto& roster = g.rooms[room];
+        if (roster.sender != g.seat_from || roster.revision <= g.seat_revision)
+            roster = {g.pending_host, *details, UnixMs(), g.seat_revision, g.seat_from,
+                      std::move(owners)};
+        if (!g.joined_owners.empty()) {
+            for (auto& member : *details->mutable_members()) {
+                const auto it = g.joined_owners.find(member.npid());
+                if (it != g.joined_owners.end() && it->second.port)
+                    SetGuestEndpoint(member);
+            }
+        }
+        g.joined_delivered = false;
+        g.joined_revision = g.seat_revision;
+        g.guest_route = std::move(route);
+        ClearRecovery();
+        g.joined_room = g.last_joined_room = room;
+        PrioritizeDiscovery();
+        g.host_from = std::move(g.seat_from);
+        g.host_name = g.pending_host;
+        g.joined_member = id;
+        g.joined_ticket = ticket;
+        g.joined_host = g.pending_host;
+        g.joined_seen_ms = LeaseMs();
+        if (g.mapped_until)
+            g.mapping_changed.notify_all();
+    }
+    shadnet::JoinRoomReply rep;
+    rep.set_room_id(room);
+    rep.set_member_id(details->me_member_id());
+    rep.set_max_slots(details->room_data().max_slot());
+    rep.set_flags(details->room_data().flags());
+    rep.set_cur_members(static_cast<u32>(details->members_size()));
+    rep.mutable_details()->Swap(&*details);
+    COOP_NOTE(LOG_INFO, "we have a seat in room {:#x}: the game joins it", room);
+    client.onAsyncReply(C::JoinRoom, pkt_id, E::NoError, Blob(rep));
+    std::lock_guard lock(g.mutex);
+    if (g.joined_room == room && g.joined_ticket == ticket) {
+        g.joined_delivered = true;
+        if (const auto ad = g.rooms.find(room); ad != g.rooms.end()) {
+            SyncGuestMembers(room, ad->second);
+        }
+    }
 }
 
 // The host serializes admissions. A guest succeeds only with its own ticket and the
 // member ID in the host's reply. All retries use that same ticket.
-void AwaitSeat(const LoginPtr& login, u64 pkt_id, u64 room, u64 ticket, const json& request, int tries) {
+void AwaitSeat(const LoginPtr& login, u64 pkt_id, u64 room, u64 ticket, const json& request,
+               int tries, bool deferred = false) {
     using C = ShadNet::CommandType;
     using E = ShadNet::ErrorType;
-    std::optional<shadnet::CreateJoinRoomResponse> details;
     bool full = false;
+    bool switching = false;
+    u32 generation{};
+    std::string host;
     {
         std::lock_guard lock(g.mutex);
         if (g.pending_join != ticket) {
             Reply(login, C::JoinRoom, pkt_id, E::RoomMissing, {});
             return;
         }
-        full = g.seat_full;
-        details.swap(g.seat_reply);
-        if (details || full || !tries) {
-            g.pending_join = g.pending_room = 0;
+        if (g.seat_reply) {
+            PostForLogin(login, std::chrono::milliseconds(60), [room, ticket, pkt_id](auto& client) {
+                DeliverSeat(client, pkt_id, room, ticket);
+            });
+            return;
         }
-        if (details && !full) {
-            const u32 id = details->me_member_id();
-            const auto& members = details->members();
-            if (id < 2 || id > 32 || std::none_of(members.begin(), members.end(), [&](const auto& m) {
-                    return m.member_id() == id && m.npid() == g.name;
-                })) {
-                Reply(login, C::JoinRoom, pkt_id, E::Malformed, {});
-                return;
-            }
-            for (auto& m : *details->mutable_members()) {
-                if (const auto p = g.peers.find(m.npid()); p != g.peers.end()) {
-                    const auto [addr, port] = Reach(p->second);
-                    m.set_addr(addr);
-                    m.set_port(port);
-                }
-            }
-            g.joined_members.fill({});
-            for (const auto& m : members) {
-                if (m.member_id() < g.joined_members.size()) {
-                    g.joined_members[m.member_id()] = {m.npid(), m.join_date()};
-                }
-            }
-            g.joined_delivered = false;
-            g.joined_revision = g.seat_revision;
-            g.joined_room = g.last_joined_room = room;
-            g.host_from = std::move(g.seat_from);
-            g.host_name = g.pending_host;
-            g.joined_member = id;
-            g.joined_ticket = ticket;
-            g.joined_host = g.pending_host;
-            g.joined_seen_ms = LeaseMs();
+        full = g.seat_full;
+        if (g_rejoin_origin && RejoinAnyArea())
+            host = g.host_from;
+        switching = g.Switching();
+        generation = g_keys_gen.load(std::memory_order_relaxed);
+        if (full || !tries) {
+            if (!switching)
+                LeaveNotice(room, ticket, 0, g.name, g.pending_route.value_or(g_keys_now));
+            g.pending_join = g.pending_room = 0;
+            g.pending_route.reset();
         }
     }
-    if (full || (!details && !tries)) {
-        // Retire the ticket in either case. A resent request still on a relay must not take a
-        // slot the host frees later, after this guest has given up.
-        LeaveNotice(room, ticket, 0, request.at("name").get<std::string>());
+    if (full || !tries) {
         COOP_NOTE(LOG_INFO, "joining room {:#x} failed: {}", room,
                   full ? "the room is full" : "no seat from the host over the relays in 16 s");
         Reply(login, C::JoinRoom, pkt_id, full ? E::RoomFull : E::RoomMissing, {});
-    } else if (details) {
-        shadnet::JoinRoomReply rep;
-        rep.set_room_id(room);
-        rep.set_member_id(details->me_member_id());
-        rep.set_max_slots(details->room_data().max_slot());
-        rep.set_flags(details->room_data().flags());
-        rep.set_cur_members(static_cast<u32>(details->members_size()));
-        rep.mutable_details()->Swap(&*details);
-        PostForLogin(login, std::chrono::milliseconds(60), [room, ticket, pkt_id, body = Blob(rep)](auto& client) {
-            bool joined;
-            {
-                std::lock_guard lock(g.mutex);
-                joined = g.joined_room == room && g.joined_ticket == ticket;
-            }
-            if (client.onAsyncReply) {
-                if (joined) {
-                    COOP_NOTE(LOG_INFO, "we have a seat in room {:#x}: the game joins it", room);
-                    client.onAsyncReply(C::JoinRoom, pkt_id, E::NoError, body);
-                    std::lock_guard lock(g.mutex);
-                    if (g.joined_room == room && g.joined_ticket == ticket) {
-                        g.joined_delivered = true;
-                        if (const auto ad = g.rooms.find(room); ad != g.rooms.end()) {
-                            SyncGuestMembers(room, ad->second);
-                        }
-                    }
-                } else {
-                    client.onAsyncReply(C::JoinRoom, pkt_id, E::RoomMissing, {});
-                }
-            }
-        });
     } else {
-        if (tries % 8 == 0) {
-            Publish(request);
+        // A new request can arrive before its password finishes deriving.
+        // Use the existing timer and deadline, sending nothing to the old group.
+        if (!switching && (deferred || tries % 8 == 0)) {
+            Publish(request, false, generation, host);
         }
-        PostForLogin(login, std::chrono::milliseconds(250), [login, pkt_id, room, ticket, request, tries](auto&) {
-            AwaitSeat(login, pkt_id, room, ticket, request, tries - 1);
-        });
+        PostForLogin(login, std::chrono::milliseconds(250),
+                     [login, pkt_id, room, ticket, request, tries, switching](auto&) {
+                         AwaitSeat(login, pkt_id, room, ticket, request, tries - 1, switching);
+                     });
     }
 }
 
@@ -2448,8 +3743,8 @@ std::string Summon(const std::string& route, const std::string& body) {
             const bool fresh = new_bell || retry;
             if (fresh) {
                 // Hosts hide claimed bells by ID. A new ID also rejects late copies of the old claim.
+                ForgetSign();
                 g.my_bell = g.me + "/" + std::to_string(++g.next_bell);
-                g.my_claim.clear();
                 const auto field = [&](const char* k) {
                     return req.contains(k) && !req[k].is_null() ? req[k].dump() : std::string{"-"};
                 };
@@ -2458,19 +3753,12 @@ std::string Summon(const std::string& route, const std::string& body) {
                           field("AreaId"), field("AreaRegionId"), field("ChannelId"), field("SummonType"));
             }
             bell = g.my_bell;
-            send = fresh || UnixMs() - g.sign_sent_ms >= SignRefreshMs;
             g.my_sign_key = key;
-            if (send) {
-                g.sign_sent_ms = UnixMs();
-            }
             claim = g.my_claim;
+            send = claim.empty() && g.sign_refresh.Poll(body, LeaseMs());
         }
-        if (send && claim.empty()) {
-            json s = Here();
-            s["kind"] = "sign";
-            s["bell"] = bell;
-            s["raw"] = body;
-            Publish(s);
+        if (send) {
+            PublishSign(bell, body);
         }
         const ordered_json c = ordered_json::parse(claim, nullptr, false);
         if (c.is_object()) {
@@ -2493,6 +3781,8 @@ std::string Summon(const std::string& route, const std::string& body) {
         std::vector<std::pair<s64, std::string>> found;
         {
             std::lock_guard lock(g.mutex);
+            if (g.Switching())
+                return R"({"MessageId":"SummonDataGetListResponse","SummonDataList":[],"ResKind":0})";
             const s64 now = UnixMs();
             // (Read once: the match and the sign's shown place agree. A rejoin: our last partner's
             // sign only, another group's sign under the same password is not his.)
@@ -2500,16 +3790,27 @@ std::string Summon(const std::string& route, const std::string& body) {
             // and takes our partner's sign only.)
             const bool rejoin = RejoinAnyArea();
             const u64 origin = g_rejoin_origin;
-            const bool any_area = rejoin && !g_rejoin_same_area;
+            // Friends summon each other from any area (the user, 2026-12-14: "friends should be able
+            // to summon each other anywhere from any area"): every friend's sign is taken as if put
+            // down where the searcher stands, as a rejoin's is. Not into or out of a Chalice Dungeon
+            // (map 29): both must be in the same dungeon, so the game's area match stays there.
+            // (AreaId carries the map in its top byte: 402718720 = 0x18010000, Central Yharnam m24.)
+            const auto chalice = [](const json& o) {
+                const json& a = o.contains("AreaId") ? o["AreaId"] : json();
+                return a.is_number_integer() && (static_cast<u32>(a.get<long long>()) >> 24) == 29;
+            };
+            const bool any_area = rejoin ? !g_rejoin_same_area : !chalice(req);
             for (const auto& [k, s] : g.signs) {
+                const bool sign_any_area = any_area && (rejoin || !chalice(s.obj));
                 if (now - s.seen_ms < SignLifetimeMs && s.obj.value("UserId", 0ll) != req.value("UserId", -1ll) &&
                     s.obj.value("SessionId", "") != req.value("SessionId", "") && !s.claimed &&
-                    (!rejoin || EligibleGuest(s.from, s.name, origin, now)) &&
-                    Matches(req, s.obj, any_area)) {
+                    (!s.recovery || (rejoin && s.recovery == origin)) &&
+                    !OtherOwner(s.name, s.from, true) && (!rejoin || EligibleGuest(s.from, s.name, origin, now)) &&
+                    Matches(req, s.obj, sign_any_area)) {
                     std::string shown = ForSearch(s.raw);
-                    // (A rejoin: the sign as if put down in the searcher's own area and region and
-                    // where he stands, so his game takes it whatever lamp the guest rang from.)
-                    if (any_area) {
+                    // (A friend's sign, a rejoin's too: as if put down in the searcher's own area and
+                    // region and where he stands, so his game takes it wherever the guest rang.)
+                    if (sign_any_area) {
                         ordered_json o = ordered_json::parse(shown, nullptr, false);
                         if (o.is_object()) {
                             for (const char* key : {"AreaId", "AreaRegionId", "PosX", "PosY", "PosZ"}) {
@@ -2526,7 +3827,7 @@ std::string Summon(const std::string& route, const std::string& body) {
             }
             // (A rejoin's searches, every 10 s at most: what the game asked and what we hold.)
             static s64 told_ms = 0;
-            if (any_area && now - told_ms >= 10'000) {
+            if (rejoin && any_area && now - told_ms >= 10'000) {
                 told_ms = now;
                 std::string held;
                 for (const auto& [k, s] : g.signs) {
@@ -2549,9 +3850,12 @@ std::string Summon(const std::string& route, const std::string& body) {
         return out + R"(],"ResKind":0,"MessageId":"SummonDataGetListResponse"})";
     }
     if (route == "request") {
-        std::string target, bell;
+        std::string target, bell, recipient;
+        u32 generation{};
         {
             std::lock_guard lock(g.mutex);
+            if (g.Switching())
+                return R"({"ResKind":0,"MessageId":"SummonDataSummonResponse"})";
             for (const auto& [k, s] : g.signs) {
                 if (req.contains("TargetUserId") && s.obj.value("UserId", -1ll) == req.value("TargetUserId", -2ll) &&
                     (!req.contains("TargetCharaId") || req["TargetCharaId"].is_null() ||
@@ -2562,11 +3866,19 @@ std::string Summon(const std::string& route, const std::string& body) {
             if (!target.empty()) {
                 auto& sign = g.signs.at(target);
                 // A search result can predate the start of this retry.
-                if (RejoinAnyArea() && !EligibleGuest(sign.from, sign.name, g_rejoin_origin, UnixMs())) {
+                if ((sign.recovery && (!RejoinAnyArea() || sign.recovery != g_rejoin_origin)) ||
+                    OtherOwner(sign.name, sign.from) ||
+                    (RejoinAnyArea() && !EligibleGuest(sign.from, sign.name, g_rejoin_origin, UnixMs()))) {
                     target.clear();
                 } else {
                     sign.claimed = true;
+                    recipient = sign.from;
                     bell = sign.bell;
+                    generation = g_keys_gen.load(std::memory_order_relaxed);
+                    if (auto it = g.peers.find(sign.name); it != g.peers.end() &&
+                        it->second.sender == sign.from) {
+                        ArmSummon(it->second, bell, target);
+                    }
                 }
             }
         }
@@ -2582,16 +3894,18 @@ std::string Summon(const std::string& route, const std::string& body) {
                     c["details"] = RoomBlob(); // (so the guest can join without waiting for it)
                 }
             }
+            // A password edit can move us to another room between retries.
             for (int i = 0; i < 3; ++i) {
-                g_worker.Post(std::chrono::milliseconds(300 * i), [c] { Publish(c); });
+                g_worker.Post(std::chrono::milliseconds(300 * i),
+                              [c, generation, recipient] { Publish(c, false, generation, recipient); });
             }
             COOP_NOTE(LOG_INFO, "we summon {}", target);
             {
                 std::lock_guard lock(g.mutex);
-                if (const auto s = g.signs.find(target); s != g.signs.end()) {
+                if (const auto s = g.signs.find(target); s != g.signs.end() && s->second.bell == bell &&
+                    generation == g_keys_gen.load(std::memory_order_relaxed)) {
                     if (const auto it = g.peers.find(s->second.name); it != g.peers.end()) {
-                        const auto [a, port] = Reach(it->second);
-                        PunchTo(a, port, SummonRetriesMs);
+                        PunchTo(it->first, it->second, ProbeBurst::Summon);
                     }
                 }
             }
@@ -2601,23 +3915,8 @@ std::string Summon(const std::string& route, const std::string& body) {
         return R"({"ResKind":0,"MessageId":"SummonDataSummonResponse"})";
     }
     if (route == "delete") {
-        std::string was, bell;
-        {
-            std::lock_guard lock(g.mutex);
-            was = g.my_sign_key;
-            bell = std::move(g.my_bell);
-            g.my_bell.clear();
-            g.my_claim.clear();
-            g.my_sign_key.clear();
-            g.sign_sent_ms = 0;
-        }
-        if (!was.empty()) {
-            json u = Here();
-            u["kind"] = "unsign";
-            u["bell"] = bell;
-            u["key"] = was;
-            Publish(u);
-        }
+        std::lock_guard lock(g.mutex);
+        WithdrawSign();
         return R"({"ResKind":0,"MessageId":"SummonDataRemoveResponse"})";
     }
     return R"({"ResKind":0,"MessageId":"Response"})";
@@ -2773,20 +4072,77 @@ struct CommunitySlot {
 using Catalog = std::map<u64, CommunitySlot>;
 Catalog g_catalog; // g_dungeon_mutex, separate from the player's 200 shared dungeons
 
+bool CommunityGlyphsOn() {
+    static const bool enabled = Setting("BBVR_FRIENDS_GLYPHS", "friends_glyphs") != "0";
+    return enabled;
+}
+
+// A borrowed view, used only under g_dungeon_mutex. Status polls only need goods.
+struct CommunityView {
+    std::string_view word;
+    u32 goods;
+    const Glyphs::Layout* cached;
+    const Glyphs::Catalog::Entry* builtin;
+};
+
+std::optional<CommunityView> FindCommunityLocked(u64 id) {
+    if (!CommunityGlyphsOn()) {
+        return std::nullopt;
+    }
+    if (const auto it = g_catalog.find(id); it != g_catalog.end()) {
+        const auto& slot = it->second;
+        return CommunityView{slot.word, slot.layout.goods, &slot.layout, nullptr};
+    }
+    using namespace Glyphs::Catalog;
+    const auto it = std::lower_bound(std::begin(Entries), std::end(Entries), id,
+        [](const Entry& entry, u64 key) { return CommunityId(entry.word) < key; });
+    if (it == std::end(Entries) || CommunityId(it->word) != id) {
+        return std::nullopt;
+    }
+    return CommunityView{it->word, Patterns[it->pattern].goods, nullptr, it};
+}
+
+// Emit the same little-endian v4 layout as Glyphs::Convert, only on demand.
+Glyphs::Layout ExpandLayout(const Glyphs::Catalog::Entry& entry) {
+    const auto& pattern = Glyphs::Catalog::Patterns[entry.pattern];
+    Glyphs::Layout layout;
+    layout.goods = pattern.goods;
+    const auto put = [&](size_t offset, u32 value) {
+        for (size_t i = 0; i < 4; ++i) {
+            layout.form[offset + i] = static_cast<u8>(value >> (8 * i));
+        }
+    };
+    put(0, 4);
+    put(4, layout.form.size());
+    put(8, (u32{pattern.area} << 16) | entry.room);
+    put(12, pattern.goods);
+    for (size_t i = 0; i < pattern.features.size(); ++i) {
+        put(16 + 4 * i, pattern.features[i]);
+    }
+    return layout;
+}
+
 // Invoked once on the startup worker after the relay threads are running.
 // The verified snapshot contains arrays of 124 strings like "0x1d".
 void LoadCommunityGlyphs() {
     try {
         const auto data = ReadCatalog();
         if (data.empty()) {
-            COOP_NOTE(LOG_WARNING, "community glyphs unavailable (download or checksum failed)");
+            COOP_NOTE(LOG_WARNING, "community glyphs: built-in only (download or checksum failed)");
             return;
         }
         const json root = json::parse(data);
         Catalog catalog;
         for (const char* category : {"farming", "equipment", "bloodgems"}) {
             for (const auto& row : root.at(category)) {
-                const auto word = Lower(row.at("glyph").get<std::string>());
+                auto word = Lower(row.at("glyph").get<std::string>());
+                // Exact corrections in this checksum-pinned source only. Never
+                // fuzzy-match a player's search or modify a friend's glyph.
+                if (word == "ppqz5ah27") {
+                    word = "ppqzah27";
+                } else if (word == "ahg368eit") {
+                    word = "ahg38eit";
+                }
                 const auto& bytes = row.at("bytes");
                 std::array<u8, 124> record{};
                 if (!Glyphs::ValidWord(word) || bytes.size() != record.size()) {
@@ -2803,7 +4159,7 @@ void LoadCommunityGlyphs() {
                 }
             }
         }
-        const auto size = catalog.size();
+        const auto size = catalog.size() + std::size(Glyphs::Catalog::Entries);
         {
             std::lock_guard lock(g_dungeon_mutex);
             g_catalog = std::move(catalog);
@@ -2811,20 +4167,24 @@ void LoadCommunityGlyphs() {
         g_dungeon_ready.notify_all();
         COOP_NOTE(LOG_INFO, "community glyphs: {} layouts loaded, item availability checked at search", size);
     } catch (const std::exception&) {
-        COOP_NOTE(LOG_WARNING, "community glyphs unavailable (catalog load failed)");
+        COOP_NOTE(LOG_WARNING, "community glyphs: built-in only (catalog load failed)");
     }
 }
 
 // Build only the requested answer. No save writes, public advertisements,
 // random joins or copying the catalog into friends_dungeons.json.
-Dungeon CommunityDungeonLocked(u64 id, const CommunitySlot& slot) {
-    const auto& [glyph, layout] = slot;
+Dungeon CommunityDungeonLocked(u64 id, const CommunityView& slot) {
     Dungeon d;
     d.id = id;
-    d.word = glyph;
+    d.word = slot.word;
     d.owner = "Community";
     d.made_ms = UnixMs();
-    d.form = ToB64(layout.form.data(), layout.form.size());
+    if (slot.cached) {
+        d.form = ToB64(slot.cached->form.data(), slot.cached->form.size());
+    } else {
+        const auto layout = ExpandLayout(*slot.builtin);
+        d.form = ToB64(layout.form.data(), layout.form.size());
+    }
     // Imported layouts have no server-side ritual data. Use the neutral
     // channel metadata, including for false-depth dungeons.
     d.fields = {{"FixedOrGeneral", 0}, {"HolyGrailTypeId", 0},
@@ -2835,7 +4195,7 @@ Dungeon CommunityDungeonLocked(u64 id, const CommunitySlot& slot) {
 
 std::optional<Dungeon> LookupGlyph(const std::string& word, const std::string& name) {
     using namespace std::chrono_literals;
-    if (word.size() != 8) {
+    if (word.size() != 8 && word.size() != 4) {
         return std::nullopt;
     }
     std::unique_lock lock(g_dungeon_mutex);
@@ -2850,17 +4210,21 @@ std::optional<Dungeon> LookupGlyph(const std::string& word, const std::string& n
                 return true;
             }
         }
-        const auto it = g_catalog.find(CommunityId(word));
-        if (it == g_catalog.end() || it->second.word != word) {
+        const auto id = CommunityId(word);
+        const auto slot = FindCommunityLocked(id);
+        if (!slot || slot->word != word) {
             return false;
         }
-        if (Glyphs::Available(word, it->second.layout.goods)) {
-            found = CommunityDungeonLocked(it->first, it->second);
+        if (Glyphs::Available(word, slot->goods)) {
+            found = CommunityDungeonLocked(id, *slot);
         }
         return true;
     };
     if (resolved()) {
         return found;
+    }
+    if (word.size() == 4 || !Enabled() || g_relays.empty()) {
+        return std::nullopt; // (no password: no friends to ask, no 8 s wait)
     }
     const auto start = Clock::now();
     auto deadline = start + 4s;
@@ -3030,13 +4394,12 @@ void ChannelApi(const std::string& res, const json& req, ordered_json& out) {
                 // A shared layout alone can be 1 MiB. Only materialize it for details.
                 s64 share = 1;
                 if (CommunityChannel(id)) {
-                    const auto slot = g_catalog.find(id);
-                    if (slot == g_catalog.end() ||
-                        !Glyphs::Available(slot->second.word, slot->second.layout.goods)) {
+                    const auto slot = FindCommunityLocked(id);
+                    if (!slot || !Glyphs::Available(slot->word, slot->goods)) {
                         continue; // Never mark a saved community altar lost.
                     }
                     if (details) {
-                        out["ChannelList"].push_back(EntryOf(CommunityDungeonLocked(id, slot->second), me, now));
+                        out["ChannelList"].push_back(EntryOf(CommunityDungeonLocked(id, *slot), me, now));
                         continue;
                     }
                 } else if (const auto it = g_dungeons.find(id); it != g_dungeons.end()) {
@@ -3138,14 +4501,261 @@ void Serve(const httplib::Request& rq, httplib::Response& rs) {
                    "application/json");
 }
 
+std::optional<GuestRoutes> JoinedEndpoint(const std::string& name, const Peer* direct = nullptr) {
+    if (!g.joined_room || !g.joined_delivered)
+        return std::nullopt;
+    const auto room = g.rooms.find(g.joined_room);
+    if (room == g.rooms.end() || room->second.sender != g.host_from ||
+        room->second.owner != g.joined_host || room->second.revision != g.joined_revision)
+        return std::nullopt;
+    // A direct announcement must belong to the process that both our
+    // delivered seat and the latest host roster identify as this guest.
+    if (direct) {
+        const auto bound = g.joined_owners.find(name);
+        const auto current = room->second.owners.find(name);
+        if (bound == g.joined_owners.end() || bound->second.sender != direct->sender ||
+            current == room->second.owners.end() || current->second.sender != direct->sender)
+            return std::nullopt;
+    }
+    for (const auto& m : room->second.details.members()) {
+        const auto id = m.member_id();
+        if (!id || (direct && id == 1) || id >= g.joined_members.size() ||
+            id == g.joined_member || m.npid() != name ||
+            g.joined_members[id].name != name || g.joined_members[id].joined_at != m.join_date())
+            continue;
+        in_addr ip{};
+        if (m.port() < 1024 || m.port() > 65535 || m.addr().size() > 15 ||
+            m.addr().find('\0') != std::string::npos ||
+            inet_pton(AF_INET, m.addr().c_str(), &ip) != 1 || !ip.s_addr)
+            continue;
+        auto& seat = g.joined_members[id];
+        auto routes = SelectGuestRoutes(m, room->second.owners, &seat);
+        routes.seat = &seat;
+        if (routes.confirmed && PublicGuestAddress(routes.selected.address)) {
+            const auto owner = room->second.owners.find(name);
+            routes.advertised_port = GuestOnLan(m) && owner != room->second.owners.end()
+                                         ? owner->second.port : static_cast<u16>(m.port());
+        }
+        return routes;
+    }
+    return std::nullopt;
+}
+
+// A LAN-only ad can outlive the STUN update that the host received. Use
+// the same confirmed route for lookup, incoming checks and outgoing retries.
+// Never copy room metadata into discovery or override a working direct ad.
+std::optional<GuestRoutes> GuestFallback(const std::string& name, const Peer* peer) {
+    if (!peer)
+        return JoinedEndpoint(name);
+    if (g.route.pub.empty() || g.joined_owners.empty() ||
+        peer->sender == g.host_from)
+        return std::nullopt;
+    const auto guest = JoinedEndpoint(name, peer);
+    if (!guest)
+        return std::nullopt;
+    if (!peer->pub.empty()) {
+        // An announcement alone cannot supersede a completed room handshake.
+        // Fellow guests have no summon bell to trigger direct shared-IP probes.
+        if (guest->confirmed && (guest->selected.address == peer->pub ||
+                                 guest->selected.Matches(peer->lan, htons(peer->lan_port))))
+            return guest;
+        if (peer->pub != g.route.pub || !guest->probe_shared ||
+            peer->route.SharedWan(LeaseMs()))
+            return std::nullopt;
+    }
+    if (const auto* lan = guest->SharedLan()) {
+        // A LAN-only announcement may still be present. Do not substitute
+        // another local endpoint while switching to the confirmed route.
+        if (lan->address != peer->lan || lan->port != peer->lan_port)
+            return std::nullopt;
+    } else if (!RemoteAddress(guest->selected.address, guest->selected.port)) {
+        return std::nullopt;
+    }
+    return guest;
+}
+
+// Fellow guests never ring a bell for one another. Allow an unanswered
+// connection to leave its exact LAN endpoint only while both seats are live.
+bool CanRetryGuest(const std::string& name, const Peer& peer, const std::string& current, u16 port_nbo) {
+    return g.login && !g.joined_owners.empty() && peer.sender != g.host_from &&
+           current == peer.lan && ntohs(port_nbo) == peer.lan_port &&
+           GuestLanEndpoint(current, peer.lan_port) && UnixMs() - peer.seen_ms <= RoomLeaseMs &&
+           peer.pub_port >= 1024 && PublicGuestAddress(peer.pub) && JoinedEndpoint(name, &peer).has_value();
+}
+
 // The in-game VR page's values (its Co-op tab): vr.ini's, and the page's changes this run.
 std::mutex g_page_mutex;
 std::map<std::string, std::string> g_page;
 
 } // namespace
 
-std::string PageValue(const std::string& key) {
-    std::lock_guard lock(g_page_mutex);
+bool KnownSignalSource(const std::string& name, u32 addr_nbo, u16 port_nbo) {
+    // Never wait on relay work while holding the signaling lock. Initial packets retry.
+    std::unique_lock lock(g.mutex, std::try_to_lock);
+    if (!lock || !g.login || !addr_nbo || !port_nbo)
+        return false;
+    auto* peer = FindPeer(name);
+    if (const auto member = GuestFallback(name, peer)) {
+        const auto ip = Dotted(addr_nbo);
+        return member->selected.Matches(ip, port_nbo) ||
+               (member->VerifiedReplacement() && ip == member->selected.address &&
+                port_nbo == htons(member->advertised_port)) ||
+               (member->verified_lan && member->other->Matches(ip, port_nbo));
+    }
+    if (!peer)
+        return false;
+    auto& p = *peer;
+    const auto now = LeaseMs();
+    if (UnixMs() - p.seen_ms > 120'000 ||
+        !p.route.Allows(now, Dotted(addr_nbo), ntohs(port_nbo), g.route.pub,
+                        p.pub, p.pub_port, p.lan, p.lan_port))
+        return false;
+    if (!p.back.contacted && !p.back.bell.empty()) {
+        p.back.Contact(g.mapped_until > now && ActiveSummon(p, now, false));
+        if (p.back.mapping == Probe::ReturnPath::Mapping::Linked)
+            g.mapping_changed.notify_all();
+    }
+    return true;
+}
+
+u16 RetryPort(const std::string& name, u32& addr_nbo, u16 port_nbo, unsigned& attempt, s32 connection) {
+    std::unique_lock lock(g.mutex, std::try_to_lock);
+    if (!lock) {
+        return 0;
+    }
+    auto* peer = FindPeer(name);
+    if (const auto guest = GuestFallback(name, peer)) {
+        if (!g.login || g.route.pub.empty() || g.joined_owners.empty() || !guest->seat)
+            return 0;
+        const auto current = Dotted(addr_nbo);
+        const auto* target = &guest->selected;
+        // Only the exact unanswered destination may change, in either direction.
+        // Leave a primary retry between the two alternate slots.
+        if (connection && guest->VerifiedReplacement() && attempt % 4 == 1 &&
+            guest->selected.Matches(current, port_nbo))
+            return htons(guest->advertised_port);
+        if (guest->verified_lan && connection && attempt % 4 == 3 &&
+            guest->selected.Matches(current, port_nbo)) {
+            // Only the WAN winner may try both paths. A LAN winner sticks
+            // to LAN, so crossing activation requests cannot swap routes.
+            target = &*guest->other;
+        } else if (guest->probe_shared && guest->other && !connection && attempt % 4 == 3 &&
+                   guest->selected.Matches(current, port_nbo)) {
+            // Use an existing Matching2 retry to challenge the public route.
+            // Signaling stays on LAN until the peer echoes this seat's nonce.
+            target = &*guest->other;
+        } else {
+            const auto& seat = *guest->seat;
+            const bool previous = port_nbo && seat.previous_addr_nbo == addr_nbo &&
+                                  seat.previous_port_nbo == port_nbo;
+            const bool advertised = guest->advertised_port && current == target->address &&
+                                    guest->advertised_port == ntohs(port_nbo);
+            const bool local = peer && peer->lan_port == ntohs(port_nbo) && peer->lan == current &&
+                               GuestLanEndpoint(peer->lan, peer->lan_port);
+            if (target->Matches(current, port_nbo) ||
+                (!previous && !advertised && !local &&
+                 (!guest->other || !guest->other->Matches(current, port_nbo))))
+                return 0;
+        }
+        in_addr to{};
+        if (inet_pton(AF_INET, target->address.c_str(), &to) != 1)
+            return 0;
+        addr_nbo = to.s_addr;
+        if (target == &guest->selected && !guest->VerifiedReplacement())
+            attempt = 0;
+        return htons(static_cast<u16>(target->port));
+    }
+    if (!peer || peer->pub.empty() || g.route.pub.empty())
+        return 0;
+    auto& p = *peer;
+    const auto current = Dotted(addr_nbo);
+    const auto now = LeaseMs();
+    const bool initial = addr_nbo && addr_nbo == p.back.initial_lan;
+    if (p.pub == g.route.pub) {
+        if (current != p.lan && current != p.pub &&
+            !(initial && g.login && HasCurrentBell(p, now)))
+            return 0;
+        const auto [ip, port] = Reach(p, attempt);
+        in_addr to{};
+        if (!port || inet_pton(AF_INET, ip.c_str(), &to) != 1 || !to.s_addr)
+            return 0;
+        addr_nbo = to.s_addr;
+        return htons(port);
+    }
+    if (current != p.pub) {
+        // We may have received only a LAN address when this summon began.
+        // Keep bell authorization separate from a guest-to-guest retry.
+        in_addr to{};
+        if ((!initial && current != p.lan) || p.back.contacted ||
+            (!ActiveSummon(p, now, false) && !CanRetryGuest(name, p, current, port_nbo)) ||
+            inet_pton(AF_INET, p.pub.c_str(), &to) != 1)
+            return 0;
+        addr_nbo = to.s_addr;
+        // This is the first direct internet attempt. Earlier LAN retries
+        // must not trigger an immediate return invitation or router lease.
+        attempt = 0;
+    }
+    if (!connection)
+        return htons(p.route.Destination(now, p.pub_port, attempt));
+    // First give the direct path 1.5 s. Queue at most one small encrypted
+    // request per summon, off the signaling thread. Normal retries continue.
+    if (attempt >= 3 && attempt <= 6 && !p.back.connection && ActiveSummon(p, now)) {
+        p.back.connection = connection;
+        const auto generation = g_keys_gen.load(std::memory_order_relaxed);
+        g_worker.Post(std::chrono::milliseconds(0),
+                      [name, connection, generation, sender = p.sender, bell = p.back.bell] {
+            u64 nonce{};
+            if (RAND_bytes(reinterpret_cast<u8*>(&nonce), sizeof(nonce)) != 1 || !nonce)
+                return;
+            json request;
+            ProbeTarget proof;
+            {
+                std::lock_guard guard(g.mutex);
+                const auto peer = g.peers.find(name);
+                if (generation != g_keys_gen.load(std::memory_order_relaxed) ||
+                    peer == g.peers.end() || peer->second.sender != sender ||
+                    peer->second.back.bell != bell || peer->second.back.connection != connection ||
+                    peer->second.back.contacted || !ActiveSummon(peer->second, LeaseMs()))
+                    return;
+                // When our own router varies the UDP port, give the peer
+                // fresh proof of our source before it answers the invitation.
+                if (g.route.strict)
+                    proof = PrepareProbe(peer->second);
+                peer->second.back.challenge = nonce;
+                peer->second.back.challenge_until = LeaseMs() + 10'000;
+                request = {{"kind", "connect_back"}, {"name", g.name}, {"to", sender},
+                           {"bell", bell}, {"nonce", nonce}};
+            }
+            proof.Send();
+            COOP_NOTE(LOG_INFO, "asking {} to initiate the return path", name);
+            Publish(std::move(request), false, generation, sender);
+        });
+    }
+    // Only unanswered native activations reach here, at 500 ms intervals.
+    if (attempt >= 10 && g.mapping_enabled && p.back.mapping == Probe::ReturnPath::Mapping::Idle &&
+        (p.back.connection == connection || (!p.supports_back && !p.back.connection)))
+        RequestMapping(p, now);
+    return htons(p.route.Destination(now, p.pub_port, attempt));
+}
+
+bool TakeReturnPath(const std::string& name, u32 addr_nbo, u16 port_nbo, s32 connection, u64 nonce) {
+    std::unique_lock lock(g.mutex, std::try_to_lock);
+    if (!lock || !addr_nbo || !port_nbo)
+        return false;
+    const auto it = g.peers.find(name);
+    const auto now = LeaseMs();
+    if (it == g.peers.end() || it->second.pub != Dotted(addr_nbo) ||
+        !ActiveSummon(it->second, now) || !it->second.back.Take(connection, nonce, now))
+        return false;
+    // The one-time challenge proves receipt of our encrypted invitation.
+    // Learn only the port on the peer's existing IP, just like a signed probe.
+    it->second.route.port = ntohs(port_nbo);
+    it->second.route.expires_ms = now + 30'000;
+    return true;
+}
+
+// Called with g_page_mutex held.
+static std::string PageValueLocked(const std::string& key) {
     if (const auto it = g_page.find(key); it != g_page.end()) {
         return it->second;
     }
@@ -3155,51 +4765,126 @@ std::string PageValue(const std::string& key) {
     return value.value_or("");
 }
 
-std::string SetPageValue(const std::string& key, const std::string& value) {
-    {
-        std::lock_guard lock(g_page_mutex);
-        g_page[key] = value;
+std::string PageValue(const std::string& key) {
+    std::lock_guard lock(g_page_mutex);
+    return PageValueLocked(key);
+}
+
+std::string ProfileNameBase() {
+    std::lock_guard lock(g.mutex);
+    return g.profile_name_base;
+}
+
+// Caller holds g.mutex. AwaitSeat reports RoomMissing for the retired
+// ticket without disturbing a newer join or an established party.
+static void CancelPendingJoin() {
+    if (!g.pending_join)
+        return;
+    if (!g.Switching())
+        LeaveNotice(g.pending_room, g.pending_join, 0, g.name, g.pending_route.value_or(g_keys_now));
+    g.pending_join = g.pending_room = 0;
+    g.pending_route.reset();
+    g.seat_reply.reset();
+    g.seat_owners.clear();
+    g.seat_full = false;
+}
+
+// A canceled edit must never release its buffered bell or ticket into
+// the still-active group.
+static void CancelPasswordEdit() {
+    if (g.Switching()) {
+        CancelPendingJoin();
+        ForgetSign();
     }
+    g.switching_to.clear();
+    g.passwords.Submit({});
+}
+
+std::string SetPageValue(const std::string& key, const std::string& value) {
+    std::lock_guard page_lock(g_page_mutex);
+    g_page[key] = value;
     if (key == "friends_coop") {
+        if (value == "0") {
+            std::lock_guard lock(g.mutex);
+            CancelPasswordEdit();
+        }
         return Enabled() == (value == "1") ? std::string{}
                                            : std::string{"Co-op with friends changes at the next start."};
     }
     if (key != "friends_password") {
         return {};
     }
-    if (PageValue("friends_coop") == "0") {
+    if (PageValueLocked("friends_coop") == "0") {
         return "Password saved. Co-op with friends is off in settings.";
     }
-    bool live = false;
-    {
-        std::lock_guard lock(g.mutex);
-        live = g.started;
+
+    auto password = Normalized(value);
+    std::unique_lock lock(g.mutex);
+    if (!g.started) {
+        return password.empty() ? std::string{} : std::string{"Co-op with friends uses it from the next start."};
     }
-    if (!live) {
-        return value.empty() ? std::string{} : std::string{"Co-op with friends uses it from the next start."};
+    if (password.empty()) {
+        CancelPasswordEdit();
+        return Enabled() ? "The current password stays active until you restart the game."
+                         : std::string{};
     }
-    if (Normalized(value).empty()) {
-        return "This game keeps the old password; co-op with friends ends at the next start.";
+    // The worker takes the queued value before deriving its keys. A repeat
+    // save during that interval must not retire a new join for the same group.
+    if (password == (g.Switching() ? g.switching_to : g.active_password))
+        return {};
+
+    WithdrawSign(Enabled() || g.Switching());
+    CancelPendingJoin();
+    const char* notice = "Password changed. Ring your bell to find companions.";
+    if (g.joined_room || (g.hosting && g.room.members_size() > 1)) {
+        notice = "Password changed. Your current party remains connected.";
+    } else if (!g.my_bell.empty() || g.hosting) {
+        notice = "Password changed. Searching for new companions...";
     }
-    Rekey(value);
-    return "Friends who type this password find you now.";
+    if (password == g.active_password) {
+        g.switching_to.clear();
+        g.passwords.Submit({});
+        RefreshDiscovery();
+        return notice;
+    }
+    g.switching_to = password;
+    const bool start_worker = g.passwords.Submit(std::move(password));
+    lock.unlock();
+    if (start_worker) {
+        std::thread(RunPasswordEdits).detach();
+    }
+    return notice;
 }
 
 bool Enabled() {
-    static const bool on = !Setting("BBVR_FRIENDS_PASSWORD", "friends_password").empty();
+    static const bool at_start = !Normalized(Setting("BBVR_FRIENDS_PASSWORD", "friends_password")).empty();
+    return at_start || g_live_password.load(std::memory_order_acquire);
+}
+
+// Our local game service (the game's web addresses and its sign-in to 127.0.0.1): with a password,
+// and without one while co-op with friends (the switch, on by default) and the community Chalice
+// glyphs (on by default) are on, so a glyph's dungeon is found with no internet and no password
+// (the user, 2026-12-14: "make chalice dungeons work offline as well", "Everyone"). Without a
+// password nothing goes out: no relays, no address checks, no router mapping.
+bool ServiceOn() {
+    static const bool on =
+        Enabled() || (VR::Ini::FriendsCoopOn(VR::Ini::ValueOf(IniText(), "friends_coop").value_or("1")) &&
+                      CommunityGlyphsOn());
     return on;
 }
 
 void Start() {
+    const bool discover = Enabled();
     {
         std::lock_guard lock(g.mutex);
-        if (g.started || !Enabled()) {
+        if (g.started || !ServiceOn()) {
             return;
         }
         g.started = true;
-        {
+        if (discover) {
             std::lock_guard keys_lock(g_keys_mutex);
-            g_keys_now = DeriveKeys(Setting("BBVR_FRIENDS_PASSWORD", "friends_password"));
+            g.active_password = Normalized(Setting("BBVR_FRIENDS_PASSWORD", "friends_password"));
+            g_keys_now = DeriveKeys(g.active_password);
         }
         // (letters, digits, - and _ only, as the launcher's name box: it is the online ID)
         g.name.clear();
@@ -3209,26 +4894,37 @@ void Start() {
                 g.name += c;
             }
         }
-        if (g.name.size() < 3) {
-            // A process restart must present the same online ID to the waiting host.
-            // Only the four display digits leave the machine.
+        g.name.resize(std::min<size_t>(g.name.size(), 16));
+        const auto saved_base = VR::Ini::ValueOf(IniText(), "friends_profile_name");
+        if (g.name.size() < 3 || !discover || saved_base == g.name) {
+            // After sign-in the NP ID, account and game user must stay together.
+            // A local-only sign-in cannot ask friends about a name collision.
             auto machine = Env("COMPUTERNAME");
             if (machine.empty()) {
                 machine = Env("HOSTNAME");
             }
             const auto& profile = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
             const auto seed = machine + "/" + Common::FS::PathToUTF8String(profile);
-            g.name = fmt::format("Hunter{:04}", Fnv64(seed) % 10000);
+            if (g.name.size() < 3) {
+                g.name = fmt::format("Hunter{:04}", Fnv64(seed) % 10000);
+            }
+            if (!discover || saved_base == g.name) {
+                g.profile_name_base = g.name;
+                g.name = ProfileOnlineName(g.name, Fnv64(seed + "/" + g.name));
+            }
         }
-        g.name.resize(std::min<size_t>(g.name.size(), 16));
         g.name_typed = g.name;
         g.start_ms = UnixMs();
         SetName(g.name);
         std::array<u8, 8> me{};
         RAND_bytes(me.data(), static_cast<int>(me.size()));
         g.me = Hex(me.data(), me.size());
+        // Build an immutable list before any workers start. With no password the
+        // relays stay dormant until the VR page supplies one.
         std::string list = Setting("BBVR_FRIENDS_RELAYS", "friends_relays");
-        if (list.empty()) {
+        if (list == "-") {
+            list.clear();
+        } else if (list.empty()) {
             list = "https://ntfy.sh,wss://broker.emqx.io:8084/mqtt,wss://test.mosquitto.org:8081/mqtt";
         }
         for (size_t pos = 0; pos <= list.size();) {
@@ -3262,22 +4958,24 @@ void Start() {
     // emulator's start no longer waits for them (2026-12-13, the user: "can we make it not block
     // the startup?"). The sign-in waits for the name anyway (OnlineName: 4 s after the start), by
     // which time the relays have been listening as long as before.
-    std::thread([] {
-        AskStun();
-        for (auto& r : g_relays) {
-            std::thread(RelaySender, r.get()).detach();
-            std::thread(r->mqtt ? MqttRun : NtfyRun, r.get()).detach();
+    std::thread([discover] {
+        if (discover) {
+            StartDiscovery();
         }
-        std::thread(Heartbeat).detach();
         // On unless friends_glyphs=0 (the user, 2026-12-14: "can we make that ON by default?").
-        if (Setting("BBVR_FRIENDS_GLYPHS", "friends_glyphs") != "0") {
+        if (CommunityGlyphsOn()) {
             LoadCommunityGlyphs();
         }
     }).detach();
-    COOP_NOTE(LOG_INFO,
-             "co-op with a password, no server: we are '{}' (game user {}), room {}..., {} "
-             "relay(s), our service at {}",
-             g.name, g.game_user, KeysNow().topic.substr(0, 6), g_relays.size(), g.service_base);
+    if (discover) {
+        COOP_NOTE(LOG_INFO,
+                 "co-op with a password, no server: we are '{}' (game user {}), room {}..., {} "
+                 "relay(s), our service at {}",
+                 g.name, g.game_user, KeysNow().topic.substr(0, 6), g_relays.size(), g.service_base);
+    } else {
+        COOP_NOTE(LOG_INFO, "no co-op password: the local service alone (Chalice glyphs with no internet), at {}",
+                  g.service_base);
+    }
 }
 
 const std::string& OnlineName() {
@@ -3396,7 +5094,11 @@ static void HandleRequest(const LoginPtr& login, ShadNet::CommandType cmd, u64 p
             }
             ticket = ++g.next_join;
             g.pending_join = ticket;
+            PrioritizeDiscovery();
             g.pending_room = req.room_id();
+            g.pending_route.reset();
+            if (const auto* route = RecoveryRoute(g.host_from))
+                g.pending_route = *route;
             g.seat_full = false;
             g.seat_reply.reset();
         }
@@ -3414,25 +5116,15 @@ static void HandleRequest(const LoginPtr& login, ShadNet::CommandType cmd, u64 p
         Parse(payload, req);
         shadnet::LeaveRoomReply rep;
         rep.set_room_id(req.room_id());
-        shadnet::MatchingRoomMemberData me;
-        u64 ticket = 0;
         {
             std::lock_guard lock(g.mutex);
             if (g.hosting && g.room.room_data().room_id() == req.room_id()) {
                 CloseHostedRoom();
-            } else if (g.pending_room == req.room_id() || g.joined_room == req.room_id()) {
-                me.set_npid(g.name);
-                me.set_member_id(g.joined_member);
-                me.set_account_id(g.account);
-                g.joined_room = 0;
-                g.joined_member = 0;
-                ticket = g.pending_join ? g.pending_join : g.joined_ticket;
-                g.pending_room = g.pending_join = g.joined_ticket = 0;
-                g.seat_reply.reset();
+            } else if (g.pending_join && g.pending_room == req.room_id()) {
+                CancelPendingJoin();
+            } else if (g.joined_room && g.joined_room == req.room_id()) {
+                LeaveGuestRoom();
             }
-        }
-        if (ticket) {
-            LeaveNotice(req.room_id(), ticket, me.member_id(), me.npid());
         }
         Reply(login, cmd, pkt_id, E::NoError, Blob(rep));
         return;
@@ -3444,13 +5136,19 @@ static void HandleRequest(const LoginPtr& login, ShadNet::CommandType cmd, u64 p
         bool found = false;
         {
             std::lock_guard lock(g.mutex);
-            if (const auto it = g.peers.find(req.target_npid()); it != g.peers.end()) {
-                const auto [a, port] = Reach(it->second);
-                rep.set_target_npid(req.target_npid());
+            const auto* peer = FindPeer(req.target_npid());
+            if (const auto member = GuestFallback(req.target_npid(), peer)) {
+                rep.set_target_ip(member->selected.address);
+                rep.set_target_port(member->selected.port);
+                found = true;
+            } else if (peer) {
+                const auto [a, port] = Reach(*peer);
                 rep.set_target_ip(a);
                 rep.set_target_port(port);
                 found = true;
             }
+            if (found)
+                rep.set_target_npid(req.target_npid());
         }
         if (!found) {
             COOP_NOTE(LOG_WARNING, "no address for '{}' yet", req.target_npid());
@@ -3515,17 +5213,80 @@ static void HandleRequest(const LoginPtr& login, ShadNet::CommandType cmd, u64 p
 }
 
 // Matching2 already validated the room and peer before reporting direct contact.
-void NoteDirectMember(u64 room, u32 member) {
+void NoteDirectMember(u64 room, u32 member, u64 joined_at, u32 addr_nbo, u16 port_nbo) {
     std::lock_guard lock(g.mutex);
-    if (room && room == g.joined_room && member == 1) {
-        g.joined_seen_ms = LeaseMs();
+    if (room && room == g.joined_room) {
+        if (member == 1) {
+            g.joined_seen_ms = LeaseMs();
+        } else if (member >= 2 && member < g.joined_members.size() && member != g.joined_member &&
+                   joined_at && g.joined_members[member].joined_at == joined_at) {
+            auto& seat = g.joined_members[member];
+            if (seat.confirmed_addr_nbo != addr_nbo || seat.confirmed_port_nbo != port_nbo) {
+                seat.confirmed_addr_nbo = addr_nbo;
+                seat.confirmed_port_nbo = port_nbo;
+                seat.verified_lan_nbo = 0;
+                seat.verified_lan_port_nbo = 0;
+                seat.replacement_port_nbo = 0;
+            }
+        }
     } else if (g.hosting && room == g.room.room_data().room_id() && member >= 2) {
         for (auto& [sender, seat] : g.seats) {
             if (seat.id == member) {
                 seat.seen_ms = LeaseMs();
-                return;
+                break;
             }
         }
+    }
+}
+
+u32 GuestRouteRevision() {
+    return guest_route_revision.load(std::memory_order_relaxed);
+}
+
+// Caller holds g.mutex. The host, another login and a replacement occupant
+// of the same slot cannot contribute proofs to this guest.
+static GuestMembership* CurrentGuest(u64 room, u32 member, u64 joined_at) {
+    if (!room || room != g.joined_room || member < 2 || member >= g.joined_members.size() ||
+        member == g.joined_member || !joined_at)
+        return nullptr;
+    auto& seat = g.joined_members[member];
+    return seat.joined_at == joined_at ? &seat : nullptr;
+}
+
+GuestCandidate AlternateGuestRoute(u64 room, u32 member, u64 joined_at, bool prefer_lan) {
+    std::lock_guard lock(g.mutex);
+    const auto* seat = CurrentGuest(room, member, joined_at);
+    if (!seat)
+        return {};
+    const auto guest = JoinedEndpoint(seat->name);
+    if (!guest || !guest->confirmed)
+        return {};
+    // Don't let an unrelated port change hide the other guest's LAN choice.
+    const auto* lan = guest->SharedLan();
+    const bool check_lan = lan && !guest->verified_lan && guest->selected.address == g.route.pub;
+    if ((!prefer_lan || !check_lan) && guest->HasReplacement() && !guest->VerifiedReplacement())
+        return {seat->confirmed_addr_nbo, htons(guest->advertised_port)};
+    in_addr addr{};
+    if (check_lan && inet_pton(AF_INET, lan->address.c_str(), &addr) == 1)
+        return {addr.s_addr, htons(static_cast<u16>(lan->port))};
+    return {};
+}
+
+void NoteAlternateGuest(u64 room, u32 member, u64 joined_at, u32 addr_nbo, u16 port_nbo) {
+    std::lock_guard lock(g.mutex);
+    auto* seat = CurrentGuest(room, member, joined_at);
+    if (!seat)
+        return;
+    const auto guest = JoinedEndpoint(seat->name);
+    if (!guest || !guest->confirmed)
+        return;
+    if (guest->HasReplacement() && addr_nbo == seat->confirmed_addr_nbo &&
+        port_nbo == htons(guest->advertised_port)) {
+        seat->replacement_port_nbo = port_nbo;
+    } else if (guest->selected.address == g.route.pub && guest->other &&
+               guest->other->Matches(Dotted(addr_nbo), port_nbo)) {
+        seat->verified_lan_nbo = addr_nbo;
+        seat->verified_lan_port_nbo = port_nbo;
     }
 }
 
@@ -3534,17 +5295,40 @@ void SendSeamlessNote(const std::string& event, s64 value) {
         return;
     }
     std::string name;
+    std::vector<Keys> routes;
     {
         std::lock_guard lock(g.mutex);
         name = g.name;
+        const auto room = static_cast<u64>(value);
+        if (event == "drop" && !g.recovery.empty() && g.recovery.begin()->second.room == room &&
+            !(g.hosting && g.room.room_data().room_id() == room)) {
+            // Native teardown already emptied the roster. Send only to the
+            // lost party's groups, never to an unrelated new password.
+            const auto now = LeaseMs();
+            for (const auto& [_, peer] : g.recovery) {
+                if (peer.listen && now < peer.until &&
+                    std::none_of(routes.begin(), routes.end(), [&](const auto& k) { return k.topic == peer.keys.topic; }))
+                    routes.push_back(peer.keys);
+            }
+            if (g.party.room == room && std::any_of(g.party.recent.begin(), g.party.recent.end(),
+                    [](const auto& guest) { return !g.recovery.contains(guest.first); }))
+                routes.push_back(g_keys_now); // a guest joined on the current password
+        } else {
+            routes = HostRoutes();
+            if (g.guest_route)
+                routes.push_back(*g.guest_route);
+            else if (routes.empty() || g.room.members_size() > static_cast<int>(g.host_routes.size()) + 1)
+                routes.push_back(g_keys_now);
+        }
     }
     // Three copies a second apart under one trip number (a relay may drop one; the receiver keeps
     // one, and a second trip to the same lamp soon after is a note of its own).
     static std::atomic<u64> trips{0};
     const u64 trip = (static_cast<u64>(UnixMs()) << 8) + (trips.fetch_add(1) & 0xFF);
     for (int i = 0; i < 3; ++i) {
-        g_worker.Post(std::chrono::milliseconds(1000 * i), [event, value, name, trip] {
-            Publish({{"kind", "seamless"}, {"name", name}, {"event", event}, {"value", value}, {"trip", trip}});
+        g_worker.Post(std::chrono::milliseconds(1000 * i), [event, value, name, trip, routes] {
+            PublishParty({{"kind", "seamless"}, {"name", name}, {"event", event}, {"value", value},
+                          {"trip", trip}}, routes);
         });
     }
     LOG_INFO(Lib_NpMatching2, "friends: a seamless note to the friends: {} {}", event, value);
@@ -3558,6 +5342,7 @@ void ForgetRejoinParty() {
     SetSeamlessRejoin(false);
     std::lock_guard lock(g.mutex);
     g.party = {};
+    ClearRecovery();
     // These fields also identify the host for live room updates. If a new session has
     // already joined, keep its transport and discard only remembered recovery state.
     if (!g.joined_room) {
@@ -3651,11 +5436,170 @@ bool TakeSeamlessNote(std::string& event, s64& value) {
     return true;
 }
 
+// Under g.mutex, only on the gateway thread. Don't renew for idle sign-in,
+// unsuccessful summons or a different member of a three-player room.
+static bool MappingNeeded(bool renewal) {
+    using Mapping = Probe::ReturnPath::Mapping;
+    const auto now = LeaseMs();
+    for (const auto& [_, p] : g.peers) {
+        if (!renewal) {
+            if (p.back.mapping == Mapping::Pending && ActiveSummon(p, now, false))
+                return true;
+        } else if (p.back.mapping == Mapping::Linked) {
+            if (p.back.sign_key.empty()) {
+                if (g.joined_room && g.host_from == p.sender)
+                    return true;
+            } else if (const auto seat = g.seats.find(p.sender);
+                       g.hosting && seat != g.seats.end() && seat->second.id) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static void FinishMappingRequests() {
+    for (auto& [_, p] : g.peers) {
+        if (p.back.mapping == Probe::ReturnPath::Mapping::Pending)
+            p.back.mapping = Probe::ReturnPath::Mapping::Tried;
+    }
+}
+
+// Called after successful local sign-in and after the UPnP singleton was started.
+// Never put gateway I/O on the game, relay, heartbeat or socket receive threads.
+// Stop renewing on logout. Short leases expire even on a crash, without a
+// wildcard delete that could remove another process's replacement mapping.
+void StartRouterMapping() {
+    {
+        std::lock_guard lock(g.mutex);
+        g.router_ready = true;
+        if (!Enabled())
+            return; // first live password resumes here after installing its keys
+    }
+    // (On unless friends_port_mapping=0: the user, 2026-12-14, "On by default".)
+    if (Setting("BBVR_FRIENDS_PORT_MAPPING", "friends_port_mapping") == "0" ||
+        Net::P2PIsLoopbackOnly()) {
+        return;
+    }
+    static std::jthread mapping([](std::stop_token stop) {
+        auto& router = Net::UPnPClient::Instance();
+        Net::Router::Request request{};
+        if (RAND_bytes(request.nonce.data(), static_cast<int>(request.nonce.size())) != 1)
+            return;
+        const auto owner = "BBVR-" + Hex(request.nonce.data(), 8);
+        {
+            std::lock_guard lock(g.mutex);
+            g.mapping_enabled = true;
+        }
+        router.WaitReady(5000);
+        std::unique_lock lock(g.mutex);
+        auto protocol = Net::Router::Protocol::Upnp;
+        s64 renew_at = 0;
+        bool retried = false;
+        while (!stop.stop_requested()) {
+            const auto now = LeaseMs();
+            const bool renewal = g.mapped_until > now;
+            if (!renewal) {
+                if (g.mapped_until) {
+                    for (auto& [_, p] : g.peers) {
+                        if (p.back.mapping == Probe::ReturnPath::Mapping::Linked)
+                            p.back.mapping = Probe::ReturnPath::Mapping::Tried;
+                    }
+                    g.mapped_until = 0;
+                    g.announce = true; // switch back to the STUN port
+                }
+                // A late response or a denied request cannot re-arm this bell.
+                retried = false;
+                protocol = Net::Router::Protocol::Upnp;
+                // Leave the bell pending while discovery is incomplete. On
+                // wake, recheck that the same summon still needs a mapping.
+                const auto ready = [] {
+                    return g.login && g.route.HasMappingEndpoints() && MappingNeeded(false);
+                };
+                if (!ready()) {
+                    g.mapping_changed.wait(lock, stop, ready);
+                    continue;
+                }
+            } else if (now < renew_at || !MappingNeeded(true)) {
+                // Keep a confirmed port usable until it expires. Only renew
+                // for a peer that actually answered and is still in the room.
+                const auto expiry = g.mapped_until;
+                const auto wake = now < renew_at ? renew_at : expiry;
+                g.mapping_changed.wait_for(lock, stop, std::chrono::milliseconds(wake - now), [&] {
+                    return g.mapped_until != expiry ||
+                           (LeaseMs() >= renew_at && MappingNeeded(true));
+                });
+                continue;
+            }
+            const auto session = g.login;
+            const auto generation = g_keys_gen.load(std::memory_order_relaxed);
+            const auto lan = g.route.lan;
+            const auto pub = g.route.pub;
+            request.port = g.route.lan_port;
+            request.stun_addr = g.route.stun_addr;
+            const u16 previous = renewal ? g.mapped_port : 0;
+            if (inet_pton(AF_INET, lan.c_str(), request.lan.data()) != 1 ||
+                inet_pton(AF_INET, pub.c_str(), request.pub.data()) != 1 ||
+                !Net::Router::Private(request.lan) || !Net::Router::PublicCandidate(request.pub) ||
+                request.port < 1024) {
+                COOP_NOTE(LOG_INFO, "router mapping skipped for this network, using direct probes");
+                FinishMappingRequests();
+                g.mapped_until = 0;
+                continue;
+            }
+            const auto start = LeaseMs();
+            lock.unlock();
+            const auto lease = router.MapGamePort(request, owner, protocol, previous);
+            lock.lock();
+            if (stop.stop_requested())
+                break;
+            if (g.login != session || generation != g_keys_gen.load(std::memory_order_relaxed) ||
+                lan != g.route.lan || pub != g.route.pub || request.port != g.route.lan_port ||
+                !MappingNeeded(renewal)) {
+                // The router may already have acted. Never publish or renew
+                // that result after cancellation, rekey or a late direct reply.
+                continue;
+            }
+            if (lease.RetryRenewal(retried, LeaseMs(), g.mapped_until)) {
+                retried = true;
+                renew_at = LeaseMs() + 2000;
+                continue;
+            }
+            retried = false;
+            FinishMappingRequests();
+            const auto expires = start + static_cast<s64>(lease.seconds) * 1000;
+            if (!lease || expires <= LeaseMs() + 5000) {
+                COOP_NOTE(LOG_INFO, "temporary UDP mapping {} failed ({})",
+                          renewal ? "renewal" : "request", lease.Problem());
+                renew_at = g.mapped_until; // no repeat after refusal
+                continue;
+            }
+            if (previous != lease.port) {
+                COOP_NOTE(LOG_INFO, "{} confirmed UDP port {} for {} seconds",
+                          protocol == Net::Router::Protocol::Upnp ? "UPnP" :
+                          protocol == Net::Router::Protocol::NatPmp ? "NAT-PMP" : "PCP",
+                          lease.port, lease.seconds);
+                g.announce = true;
+            }
+            g.mapped_port = lease.port;
+            g.mapped_until = expires;
+            const auto confirmed = LeaseMs();
+            renew_at = confirmed + (expires - confirmed) / 2;
+        }
+    });
+}
+
 void SignIn(const std::shared_ptr<ShadNet::ShadNetClient>& client) {
     auto login = std::make_shared<Login>(client);
     {
         std::lock_guard lock(g.mutex);
+        if (g.login) {
+            for (auto& [_, peer] : g.peers)
+                peer.back = {};
+            g.mapped_until = 0;
+        }
         g.login = login;
+        g.mapping_changed.notify_all();
     }
     client->StartLocal(OnlineName(), AccountId(),
         [login](auto&, auto cmd, u64 id, const std::vector<u8>& payload) {
@@ -3680,15 +5624,14 @@ void SignOut(const std::shared_ptr<ShadNet::ShadNetClient>& client) {
     if (g.login != login) {
         return;
     }
-    const auto room = g.pending_join ? g.pending_room : g.joined_room;
-    const auto ticket = g.pending_join ? g.pending_join : g.joined_ticket;
-    const auto member = g.joined_member;
-    const auto name = g.name;
-    const auto sign = g.my_sign_key;
-    const auto bell = g.my_bell;
-    g.pending_room = g.pending_join = g.joined_ticket = 0;
-    g.seat_reply.reset();
+    CancelPendingJoin();
+    LeaveGuestRoom();
+    WithdrawSign();
     g.login.reset();
+    for (auto& [_, peer] : g.peers)
+        peer.back = {};
+    g.mapped_until = 0;
+    g.mapping_changed.notify_all();
     g_rejoin_any_until.store(0, std::memory_order_relaxed);
     {
         std::lock_guard notes_lock(g_notes_mutex);
@@ -3698,26 +5641,15 @@ void SignOut(const std::shared_ptr<ShadNet::ShadNetClient>& client) {
     g_logout_count.fetch_add(1, std::memory_order_relaxed);
     g.ctx_id = 0;
     CloseHostedRoom();
-    g.joined_room = 0;
     g.joined_host.clear();
     g.host_from.clear();
     g.host_name.clear();
     g.party = {};
+    ClearRecovery();
     g.last_joined_room = 0;
-    g.joined_member = 0;
-    g.my_claim.clear();
-    g.my_bell.clear();
-    g.my_sign_key.clear();
     g.signs.clear();
     g.rooms.clear();
     g.announce = true;
-    lock.unlock();
-    if (room && ticket) {
-        LeaveNotice(room, ticket, member, name);
-    }
-    if (!bell.empty()) {
-        Publish({{"kind", "unsign"}, {"key", sign}, {"bell", bell}, {"name", name}});
-    }
 }
 
 } // namespace Libraries::Np::Friends

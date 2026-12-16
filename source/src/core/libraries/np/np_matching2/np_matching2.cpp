@@ -546,6 +546,7 @@ s32 PS4_SYSV_ABI sceNpMatching2SignalingGetConnectionStatus(OrbisNpMatching2Cont
         return ORBIS_NP_MATCHING2_ERROR_NOT_INITIALIZED;
     }
 
+    std::lock_guard room_lock(room_state_mutex);
     ContextObject* ctx = ContextManager::Instance().Get(ctxId);
     if (!ctx) {
         LOG_ERROR(Lib_NpMatching2, "invalid context id");
@@ -736,6 +737,7 @@ int PS4_SYSV_ABI sceNpMatching2GetRoomDataInternal(
         return ORBIS_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
     }
 
+    std::lock_guard room_lock(room_state_mutex);
     ContextObject* ctx = ContextManager::Instance().Get(ctxId);
     if (!ctx) {
         LOG_ERROR(Lib_NpMatching2, "invalid context id");
@@ -746,7 +748,10 @@ int PS4_SYSV_ABI sceNpMatching2GetRoomDataInternal(
     const OrbisNpMatching2RequestId reqId = AllocRequestId();
     *requestId = reqId;
 
+    auto payload = std::make_shared<CallbackPayload>();
+    ctx->request_payload_override = payload.get();
     void* request_data = BuildGetRoomDataInternalPayload(*ctx, request->roomId);
+    ctx->request_payload_override = nullptr;
 
     PendingEvent ev{};
     ev.type = PendingEvent::REQUEST_CB;
@@ -759,6 +764,7 @@ int PS4_SYSV_ABI sceNpMatching2GetRoomDataInternal(
     ev.request_cb = request_cb.callback;
     ev.request_cb_arg = request_cb.arg;
     ev.request_data = request_data;
+    ev.request_payload_owner = std::move(payload);
     ScheduleEvent(std::move(ev));
     return ORBIS_OK;
 }
@@ -966,6 +972,7 @@ int PS4_SYSV_ABI sceNpMatching2SignalingGetPingInfo(OrbisNpMatching2ContextId ct
         return ORBIS_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
     }
 
+    std::lock_guard room_lock(room_state_mutex);
     ContextObject* ctx = ContextManager::Instance().Get(ctxId);
     if (!ctx) {
         LOG_ERROR(Lib_NpMatching2, "invalid context id");
@@ -1013,6 +1020,7 @@ int PS4_SYSV_ABI sceNpMatching2SignalingGetConnectionInfoA(OrbisNpMatching2Conte
         LOG_ERROR(Lib_NpMatching2, "not initialized");
         return ORBIS_NP_MATCHING2_ERROR_NOT_INITIALIZED;
     }
+    std::lock_guard room_lock(room_state_mutex);
     ContextObject* ctx = ContextManager::Instance().Get(ctxId);
     if (!ctx) {
         LOG_ERROR(Lib_NpMatching2, "invalid context id");
@@ -1032,6 +1040,7 @@ int PS4_SYSV_ABI sceNpMatching2SignalingGetConnectionInfo(OrbisNpMatching2Contex
         LOG_ERROR(Lib_NpMatching2, "not initialized");
         return ORBIS_NP_MATCHING2_ERROR_NOT_INITIALIZED;
     }
+    std::lock_guard room_lock(room_state_mutex);
     ContextObject* ctx = ContextManager::Instance().Get(ctxId);
     if (!ctx) {
         LOG_ERROR(Lib_NpMatching2, "invalid context id");

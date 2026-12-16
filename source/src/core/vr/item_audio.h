@@ -31,7 +31,10 @@ namespace VR::ItemAudio {
 
 // (Fizz: the Great Cold One's hiss, made in code: core/vr/cold_one_audio.h.)
 // (Smash: the Great Cold One thrown, breaking on the floor: a recorded glass impact.)
-enum Clip : std::uint8_t { Splash, Gulp, Insect, Fizz, Smash, ShieldSplit, ShieldCrush, ClipCount };
+// (BeerSip: a dedicated voice for the beer's rotating set of swallows.)
+enum Clip : std::uint8_t {
+    Splash, Gulp, Insect, Fizz, Smash, ShieldSplit, ShieldCrush, BeerSip, ClipCount
+};
 
 // Which part of which recording (24 kHz mono S16LE, as decoded): from..to, faded in and out.
 struct CutSpec {
@@ -92,7 +95,8 @@ ClipAudio::Frame Latest(Clip clip);
 class Mixer : public ClipAudio::Player {
 public:
     explicit Mixer(Clip clip)
-        : ClipAudio::Player({clip == Gulp ? GulpGain : clip == Fizz ? FizzGain : clip == Smash ? SmashGain
+        : ClipAudio::Player({(clip == Gulp || clip == BeerSip) ? GulpGain
+                             : clip == Fizz ? FizzGain : clip == Smash ? SmashGain
                              : (clip == ShieldSplit || clip == ShieldCrush) ? ShieldGain
                                                                           : SplashGain}) {}
 };
