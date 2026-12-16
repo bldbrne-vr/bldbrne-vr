@@ -24852,6 +24852,10 @@ struct OpenXRPresenter::Impl {
     // by `m` (NativeTurnFollow's motion: the world turned by m.yaw about tracking up), the body as
     // drawn, submitted from the late warp's own swapchain with the pairs' poses unmoved. False:
     // nothing (no capture of this pair, the warp unavailable): the caller turns the poses instead.
+    // A turn under this (radians, ~0.0006 deg: a hundredth of a pixel at the eyes' density) is no
+    // turn: the pair goes up as it is (standing still the warp ran on most refreshes for nothing,
+    // 0.44 ms of GPU each).
+    static constexpr float NativeTurnWarpMinYaw = 1e-5f;
     bool NativeTurnWarp(const XrFrameState& fs, const VrLate::Motion& m,
                         std::array<XrCompositionLayerProjectionView, 2>& views) {
         (void)fs;
@@ -25049,7 +25053,7 @@ struct OpenXRPresenter::Impl {
         }
         if (!moved) {
             ++st.unmoved;
-        } else if (NativeTurnWarp(fs, m, views)) {
+        } else if (std::abs(m.yaw) >= NativeTurnWarpMinYaw && NativeTurnWarp(fs, m, views)) {
             // The native turn warp (vr_native_turn.h): the world turned in the image, the body
             // as drawn, the poses unmoved.
             const double deg = std::abs(m.yaw) * RadToDeg;
