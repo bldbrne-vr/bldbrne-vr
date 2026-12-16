@@ -7746,6 +7746,23 @@ bool Rasterizer::GameLampMapSkipped() {
     return skip;
 }
 
+// The game's shadow atlas: a square depth target of 2048..8192 (its side, 0 if not). Square by
+// its real size (the extent the game declared), not only by its allocation: the scene's own depth
+// is allocated padded (its pitch and height rounded up), and at a render height whose padding
+// meets its pitch (2240x2288 is allocated 2304x2304) it was taken for the atlas, so shadow hold
+// cleared only its top half (the near cascades' part) and suppressed its real clear: the bottom
+// half of the scene missing (2026-12-15).
+u32 ShadowAtlasSide(const AmdGpu::DepthBuffer& db, const AmdGpu::CbDbExtent& extent) {
+    if (!db.DepthValid())
+        return 0;
+    const u32 width = db.Pitch(), height = db.Height();
+    if (width < 2048 || width > 8192 || width != height)
+        return 0;
+    if (extent.Valid() && extent.width != extent.height)
+        return 0;
+    return width;
+}
+
 bool Rasterizer::ShadowCellSkipped(bool can_confine) {
     shadow_near_a = 0;
     if constexpr (Common::Log::Enabled) {
@@ -7792,9 +7809,9 @@ bool Rasterizer::ShadowCellSkipped(bool can_confine) {
         ShadowHold::NoCell();
         const auto& regs = std::as_const(ScratchDraw::Registers(liverpool));
         const auto& db = regs.depth_buffer;
-        if (db.DepthValid()) {
-            const u32 width = db.Pitch(), height = db.Height();
-            if (width >= 2048 && width <= 8192 && width == height) {
+        if (const u32 side = ShadowAtlasSide(db, ScratchDraw::DepthExtent(liverpool))) {
+            const u32 width = side, height = side;
+            {
                 const auto& hold_vp = regs.viewports[0];
                 const u32 hold_cell = u32(std::clamp(int(hold_vp.yoffset * 4.0f / height), 0, 3)) * 4u +
                                       u32(std::clamp(int(hold_vp.xoffset * 4.0f / width), 0, 3));
@@ -7833,11 +7850,8 @@ bool Rasterizer::ShadowCellSkipped(bool can_confine) {
     // viewport centre's cell of its 4x4 grid.
     const auto& regs = std::as_const(ScratchDraw::Registers(liverpool));
     const auto& db = regs.depth_buffer;
-    if (!db.DepthValid()) {
-        return false;
-    }
-    const u32 width = db.Pitch(), height = db.Height();
-    if (width < 2048 || width > 8192 || width != height) {
+    const u32 width = ShadowAtlasSide(db, ScratchDraw::DepthExtent(liverpool)), height = width;
+    if (width == 0) {
         return false;
     }
     const auto& vp = regs.viewports[0];
@@ -8255,9 +8269,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, bool is_indexed, u
     if (DrawCensus::Enabled()) [[unlikely]] {
         // The shadow atlas cell as ShadowCellSkipped finds it (a square 2048..8192 depth target).
         int cell = -1;
-        if (regs.depth_buffer.DepthValid()) {
-            const u32 w = regs.depth_buffer.Pitch(), h = regs.depth_buffer.Height();
-            if (w >= 2048 && w <= 8192 && w == h) {
+        if (const u32 side = ShadowAtlasSide(regs.depth_buffer, ScratchDraw::DepthExtent(liverpool))) {
+            const u32 w = side, h = side;
+            {
                 const auto& vp = regs.viewports[0];
                 cell = std::clamp(int(vp.yoffset * 4.0f / h), 0, 3) * 4 +
                        std::clamp(int(vp.xoffset * 4.0f / w), 0, 3);
