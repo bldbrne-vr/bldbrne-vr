@@ -1,0 +1,99 @@
+// SPDX-FileCopyrightText: 2026 BB-VR contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
+// Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
+
+// Native turn warp (renderer_vulkan/vr_native_turn.h), every warp, per eye: the hunter's body mask
+// the warp (vr_native_turn.comp) reads, in two passes (push dims.w):
+//   0, classify: a texel is the body when its surface point lies in one of his capsules
+//      (VrLate::BodyShapes in this eye's camera frame, above the floor plane; as
+//      vr_late_classify.comp tests them);
+//   1, grow: also a texel within 12 px of a classified one whose 1/z is within 12 % of its own (the
+//      same surface): the parts of a gun or blade just outside their capsules (a pistol's far rim
+//      turned with the world, 2026-12-15). A wall behind them is much farther and stays the world.
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2DArray inv_z_tex; // 1/z, the render's size, layer = eye
+layout(set = 0, binding = 1) uniform texture2D mask_in;        // grow: the classified mask
+layout(set = 0, binding = 2, r8) uniform writeonly image2D mask_out;
+layout(set = 0, binding = 3, std140) uniform BodyCapsules {
+    vec4 floor_plane; // body points above it: dot(xyz, p) + w > 0 (xyz = 0: no floor)
+    ivec4 count;      // x: capsules
+    vec4 caps[16];    // capsule i: [2i] = a.xyz, radius; [2i + 1] = b.xyz, behind
+} bc;
+
+layout(push_constant) uniform Push {
+    vec4 tan;   // the eye image's FOV: tan(left), tan(right), tan(up), tan(down)
+    vec4 crop;  // the eye image in inv_z's pixels: offset x, y, size x, y
+    ivec4 dims; // the eye image's width, height, the eye (inv_z layer), the pass
+    vec4 body;  // x: 1 / the capsules' reach; y: grow reach (px); z: same-surface 1/z tolerance
+} pc;
+
+float InvZ(ivec2 p) {
+    const vec2 uv = (vec2(p) + 0.5) / vec2(pc.dims.xy);
+    const ivec2 size = textureSize(inv_z_tex, 0).xy;
+    const ivec2 w = clamp(ivec2(pc.crop.xy + uv * pc.crop.zw), ivec2(0), size - 1);
+    return texelFetch(inv_z_tex, ivec3(w, pc.dims.z), 0).r;
+}
+
+vec3 ClosestOnSegment(vec3 p, vec3 a, vec3 b) {
+    const vec3 ab = b - a;
+    const float len2 = dot(ab, ab);
+    const float t = len2 > 0.0 ? clamp(dot(p - a, ab) / len2, 0.0, 1.0) : 0.0;
+    return a + ab * t;
+}
+
+bool InCapsule(ivec2 p, float w) {
+    if (!(w > 0.0) || w < pc.body.x) {
+        return false;
+    }
+    const vec2 uv = (vec2(p) + 0.5) / vec2(pc.dims.xy);
+    const vec3 x = vec3(mix(pc.tan.x, pc.tan.y, uv.x), mix(pc.tan.z, pc.tan.w, uv.y), -1.0) / w;
+    if (!(dot(bc.floor_plane.xyz, x) + bc.floor_plane.w > 0.0 ||
+          dot(bc.floor_plane.xyz, bc.floor_plane.xyz) == 0.0)) {
+        return false;
+    }
+    const float dist = length(x); // the camera at the origin
+    for (int i = 0; i < bc.count.x; ++i) {
+        const vec3 axis = ClosestOnSegment(x, bc.caps[2 * i].xyz, bc.caps[2 * i + 1].xyz);
+        if (length(x - axis) <= bc.caps[2 * i].w && dist <= length(axis) + bc.caps[2 * i + 1].w) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void main() {
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.dims.x || p.y >= pc.dims.y) {
+        return;
+    }
+    const float w = InvZ(p);
+    bool body = false;
+    if (pc.dims.w == 0) {
+        body = InCapsule(p, w);
+    } else if (texelFetch(mask_in, p, 0).r > 0.5) {
+        body = true;
+    } else if (w > 0.0 && w >= pc.body.x) {
+        const int reach = int(pc.body.y);
+        for (int r = 4; r <= reach && !body; r += 4) {
+            for (int k = 0; k < 8 && !body; ++k) {
+                const float a = float(k) * 0.78539816;
+                const ivec2 n = p + ivec2(round(vec2(cos(a), sin(a)) * float(r)));
+                if (any(lessThan(n, ivec2(0))) || any(greaterThanEqual(n, pc.dims.xy))) {
+                    continue;
+                }
+                if (texelFetch(mask_in, n, 0).r > 0.5 && abs(InvZ(n) - w) <= pc.body.z * w) {
+                    body = true;
+                }
+            }
+        }
+    }
+    imageStore(mask_out, p, vec4(body ? 1.0 : 0.0));
+}

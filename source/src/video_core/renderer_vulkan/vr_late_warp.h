@@ -315,7 +315,14 @@ private:
     vk::DescriptorSetLayout native_set_layout;
     vk::PipelineLayout native_layout;
     vk::Pipeline native_pipeline;
-    Buffer native_uniforms{}; // per slot and eye: the body capsules (vr_native_turn.comp Body)
+    Buffer native_uniforms{}; // per slot and eye: the body capsules (vr_native_body.comp)
+    // The body mask (vr_native_body.comp): per eye classified (a) and grown (b); eGeneral.
+    vk::DescriptorSetLayout body_set_layout;
+    vk::PipelineLayout body_layout;
+    vk::Pipeline body_pipeline;
+    std::array<Image, 2> mask_a{};
+    std::array<Image, 2> mask_b{};
+    bool masks_general{false};
 
     static constexpr u32 ReuseFrames = 2;
     static constexpr u32 QueriesPerSlot = 7;

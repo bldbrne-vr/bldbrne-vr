@@ -30,6 +30,7 @@
 #include "video_core/host_shaders/vr_eye_taa_comp.h"
 #include "video_core/host_shaders/vr_late_classify_comp.h"
 #include "video_core/host_shaders/vr_late_reproject_comp.h"
+#include "video_core/host_shaders/vr_native_body_comp.h"
 #include "video_core/host_shaders/vr_native_turn_comp.h"
 #include "video_core/renderer_vulkan/vk_gpu_pass_profiler.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
@@ -605,20 +606,22 @@ void VrLateWarp::Shutdown() {
         }
         cant.Shutdown();
         for (vk::Pipeline p : {reproject_pipeline, warp_pipeline, warp_pipeline_once,
-                               classify_pipeline, taa_pipeline, native_pipeline}) {
+                               classify_pipeline, taa_pipeline, native_pipeline,
+                               body_pipeline}) {
             if (p) {
                 dev.device.destroyPipeline(p);
             }
         }
         for (vk::PipelineLayout l :
-             {reproject_layout, warp_layout, classify_layout, taa_layout, native_layout}) {
+             {reproject_layout, warp_layout, classify_layout, taa_layout, native_layout,
+              body_layout}) {
             if (l) {
                 dev.device.destroyPipelineLayout(l);
             }
         }
         for (vk::DescriptorSetLayout l : {reproject_set_layout, warp_set_layout,
                                           classify_set_layout, taa_set_layout,
-                                          native_set_layout}) {
+                                          native_set_layout, body_set_layout}) {
             if (l) {
                 dev.device.destroyDescriptorSetLayout(l);
             }
@@ -1803,6 +1806,13 @@ struct NativePush {
     float body[4];
 };
 static_assert(sizeof(NativePush) == 112);
+struct NativeBodyPush {
+    float tan[4];
+    float crop[4];
+    s32 dims[4];
+    float body[4];
+};
+static_assert(sizeof(NativeBodyPush) == 64);
 struct NativeBody {
     float floor_plane[4];
     s32 count[4];
@@ -1839,7 +1849,7 @@ bool VrLateWarp::CreateNativePipeline() {
          &native_sampler},
         {1, vk::DescriptorType::eSampledImage, 1, vk::ShaderStageFlagBits::eCompute},
         {2, vk::DescriptorType::eStorageImage, 1, vk::ShaderStageFlagBits::eCompute},
-        {3, vk::DescriptorType::eUniformBuffer, 1, vk::ShaderStageFlagBits::eCompute},
+        {3, vk::DescriptorType::eSampledImage, 1, vk::ShaderStageFlagBits::eCompute},
     }};
     {
         // Host-visible and mapped: written before each record (the slot's fence passed).
@@ -1893,6 +1903,49 @@ bool VrLateWarp::CreateNativePipeline() {
         return false;
     }
     native_pipeline = pipeline;
+    {
+        const std::array<vk::DescriptorSetLayoutBinding, 4> body_bindings{{
+            {0, vk::DescriptorType::eSampledImage, 1, vk::ShaderStageFlagBits::eCompute},
+            {1, vk::DescriptorType::eSampledImage, 1, vk::ShaderStageFlagBits::eCompute},
+            {2, vk::DescriptorType::eStorageImage, 1, vk::ShaderStageFlagBits::eCompute},
+            {3, vk::DescriptorType::eUniformBuffer, 1, vk::ShaderStageFlagBits::eCompute},
+        }};
+        auto [bs_result, bs_layout] = dev.device.createDescriptorSetLayout(
+            {.flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+             .bindingCount = static_cast<u32>(body_bindings.size()),
+             .pBindings = body_bindings.data()});
+        if (bs_result != vk::Result::eSuccess) {
+            return false;
+        }
+        body_set_layout = bs_layout;
+        const vk::PushConstantRange body_push{vk::ShaderStageFlagBits::eCompute, 0,
+                                              sizeof(NativeBodyPush)};
+        auto [bl_result, bl_layout] = dev.device.createPipelineLayout({
+            .setLayoutCount = 1,
+            .pSetLayouts = &body_set_layout,
+            .pushConstantRangeCount = 1,
+            .pPushConstantRanges = &body_push,
+        });
+        if (bl_result != vk::Result::eSuccess) {
+            return false;
+        }
+        body_layout = bl_layout;
+        const auto body_module =
+            Compile(HostShaders::VR_NATIVE_BODY_COMP, vk::ShaderStageFlagBits::eCompute, dev.device);
+        if (!body_module) {
+            LOG_ERROR(Render_Vulkan, "VR native turn: vr_native_body.comp failed to compile");
+            return false;
+        }
+        auto [bp_result, bp] = dev.device.createComputePipeline(
+            {}, {.stage = {.stage = vk::ShaderStageFlagBits::eCompute, .module = body_module,
+                           .pName = "main"},
+                 .layout = body_layout});
+        dev.device.destroyShaderModule(body_module);
+        if (bp_result != vk::Result::eSuccess) {
+            return false;
+        }
+        body_pipeline = bp;
+    }
     LOG_INFO(Render_Vulkan, "VR native turn: warp ready");
     return true;
 }
@@ -1915,6 +1968,20 @@ bool VrLateWarp::RenderNative(const NativeSource& source,
                      vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferSrc,
                      "eyes")) {
         return false;
+    }
+    for (u32 e = 0; e < 2; ++e) {
+        const vk::Image before_a = mask_a[e].image, before_b = mask_b[e].image;
+        if (!EnsureImage(mask_a[e], out[e], vk::Format::eR8Unorm,
+                         vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
+                         "body mask") ||
+            !EnsureImage(mask_b[e], out[e], vk::Format::eR8Unorm,
+                         vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
+                         "body mask grown")) {
+            return false;
+        }
+        if (mask_a[e].image != before_a || mask_b[e].image != before_b) {
+            masks_general = false;
+        }
     }
     Slot& slot = slots[slot_index];
     if (slot.pending) {
@@ -2056,6 +2123,92 @@ bool VrLateWarp::RecordNative(Slot& slot, u32 index, const NativeSource& source)
         Barrier(eyes.image, L::eUndefined, L::eGeneral, S::eNone, A::eNone, S::eComputeShader,
                 A::eShaderStorageWrite);
     cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_write});
+    // ---- the body mask (vr_native_body.comp): classified, then grown, per eye ----
+    {
+        // The last warps' reads of the masks (earlier on the queue) before they are written.
+        std::array<vk::ImageMemoryBarrier2, 4> masks_to_write{};
+        for (u32 e = 0; e < 2; ++e) {
+            for (u32 m = 0; m < 2; ++m) {
+                masks_to_write[e * 2 + m] = Barrier(
+                    m == 0 ? mask_a[e].image : mask_b[e].image,
+                    masks_general ? L::eGeneral : L::eUndefined, L::eGeneral, S::eComputeShader,
+                    A::eNone, S::eComputeShader, A::eShaderStorageWrite | A::eShaderSampledRead);
+            }
+        }
+        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 4,
+                              .pImageMemoryBarriers = masks_to_write.data()});
+        masks_general = true;
+    }
+    cmd.bindPipeline(vk::PipelineBindPoint::eCompute, body_pipeline);
+    for (u32 pass = 0; pass < 2; ++pass) {
+        for (u32 e = 0; e < 2; ++e) {
+            const vk::DeviceSize body_offset = (index * 2 + e) * NativeBodyStride;
+            if (pass == 0) {
+                // This eye's body capsules, in its slot's part of the buffer.
+                NativeBody nb{};
+                const VrLate::BodyShapes& shapes = source.body[e];
+                nb.floor_plane[0] = shapes.floor_n.x;
+                nb.floor_plane[1] = shapes.floor_n.y;
+                nb.floor_plane[2] = shapes.floor_n.z;
+                nb.floor_plane[3] = shapes.floor_d;
+                nb.count[0] = static_cast<s32>(std::min<u32>(shapes.count, 8));
+                for (u32 i = 0; i < static_cast<u32>(nb.count[0]); ++i) {
+                    const VrLate::Capsule& c = shapes.capsules[i];
+                    nb.caps[2 * i][0] = c.a.x;
+                    nb.caps[2 * i][1] = c.a.y;
+                    nb.caps[2 * i][2] = c.a.z;
+                    nb.caps[2 * i][3] = c.radius;
+                    nb.caps[2 * i + 1][0] = c.b.x;
+                    nb.caps[2 * i + 1][1] = c.b.y;
+                    nb.caps[2 * i + 1][2] = c.b.z;
+                    nb.caps[2 * i + 1][3] = c.behind;
+                }
+                std::memcpy(static_cast<char*>(native_uniforms.mapped) + body_offset, &nb,
+                            sizeof(nb));
+            }
+            const vk::DescriptorImageInfo inv_z{vk::Sampler{}, source.inv_z, L::eGeneral};
+            // Classify: mask_b only as the (unread) input binding; grow: a in, b out.
+            const vk::DescriptorImageInfo mask_in{
+                vk::Sampler{}, pass == 0 ? mask_b[e].view : mask_a[e].view, L::eGeneral};
+            const vk::DescriptorImageInfo mask_out{
+                vk::Sampler{}, pass == 0 ? mask_a[e].view : mask_b[e].view, L::eGeneral};
+            const vk::DescriptorBufferInfo body_info{native_uniforms.buffer, body_offset,
+                                                     sizeof(NativeBody)};
+            const std::array<vk::WriteDescriptorSet, 4> body_writes{{
+                {.dstBinding = 0, .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &inv_z},
+                {.dstBinding = 1, .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &mask_in},
+                {.dstBinding = 2, .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &mask_out},
+                {.dstBinding = 3, .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eUniformBuffer, .pBufferInfo = &body_info},
+            }};
+            cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, body_layout, 0,
+                                     body_writes);
+            const vk::Rect2D& crop = source.crops[e];
+            const NativeBodyPush bp{
+                .tan = {source.tan[e][0], source.tan[e][1], source.tan[e][2], source.tan[e][3]},
+                .crop = {static_cast<float>(crop.offset.x), static_cast<float>(crop.offset.y),
+                         static_cast<float>(crop.extent.width),
+                         static_cast<float>(crop.extent.height)},
+                .dims = {static_cast<s32>(source.eye_size[e].width),
+                         static_cast<s32>(source.eye_size[e].height), static_cast<s32>(e),
+                         static_cast<s32>(pass)},
+                .body = {source.body[e].reach > 0.0f ? 1.0f / source.body[e].reach : 1e30f,
+                         12.0f, 0.12f, 0.0f},
+            };
+            cmd.pushConstants(body_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(bp), &bp);
+            cmd.dispatch((source.eye_size[e].width + 7) / 8, (source.eye_size[e].height + 7) / 8,
+                         1);
+        }
+        const vk::MemoryBarrier2 mask_written{
+            .srcStageMask = S::eComputeShader,
+            .srcAccessMask = A::eShaderStorageWrite,
+            .dstStageMask = S::eComputeShader,
+            .dstAccessMask = A::eShaderSampledRead};
+        cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &mask_written});
+    }
     cmd.bindPipeline(vk::PipelineBindPoint::eCompute, native_pipeline);
     s32 x = 0;
     for (u32 e = 0; e < 2; ++e) {
@@ -2063,31 +2216,7 @@ bool VrLateWarp::RecordNative(Slot& slot, u32 index, const NativeSource& source)
                                              L::eShaderReadOnlyOptimal};
         const vk::DescriptorImageInfo inv_z{vk::Sampler{}, source.inv_z, L::eGeneral};
         const vk::DescriptorImageInfo target{vk::Sampler{}, eyes.view, L::eGeneral};
-        // This eye's body capsules (vr_native_turn.comp Body), in its slot's part of the buffer.
-        const vk::DeviceSize body_offset = (index * 2 + e) * NativeBodyStride;
-        {
-            NativeBody nb{};
-            const VrLate::BodyShapes& shapes = source.body[e];
-            nb.floor_plane[0] = shapes.floor_n.x;
-            nb.floor_plane[1] = shapes.floor_n.y;
-            nb.floor_plane[2] = shapes.floor_n.z;
-            nb.floor_plane[3] = shapes.floor_d;
-            nb.count[0] = static_cast<s32>(std::min<u32>(shapes.count, 8));
-            for (u32 i = 0; i < static_cast<u32>(nb.count[0]); ++i) {
-                const VrLate::Capsule& c = shapes.capsules[i];
-                nb.caps[2 * i][0] = c.a.x;
-                nb.caps[2 * i][1] = c.a.y;
-                nb.caps[2 * i][2] = c.a.z;
-                nb.caps[2 * i][3] = c.radius;
-                nb.caps[2 * i + 1][0] = c.b.x;
-                nb.caps[2 * i + 1][1] = c.b.y;
-                nb.caps[2 * i + 1][2] = c.b.z;
-                nb.caps[2 * i + 1][3] = c.behind;
-            }
-            std::memcpy(static_cast<char*>(native_uniforms.mapped) + body_offset, &nb, sizeof(nb));
-        }
-        const vk::DescriptorBufferInfo body_info{native_uniforms.buffer, body_offset,
-                                                 sizeof(NativeBody)};
+        const vk::DescriptorImageInfo body_mask{vk::Sampler{}, mask_b[e].view, L::eGeneral};
         const std::array<vk::WriteDescriptorSet, 4> writes{{
             {.dstBinding = 0, .descriptorCount = 1,
              .descriptorType = vk::DescriptorType::eCombinedImageSampler, .pImageInfo = &colour},
@@ -2096,7 +2225,7 @@ bool VrLateWarp::RecordNative(Slot& slot, u32 index, const NativeSource& source)
             {.dstBinding = 2, .descriptorCount = 1,
              .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &target},
             {.dstBinding = 3, .descriptorCount = 1,
-             .descriptorType = vk::DescriptorType::eUniformBuffer, .pBufferInfo = &body_info},
+             .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &body_mask},
         }};
         cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, native_layout, 0, writes);
         NativePush push{};

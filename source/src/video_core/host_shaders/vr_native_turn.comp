@@ -8,8 +8,7 @@
 
 // Native turn warp (renderer_vulkan/vr_native_turn.h), every XR frame: one eye of the shown native
 // pair seen again with the world turned by the game camera's motion since it was drawn (a stick
-// turn), the hunter's body (texels inside his body capsules, VrLate::BodyShapes, in this eye's
-// camera frame: as vr_late_classify.comp tests them) left where it was drawn.
+// turn), the hunter's body (vr_native_body.comp's mask) left where it was drawn.
 //   output pixel p, its ray d (the eye's FOV tangents): the body at p -> p's colour; else the
 //   world from the source ray M d (M: the eye's turn, the same rotation the runtime's reprojection
 //   would apply to a moved pose); where that world texel lies behind the body in the source, the
@@ -23,11 +22,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(set = 0, binding = 0) uniform sampler2D colour_tex;   // this eye's image, linear, clamped
 layout(set = 0, binding = 1) uniform texture2DArray inv_z_tex; // 1/z, the render's size, layer = eye
 layout(set = 0, binding = 2, rgba8) uniform writeonly image2D out_img; // both eyes side by side
-layout(set = 0, binding = 3, std140) uniform BodyCapsules {
-    vec4 floor_plane; // body points above it: dot(xyz, p) + w > 0 (xyz = 0: no floor)
-    ivec4 count;      // x: capsules
-    vec4 caps[16];    // capsule i: [2i] = a.xyz, radius; [2i + 1] = b.xyz, behind
-} bc;
+layout(set = 0, binding = 3) uniform texture2D body_mask; // vr_native_body.comp, this eye
 
 layout(push_constant) uniform Push {
     vec4 m0;    // rows of M: source ray = M * output ray (eye space, x right, y up, -z ahead)
@@ -46,37 +41,10 @@ float InvZ(vec2 uv) {
     return texelFetch(inv_z_tex, ivec3(w, pc.dims.w), 0).r;
 }
 
-vec3 ClosestOnSegment(vec3 p, vec3 a, vec3 b) {
-    const vec3 ab = b - a;
-    const float len2 = dot(ab, ab);
-    const float t = len2 > 0.0 ? clamp(dot(p - a, ab) / len2, 0.0, 1.0) : 0.0;
-    return a + ab * t;
-}
-
-// Inside a capsule (w: the texel's 1/z).
-bool InCapsule(vec2 uv, float w) {
-    if (!(w > 0.0) || w < pc.body.x) {
-        return false;
-    }
-    const float z = 1.0 / w;
-    const vec2 c = clamp(uv, 0.0, 1.0);
-    const vec3 x = vec3(mix(pc.tan.x, pc.tan.y, c.x), mix(pc.tan.z, pc.tan.w, c.y), -1.0) * z;
-    if (!(dot(bc.floor_plane.xyz, x) + bc.floor_plane.w > 0.0 ||
-          dot(bc.floor_plane.xyz, bc.floor_plane.xyz) == 0.0)) {
-        return false;
-    }
-    const float dist = length(x); // the camera at the origin
-    for (int i = 0; i < bc.count.x; ++i) {
-        const vec3 axis = ClosestOnSegment(x, bc.caps[2 * i].xyz, bc.caps[2 * i + 1].xyz);
-        if (length(x - axis) <= bc.caps[2 * i].w && dist <= length(axis) + bc.caps[2 * i + 1].w) {
-            return true;
-        }
-    }
-    return false;
-}
-
+// The hunter's body (vr_native_body.comp's mask, the eye image's pixels).
 bool Body(vec2 uv) {
-    return InCapsule(uv, InvZ(uv));
+    const ivec2 p = clamp(ivec2(uv * vec2(pc.dims.xy)), ivec2(0), pc.dims.xy - 1);
+    return texelFetch(body_mask, p, 0).r > 0.5;
 }
 
 vec4 Colour(vec2 uv) {
