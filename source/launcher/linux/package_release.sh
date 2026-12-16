@@ -7,11 +7,19 @@
 # changes under the same licence, and release any model trained on this file as it requires.
 # Assemble the portable from this workflow's Linux builds and verified release data.
 set -euo pipefail
-repo=$(git rev-parse --show-toplevel)
+# Outside the workflow: BBVR_RUNTIME, BBVR_LAUNCHER and BBVR_MOCK name the three builds where they are
+# not in build/, linux-launcher/ and build-mock/; BBVR_OUTPUT the archive; BBVR_SKIP_SMOKE=1 leaves out
+# the smoke tests at the end (they open a hidden display and the mock headset).
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 cd "$repo"
+runtime=${BBVR_RUNTIME:-build/shadps4}
+launcher=${BBVR_LAUNCHER:-linux-launcher}
+mock=${BBVR_MOCK:-build-mock/libbenchmark_xr.so}
 : "${LINUX_VR_VERSION:?Set the public launcher version}"
-[[ $(cat linux-launcher/VERSION) == "$LINUX_VR_VERSION" ]]
-work=$(mktemp -d "${RUNNER_TEMP:?}/bbvr-package.XXXXXXXX")
+[[ $(cat "$launcher/VERSION") == "$LINUX_VR_VERSION" ]]
+work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/bbvr-package.XXXXXXXX")
+[[ -n "${RUNNER_TEMP:-}" ]] || trap 'rm -rf "$work"' EXIT
+strip -o "$work/shadps4" "$runtime"
 temporal="$repo/tools/upscalers"
 headers="$repo/externals/vulkan-headers/include"
 
@@ -52,12 +60,15 @@ tar -xzf "$work/dxc.tgz" -C "$work/dxc"
 PATH="$work/dxc/bin:$PATH" python3 "$temporal/adapted/fsr31_bridge/build_ldr.py"
 cmake -S "$temporal/adapted/fsr31_bridge" -B "$work/fsr31" -DCMAKE_BUILD_TYPE=Release \
     -DFSR31_SOURCE="$FSR31_SOURCE" -DFSR31_PRODUCTION=ON -DVulkan_INCLUDE_DIR="$headers"
-cmake --build "$work/fsr31" --target vr_fsr31_probe fsr31_bridge_test --parallel
-ctest --test-dir "$work/fsr31" --output-on-failure --no-tests=error
+cmake --build "$work/fsr31" --target vr_fsr31_probe --parallel
+if [[ $(cmake --build "$work/fsr31" --target help) == *fsr31_bridge_test* ]]; then # not in the published source
+    cmake --build "$work/fsr31" --target fsr31_bridge_test --parallel
+    ctest --test-dir "$work/fsr31" --output-on-failure --no-tests=error
+fi
 
-archive="$repo/dist/Bldbrne-VR-linux-portable.tar.gz"
-python3 launcher/linux/package.py --launcher linux-launcher --runtime build/shadps4 \
-    --mock build-mock/libbenchmark_xr.so --fixture-home "$data/benchmark/home" \
+archive=${BBVR_OUTPUT:-"$repo/dist/Bldbrne-VR-linux-portable.tar.gz"}
+python3 launcher/linux/package.py --launcher "$launcher" --runtime "$work/shadps4" \
+    --mock "$mock" --fixture-home "$data/benchmark/home" \
     --licenses "$data/LICENSES" --shader-lists "$data/runtime" --upscaler-zip "$work/realesrgan.zip" \
     --dlss-bridge "$work/dlss/libvr_dlss_stereo.so" --dlss-sdk "$sdk" \
     --fsr31-bridge "$work/fsr31/libvr_fsr31_stereo.so" --fsr31-notices "$data/runtime/fsr31" \
@@ -75,6 +86,7 @@ if [[ "$dependencies" == *"not found"* || "$dependencies" == *"$repo/build/"* ]]
     exit 1
 fi
 "$work/extracted/shadps4" --help > /dev/null
+[[ "${BBVR_SKIP_SMOKE:-}" != 1 ]] || exit 0
 python3 launcher/linux/smoke_headset.py "$work/extracted"
 python3 launcher/linux/smoke_test.py "$work/extracted"
 xvfb-run -a /usr/bin/python3 launcher/linux/smoke_pointer.py "$work/extracted"

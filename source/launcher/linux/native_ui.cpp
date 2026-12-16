@@ -11,15 +11,20 @@
 #include "core/vr/headset_panels.h"
 #include "core/vr/mirror_world.h"
 #include "core/vr/play_style.h"
+#include "headset_panel.h"
+#define GL_GLEXT_PROTOTYPES
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_JPEG
 #define STBI_ONLY_PNG
 #include "../controller_diagram.h"
 #include <imgui_impl_opengl3.h>
 #include <imgui_stdlib.h>
+#include <imgui_internal.h>
+#include <strings.h>
 #include <GL/glx.h>
 #include <X11/extensions/shape.h>
 #undef Below
+#undef Status
 #include <chrono>
 
 using namespace Launcher;
@@ -29,7 +34,7 @@ float scale = 1;
 float S(float n) { return n*scale; }
 ImVec4 gold{.70f,.65f,.54f,1}, muted{.62f,.63f,.62f,1};
 ImFont *heading_font, *brand_font, *logo_font, *display_font, *italic_font, *launch_font,
-       *sidebar_nav_font, *sidebar_tag_font;
+       *sidebar_nav_font, *sidebar_tag_font, *dialog_font;
 #include "../ui_style.inl"
 #include "../ui_framed_list.inl"
 
@@ -447,6 +452,8 @@ struct Pages {
     float preview_scroll{-1}, settings_scroll_max{};
     void GraphicsTab() { GraphicsControls(false); }
 #include "../ui_settings_list.inl"
+#include "native_dialogs.inl"
+    const HeadsetPanel* panel{};
     void Draw() {
         if (password_copied_until && std::chrono::steady_clock::now() >= *password_copied_until)
             password_copied_until.reset();
@@ -460,9 +467,30 @@ struct Pages {
             else OpenSearchPlace(i);
         });
         ImGui::PushFont(brand_font);
-        ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY()+S(12),size.y-S(254)));
+        const std::string in_headset=panel->Status();
+        const bool roomy=size.y>=S(700);
+        const float tail=roomy ? 254 : 226, box=in_headset.empty() ? 36 : 80;
+        ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY()+S(roomy?12:2),size.y-S(tail+box)));
+        ImGui::SetCursorPosX(center-S(76));
+        bool show=state.at("options").value("headset_panel",false);
+        ImGui::BeginDisabled(running || Busy());
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{S(4),S(4)});
+        if(Checkbox("Show in headset",&show)) Send("profile",{{"headset_panel",show}});
+        ImGui::PopStyleVar();
+        ImGui::EndDisabled();
+        Details("Shows this launcher on a panel in your headset while no game runs. Point and pull the trigger to click, "
+                "use the stick to scroll, B to go back. Click the stick to bring the panel in front of you.");
+        if(!in_headset.empty()) {
+            ImGui::PushFont(sidebar_tag_font);
+            ImGui::SetCursorPosX(center-S(76));
+            ImGui::PushTextWrapPos(center+S(78));
+            ImGui::TextColored(muted,"%s",in_headset.c_str());
+            ImGui::PopTextWrapPos();
+            ImGui::PopFont();
+            ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(),size.y-S(tail)));
+        }
         for(auto [label,cmd]:{std::pair{"Desktop shortcut","shortcut"},{"Save backups","saves"},{"Data folder","data"},{"Open logs","logs"}}) {
-            ImGui::SetCursorPosX(center-S(71)); if(Button(label,{S(142),S(30)},HunterTheme::ButtonFace::Utility)) Send(cmd);
+            ImGui::SetCursorPosX(center-S(71)); if(Button(label,{S(142),S(roomy?30:26)},HunterTheme::ButtonFace::Utility)) Send(cmd);
         }
         ImGui::SetCursorPosX(center-S(71)); Hint("NATIVE / LINUX"); ImGui::PopFont();
         ImGui::PopStyleVar(); ImGui::EndChild(); ImGui::SameLine(0,0);
@@ -509,7 +537,7 @@ struct Pages {
                 : HasUiEdits() ? PendingStatus : status;
             PlayFooter(footer,inset,width);
         }
-        ImGui::EndChild(); BenchmarkWindow(); ImGui::End();
+        ImGui::EndChild(); Modals(); ImGui::End();
         HunterTheme::PaintScrollbars(theme_art,S(1));
     }
 };
@@ -524,6 +552,11 @@ struct Surface {
     std::unique_ptr<Pages> pages;
     std::string reply;
     int width{},height{};
+    HeadsetPanel panel;
+    bool panel_trigger{};
+    GLuint frame_buffer{}, frame_color{};
+    int frame_width{}, frame_height{};
+    std::vector<uint8_t> frame_pixels, panel_pixels;
     decltype(std::chrono::steady_clock::now()) last=std::chrono::steady_clock::now();
     ~Surface() {
         if(ctx) {
@@ -566,13 +599,72 @@ struct Surface {
         };
         add("sans",16); heading_font=add("serif",36); brand_font=add("serif",17); logo_font=add("serif",34);
         display_font=add("italic",56); sidebar_nav_font=add("serif",18); sidebar_tag_font=add("serif",12);
-        italic_font=add("italic",18); launch_font=add("serif",31);
+        italic_font=add("italic",18); launch_font=add("serif",31); dialog_font=add("serif",24);
         Theme();
         backend=ImGui_ImplOpenGL3_Init("#version 130");
         if(!backend) throw std::runtime_error("OpenGL renderer initialization failed.");
-        pages=std::make_unique<Pages>(); pages->artwork_root=std::move(root); pages->theme_art.Load(pages->ArtDevice());
+        pages=std::make_unique<Pages>(); pages->panel=&panel; pages->artwork_root=std::move(root); pages->theme_art.Load(pages->ArtDevice());
         const auto& tabs=Categories();
         pages->category=int(std::find_if(tabs.begin(),tabs.end(),[](auto tab){return std::string_view(tab)=="Graphics";})-tabs.begin());
+    }
+    // The controller on the panel is the mouse. The desktop's mouse keeps working beside it.
+    void PanelPointer() {
+        auto& io=ImGui::GetIO();
+        if(panel.Idle()) {
+            io.MouseDrawCursor=false;
+            if(std::exchange(panel_trigger,false)) io.AddMouseButtonEvent(0,false);
+            return;
+        }
+        const auto in=panel.Take();
+        io.MouseDrawCursor=in.over; // in the picture: the headset has no pointer of its own
+        if(in.over) io.AddMousePosEvent(in.u*float(width),in.v*float(height));
+        if(in.down!=panel_trigger && (in.over || !in.down)) {
+            io.AddMouseButtonEvent(0,in.down);
+            panel_trigger=in.down;
+        }
+        if(in.scroll!=0 && in.over) io.AddMouseWheelEvent(0,in.scroll);
+        if(in.back) pages->Back();
+    }
+    // Draws off screen while the panel is on, so a covered or minimized window still has its
+    // picture, then shows the same picture in the window.
+    void Present() {
+        glViewport(0,0,width,height);
+        if(panel.Idle()) {
+            glClear(GL_COLOR_BUFFER_BIT);
+            ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+            glXSwapBuffers(display,window);
+            return;
+        }
+        if(!frame_buffer) { glGenFramebuffers(1,&frame_buffer); glGenRenderbuffers(1,&frame_color); }
+        glBindFramebuffer(GL_FRAMEBUFFER,frame_buffer);
+        if(frame_width!=width || frame_height!=height) {
+            glBindRenderbuffer(GL_RENDERBUFFER,frame_color);
+            glRenderbufferStorage(GL_RENDERBUFFER,GL_RGBA8,width,height);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_RENDERBUFFER,frame_color);
+            frame_width=width; frame_height=height;
+            frame_pixels.resize(size_t(width)*height*4);
+            panel_pixels.resize(frame_pixels.size());
+        }
+        glClear(GL_COLOR_BUFFER_BIT);
+        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+        glPixelStorei(GL_PACK_ALIGNMENT,1);
+        glReadPixels(0,0,width,height,GL_RGBA,GL_UNSIGNED_BYTE,frame_pixels.data());
+        const size_t row=size_t(width)*4;
+        for(int y=0;y<height;++y) // OpenGL's first row is the bottom one
+            std::memcpy(&panel_pixels[y*row],&frame_pixels[(height-1-y)*row],row);
+        panel.Show(panel_pixels.data(),width,height);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER,0);
+        glBlitFramebuffer(0,0,width,height,0,0,width,height,GL_COLOR_BUFFER_BIT,GL_NEAREST);
+        glBindFramebuffer(GL_FRAMEBUFFER,0);
+        glXSwapBuffers(display,window);
+    }
+    // A window nobody sees must not hold up the panel's drawing.
+    void WaitForScreen(bool wait) {
+        using Interval=void(*)(Display*,GLXDrawable,int);
+        static const auto set=reinterpret_cast<Interval>(
+            glXGetProcAddressARB(reinterpret_cast<const GLubyte*>("glXSwapIntervalEXT")));
+        const char* offered=glXQueryExtensionsString(display,DefaultScreen(display));
+        if(set && offered && std::strstr(offered,"GLX_EXT_swap_control")) set(display,window,wait?1:0);
     }
 };
 ImGuiKey Key(std::string_view k) {
@@ -599,6 +691,14 @@ void bbui_clipboard(const char* (*get)(ImGuiContext*),void (*set)(ImGuiContext*,
     platform.Platform_SetClipboardTextFn=set;
 }
 void bbui_close(Surface* s) { delete s; }
+// False: an earlier session is still closing, ask again.
+bool bbui_panel(Surface* s,int on) {
+    if(on && !s->panel.Start()) return false;
+    if(!on) s->panel.RequestStop();
+    s->WaitForScreen(!on);
+    return true;
+}
+bool bbui_panel_idle(Surface* s) { return s->panel.Idle(); } // any thread
 bool bbui_state(Surface* s,const char* json) {
     try { s->pages->Sync(Json::parse(json)); return true; }
     catch(const std::exception& e) { fprintf(stderr,"Launcher state: %s\n",e.what()); return false; }
@@ -645,10 +745,10 @@ const char* bbui_frame(Surface* s,int w,int h) {
         io.DisplaySize={float(w),float(h)};
         io.DeltaTime=std::clamp(std::chrono::duration<float>(now-s->last).count(),.001f,.25f);
         s->last=now;
+        s->PanelPointer();
         ImGui_ImplOpenGL3_NewFrame(); ImGui::NewFrame(); HunterTheme::BeginTooltipFrame();
         s->pages->Draw(); ImGui::Render();
-        glViewport(0,0,w,h); glClear(GL_COLOR_BUFFER_BIT);
-        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData()); glXSwapBuffers(s->display,s->window);
+        s->Present();
         auto& actions=s->pages->actions;
         s->reply=actions.empty()?"[]":actions.dump(); actions.clear();
         return s->reply.c_str();

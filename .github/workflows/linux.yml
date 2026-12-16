@@ -35,7 +35,7 @@ jobs:
           ctest --test-dir build/checks --output-on-failure --no-tests=error
       - name: Build the launcher
         run: |
-          cmake -S source/launcher -B build/launcher -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -S source/launcher -B build/launcher -G Ninja -DCMAKE_BUILD_TYPE=Release -DBBVR_LINUX_CHECKS=ON
           cmake --build build/launcher
           cmake --install build/launcher --prefix "$PWD/linux-launcher"
           cmake -S source/launcher/benchmark_runtime -B build/mock -G Ninja -DCMAKE_BUILD_TYPE=Release

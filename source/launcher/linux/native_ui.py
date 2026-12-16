@@ -11,13 +11,13 @@ from contextlib import contextmanager, nullcontext
 from datetime import datetime
 import fcntl
 import json
+import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
 import subprocess
 import time
 from threading import Event
 import tkinter as tk
-from tkinter import filedialog, messagebox
 
 import perf_scan
 
@@ -32,8 +32,31 @@ def stopped(data):
         yield
 
 
+def vr_software_ready():
+    """False: asking OpenXR now would start SteamVR by itself. The launcher only joins it."""
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home()/".config")
+    chosen = os.environ.get("XR_RUNTIME_JSON")
+    for place in ([chosen] if chosen else [config/"openxr/1/active_runtime.json",
+                  "/etc/xdg/openxr/1/active_runtime.json", "/etc/openxr/1/active_runtime.json"]):
+        try: runtime = json.loads(Path(place).read_text())["runtime"]
+        except (OSError,ValueError,KeyError,TypeError): continue
+        if not runtime.get("VALVE_runtime_is_steamvr") and "vrclient" not in str(runtime.get("library_path")):
+            return True
+        for name in Path("/proc").glob("[0-9]*/comm"):
+            try:
+                if name.read_text().strip()=="vrserver": return True
+            except OSError: pass
+        return False
+    return True
+
+
 class NativePages:
-    def __init__(self, root, host, values, store_profile, actions, ui_scale, first_graphics=None):
+    # Jobs that need the headset for themselves, or the whole graphics card.
+    HEADSET_JOBS = ("detecting", "scanning", "verifying")
+
+    def __init__(self, root, host, values, store_profile, actions, ui_scale, dialogs, first_graphics=None):
+        self.dialogs = dialogs
+        self.ui_scale = ui_scale
         self.root, self.host = root, host
         self.values, self.store_profile, self.actions = values, store_profile, actions
         self.ini = host.DATA/"user/vr.ini"
@@ -47,6 +70,7 @@ class NativePages:
                 ("frame",C.c_char_p,[C.c_void_p,C.c_int,C.c_int]),
                 ("cursor",C.c_char_p,[]),
                 ("input",None,[C.c_int,C.c_int,C.c_int,C.c_char_p,C.c_char_p]),
+                ("panel",C.c_bool,[C.c_void_p,C.c_int]),("panel_idle",C.c_bool,[C.c_void_p]),
                 ("close",None,[C.c_void_p])):
             fn = getattr(self.lib,"bbui_"+name)
             fn.restype,fn.argtypes = result,args
@@ -79,6 +103,8 @@ class NativePages:
         self.cursor = ""
         self.idle_queued = False
         self.extra = 0
+        self.panel_on = False
+        self.tool = None
         self.cancel = Event()
         self.messages = SimpleQueue()
         self.worker = ThreadPoolExecutor(max_workers=1)
@@ -93,11 +119,13 @@ class NativePages:
         if first_graphics is not None:
             self.state["first_graphics"] = first_graphics
         self.files = []
+        dialogs.changed = self.sync
         self.refresh()
         self.bind()
         self.frame.focus_set()
         self.root.protocol("WM_DELETE_WINDOW",self.close)
         self.draw_later()
+        self.root.after(3000,self.watch_panel)
 
     def refresh(self, selected=None):
         self.state["ini"] = self.host.read(self.ini,"")
@@ -157,13 +185,59 @@ class NativePages:
             return
         opts,inspection,status,running,verified,dlc_found=self.actions["state"]()
         self.state.update(options=opts,inspection=inspection,status=status or "Ready when you are.",
-                          verified=verified,running=running,dlc_found=dlc_found)
+                          verified=verified,running=running,dlc_found=dlc_found,
+                          dialog=self.dialogs.state(),tool=self.tool)
         if not self.lib.bbui_state(self.handle,json.dumps(self.state).encode()):
             raise ValueError("Could not read the current launcher settings.")
         self.state.pop("first_graphics", None)
         self.state.pop("report_data",None)
         self.state.pop("mod_result",None)
+        self.update_panel()
         self.draw_later()
+
+    def show_tool(self, tool):
+        """Save backups or textures over the page; None closes it."""
+        self.tool = tool
+        self.sync()
+
+    def update_panel(self):
+        # One place decides. A panel that ended by itself (the VR software not started yet, or
+        # closed) is tried again every few seconds (watch_panel).
+        want = (bool(self.state["options"].get("headset_panel")) and not self.state["running"]
+                and not self.closing and not any(self.state[job] for job in self.HEADSET_JOBS)
+                and vr_software_ready())
+        if not self.handle or want == self.panel_on:
+            return
+        if not self.lib.bbui_panel(self.handle,int(want)):
+            self.root.after(50,self.update_panel)
+            return
+        self.panel_on = want
+
+    def watch_panel(self):
+        if not self.handle or self.closing: return
+        if self.panel_on and self.lib.bbui_panel_idle(self.handle): self.panel_on = False
+        self.update_panel()
+        self.root.after(3000,self.watch_panel)
+
+    BUSY = ("The headset is still in use by the launcher. Untick \"Show in headset\" and try again.")
+
+    def when_headset_free(self, then, failed, until=None):
+        if not self.handle: return
+        until = until or time.monotonic()+20
+        if self.lib.bbui_panel_idle(self.handle):
+            then()
+        elif time.monotonic()>until:
+            failed(self.BUSY)
+        else:
+            self.root.after(30,lambda:self.when_headset_free(then,failed,until))
+
+    def wait_headset_free(self):
+        """For worker threads."""
+        until = time.monotonic()+20
+        while not self.lib.bbui_panel_idle(self.handle):
+            if time.monotonic()>until:
+                raise ValueError(self.BUSY)
+            time.sleep(.03)
 
     def bind(self):
         def send(kind,a=0,b=0,key="",text=""):
@@ -218,14 +292,24 @@ class NativePages:
             try:
                 self.dispatch(action["action"],action["data"])
             except (OSError,ValueError,subprocess.SubprocessError,KeyError) as exc:
-                messagebox.showerror("Bldbrne-VR",str(exc),parent=self.root)
+                self.dialogs.showerror("Bldbrne-VR",str(exc),parent=self.root)
                 self.refresh()
+        if not self.handle: return  # an action closed the window
+        if not self.lib.bbui_panel_idle(self.handle):
+            self.extra=3  # and a few more once it has closed, for its last words
+            if self.pending is None: self.pending=self.root.after(14,self.draw)
         if self.extra and self.pending is None:
             self.extra-=1
             self.pending=self.root.after(18 if self.extra else 210,self.draw)
 
     def dispatch(self,action,data):
-        if action=="profile":
+        if action=="dialog":
+            self.dialogs.answer(data["id"],data["answer"])
+        elif action=="tool-close":
+            self.show_tool(None)
+        elif action in ("saves-restore","textures-run"):
+            self.actions[action](data)
+        elif action=="profile":
             with stopped(self.host.DATA): self.store_profile(data)
             self.sync()
         elif action=="save-graphics":
@@ -246,12 +330,12 @@ class NativePages:
         elif action in ("import-ini","reset-ini"):
             if action=="import-ini":
                 if data: raise ValueError("Save or reload your edits before importing.")
-                path=filedialog.askopenfilename(parent=self.root,filetypes=[("VR settings","*.ini")])
+                path=self.dialogs.askopenfilename(filetypes=[("VR settings","*.ini")])
                 if not path: return
                 with open(path,encoding="utf-8") as source: incoming=source.read(4*1024*1024+1)
                 if len(incoming)>4*1024*1024 or "\0" in incoming: raise ValueError("Choose a text vr.ini file.")
             else:
-                if not messagebox.askyesno("Restore defaults?","Reset all VR settings, including calibration? A backup will be kept.",parent=self.root): return
+                if not self.dialogs.askyesno("Restore defaults?","Reset all VR settings, including calibration? A backup will be kept.",careful=True): return
                 incoming=""
             with stopped(self.host.DATA):
                 current=self.host.read(self.ini,"")
@@ -263,8 +347,8 @@ class NativePages:
                 self.host.save(self.ini,incoming)
             self.lib.bbui_discard(self.handle); self.refresh()
         elif action=="reload":
-            if not data or messagebox.askyesno("Discard changes?",
-                    "Discard all unsaved VR settings and reload from disk?", parent=self.root):
+            if not data or self.dialogs.askyesno("Discard changes?",
+                    "Discard all unsaved VR settings and reload from disk?", careful=True):
                 self.lib.bbui_discard(self.handle); self.refresh()
         elif action=="open-report":
             self.actions["open_folder"](self.files[self.state["report_index"]])
@@ -290,7 +374,7 @@ class NativePages:
         action=request["action"]
         game=self.values()["game"]
         if action=="import":
-            path=filedialog.askopenfilename(parent=self.root,filetypes=[("Mod archives",("*.zip","*.7z","*.ZIP","*.7Z"))])
+            path=self.dialogs.askopenfilename(filetypes=[("Mod archives",("*.zip","*.7z","*.ZIP","*.7Z"))])
             if not path:
                 return
             request=dict(request,zip=path)
@@ -314,7 +398,10 @@ class NativePages:
         self.cancel.clear()
         self.state[flag]=True
         started=time.monotonic()
-        self.job=self.worker.submit(work)
+        def ready():
+            if flag in self.HEADSET_JOBS: self.wait_headset_free()
+            return work()
+        self.job=self.worker.submit(ready)
         self.sync()
         def poll():
             try:
@@ -370,7 +457,7 @@ class NativePages:
         saved_profile=self.host.read(self.host.DATA/"launcher.json","")
         row=next(r for r in rows if r.get("id")==choice["id"])
         warning=("Only one usable run. " if row.get("provisional") else "")+("Limited headroom. " if row.get("near_target") else "")
-        if not messagebox.askyesno("Apply Perf Scan?",f"{warning}Use {choice['label']} at {hz} FPS?",parent=self.root): return
+        if not self.dialogs.askyesno("Apply Perf Scan?",f"{warning}Use {choice['label']} at {hz} FPS?"): return
         def work():
             h=self.host.headset()
             identity = perf_scan.identity(self.host.PACKAGE, self.host.DATA, values, h,
@@ -389,23 +476,29 @@ class NativePages:
     def close(self):
         if self.closing or not self.handle:
             return
+        if self.dialogs.active:  # its answer comes first
+            self.dialogs.cancel()
+            return
         raw = self.lib.bbui_draft(self.handle)
         if raw is None:
-            messagebox.showerror("VR settings","Could not read your unsaved settings.",parent=self.root)
+            self.dialogs.showerror("VR settings","Could not read your unsaved settings.")
             return
         draft = json.loads(raw)
         if draft is not None:
-            choice = messagebox.askyesnocancel("Unsaved VR settings",
-                "Save your VR settings before closing?",parent=self.root)
+            choice = self.dialogs.askyesnocancel("Unsaved VR settings",
+                "Save your VR settings before closing?")
             if choice is None:
                 return
             if choice:
                 try:
                     self.dispatch("save-graphics",draft)
                 except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                    messagebox.showerror("Save settings",str(exc),parent=self.root)
+                    self.dialogs.showerror("Save settings",str(exc))
                     return
         self.closing=True
+        self.dialogs.closed=True
+        self.update_panel()
+        self.close_by=time.monotonic()+5
         if self.job:
             self.cancel.set()
             self.state["progress"]="Stopping the current task…"
@@ -413,10 +506,16 @@ class NativePages:
         self.finish_close()
 
     def finish_close(self):
-        if self.job is not None:
-            self.root.after(150,self.finish_close)
+        if self.job is not None or (not self.lib.bbui_panel_idle(self.handle)
+                                    and time.monotonic()<self.close_by):
+            self.root.after(150 if self.job is not None else 30,self.finish_close)
             return
         self.worker.shutdown(wait=False)
         if self.pending is not None: self.root.after_cancel(self.pending)
+        if not self.lib.bbui_panel_idle(self.handle):
+            # The VR software does not answer. Everything is saved: do not wait for it.
+            self.root.withdraw()
+            self.root.update_idletasks()
+            os._exit(0)
         self.lib.bbui_close(self.handle); self.handle=None
         self.root.destroy()

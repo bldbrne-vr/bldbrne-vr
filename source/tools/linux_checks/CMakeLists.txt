@@ -26,6 +26,11 @@ foreach(name game_memory_check speculative_read_check cache_lock_check free_regi
     add_test(NAME ${name} COMMAND ${name})
 endforeach()
 
+find_package(Python3 3.12 COMPONENTS Interpreter)
+if(Python3_FOUND)
+    add_test(NAME update_check COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/update_check.py")
+endif()
+
 # These need a Vulkan driver.
 bbvr_check(card_memory_check "${REPO}/src/core/vr/card_memory.cpp")
 bbvr_check(bridge_check) # bridge_check <package>

@@ -152,6 +152,12 @@ def play(options, style=None, fullscreen=None, bypass_mods=False):
             req["style"] = style
         plan = prepare(req)
         home = DATA / json.loads(plan["config"])["General"]["home_dir"]
+        # The emulator asks about moving saves from an old place, on the desktop, whenever this
+        # folder is missing. Only let it ask when there is something to move.
+        old = (user / "savedata/1", *user.glob("game_data/*/TrophyFiles"))
+        if not (home / "1000").exists() and not any(p.is_dir() and any(p.iterdir()) for p in old):
+            for name in ("savedata", "trophy", "inputs"):
+                (home / "1000" / name).mkdir(parents=True, exist_ok=True)
         snapshot = saves.backup(home, DATA / "save_backups")
         patch = user / "patches/bbvr_patch.xml"
         save(patch, plan["patch"])
@@ -177,12 +183,17 @@ def play(options, style=None, fullscreen=None, bypass_mods=False):
 
 
 def gui(options, first_graphics=None, fullscreen=None):
-    import tkinter as tk
-    from tkinter import filedialog, messagebox, ttk
+    try:
+        import tkinter as tk
+    except ImportError as exc:
+        raise ImportError("The launcher window needs Tk. Arch: sudo pacman -S tk. "
+                          "Debian/Ubuntu: sudo apt install python3-tk.") from exc
     root = tk.Tk()
     root.title("Bldbrne-VR")
+    from dialogs import Dialogs
     from theme import configure, window_layout
     configure(root)
+    dialogs = Dialogs(root)
     ui_scale, (width,height), minimum = window_layout(root)
     root.minsize(*minimum)
     root.geometry(f"{width}x{height}")
@@ -201,7 +212,9 @@ def gui(options, first_graphics=None, fullscreen=None):
             if key not in fields: fields[key]=tk.StringVar(value=value)
             else: fields[key].set(value)
     def browse(key):
-        selected=filedialog.askdirectory(parent=root)
+        title, look_for = (("Choose your Bloodborne folder", "eboot.bin") if key == "game"
+                           else ("Choose the separate DLC folder", ""))
+        selected=dialogs.askdirectory(title, start=fields[key].get(), look_for=look_for)
         if selected:
             from native_ui import stopped
             with stopped(DATA): store_profile({key:selected})
@@ -245,6 +258,19 @@ def gui(options, first_graphics=None, fullscreen=None):
     def launch(bypass_mods=False):
         nonlocal running
         if running: return
+        running=True
+        status.set("Starting headset and game…")
+        native.sync()  # takes the launcher's panel down first
+        def failed(text):
+            nonlocal running
+            running=False
+            status.set("Launch failed.")
+            native.sync()
+            dialogs.showerror("Launch failed", text)
+        native.when_headset_free(lambda: start_game(failed, bypass_mods), failed)
+
+    def start_game(failed, bypass_mods):
+        nonlocal running
         values = dict(options, **{k: v.get() for k, v in fields.items()})
         # Keep headset discovery and the game process off the GUI event loop.
         errors = tempfile.TemporaryFile()
@@ -261,10 +287,8 @@ def gui(options, first_graphics=None, fullscreen=None):
                                      stderr=errors)
         except OSError as e:
             errors.close()
-            messagebox.showerror("Launch failed", str(e), parent=root)
+            failed(str(e))
             return
-        running=True
-        status.set("Starting headset and game…")
 
         def poll():
             nonlocal running
@@ -272,133 +296,119 @@ def gui(options, first_graphics=None, fullscreen=None):
                 root.after(350, poll)
                 return
             running=False
-            if native: native.refresh()
+            native.refresh()
             status.set("Game closed." if child.returncode == 0 else "Launch failed.")
+            text = ""
             if child.returncode:
                 errors.seek(max(0, os.fstat(errors.fileno()).st_size - 4096))
-                messagebox.showerror("Launch failed", errors.read().decode(errors="replace")
-                                     or f"Game exited with code {child.returncode}.", parent=root)
+                text = errors.read().decode(errors="replace") or f"Game exited with code {child.returncode}."
             errors.close()
+            if text:
+                dialogs.showerror("Launch failed", text)
         poll()
+
+    archive = DATA / "save_backups"
+    def save_home():
+        config = json.loads(read(DATA / "user/config.json", "{}"))
+        home = Path(config.get("General", {}).get("home_dir") or DATA / "user/home")
+        return home if home.is_absolute() else DATA / home
 
     def save_manager():
         try:
-            config = json.loads(read(DATA / "user/config.json", "{}"))
-            home = Path(config.get("General", {}).get("home_dir") or DATA / "user/home")
-            if not home.is_absolute():
-                home = DATA / home
+            items = [snapshot_label(item) for item in saves.history(archive)]
+            native.show_tool(dict(name="saves", home=str(save_home()), items=items))
         except (ValueError, OSError) as exc:
-            messagebox.showerror("Saves", str(exc), parent=root)
-            return
-        archive = DATA / "save_backups"
-        window = tk.Toplevel(root)
-        window.title("Save backups")
-        listing = tk.Listbox(window, width=55)
-        listing.pack(fill="both", expand=True)
-        items = []
+            dialogs.showerror("Saves", str(exc))
 
-        save_home = tk.StringVar(value=str(home))
-        ttk.Label(window, textvariable=save_home, wraplength=540).pack()
-        def choose_home():
-            nonlocal home
-            selected = filedialog.askdirectory(parent=window, title="Select the save home containing account folders")
-            if not selected:
-                return
-            try:
-                with (DATA / "play.lock").open("a") as lock:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    target = Path(selected).resolve(strict=True)
-                    if not saves.folders(target) and any(target.iterdir()):
-                        raise ValueError("Select an empty directory or a save home containing Bloodborne account saves.")
-                    if target.is_relative_to(archive) or archive.is_relative_to(target):
-                        raise ValueError("Keep the save home separate from the backup folder.")
-                    path = DATA / "user/config.json"
-                    config = json.loads(read(path, "{}"))
-                    config.setdefault("General", {})["home_dir"] = str(target)
-                    save(path, json.dumps(config, indent=2))
-                    home = target
-                    save_home.set(str(target))
-            except (ValueError, OSError) as exc:
-                messagebox.showerror("Save location", str(exc), parent=window)
-        ttk.Button(window, text="Select save home…", command=choose_home).pack()
-
-        def refresh():
-            items[:] = saves.history(archive)
-            listing.delete(0, tk.END)
-            for item in items:
-                listing.insert(tk.END, item.name.removeprefix("snapshot-") + " UTC")
-
-        def perform(load):
-            try:
-                with (DATA / "play.lock").open("a") as lock:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    if load:
-                        selected = listing.curselection()
-                        if not selected or not messagebox.askyesno("Restore saves?",
-                                "Back up your current saves and restore the selected snapshot?", parent=window):
-                            return
-                        saves.restore(home, archive, items[selected[0]])
-                    else:
-                        if not saves.backup(home, archive):
-                            messagebox.showinfo("Saves", "No Bloodborne saves found yet.", parent=window)
-                    refresh()
-            except BlockingIOError:
-                messagebox.showerror("Saves", "Close the running game first.", parent=window)
-            except (OSError, ValueError) as exc:
-                messagebox.showerror("Saves", str(exc), parent=window)
-        ttk.Button(window, text="Back up now", command=lambda: perform(False)).pack(side="left")
-        ttk.Button(window, text="Restore selected…", command=lambda: perform(True)).pack(side="left")
-        refresh()
-
-    def textures():
-        window = tk.Toplevel(root)
-        window.title("Sharper textures")
-        kind = tk.StringVar(value="Skies")
-        ttk.Combobox(window, state="readonly", textvariable=kind, values=("Skies", "Weapons")).pack()
-        label = tk.StringVar()
-        ttk.Label(window, textvariable=label, wraplength=480).pack()
-        def run(remove):
-            if remove and not messagebox.askyesno("Remove generated textures?",
-                    f"Remove this launcher's generated {kind.get().lower()} textures?", parent=window):
-                return
-            lock = (DATA / "play.lock").open("a")
-            try:
+    def saves_locked(title, action):
+        try:
+            with (DATA / "play.lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                args = [binary("bbvr-textures")]
-                if kind.get() == "Weapons":
-                    args.append("--weapons")
-                args += ["--remove"] if remove else [str(Path(fields["game"].get()).expanduser().resolve())]
-                args.append(str(DATA / "user"))
-                output = tempfile.TemporaryFile()
-                try:
-                    child = subprocess.Popen(args, stdout=output, stderr=subprocess.STDOUT, pass_fds=(lock.fileno(),))
-                except OSError:
-                    output.close()
-                    raise
-            except (OSError, ValueError) as exc:
-                lock.close()
-                messagebox.showerror("Textures", str(exc), parent=window)
-                return
-            build.configure(state="disabled")
-            delete.configure(state="disabled")
-            window.protocol("WM_DELETE_WINDOW", lambda: None)
-            def poll():
-                last = os.pread(output.fileno(), 2048, max(0, os.fstat(output.fileno()).st_size-2048))
-                if last:
-                    label.set(last.decode(errors="replace").strip().splitlines()[-1])
-                if child.poll() is None:
-                    root.after(500, poll)
-                    return
+                action()
+        except BlockingIOError:
+            dialogs.showerror(title, "Close the running game first.")
+        except (OSError, ValueError) as exc:
+            dialogs.showerror(title, str(exc))
+        save_manager()
+
+    def choose_save_home():
+        selected = dialogs.askdirectory("Select the save home containing account folders",
+                                        start=str(save_home()))
+        if not selected:
+            return
+        def change():
+            target = Path(selected).resolve(strict=True)
+            if not saves.folders(target) and any(target.iterdir()):
+                raise ValueError("Select an empty directory or a save home containing Bloodborne account saves.")
+            if target.is_relative_to(archive) or archive.is_relative_to(target):
+                raise ValueError("Keep the save home separate from the backup folder.")
+            path = DATA / "user/config.json"
+            config = json.loads(read(path, "{}"))
+            config.setdefault("General", {})["home_dir"] = str(target)
+            save(path, json.dumps(config, indent=2))
+        saves_locked("Save location", change)
+
+    def backup_saves():
+        def make():
+            if not saves.backup(save_home(), archive):
+                dialogs.showinfo("Saves", "No Bloodborne saves found yet.")
+        saves_locked("Saves", make)
+
+    def snapshot_label(item):
+        return item.name.removeprefix("snapshot-") + " UTC"
+
+    def restore_saves(label):
+        if not dialogs.askyesno("Restore saves?", "Back up your current saves and restore the snapshot of "
+                                f"{label}?", careful=True):
+            return
+        def replace():
+            item = next((i for i in saves.history(archive) if snapshot_label(i) == label), None)
+            if item is None:
+                raise ValueError("That backup is no longer there.")
+            saves.restore(save_home(), archive, item)
+        saves_locked("Saves", replace)
+
+    def textures(busy=False, text=""):
+        native.show_tool(dict(name="textures", busy=busy, status=text))
+
+    def run_textures(request):
+        kind, remove = request["kind"], request["remove"]
+        if remove and not dialogs.askyesno("Remove generated textures?",
+                f"Remove this launcher's generated {kind.lower()} textures?", careful=True):
+            return
+        lock = (DATA / "play.lock").open("a")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            args = [binary("bbvr-textures")]
+            if kind == "Weapons":
+                args.append("--weapons")
+            args += ["--remove"] if remove else [str(Path(fields["game"].get()).expanduser().resolve())]
+            args.append(str(DATA / "user"))
+            output = tempfile.TemporaryFile()
+            try:
+                child = subprocess.Popen(args, stdout=output, stderr=subprocess.STDOUT, pass_fds=(lock.fileno(),))
+            except OSError:
                 output.close()
-                lock.close()
-                window.protocol("WM_DELETE_WINDOW", window.destroy)
-                build.configure(state="normal")
-                delete.configure(state="normal")
-            poll()
-        build = ttk.Button(window, text="Generate", command=lambda: run(False))
-        build.pack(side="left")
-        delete = ttk.Button(window, text="Remove…", command=lambda: run(True))
-        delete.pack(side="left")
+                raise
+        except BlockingIOError:
+            lock.close()
+            dialogs.showerror("Textures", "Close the running game first.")
+            return
+        except (OSError, ValueError) as exc:
+            lock.close()
+            dialogs.showerror("Textures", str(exc))
+            return
+        def poll():
+            last = os.pread(output.fileno(), 2048, max(0, os.fstat(output.fileno()).st_size-2048))
+            lines = last.decode(errors="replace").strip().splitlines()
+            busy = child.poll() is None
+            textures(busy, lines[-1] if lines else "Working…" if busy else "Done.")
+            if busy:
+                root.after(500, poll)
+                return
+            output.close()
+            lock.close()
+        poll()
 
     def apply_result(values, choice, hz, original):
         # The caller holds play.lock from before reading original until both writes finish.
@@ -434,7 +444,7 @@ def gui(options, first_graphics=None, fullscreen=None):
             try:
                 done(future.result())
             except Exception as exc:
-                messagebox.showerror("Updates", str(exc), parent=root)
+                dialogs.showerror("Updates", str(exc))
                 finish("Update check failed.")
 
         def finish(label):
@@ -443,50 +453,67 @@ def gui(options, first_graphics=None, fullscreen=None):
             updating=False
             status.set(label)
 
+        mine = read(PACKAGE / "VERSION", "").strip()
+
         def checked(result):
             version, asset = result
+            if not updates.newer(version, mine):
+                finish(f"Running the latest release, {mine}.")
+                return
             if not asset:
-                finish(f"{version} has no official Linux package.")
+                finish(f"{version} has no Linux package for this copy.")
                 return
-            if read(PACKAGE / "VERSION", "").strip().lstrip("v") == version.lstrip("v"):
-                finish(f"Running the latest release, {version}.")
-                return
-            if not messagebox.askyesno("Updates", f"Install {version} alongside this copy?", parent=root):
+            question = f"Install {version} alongside this copy?"
+            if "-" in mine:
+                question += (f" This copy is {mine}, a build of its own: the official one may not have "
+                             "its changes. This copy stays and can be opened again.")
+            if not dialogs.askyesno("Updates", question):
                 finish("Update cancelled.")
                 return
-            status.set(f"Verifying and installing {version}…")
+            status.set(f"Downloading and checking {version}…")
             watch(worker.submit(updates.install, DATA / "releases", version, asset), installed)
 
         def installed(folder):
+            program = updates.program(folder)
             finish(f"Installed {folder.name}.")
-            if messagebox.askyesno("Update installed", "Open the updated launcher?", parent=root):
-                subprocess.Popen([str(folder / "Bldbrne-VR")], cwd=folder)
-                native.close()
+            if not dialogs.askyesno("Update installed", "Open the updated launcher?"):
+                return
+            from desktop_shortcut import repoint
+            updates.keep_settings(DATA, mine)
+            subprocess.Popen([str(program)], cwd=folder, start_new_session=True)
+            try:
+                repoint(program, PACKAGE, DATA)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                print(f"The desktop shortcut still opens this copy: {exc}", file=sys.stderr)
+            native.close()
 
-        watch(worker.submit(updates.latest), checked)
+        from desktop_shortcut import appimage
+        watch(worker.submit(updates.latest, appimage(PACKAGE) is not None), checked)
 
     def open_folder(path):
         try:
             path.mkdir(parents=True, exist_ok=True)
             subprocess.Popen(["xdg-open", str(path)])
         except OSError as exc:
-            messagebox.showerror("Open folder", str(exc), parent=root)
+            dialogs.showerror("Open folder", str(exc))
     def shortcut():
         from desktop_shortcut import create
         try:
-            path = create(PACKAGE)
-            messagebox.showinfo("Desktop shortcut", f"Launcher shortcut ready at {path}", parent=root)
+            path = create(PACKAGE, DATA)
+            dialogs.showinfo("Desktop shortcut", f"Launcher shortcut ready at {path}")
         except (ValueError,OSError,subprocess.SubprocessError) as exc:
-            messagebox.showerror("Desktop shortcut", str(exc), parent=root)
+            dialogs.showerror("Desktop shortcut", str(exc))
     from native_ui import NativePages
     from types import SimpleNamespace
     api=SimpleNamespace(DATA=DATA,PACKAGE=PACKAGE,read=read,save=save,prepare=prepare,
                         headset=headset,hardware=hardware)
     actions=dict(state=lambda:(values(),info.get(),status.get(),running,verified,dlc_found),launch=launch,browse=browse,
                  apply_result=apply_result,updates=check_updates,
-                 saves=save_manager,textures=textures,shortcut=shortcut,data=lambda:open_folder(DATA),
+                 saves=save_manager,textures=textures,**{"saves-backup":backup_saves,"saves-home":choose_save_home,
+                    "saves-restore":restore_saves,"textures-run":run_textures},
+                 shortcut=shortcut,data=lambda:open_folder(DATA),
                  open_folder=open_folder,modules=lambda:open_folder(DATA/"user/sys_modules"),logs=lambda:open_folder(DATA/"user/log"))
-    native=NativePages(root,api,values,store_profile,actions,ui_scale,first_graphics)
+    native=NativePages(root,api,values,store_profile,actions,ui_scale,dialogs,first_graphics)
     for var in (info,status): var.trace_add("write",lambda *_:native.sync())
     root.mainloop()
     return 0
@@ -502,7 +529,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--play", metavar="GAME_FOLDER")
-    action.add_argument("--headset", action="store_true")
+    # (Its own name: the saved profile has a "headset" too, the one picked for the controls.)
+    action.add_argument("--headset", dest="detect_headset", action="store_true")
     parser.add_argument("--stereo", choices=("Auto", "Native stereo", "DIBR"))
     parser.add_argument("--dlc")
     parser.add_argument("--without-imported-mods", action="store_true", help="Skip launcher-managed mods for one --play session")
@@ -514,11 +542,12 @@ def main():
         parser.add_argument("--" + key, action=argparse.BooleanOptionalAction, default=None)
     args = parser.parse_args()
     (DATA / "user").mkdir(parents=True, exist_ok=True)
-    if args.headset:
+    if args.detect_headset:
         print(json.dumps(headset(), indent=2))
         return 0
     options = dict(game="", dlc="", hz="Auto", stereo="Auto", mirror=False, mirror_stabilization=False,
-                   views="auto", free_camera=False, non_aggro=False, sfx=True)
+                   views="auto", free_camera=False, non_aggro=False, sfx=True, headset_panel=True,
+                   headset_panel_default=True)
     first_graphics = None
     saved = json.loads(read(PROFILE, "{}"))
     if not PROFILE.exists() or "style" in saved:
@@ -542,6 +571,9 @@ def main():
                 save(PROFILE,json.dumps(saved,indent=2))
     # Legacy profiles stored fullscreen separately. The desktop mirror now chooses it.
     saved.pop("fullscreen", None)
+    # The headset's panel was off by default at first: on once for those profiles, then the
+    # player's own choice stays.
+    if "headset_panel_default" not in saved: saved.pop("headset_panel", None)
     options.update(saved)
     options.update({key: value for key, value in vars(args).items() if key in options and value is not None})
     if args.play:
