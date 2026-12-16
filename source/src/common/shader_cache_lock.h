@@ -53,4 +53,6 @@ public:
     }
 };
 }
+#elif defined(__linux__)
+#include "platform/linux/shader_cache_lock.h"
 #endif

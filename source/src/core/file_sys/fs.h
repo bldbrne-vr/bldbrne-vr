@@ -101,29 +101,31 @@ public:
     // Bounded read from the mounted patch/base, bypassing the mod overlay.
     std::optional<std::vector<u8>> ReadGameAsset(std::string_view relative, u64 max_size);
 
-    const MntPair* GetMountFromHostPath(const std::string& host_path) {
+    // The mount found is shared with the caller: it stays whole while the caller reads it, also
+    // when another thread mounts or unmounts meanwhile (a save's folder goes as the save closes).
+    std::shared_ptr<const MntPair> GetMountFromHostPath(const std::string& host_path) {
         std::scoped_lock lock{m_mutex};
-        const auto it = std::ranges::find_if(m_mnt_pairs, [&](const MntPair& mount) {
-            return host_path.starts_with(std::string{fmt::UTF(mount.host_path.u8string()).data});
+        const auto it = std::ranges::find_if(m_mnt_pairs, [&](const auto& mount) {
+            return host_path.starts_with(std::string{fmt::UTF(mount->host_path.u8string()).data});
         });
-        return it == m_mnt_pairs.end() ? nullptr : &*it;
+        return it == m_mnt_pairs.end() ? nullptr : *it;
     }
 
-    const MntPair* GetMount(const std::string& guest_path) {
+    std::shared_ptr<const MntPair> GetMount(const std::string& guest_path) {
         std::scoped_lock lock{m_mutex};
         const auto it = std::ranges::find_if(m_mnt_pairs, [&](const auto& mount) {
             // When doing starts-with check, add a trailing slash to make sure we don't match
             // against only part of the mount path.
-            return guest_path == mount.mount || guest_path.starts_with(mount.mount + "/");
+            return guest_path == mount->mount || guest_path.starts_with(mount->mount + "/");
         });
         if (it == m_mnt_pairs.end()) {
             return nullptr;
         }
-        return &*it;
+        return *it;
     }
 
 private:
-    std::vector<MntPair> m_mnt_pairs;
+    std::vector<std::shared_ptr<const MntPair>> m_mnt_pairs;
     std::vector<std::filesystem::path> path_parts;
     tsl::robin_map<std::filesystem::path, std::filesystem::path> path_cache;
     std::mutex m_mutex;

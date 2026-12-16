@@ -345,7 +345,7 @@ bool PushSplitVerify() {
 // flushes burn less of B). The spin is busy time on the waiting thread, counted apart
 // (FastRender::NoteRecorderSpin: flush_spin_us/f, stageB_drain_spin_us/f): stageB_busy and
 // stageB_us/draw rise with it while fps may improve, so judge the switch by fps and frame time.
-// Windows builds only (elsewhere the waits keep sleeping at once).
+// Windows and Linux builds only (elsewhere the waits keep sleeping at once).
 [[maybe_unused]] const u32 g_drain_spin_pauses = [] {
     const char* value = std::getenv("FAST_CPU_DRAIN_SPIN");
     if (!value)
@@ -643,7 +643,7 @@ void CommandRecorder::Run() {
                               : FastRender::AbOn(9) ? spin
                                                     : spin * 5;
         const auto until = std::chrono::steady_clock::now() + spin_now;
-#ifdef _MSC_VER
+#if defined(_MSC_VER) || (defined(__linux__) && defined(__x86_64__))
         if (!clock_every_env && FastRender::AbOn(4)) {
             for (u32 pauses = 1; spin_now.count() && idle(); ++pauses) {
                 _mm_pause();
@@ -768,7 +768,7 @@ void CommandRecorder::Drain(std::string_view reason, std::source_location site) 
     Publish();
     const auto start = std::chrono::steady_clock::now();
     [[maybe_unused]] u64 spin_ns = 0;
-#ifdef _MSC_VER
+#if defined(_MSC_VER) || (defined(__linux__) && defined(__x86_64__))
     if (g_drain_spin_ns != 0) {
         // The clock every 64 pauses, as the draw pipe's idle spin (vk_draw_pipe.h).
         const auto until = start + std::chrono::nanoseconds(g_drain_spin_ns);

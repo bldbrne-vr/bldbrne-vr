@@ -1901,17 +1901,22 @@ set(BBVR_PGO_PROFILE "" CACHE FILEPATH "Indexed LLVM profile for PGO")
 set(BBVR_PGO_SCOPE "VIDEO" CACHE STRING "PGO USE: VIDEO (renderer only, the default since 2026-11-05) or ALL sources")
 set_property(CACHE BBVR_PGO_SCOPE PROPERTY STRINGS ALL VIDEO)
 if(NOT BBVR_PGO STREQUAL "OFF")
-    if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR NOT MSVC)
-        message(FATAL_ERROR "PGO requires the tested clang-cl toolchain")
+    if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR NOT (MSVC OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+        message(FATAL_ERROR "PGO requires Clang (clang-cl on Windows, clang on Linux)")
     endif()
     if(BBVR_PGO STREQUAL "GENERATE")
         target_compile_options(shadps4 PRIVATE -fprofile-generate -fprofile-update=atomic)
         target_compile_definitions(shadps4 PRIVATE BBVR_PGO_GENERATE=1)
-        execute_process(COMMAND "${CMAKE_CXX_COMPILER}" /clang:-print-resource-dir
-            OUTPUT_VARIABLE bbvr_clang_resource OUTPUT_STRIP_TRAILING_WHITESPACE
-            COMMAND_ERROR_IS_FATAL ANY)
-        target_link_directories(shadps4 PRIVATE "${bbvr_clang_resource}/lib/windows")
-        target_link_options(shadps4 PRIVATE /NODEFAULTLIB:libcmt.lib)
+        if(MSVC)
+            execute_process(COMMAND "${CMAKE_CXX_COMPILER}" /clang:-print-resource-dir
+                OUTPUT_VARIABLE bbvr_clang_resource OUTPUT_STRIP_TRAILING_WHITESPACE
+                COMMAND_ERROR_IS_FATAL ANY)
+            target_link_directories(shadps4 PRIVATE "${bbvr_clang_resource}/lib/windows")
+            target_link_options(shadps4 PRIVATE /NODEFAULTLIB:libcmt.lib)
+        else()
+            # The driver adds the profile runtime itself (Arch: the compiler-rt package).
+            target_link_options(shadps4 PRIVATE -fprofile-generate)
+        endif()
     elseif(BBVR_PGO STREQUAL "USE")
         if(NOT EXISTS "${BBVR_PGO_PROFILE}")
             message(FATAL_ERROR "Missing indexed PGO profile")
@@ -1935,7 +1940,11 @@ if(NOT BBVR_PGO STREQUAL "OFF")
             list(APPEND scratch_pgo_options "SHELL:-mllvm ${option}")
             list(APPEND scratch_pgo_source_options -mllvm ${option})
             if(NOT option MATCHES "^-pgo-cold-func-opt") # a compile-time option only
-                target_link_options(shadps4 PRIVATE "/mllvm:${option}")
+                if(MSVC)
+                    target_link_options(shadps4 PRIVATE "/mllvm:${option}")
+                else()
+                    target_link_options(shadps4 PRIVATE "LINKER:-mllvm,${option}")
+                endif()
             endif()
         endforeach()
         if(BBVR_PGO_SCOPE STREQUAL "VIDEO")
@@ -2006,6 +2015,17 @@ if (${CMAKE_SYSTEM_NAME} STREQUAL "Linux")
     endif()
 
     target_link_libraries(shadps4 PRIVATE uuid)
+
+    # The VR build's own Linux code; the shared files reach it through small __linux__ hooks.
+    target_sources(shadps4 PRIVATE
+        src/platform/linux/card_memory.h
+        src/platform/linux/core_layout.h
+        src/platform/linux/free_regions.h
+        src/platform/linux/sense_gamepads.h
+        src/platform/linux/shader_cache_lock.h
+        src/platform/linux/speculative_read.h
+        src/platform/linux/thread.h
+        src/platform/linux/vulkan_surface.h)
 endif()
 
 if (APPLE)

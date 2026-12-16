@@ -53,7 +53,11 @@ add_library(bbvr-ui SHARED native_ui.cpp
 target_include_directories(bbvr-ui PRIVATE "${imgui}" "${imgui}/backends" "${imgui}/misc/cpp"
     "${repo}/externals/stb")
 target_link_libraries(bbvr-ui PRIVATE bbvr-launcher-common OpenGL::GL X11::X11 X11::Xext)
-target_link_options(bbvr-ui PRIVATE -Wl,-z,defs)
+# Only its own functions are seen outside (native_ui.py): it shares the process with other copies of
+# the C++ library and of ImGui.
+target_link_options(bbvr-ui PRIVATE -Wl,-z,defs
+    "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/native_ui.map")
+set_property(TARGET bbvr-ui APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/native_ui.map")
 install(TARGETS bbvr-ui LIBRARY DESTINATION .)
 install(FILES native_ui.py DESTINATION .)
 install(FILES ../assets/theme/yharnam.jpg ../assets/theme/scrollbar-eye.png DESTINATION theme)

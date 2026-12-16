@@ -74,6 +74,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
+#ifdef __linux__
+#include "platform/linux/core_layout.h"
+#endif
 #include <core/file_format/npbind.h>
 
 Frontend::WindowSDL* g_window = nullptr;
@@ -1139,6 +1142,9 @@ void Emulator::Restart(std::filesystem::path eboot_path,
     pid_t pid = fork();
     if (pid == 0) {
         // Child process - execute the new instance
+#ifdef __linux__
+        Linux::ReleaseThisThread();
+#endif
         execvp(executableName, argv.data());
         std::cerr << "Failed to restart game: execvp failed" << std::endl;
         std::quick_exit(1);

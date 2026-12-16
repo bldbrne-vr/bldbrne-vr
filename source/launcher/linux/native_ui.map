@@ -1,0 +1,3 @@
+/* SPDX-FileCopyrightText: 2026 BB-VR contributors
+   SPDX-License-Identifier: LicenseRef-GPTL-1.0 */
+{ global: bbui_*; local: *; };

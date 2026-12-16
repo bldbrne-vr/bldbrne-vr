@@ -222,7 +222,7 @@ bool LayerDrawsMode() {
     return g_layer_draws.load(std::memory_order_relaxed);
 }
 void ChooseLayerDraws(u32 vendor_id, u32 device_id, std::string_view device_name,
-                      bool shader_output_layer) {
+                      bool shader_output_layer, [[maybe_unused]] bool multiview) {
     const char* value = std::getenv("VR_NATIVE_VIEWS");
     const std::string_view choice = value ? value : "";
     bool layers = VR::NativeViews::LayersByDefault(vendor_id, device_id, device_name);
@@ -233,6 +233,17 @@ void ChooseLayerDraws(u32 vendor_id, u32 device_id, std::string_view device_name
             LOG_WARNING(Render_Vulkan, "Native stereo: layer draws need shaderOutputLayer; multiview");
         layers = false;
     }
+#ifdef __linux__
+    // Linux has drivers without multiview: layer draws there, where the driver can.
+    if (!layers && !multiview) {
+        layers = shader_output_layer;
+        if (Enabled() && layers)
+            LOG_WARNING(Render_Vulkan, "Native stereo: the driver has no multiview; layer draws");
+        else if (Enabled())
+            LOG_CRITICAL(Render_Vulkan, "This graphics card can draw neither multiview nor layered "
+                                        "eyes. Choose DIBR in the launcher.");
+    }
+#endif
     g_layer_draws.store(layers, std::memory_order_relaxed);
     if (!Enabled()) return;
     LOG_INFO(Render_Vulkan, "Native stereo views: {} (vendor {:#x}, device {:#x}{})",

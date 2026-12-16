@@ -22,9 +22,20 @@ On first launch, Play shows the upscaler or reduced far shadows selected for you
 
 ## Building
 
-Build the emulator with the repository's Linux SDL build instructions and populated submodules. Build the launcher and benchmark runtime separately.
+On Arch Linux:
 
 ```sh
+sudo pacman -S --needed base-devel clang cmake ninja git python tk openal sndio alsa-lib libpulse \
+    libx11 libxext libxcursor libxi libxss libxtst libxrandr libusb util-linux-libs \
+    vulkan-headers vulkan-icd-loader fontconfig
+git submodule update --init --recursive --depth 1
+```
+
+Run these from the `source` folder. They build the emulator, then the launcher and the benchmark runtime.
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+cmake --build build --target shadps4 --parallel
 cmake -S launcher -B build-launcher -DCMAKE_BUILD_TYPE=Release
 cmake --build build-launcher --parallel
 cmake --install build-launcher --prefix "$PWD/linux-launcher"
@@ -33,6 +44,43 @@ cmake --build build-mock --target benchmark_xr --parallel
 python3 launcher/linux/smoke_test.py linux-launcher
 xvfb-run -a python3 launcher/linux/smoke_pointer.py linux-launcher
 ```
+
+### Faster play build
+
+`linux-play` leaves out the log file and links with ThinLTO (it needs `lld`). It also runs without PGO; with a profile of your own it is faster still. The renderer's hottest code is arranged by what the training run did, so play through a few areas while it records:
+
+```sh
+cmake --preset linux-pgo-train && cmake --build Build/linux-pgo-train --target shadps4
+# Run Build/linux-pgo-train/shadps4 in place of the package's shadps4 with these two set, and play
+# until the time is over: LLVM_PROFILE_FILE=$PWD/train-%p.profraw VR_PGO_DUMP_AFTER_S=300
+llvm-profdata merge -o linux.profdata train-*.profraw
+cmake --preset linux-pgo && cmake --build Build/linux-pgo --target shadps4
+```
+
+A profile fits the source and the options it was made with. Make a new one after larger changes. PGO needs Clang's profile runtime (Arch: `compiler-rt`).
+
+### For older systems
+
+A program needs at least the glibc it was linked with. To build on a new distribution for older ones, unpack an older one's headers and libraries into a folder and use the toolchain file. No container is needed and nothing is installed:
+
+```sh
+scripts/linux_sysroot.py ../linux-sysroot      # Ubuntu 22.04's, checked against its package lists
+cmake --preset linux-play -B build --toolchain cmake/LinuxPortable.cmake -DBBVR_LINUX_SYSROOT=$(realpath ../linux-sysroot)
+cmake --build build --target shadps4 --parallel
+```
+
+The result runs with glibc 2.35 and later (Ubuntu 22.04, Debian 12, Fedora 36) and has the C++ library in it. The launcher, the benchmark runtime and the upscaler bridges take the same two options. The script needs `bsdtar` (libarchive).
+
+### Where the Linux code is
+
+| Place | What |
+|---|---|
+| `src/platform/linux/` | The emulator's own Linux code. Shared files reach it through small `__linux__` blocks |
+| `launcher/linux/` | The launcher and packaging |
+| `tools/linux_checks/` | Small stand-alone checks, also run by `.github/workflows/linux.yml` |
+| `cmake/CMakeLinuxPresets.json`, `cmake/LinuxPortable.cmake`, `scripts/linux_sysroot.py` | The presets and the build for older systems |
+
+### Portable archive
 
 Use `python3 launcher/linux/package.py --help` for the portable packaging inputs. Use the same release fixture and license directory as the Windows packaging job. Packaging uses GNU readelf from binutils to record binary requirements. The packager verifies the benchmark save manifest and the pinned upstream Linux Real-ESRGAN archive. Set `-DBBVR_VERSION=<release>` when configuring the launcher for distribution.
 

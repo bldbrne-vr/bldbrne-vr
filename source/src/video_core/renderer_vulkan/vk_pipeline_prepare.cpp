@@ -40,15 +40,18 @@
 #include <thread>
 #include "video_core/native_stereo/speculative_pool.h"
 #include "video_core/native_stereo/speculative_read.h"
+#ifdef __linux__
+#include "platform/linux/thread.h"
+#endif
 
 namespace Vulkan {
 namespace {
 // No owner, allocation or C++ unwinding is allowed inside these callbacks.
 bool ReadRaw(void (*read)(void*), void* context) {
-#ifdef _WIN32
+#if defined(_WIN32) || (defined(__linux__) && defined(__x86_64__))
     return ScratchDraw::TrySpeculativeRead(read, context);
 #else
-    // Windows does not install a POSIX speculative fault boundary.
+    // No speculative fault boundary on other systems.
     return false;
 #endif
 }
@@ -164,6 +167,8 @@ bool ValidFlat(const Shader::Info& info) {
 void InitializeWorker() {
 #ifdef _WIN32
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#elif defined(__linux__)
+    Linux::SetThisHelperNice(5);
 #endif
 }
 } // namespace
@@ -373,6 +378,18 @@ void SetIdlePriority() {
         }
     }();
     SetThreadPriority(GetCurrentThread(), priority);
+#elif defined(__linux__)
+    // The same steps as nice levels (Linux keeps them per thread).
+    static const int nice_level = [] {
+        const char* v = std::getenv("FAST_PREP_PRIORITY");
+        switch (v ? std::atoi(v) : 0) {
+        case 1: return 10;
+        case 2: return 5;
+        case 3: return 0;
+        default: return 19;
+        }
+    }();
+    Linux::SetThisHelperNice(nice_level);
 #endif
 }
 // FAST_PREP_WORKERS: preparation worker count, 1..6 (default 2).
@@ -1550,7 +1567,7 @@ void PipelineCache::OnProgramSelected(Program& program, size_t perm_idx,
         request.frozen.reset();
         if (PrepareProgram(request, worker)) ++state->live_hits;
         else ++state->live_misses;
-#ifdef _WIN32
+#if defined(_WIN32) || (defined(__linux__) && defined(__x86_64__))
         u32 scratch{};
         ASSERT_MSG(!CopyRaw(&scratch, nullptr, sizeof(scratch)), "Speculative null read did not fail");
         ++state->faults;

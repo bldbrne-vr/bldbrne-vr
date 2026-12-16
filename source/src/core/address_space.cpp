@@ -12,6 +12,9 @@
 #include "core/emulator_settings.h"
 #include "core/memory.h"
 #include "libraries/error_codes.h"
+#ifdef __linux__
+#include "platform/linux/free_regions.h"
+#endif
 
 #ifdef _WIN32
 #include "core/vr/graphics_heap_budget.h"
@@ -695,7 +698,17 @@ struct AddressSpace::Impl {
             mmap(reinterpret_cast<void*>(USER_MIN), user_size, protection_flags, map_flags, -1, 0));
 #else
         const auto virtual_size = system_managed_size + system_reserved_size + user_size;
-#if defined(ARCH_X86_64) && !defined(__FreeBSD__)
+#if defined(ARCH_X86_64) && defined(__linux__)
+        // Round what is mapped already, as on Windows.
+        for (const auto& region : Linux::ReserveGuestMemory(SYSTEM_MANAGED_MIN,
+                                                            SYSTEM_MANAGED_MIN + virtual_size)) {
+            usable_regions.insert({region.begin, region.end});
+        }
+        system_managed_base = usable_regions.empty() ? static_cast<u8*>(MAP_FAILED)
+                                                     : reinterpret_cast<u8*>(SYSTEM_MANAGED_MIN);
+        system_reserved_base = reinterpret_cast<u8*>(SYSTEM_RESERVED_MIN);
+        user_base = reinterpret_cast<u8*>(USER_MIN);
+#elif defined(ARCH_X86_64) && !defined(__FreeBSD__)
         const auto virtual_base =
             reinterpret_cast<u8*>(mmap(reinterpret_cast<void*>(SYSTEM_MANAGED_MIN), virtual_size,
                                        protection_flags, map_flags, -1, 0));
@@ -729,12 +742,14 @@ struct AddressSpace::Impl {
         LOG_INFO(Kernel_Vmm, "User virtual memory region: {} - {}", fmt::ptr(user_base),
                  fmt::ptr(user_base + user_size - 1));
 
+#ifndef __linux__
         const VAddr system_managed_addr = reinterpret_cast<VAddr>(system_managed_base);
         const VAddr system_reserved_addr = reinterpret_cast<VAddr>(system_managed_base);
         const VAddr user_addr = reinterpret_cast<VAddr>(user_base);
         m_free_regions.insert({system_managed_addr, system_managed_addr + system_managed_size});
         m_free_regions.insert({system_reserved_addr, system_reserved_addr + system_reserved_size});
         m_free_regions.insert({user_addr, user_addr + user_size});
+#endif
 
 #ifdef __APPLE__
         const auto shm_path = fmt::format("/BackingDmem{}", getpid());
@@ -745,7 +760,7 @@ struct AddressSpace::Impl {
         }
         shm_unlink(shm_path.c_str());
 #else
-#ifndef __FreeBSD__
+#if !defined(__FreeBSD__) && !(defined(__linux__) && defined(ARCH_X86_64))
         madvise(virtual_base, virtual_size, MADV_HUGEPAGE);
 #endif
         // NOTE: If you add MFD_HUGETLB or whatever, remember that FBSD will break (libc bug)
@@ -778,7 +793,9 @@ struct AddressSpace::Impl {
 
     void* Map(VAddr virtual_addr, PAddr phys_addr, u64 size, PosixPageProtection prot,
               int fd = -1) {
+#ifndef __linux__
         m_free_regions.subtract({virtual_addr, virtual_addr + size});
+#endif
 #ifdef __APPLE__
         if ((prot & PROT_EXEC) != 0) {
             ASSERT_MSG(fd == -1, "Requested execute permissions for file mapping");
@@ -795,6 +812,12 @@ struct AddressSpace::Impl {
     }
 
     void Unmap(VAddr virtual_addr, u64 size) {
+#ifdef __linux__
+        // Exactly what was asked for (upstream #5189): joined with the free areas beside it, the
+        // range could also reach memory that is not the guest's.
+        void* ret = mmap(reinterpret_cast<void*>(virtual_addr), size, PROT_NONE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+#else
         // Check to see if we are adjacent to any regions.
         VAddr start_address = virtual_addr;
         VAddr end_address = start_address + size;
@@ -812,6 +835,7 @@ struct AddressSpace::Impl {
         // Return the adjusted pointers.
         void* ret = mmap(reinterpret_cast<void*>(start_address), end_address - start_address,
                          PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+#endif
         ASSERT_MSG(ret != MAP_FAILED, "mmap failed: {}", strerror(errno));
     }
 
@@ -840,7 +864,11 @@ struct AddressSpace::Impl {
     u64 system_reserved_size{};
     u8* user_base{};
     u64 user_size{};
+#ifdef __linux__
+    boost::icl::interval_set<VAddr> usable_regions; // reserved for the guest
+#else
     boost::icl::interval_set<VAddr> m_free_regions;
+#endif
 };
 #endif
 
@@ -893,6 +921,8 @@ boost::icl::interval_set<VAddr> AddressSpace::GetUsableRegions() {
 #ifdef _WIN32
     // On Windows, we need to obtain the accessible intervals from the implementation's regions.
     return impl->GetUsableRegions();
+#elif defined(__linux__) && defined(ARCH_X86_64)
+    return impl->usable_regions;
 #else
     // On Linux and Mac, the memory space is fully represented by the three major regions
     boost::icl::interval_set<VAddr> reserved_regions;

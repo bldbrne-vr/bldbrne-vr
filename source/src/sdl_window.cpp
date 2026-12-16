@@ -32,6 +32,9 @@
 #include "input/input_handler.h"
 #include "input/input_mouse.h"
 #include "sdl_window.h"
+#ifdef __linux__
+#include "platform/linux/sense_gamepads.h"
+#endif
 #include "video_core/renderdoc.h"
 
 #ifdef __APPLE__
@@ -166,6 +169,11 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controller
     // the cached size so the first swapchain and the splashscreen use the real drawable size.
     RefreshPixelSize();
 
+#ifdef __linux__
+    if (VR::IsEnabled()) {
+        Linux::LeaveSenseToVr();
+    }
+#endif
     SDL_InitSubSystem(SDL_INIT_GAMEPAD);
 
 #if defined(SDL_PLATFORM_WIN32)

@@ -31,6 +31,12 @@ Bloodborne for PS4, version 1.09. Tested with CUSA03173 and CUSA00900.
 
 The first launch may stutter while shaders are built. Existing saves are used in place; use **Save backups** in the launcher to back them up before playing.
 
+## Linux
+
+Night of the Hunt VR also runs natively on x86-64 Linux, with any OpenXR runtime (SteamVR, Monado). There is no Windows compatibility layer in between. Start your VR software, open the launcher, choose your game folder and launch.
+
+[Running and building on Linux](launcher/linux/README.md) lists the requirements, the build commands and the packaging.
+
 ## Controls
 
 These are the default **Motion** controls with **Move with: Left stick**, using Touch-style button names (X/Y left, A/B right). For your headset's bindings, choose **Show VR controls** on the in-game VR page, or open the launcher's **Controls** page: a tab for each controller with its own button names, and a searchable **VR interactions** guide.

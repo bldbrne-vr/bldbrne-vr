@@ -36,6 +36,12 @@
 #ifndef _WIN32
 #include <unistd.h>
 #endif
+#ifdef __linux__
+#include <mutex>
+#include <SDL3/SDL_error.h>
+#include "platform/linux/core_layout.h"
+#include "platform/linux/thread.h"
+#endif
 
 #ifdef __FreeBSD__
 #define cpu_set_t cpuset_t
@@ -236,6 +242,32 @@ int PreferPerformanceCores() {
     return 0;
 }
 
+#ifdef __linux__
+void SetCurrentThreadPriority(ThreadPriority new_priority) {
+    const int level = [&] {
+        switch (new_priority) {
+        case ThreadPriority::Low:
+            return 5;
+        case ThreadPriority::High:
+            return -5;
+        case ThreadPriority::VeryHigh:
+            return -10;
+        case ThreadPriority::Critical:
+            return -15;
+        default:
+            return 0;
+        }
+    }();
+    if (!Linux::SetThisThreadNice(level) && level < 0) {
+        static std::once_flag once;
+        std::call_once(once, [] {
+            LOG_WARNING(Common, "The system gives no thread a higher priority ({}): the frame's "
+                                "threads run like any other program's",
+                        SDL_GetError());
+        });
+    }
+}
+#else
 void SetCurrentThreadPriority(ThreadPriority new_priority) {
     pthread_t this_thread = pthread_self();
 
@@ -253,6 +285,7 @@ void SetCurrentThreadPriority(ThreadPriority new_priority) {
 
     pthread_setschedparam(this_thread, scheduling_type, &params);
 }
+#endif
 
 bool AccurateSleep(const std::chrono::nanoseconds duration, std::chrono::nanoseconds* remaining,
                    const bool interruptible) {
@@ -305,6 +338,7 @@ void SetCurrentThreadName(const char* name) {
 #elif defined(__NetBSD__)
     pthread_setname_np(pthread_self(), "%s", (void*)name);
 #elif defined(__linux__)
+    Linux::PlaceThisThread(name);
     // Linux limits thread names to 15 characters and will outright reject any
     // attempt to set a longer name with ERANGE.
     std::string truncated(name, std::min(strlen(name), static_cast<std::size_t>(15)));
@@ -383,6 +417,8 @@ void PreciseSleepUntil(std::chrono::steady_clock::time_point deadline,
     while (std::chrono::steady_clock::now() < deadline) {
         ::YieldProcessor();
     }
+#elif defined(__linux__)
+    Linux::PreciseSleepUntil(deadline, spin);
 #else
     std::this_thread::sleep_until(deadline);
 #endif

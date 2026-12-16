@@ -28,6 +28,9 @@
 #include "video_core/renderer_vulkan/vr_nvidia_profile.h"
 #include "video_core/renderer_vulkan/vr_overlay_guard.h"
 #include "core/vr/vr_session.h"
+#ifdef __linux__
+#include "platform/linux/vulkan_surface.h"
+#endif
 
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -444,6 +447,9 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
                vk::to_string(instance_result));
 
     VULKAN_HPP_DEFAULT_DISPATCHER.init(*instance);
+#ifdef __linux__
+    Linux::LoadSurfaceFunctions(VULKAN_HPP_DEFAULT_DISPATCHER, *instance);
+#endif
 
     return std::move(instance);
 }
