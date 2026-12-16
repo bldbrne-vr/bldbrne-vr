@@ -368,8 +368,9 @@ struct Settings {
     // native_turn_warp (renderer_vulkan/vr_native_turn.h; with late_warp_motion; VR_NATIVE_WARP=0/1
     // overrides): native stereo's eyes warped again every XR frame, the world turned with the game
     // camera (stick turns) and the hunter's body (his body capsules) left where it was drawn, in place of
-    // NativeTurnFollow's whole-picture turn. Off by default until confirmed in the headset.
-    bool native_turn_warp{false};
+    // NativeTurnFollow's whole-picture turn. On by default since the owner's headset test
+    // (2026-12-15: "ghosting mostly gone"; a pistol's far rim still turns with the world).
+    bool native_turn_warp{true};
     // late_warp_edge_blend (with late_warp): at a depth edge of the game frame the late warp takes
     // the nearest texel (no smearing across silhouettes), which flips by a whole texel as the view
     // slides over the frame every refresh (the late warp's own crawl on fine detail: trees,

@@ -2120,6 +2120,12 @@ bool VrLateWarp::RecordNative(Slot& slot, u32 index, const NativeSource& source)
         // The capsules' reach: a texel farther than every capsule point is never the body.
         push.body[0] = source.body[e].reach > 0.0f ? 1.0f / source.body[e].reach : 1e30f;
         push.body[1] = 48.0f; // the search for uncovered world (px)
+        // VR_NATIVE_TURN_DEBUG=1 (tests): the texels taken as the body tinted magenta.
+        static const float tint = [] {
+            const char* value = std::getenv("VR_NATIVE_TURN_DEBUG");
+            return value ? static_cast<float>(std::atoi(value)) : 0.0f;
+        }();
+        push.body[2] = tint;
         cmd.pushConstants(native_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push),
                           &push);
         cmd.dispatch((source.eye_size[e].width + 7) / 8, (source.eye_size[e].height + 7) / 8, 1);

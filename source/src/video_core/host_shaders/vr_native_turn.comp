@@ -36,7 +36,8 @@ layout(push_constant) uniform Push {
     vec4 tan;   // the eye image's FOV: tan(left), tan(right), tan(up), tan(down)
     vec4 crop;  // the eye image in the render's pixels: offset x, y, size x, y
     ivec4 dims; // the eye image's width, height, its x in out_img, the eye (inv_z layer)
-    vec4 body;  // x: 1 / the capsules' reach (a smaller 1/z is never the body); y: search (px)
+    vec4 body;  // x: 1 / the capsules' reach (a smaller 1/z is never the body); y: search (px);
+                // z > 0.5: the body tinted magenta (VR_NATIVE_TURN_DEBUG, tests)
 } pc;
 
 float InvZ(vec2 uv) {
@@ -52,8 +53,8 @@ vec3 ClosestOnSegment(vec3 p, vec3 a, vec3 b) {
     return a + ab * t;
 }
 
-bool Body(vec2 uv) {
-    const float w = InvZ(uv);
+// Inside a capsule (w: the texel's 1/z).
+bool InCapsule(vec2 uv, float w) {
     if (!(w > 0.0) || w < pc.body.x) {
         return false;
     }
@@ -72,6 +73,10 @@ bool Body(vec2 uv) {
         }
     }
     return false;
+}
+
+bool Body(vec2 uv) {
+    return InCapsule(uv, InvZ(uv));
 }
 
 vec4 Colour(vec2 uv) {
@@ -121,6 +126,13 @@ void main() {
     vec4 c;
     if (Body(uv)) {
         c = Colour(uv);
+        if (pc.body.z > 0.5) {
+            c.rgb = mix(c.rgb, vec3(1.0, 0.0, 1.0), 0.5);
+        }
+    } else if (pc.body.z > 1.5 && InvZ(uv) >= pc.body.x) {
+        // (VR_NATIVE_TURN_DEBUG=2: near enough for a capsule but outside them all: green.)
+        c = Colour(uv);
+        c.rgb = mix(c.rgb, vec3(0.0, 1.0, 0.0), 0.5);
     } else {
         const vec3 d = vec3(mix(pc.tan.x, pc.tan.y, uv.x), mix(pc.tan.z, pc.tan.w, uv.y), -1.0);
         const vec3 s = vec3(dot(pc.m0.xyz, d), dot(pc.m1.xyz, d), dot(pc.m2.xyz, d));
