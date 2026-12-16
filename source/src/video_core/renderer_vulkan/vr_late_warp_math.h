@@ -67,6 +67,10 @@ inline Vec3 operator*(const Vec3& a, float s) {
 inline float Dot(const Vec3& a, const Vec3& b) {
     return a.x * b.x + a.y * b.y + a.z * b.z;
 }
+
+inline Vec3 Cross(const Vec3& a, const Vec3& b) {
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
 inline float Length(const Vec3& a) {
     return std::sqrt(Dot(a, a));
 }
@@ -421,8 +425,11 @@ struct HunterPose {
 
 /// His body capsules in a capture's camera frame (rs_t: tracking -> camera rotation, c_s the
 /// camera point, upm game units per metre).
+/// `weapon`: each hand's (left, right) weapon capsule; false leaves it out (the native turn warp
+/// has the held model's own box for that hand).
 inline BodyShapes HunterBodyShapes(const HunterPose& h, BodyDrawn drawn, const Mat3& rs_t,
-                                   const Vec3& c_s, float upm) {
+                                   const Vec3& c_s, float upm,
+                                   std::array<bool, 2> weapon = {true, true}) {
     const auto to_s = [&](const Vec3& x) { return (rs_t * (x - c_s)) * upm; };
     BodyShapes shapes{};
     const Vec3 right{std::cos(h.yaw), 0.0f, -std::sin(h.yaw)};
@@ -457,6 +464,9 @@ inline BodyShapes HunterBodyShapes(const HunterPose& h, BodyDrawn drawn, const M
                 len > 1e-4f ? grip + to_shoulder * (std::min(kBodyForearmM, len) / len) : grip;
             AddCapsule(shapes, to_s(grip), to_s(elbow), kBodyForearmR * upm,
                        kBodyArmBehindM * upm);
+        }
+        if (!weapon[side]) {
+            continue;
         }
         if (side == 1) {
             AddCapsule(shapes, to_s(grip - blade * 0.3f), to_s(grip + blade * kBodyWeaponM),

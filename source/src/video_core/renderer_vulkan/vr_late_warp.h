@@ -211,6 +211,9 @@ public:
         std::array<vk::Extent2D, 2> eye_size{};
         std::array<vk::Rect2D, 2> crops{};           // each eye image's part of inv_z
         std::array<VrLate::BodyShapes, 2> body{};    // the hunter, each eye's camera frame
+        // ... and the models he holds: per eye up to 4 boxes (centre, then M^-1's rows; vec4s).
+        std::array<std::array<std::array<float, 16>, 4>, 2> boxes{};
+        std::array<u32, 2> box_count{};
         std::array<std::array<float, 12>, 2> m{};    // each eye's M: 3 rows of 4 (4th unused)
         std::array<std::array<float, 4>, 2> tan{};   // tan(left), tan(right), tan(up), tan(down)
         std::array<XrPosef, 2> eye_poses{};

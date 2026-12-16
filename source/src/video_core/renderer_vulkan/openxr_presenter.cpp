@@ -24899,15 +24899,61 @@ struct OpenXRPresenter::Impl {
             const XrVector3f& p1 = content[1].pose.position;
             const VrLate::Vec3 mid{0.5f * (p0.x + p1.x), 0.5f * (p0.y + p1.y),
                                    0.5f * (p0.z + p1.z)};
+            // The models he holds (VrHeldModel's boxes, game world): a hand with one goes
+            // without its generic weapon capsule.
+            std::array<bool, 2> weapon{true, true};
+            for (u32 k = 0; k < slot.held_count; ++k) {
+                weapon[slot.held[k].hand & 1u] = false;
+            }
+            native_turn_stats.held[0] += weapon[0] ? 0u : 1u;
+            native_turn_stats.held[1] += weapon[1] ? 0u : 1u;
+            // The game world to tracking space (origin-relative metres, VrLate's embedding of
+            // this camera update): T(W) = A(b) (W - B) / s.
+            const VrLate::Vec3 body_point = LateBodyPoint(rec);
+            const float upm = rec.world_scale;
             for (u32 e = 0; e < 2; ++e) {
                 const XrPosef& pose = content[e].pose;
                 const VrLate::Vec3 c_e =
                     c_head + (VrLate::Vec3{pose.position.x, pose.position.y, pose.position.z} - mid);
+                const VrLate::Quat q_e{pose.orientation.x, pose.orientation.y, pose.orientation.z,
+                                       pose.orientation.w};
                 bool game_arm = false;
-                src.body[e] = LateBodyShapes(rec,
-                                             {pose.orientation.x, pose.orientation.y,
-                                              pose.orientation.z, pose.orientation.w},
-                                             c_e, rec.world_scale, game_arm);
+                src.body[e] = LateBodyShapes(rec, q_e, c_e, upm, game_arm, weapon);
+                // Each box into this eye's camera frame (as HunterBodyShapes' to_s): its centre,
+                // and the inverse of its axes (rows), so the shader's box test is |M^-1 (x - c)| <= 1.
+                const VrLate::Mat3 rs_t = VrLate::Transpose(VrLate::FromQuat(q_e));
+                u32 n = 0;
+                for (u32 k = 0; k < slot.held_count && n < 4; ++k) {
+                    const auto& box = slot.held[k];
+                    const VrLate::Vec3 cw{box.center[0], box.center[1], box.center[2]};
+                    const VrLate::Vec3 ct =
+                        VrLate::GameFromTracking(rec.base_yaw, cw - body_point) * (1.0f / upm);
+                    const VrLate::Vec3 ce = (rs_t * (ct - c_e)) * upm;
+                    std::array<VrLate::Vec3, 3> a{};
+                    float reach = VrLate::Length(ce);
+                    for (u32 i = 0; i < 3; ++i) {
+                        const VrLate::Vec3 aw{box.axes[i * 3], box.axes[i * 3 + 1],
+                                              box.axes[i * 3 + 2]};
+                        a[i] = rs_t * VrLate::GameFromTracking(rec.base_yaw, aw);
+                        reach += VrLate::Length(a[i]);
+                    }
+                    // M = [a0 a1 a2] (columns); its inverse's rows by the cross products.
+                    const VrLate::Vec3 r0 = VrLate::Cross(a[1], a[2]);
+                    const VrLate::Vec3 r1 = VrLate::Cross(a[2], a[0]);
+                    const VrLate::Vec3 r2 = VrLate::Cross(a[0], a[1]);
+                    const float det = VrLate::Dot(a[0], r0);
+                    if (!(std::abs(det) > 1e-9f)) {
+                        continue;
+                    }
+                    const float inv = 1.0f / det;
+                    src.boxes[e][n] = {ce.x,        ce.y,        ce.z,        0.0f,
+                                       r0.x * inv,  r0.y * inv,  r0.z * inv,  0.0f,
+                                       r1.x * inv,  r1.y * inv,  r1.z * inv,  0.0f,
+                                       r2.x * inv,  r2.y * inv,  r2.z * inv,  0.0f};
+                    src.body[e].reach = std::max(src.body[e].reach, reach);
+                    ++n;
+                }
+                src.box_count[e] = n;
             }
         }
         src.gpu = content[0].source.gpu != nullptr ? content[0].source.gpu->Handle() : vk::Semaphore{};
@@ -25034,9 +25080,10 @@ struct OpenXRPresenter::Impl {
                 LOG_INFO(Render_Vulkan,
                          "VR native turn: {} of {} frames turned with the game camera ({} by the "
                          "turn warp; not warped: {} no capture, {} size), {:.3f} deg on average, "
-                         "{:.3f} at most",
+                         "{:.3f} at most; held models' boxes: left hand {}, right hand {} of the "
+                         "warps (else that hand's capsule)",
                          st.moved, st.frames, st.warped, st.no_capture, st.size_mismatch,
-                         st.deg / st.moved, st.deg_max);
+                         st.deg / st.moved, st.deg_max, st.held[0], st.held[1]);
             }
             st = {};
             st.since_ns = now;
@@ -25263,7 +25310,8 @@ struct OpenXRPresenter::Impl {
     // the quick-item cards) are body by their own coverage mask. `game_arm`: the game animates an
     // arm (its weapon's place is unknown).
     VrLate::BodyShapes LateBodyShapes(const VR::CameraRecord& rec, const VrLate::Quat& qs,
-                                      const VrLate::Vec3& c_s, float upm, bool& game_arm) const {
+                                      const VrLate::Vec3& c_s, float upm, bool& game_arm,
+                                      std::array<bool, 2> weapon = {true, true}) const {
         game_arm = false;
         const VrLate::Mat3 rs_t = VrLate::Transpose(VrLate::FromQuat(qs));
         const VrLate::Vec3 origin{rec.head_origin.x, rec.head_origin.y, rec.head_origin.z};
@@ -25302,7 +25350,7 @@ struct OpenXRPresenter::Impl {
                                         : arms == VR::Body::DrawnArms::Forearms
                                             ? VrLate::BodyDrawn::Forearms
                                             : VrLate::BodyDrawn::Whole;
-        return VrLate::HunterBodyShapes(pose, drawn, rs_t, c_s, upm);
+        return VrLate::HunterBodyShapes(pose, drawn, rs_t, c_s, upm, weapon);
     }
 
     // Presenter's destructor (any thread), before the captures go: no late warp from now on, and
@@ -30661,6 +30709,7 @@ struct OpenXRPresenter::Impl {
     struct NativeTurnStats {
         u32 frames{}, moved{}, unmoved{};
         u32 warped{}, no_capture{}, size_mismatch{}; // the native turn warp (NativeTurnWarp)
+        std::array<u32, 2> held{}; // ... warps with a held model's box, left and right hand
         double deg{}, deg_max{};
         s64 since_ns{};
     } native_turn_stats{};

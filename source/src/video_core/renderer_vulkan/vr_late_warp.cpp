@@ -1815,11 +1815,12 @@ struct NativeBodyPush {
 static_assert(sizeof(NativeBodyPush) == 64);
 struct NativeBody {
     float floor_plane[4];
-    s32 count[4];
+    s32 count[4]; // capsules, boxes
     float caps[16][4];
+    float boxes[16][4]; // 4 boxes: centre, then M^-1's rows
 };
-static_assert(sizeof(NativeBody) == 288);
-constexpr vk::DeviceSize NativeBodyStride = 512; // >= minUniformBufferOffsetAlignment (256 max)
+static_assert(sizeof(NativeBody) == 544);
+constexpr vk::DeviceSize NativeBodyStride = 1024; // >= minUniformBufferOffsetAlignment (256 max)
 } // namespace
 
 bool VrLateWarp::CreateNativePipeline() {
@@ -2162,6 +2163,12 @@ bool VrLateWarp::RecordNative(Slot& slot, u32 index, const NativeSource& source)
                     nb.caps[2 * i + 1][1] = c.b.y;
                     nb.caps[2 * i + 1][2] = c.b.z;
                     nb.caps[2 * i + 1][3] = c.behind;
+                }
+                nb.count[1] = static_cast<s32>(std::min<u32>(source.box_count[e], 4));
+                for (u32 k = 0; k < static_cast<u32>(nb.count[1]); ++k) {
+                    for (u32 j = 0; j < 16; ++j) {
+                        nb.boxes[k * 4 + j / 4][j % 4] = source.boxes[e][k][j];
+                    }
                 }
                 std::memcpy(static_cast<char*>(native_uniforms.mapped) + body_offset, &nb,
                             sizeof(nb));

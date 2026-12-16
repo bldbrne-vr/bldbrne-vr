@@ -8,7 +8,8 @@
 
 // Native turn warp (renderer_vulkan/vr_native_turn.h), every warp, per eye: the hunter's body mask
 // the warp (vr_native_turn.comp) reads, in two passes (push dims.w):
-//   0, classify: a texel is the body when its surface point lies in one of his capsules
+//   0, classify: a texel is the body when its surface point lies in a held model's box or in one
+//      of his capsules
 //      (VrLate::BodyShapes in this eye's camera frame, above the floor plane; as
 //      vr_late_classify.comp tests them);
 //   1, grow: also a texel within 12 px of a classified one whose 1/z is within 12 % of its own (the
@@ -24,8 +25,9 @@ layout(set = 0, binding = 1) uniform texture2D mask_in;        // grow: the clas
 layout(set = 0, binding = 2, r8) uniform writeonly image2D mask_out;
 layout(set = 0, binding = 3, std140) uniform BodyCapsules {
     vec4 floor_plane; // body points above it: dot(xyz, p) + w > 0 (xyz = 0: no floor)
-    ivec4 count;      // x: capsules
+    ivec4 count;      // x: capsules, y: held models' boxes
     vec4 caps[16];    // capsule i: [2i] = a.xyz, radius; [2i + 1] = b.xyz, behind
+    vec4 boxes[16];   // box i: [4i] = centre, [4i + 1 .. 3] = the inverse of its axes, rows
 } bc;
 
 layout(push_constant) uniform Push {
@@ -55,6 +57,15 @@ bool InCapsule(ivec2 p, float w) {
     }
     const vec2 uv = (vec2(p) + 0.5) / vec2(pc.dims.xy);
     const vec3 x = vec3(mix(pc.tan.x, pc.tan.y, uv.x), mix(pc.tan.z, pc.tan.w, uv.y), -1.0) / w;
+    // A held model's box (its mesh's bounds, VrHeldModel): the whole model, whatever its shape.
+    for (int i = 0; i < bc.count.y; ++i) {
+        const vec3 d = x - bc.boxes[4 * i].xyz;
+        const vec3 q = vec3(dot(bc.boxes[4 * i + 1].xyz, d), dot(bc.boxes[4 * i + 2].xyz, d),
+                            dot(bc.boxes[4 * i + 3].xyz, d));
+        if (all(lessThanEqual(abs(q), vec3(1.0)))) {
+            return true;
+        }
+    }
     if (!(dot(bc.floor_plane.xyz, x) + bc.floor_plane.w > 0.0 ||
           dot(bc.floor_plane.xyz, bc.floor_plane.xyz) == 0.0)) {
         return false;

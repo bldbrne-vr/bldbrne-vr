@@ -37,6 +37,8 @@ struct Slot {
     vk::Extent2D render{};
     std::array<vk::Extent2D, 2> eye_size{};
     u64 record{0};
+    std::array<HeldBox, MaxHeld> held{};
+    u32 held_count{0};
     bool depth{false};     // 1/z written for `record` (waiting for its colour)
     bool published{false}; // colour too: Get hands it out
 };
@@ -59,6 +61,7 @@ struct State {
     s32 pending{-1};                 // CaptureDepth's slot, waiting for CaptureColour
     std::array<s32, 2> recent{-1, -1}; // the last two published slots (not yet busy, maybe)
     std::atomic<u32> busy{0};
+    std::vector<HeldBox> held; // AddHeldBox's, by record (the last few frames)
     // Images replaced (a size change), destroyed once enough captures later that no warp reads
     // them (the frame thread shows a slot for a few XR frames at most).
     struct Old {
@@ -301,6 +304,13 @@ bool CaptureDepth(const Instance& instance, vk::CommandBuffer cmd, vk::ImageView
         .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead};
     cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &after});
     slot.record = record;
+    slot.held_count = 0;
+    for (const HeldBox& box : s.held) {
+        if (box.record == record && slot.held_count < MaxHeld) {
+            slot.held[slot.held_count++] = box;
+        }
+    }
+    std::erase_if(s.held, [record](const HeldBox& box) { return box.record <= record; });
     slot.depth = true;
     s.pending = index;
     ++s.depth_ok;
@@ -421,7 +431,18 @@ SlotView Get(s32 index) {
             .colour = {slot.colour[0].view, slot.colour[1].view},
             .eye_size = slot.eye_size,
             .crops = slot.crops,
-            .render = slot.render};
+            .render = slot.render,
+            .held = slot.held,
+            .held_count = slot.held_count};
+}
+
+void AddHeldBox(const HeldBox& box) {
+    State& s = S();
+    std::scoped_lock lock{s.mutex};
+    if (s.held.size() >= 32) {
+        s.held.erase(s.held.begin(), s.held.begin() + 8); // the oldest frames' (none captured)
+    }
+    s.held.push_back(box);
 }
 
 void SetBusy(u32 mask) {

@@ -39,6 +39,19 @@ class RecorderProxy;
 namespace Vulkan::VrNativeTurn {
 
 constexpr u32 Slots = 4;
+constexpr u32 MaxHeld = 4; // held models' boxes a frame
+
+// A model the hunter holds (VrCapeSkip: a tilted piece of his at a hand's weapon point), as a box
+// in the game world (game units): its mesh's bounds placed by its object transform. `axes`: the
+// box's three half-extent vectors (columns, world axes), `center` its centre.
+struct HeldBox {
+    u64 record{0};
+    u32 hand{0}; // 0 left, 1 right
+    std::array<float, 3> center{};
+    std::array<float, 9> axes{};
+};
+// The draw stream's producer: a held model of the frame drawn with camera record `record`.
+void AddHeldBox(const HeldBox& box);
 
 // vr.ini native_turn_warp (VR_NATIVE_WARP=0/1 overrides); any thread.
 [[nodiscard]] bool Enabled();
@@ -52,6 +65,8 @@ struct SlotView {
     std::array<vk::Extent2D, 2> eye_size{};  // the eye images' size
     std::array<vk::Rect2D, 2> crops{};       // each eye image's part of the render ...
     vk::Extent2D render{};                   // ... of this size (the depth's is `world`)
+    std::array<HeldBox, MaxHeld> held{};     // the frame's held models (AddHeldBox)
+    u32 held_count{0};
 };
 
 // The draw stream, at the composite, outside a render pass: both eyes' scene depth (`depth`: an
