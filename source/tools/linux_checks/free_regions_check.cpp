@@ -26,7 +26,7 @@ int main() {
     CHECK(free[0].begin == Begin && free[0].end == 0x40000000);
     CHECK(free[1].begin == 0x400e0000 && free[1].end == 0x200000000);
     CHECK(free[2].begin == 0x300a10000 && free[2].end == End);
-    CHECK(Linux::ReserveGuestMemory(Begin, End).size() == 3);
+    CHECK(Linux::ReserveGuestMemory(Begin, End, End).size() == 3);
     *reinterpret_cast<char*>(Begin) = 1; // usable
     CHECK(std::strcmp(code, "driver") == 0);
     CHECK(Linux::FreeHostRegions(Begin, End).empty());

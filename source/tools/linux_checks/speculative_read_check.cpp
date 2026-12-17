@@ -9,7 +9,7 @@
 #include <unistd.h>
 #include <vector>
 #include "check.h"
-#include "video_core/native_stereo/speculative_read.h"
+#include "platform/linux/speculative_read.h"
 namespace {
 void Handler(int sig, siginfo_t*, void* context) {
     ScratchDraw::RecoverSpeculativeRead(sig, context);
