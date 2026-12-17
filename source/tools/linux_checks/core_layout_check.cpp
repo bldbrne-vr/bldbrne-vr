@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
 // SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 // Which cores the game's threads get (platform/linux/core_layout.h).
+#include <cstdlib>
 #include "check.h"
 #include "platform/linux/core_layout.h"
 int main() {
@@ -23,6 +24,9 @@ int main() {
     CHECK(!Linux::MakeCoreLayout({{{0}, {1}}, {{2}, {3}}, {{4}, {5}}}, l)); // two cores a group
     CHECK(!Linux::MakeCoreLayout({}, l));
     // This computer: the main thread leaves the reserved group, a thread it starts does too.
+    // The layout is opt-in (BBVR_RENDER_L3=1); turned on here before its first use.
+    setenv("BBVR_RENDER_L3", "1", 1);
+    unsetenv("VR_ANY_CORE");
     if (Linux::MakeCoreLayout(Linux::ReadCoreGroups(), l)) {
         cpu_set_t now;
         Linux::PlaceThisThread("anything");
