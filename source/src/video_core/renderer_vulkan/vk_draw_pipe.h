@@ -93,6 +93,23 @@ public:
         FastRender::DiagDelay::At(FastRender::DiagDelay::A);
         return ring.Published();
     }
+    // One encoding pass: `encode(destination, capacity)` writes into a `reserve`-byte slot and
+    // returns the packet's size; a packet that does not fit is not published (0: encode it
+    // again with PushEncoded's exact size).
+    template <class Encode>
+    u64 PushEncodedUpTo(u32 reserve, Encode&& encode) {
+        const Envelope envelope{default_handler, default_context};
+        auto* destination = ring.Begin(static_cast<u32>(sizeof(envelope)) + reserve);
+        const size_t size = encode(destination + sizeof(envelope), size_t{reserve});
+        if (size > reserve) {
+            return 0; // the slot is reused by the next Begin
+        }
+        std::memcpy(destination, &envelope, sizeof(envelope));
+        ring.Commit(static_cast<u32>(sizeof(envelope) + size));
+        Signal();
+        FastRender::DiagDelay::At(FastRender::DiagDelay::A);
+        return ring.Published();
+    }
     template <class Encode>
     u64 PushEncoded(u32 size, Encode&& encode) {
         const Envelope envelope{default_handler, default_context};

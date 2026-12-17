@@ -21,11 +21,20 @@ class PacketWriter {
     std::byte* output;
     std::size_t position{};
     bool aligned;
+    // With `output`: the bytes it holds. Past them the writer only counts (Size() then exceeds
+    // the capacity; the caller encodes again into a large enough space).
+    std::size_t capacity = std::numeric_limits<std::size_t>::max();
+    bool Fits(std::size_t bytes) {
+        if (output && position + bytes > capacity) output = nullptr;
+        return output != nullptr;
+    }
 public:
     PacketWriter(std::byte* output_, bool aligned_) : output(output_), aligned(aligned_) {}
+    PacketWriter(std::byte* output_, bool aligned_, std::size_t capacity_)
+        : output(output_), aligned(aligned_), capacity(capacity_) {}
     template<class T> void Value(const T& value) {
         static_assert(std::is_trivially_copyable_v<T>);
-        if (output) std::memcpy(output + position, &value, sizeof(T));
+        if (Fits(sizeof(T))) std::memcpy(output + position, &value, sizeof(T));
         position += sizeof(T);
     }
     template<class Values> void Array(const Values& values) {
@@ -36,11 +45,11 @@ public:
         Value(static_cast<std::uint32_t>(values.size()));
         if (aligned) {
             const auto padding = (PacketAlignment - position % PacketAlignment) % PacketAlignment;
-            if (output && padding) std::memset(output + position, 0, padding);
+            if (padding && Fits(padding)) std::memset(output + position, 0, padding);
             position += padding;
         }
         const auto bytes = values.size() * sizeof(T);
-        if (output && bytes) std::memcpy(output + position, values.data(), bytes);
+        if (bytes && Fits(bytes)) std::memcpy(output + position, values.data(), bytes);
         position += bytes;
     }
     // FAST_CPU_SLIM_PACKET: Array's layout for the values `keep` accepts, in their order (read
@@ -53,12 +62,12 @@ public:
         Value(kept);
         if (aligned) {
             const auto padding = (PacketAlignment - position % PacketAlignment) % PacketAlignment;
-            if (output && padding) std::memset(output + position, 0, padding);
+            if (padding && Fits(padding)) std::memset(output + position, 0, padding);
             position += padding;
         }
         for (const auto& item : values) {
             if (!keep(item)) continue;
-            if (output) std::memcpy(output + position, &item, sizeof(T));
+            if (Fits(sizeof(T))) std::memcpy(output + position, &item, sizeof(T));
             position += sizeof(T);
         }
     }
