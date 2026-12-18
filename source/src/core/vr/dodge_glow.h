@@ -3,14 +3,14 @@
 #pragma once
 
 // The dodge glow (vr.ini dodge_glow, the user 2026-12-01): "when we lean dodge we want to have a
-// visual (and audio) confirmation". While a quick lean or a quick duck protects the hunter (the
+// visual (and audio) confirmation". While a full lean or a duck protects the hunter (the
 // game confirms it, update by update: core/vr/bloodborne_iframes.cpp IframesLeanGlow), a soft blue
 // glow shows at the edge of the view ON THE SIDE THE HEAD WENT: the right edge for a lean to the
 // right, the left edge for one to the left, the bottom edge for a duck and for a lean back ("it
 // can show the blue vignette at bottom"), a lower corner for a lean back and to a side. Never the
 // top. It is the hunter's own, whatever he holds (until then only the Blade of Mercy and Rakuyo
 // showed it, around the whole view). The breath of air with it (core/vr/dodge_audio.h) has no
-// setting: it always plays.
+// setting. It plays once per full lean or duck. Early protection alone gives neither cue.
 //
 // dodge_glow=0 hides it, but for the Blade of Mercy and Rakuyo split in two (form B): their leans
 // are part of how the weapon plays (core/vr/dual_blade_lean.h: a landed hit earns the next lean,

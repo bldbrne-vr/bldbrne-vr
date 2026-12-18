@@ -70,6 +70,11 @@ public:
     // does anything). `xr_mutex` guards `xr_queue` (Instance::GetXrQueueMutex).
     bool Init(vk::Device dev, vk::Queue game, vk::Queue xr, std::mutex& xr_mutex, bool own_queue) {
         Shutdown();
+        // New timelines start at zero even if the previous session failed.
+        failed = false;
+        runtime_submitted = 0;
+        game_waited = game_signalled = 0;
+        runtime_waited = {};
         device = dev;
         game_queue = game;
         xr_queue = xr;
@@ -98,6 +103,11 @@ public:
 
     [[nodiscard]] bool Own() const {
         return own;
+    }
+    // False only when neither the GPU dependency nor its host fallback worked.
+    // Keep Own() unchanged: the runtime still uses the same queue and lock.
+    [[nodiscard]] bool Ordered() const {
+        return !failed.load(std::memory_order_relaxed);
     }
     // The queue the runtime was given.
     [[nodiscard]] vk::Queue Queue() const {
@@ -157,7 +167,7 @@ public:
 
     // The XR queue's lock held, right after xrAcquireSwapchainImage: the XR queue signals its
     // timeline after everything the runtime submitted on it so far. The value for
-    // GameWaitsForRuntime (0: shared queue, or the signal failed).
+    // GameWaitsForRuntime (0: shared queue or host wait). Check Ordered() before use.
     u64 SignalRuntime() {
         if (!own || failed) {
             return 0;
@@ -396,7 +406,18 @@ private:
         };
         stats.empty_submits.fetch_add(1, std::memory_order_relaxed);
         const vk::Result result = queue.submit(submit, vk::Fence{});
-        return result == vk::Result::eSuccess || Fail(what, result);
+        if (result == vk::Result::eSuccess)
+            return true;
+        if (result == vk::Result::eErrorDeviceLost)
+            return Fail(what, result);
+        // No signal was submitted. The caller holds the signalling queue's lock.
+        // Finish just that queue and never publish or wait on the missing value.
+        const vk::Result idle = queue.waitIdle();
+        if (idle != vk::Result::eSuccess)
+            return Fail("XR signal recovery (queue idle)", idle);
+        LOG_WARNING(Render_Vulkan, "VR: {} failed ({}), waited for its queue on the host",
+                    what, vk::to_string(result));
+        return false;
     }
 
     // An empty batch on `queue` waiting for `semaphore` at `value`: everything submitted on `queue`
@@ -415,7 +436,23 @@ private:
         };
         stats.empty_submits.fetch_add(1, std::memory_order_relaxed);
         const vk::Result result = queue.submit(submit, vk::Fence{});
-        return result == vk::Result::eSuccess || Fail(what, result);
+        if (result == vk::Result::eSuccess)
+            return true;
+        if (result == vk::Result::eErrorDeviceLost)
+            return Fail(what, result);
+        // The producer already submitted this value. Wait for that exact signal
+        // before letting the caller write or release the image. No second queue lock.
+        const vk::SemaphoreWaitInfo wait{
+            .semaphoreCount = 1,
+            .pSemaphores = &semaphore,
+            .pValues = &value,
+        };
+        const auto waited = device.waitSemaphores(wait, UINT64_MAX);
+        if (waited != vk::Result::eSuccess)
+            return Fail("XR wait recovery (host timeline)", waited);
+        LOG_WARNING(Render_Vulkan, "VR: {} failed ({}), waited for the timeline on the host",
+                    what, vk::to_string(result));
+        return true;
     }
 
     vk::Device device{};

@@ -170,9 +170,9 @@ public:
                           bool protection_only = false);
 
     /// The game handed [addr, addr + size) of GPU memory out again (any thread): what the GPU
-    /// wrote there is dead. Its kept pages (FAST_GPU_PAGE_KEEP) are forgotten and the pages wholly
-    /// inside stop being GPU-modified now; the GPU-written byte ranges inside go on the recording
-    /// thread before its next upload or GPU write (TakeFresh).
+    /// wrote there is dead. Only whole pages lose their snapshots and GPU flags immediately.
+    /// The recording thread removes the exact byte range before its next upload or GPU write
+    /// (TakeFresh), leaving neighboring data on partial pages intact.
     void NoteFreshRange(VAddr addr, u64 size);
 
     /// InvalidateMemory for a guest write fault there, before the write lands

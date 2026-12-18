@@ -344,12 +344,10 @@ public:
     /// the page the CPU did not change since (not one byte of it differs); the rest of the page
     /// uploads as before. A range the CPU changed at all uploads whole (memory reused for new
     /// data: no stale GPU byte survives where the new data happens to equal the old guest
-    /// bytes). A fault inside the GPU-written bytes (the CPU rewriting them, e.g. resetting a
-    /// counter) uploads the whole page as before, and so does a page evicted from the full pool
-    /// (KeptPages, the oldest first). The emulator's own writes into guest memory take part the same way (the triangles
-    /// came back after a rest-warp at the Central Yharnam lamp, 2026-10-15, with no guest fault
-    /// kept since the start: a map load's file reads are the likely door): the bytes it wrote always upload, and a page they cover
-    /// whole or a GPU-written range they touch upload whole. An unmap, and a buffer the garbage
+    /// bytes). Explicit writes, including the 8 bytes assumed on a guest fault, also upload
+    /// each GPU range they touch even if the guest bytes are identical. Disjoint emulator
+    /// writes leave intervening GPU ranges alone. Pool eviction (oldest first) falls back to
+    /// uploading the whole page. An unmap, and a buffer the garbage
     /// collector drops, forget the kept pages of their range (ForgetKept): their next upload is
     /// whole again.
     static bool KeepGpuPages() {
@@ -376,7 +374,7 @@ public:
             }
             return;
         }
-        // Over the compact slot -> page index (64 KB), not the 33 MB of kept pages.
+        // Over the compact slot -> page index (64 KB), not the full snapshot pool.
         for (u32 slot = 0; slot < KeptPages; ++slot) {
             const VAddr page = (*kept_slot_page)[slot];
             if (page != 0 && page >= first && page < end) {
@@ -398,7 +396,7 @@ public:
             emit(at, size);
 #ifdef BBVR_MEMORY_WRITE_TRACE
             gpu_ranges(at, size, [&](VAddr start, VAddr stop) {
-                lost(std::max(start, at), std::min(stop, at + size), LostWhy::NotKept);
+                lost(std::max(start, at), std::min<VAddr>(stop, at + size), LostWhy::NotKept);
             });
 #endif
         };
@@ -416,7 +414,7 @@ public:
                 continue;
             }
             const VAddr lo = std::max(page, address);
-            const VAddr hi = std::min(page + TRACKER_BYTES_PER_PAGE, end);
+            const VAddr hi = std::min<VAddr>(page + TRACKER_BYTES_PER_PAGE, end);
             if (plain < lo) {
                 plain_emit(plain, lo - plain);
             }
@@ -470,18 +468,17 @@ private:
     // whole, as with no keep). 2026-10-15: 256 pages and no eviction: from a lamp's travel on the
     // pool stayed full of pages never drawn again (32769 pages refused in 7 minutes), and the
     // hunter's face lost its GPU data again.
-    // 8192 pages (33 MB): about 75 pages a second are kept aside for memory never drawn again
-    // (measured 2026-10-15), so a page kept aside lives about 100 s before it can be evicted,
-    // longer than any loading screen during which the face is not drawn.
+    // 8192 pages (32 MiB snapshots + 4 MiB masks). At about 75 pages a second kept for memory
+    // never drawn again (measured 2026-10-15), a page can survive about 100 s before eviction,
+    // longer than the loading screens during which the face is not drawn.
     static constexpr size_t KeptPages = 8192;
     static constexpr size_t KeptBucketBits = 15;
     static constexpr size_t KeptBuckets = size_t{1} << KeptBucketBits; // 4x the pages
     struct KeptPage {
         VAddr page{};
-        VAddr write_lo{}; // the bytes written since the page was kept aside (a fault: its 8)
-        VAddr write_hi{};
         u64 seq{};        // when it was kept aside (the oldest is evicted)
         bool emulator{};  // ... by the emulator (a file read), not a guest write fault
+        KeptPageWrites writes;
         std::array<u8, TRACKER_BYTES_PER_PAGE> bytes{};
     };
     struct KeptBucket {
@@ -530,13 +527,15 @@ private:
                 }
             }
             KeptPage& old = (*kept_pages)[slot];
-            keep_stats.evicted.fetch_add(1, std::memory_order_relaxed);
-            const u64 n = kept_evictions.fetch_add(1, std::memory_order_relaxed);
-            if (n < 16 || (n & 1023) == 0) {
-                LOG_INFO(Render_Vulkan,
-                         "FAST_GPU_PAGE_KEEP: the pool is full ({} pages): the oldest, page "
-                         "{:#x}, makes room for {:#x} ({} evictions so far)",
-                         KeptPages, old.page, page, n + 1);
+            if constexpr (Common::Log::Enabled) {
+                keep_stats.evicted.fetch_add(1, std::memory_order_relaxed);
+                const u64 n = kept_evictions.fetch_add(1, std::memory_order_relaxed);
+                if (n < 16 || (n & 1023) == 0) {
+                    LOG_INFO(Render_Vulkan,
+                             "FAST_GPU_PAGE_KEEP: the pool is full ({} pages): the oldest, page "
+                             "{:#x}, makes room for {:#x} ({} evictions so far)",
+                             KeptPages, old.page, page, n + 1);
+                }
             }
             Common::MemoryWriteTrace::Event("gpu.keep.evicted", old.page,
                                            TRACKER_BYTES_PER_PAGE);
@@ -614,10 +613,15 @@ private:
     // The manager's lock held, before the page's CPU state changes: each GPU-modified page of
     // [offset, offset + size) that is still CPU-clean (write-protected: this is its first write
     // since its last upload) is kept aside as it is now, [lo, hi) the bytes written. An emulator
-    // write leaves out the pages it covers whole (none of theirs to keep), and widens the written
-    // bytes of a page kept earlier (CPU modified by then: its upload is still to come).
+    // write leaves out the pages it covers whole (none of theirs to keep), and records its exact
+    // span on a page kept earlier (CPU modified by then: its upload is still to come).
     void KeepGpuPagesAside(RegionManager* manager, u64 offset, size_t size, VAddr lo, VAddr hi,
                            bool emulator) {
+        // The play build never prints these stats. Skip three clock reads and
+        // the shared diagnostic counters while the region is locked.
+        if constexpr (!Common::Log::Enabled) {
+            return KeepGpuPagesAsideImpl(manager, offset, size, lo, hi, emulator);
+        }
         const auto t0 = std::chrono::steady_clock::now();
         KeepGpuPagesAsideImpl(manager, offset, size, lo, hi, emulator);
         const s64 ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -700,30 +704,30 @@ private:
                 if (emulator && hi > lo && kept_count.load(std::memory_order_acquire) != 0) {
                     std::scoped_lock lk{kept_lock};
                     if (KeptPage* kept = FindKept(page); kept != nullptr) {
-                        kept->write_lo = kept->write_hi > kept->write_lo
-                                             ? std::min(kept->write_lo, lo)
-                                             : lo;
-                        kept->write_hi = std::max(kept->write_hi, hi);
+                        kept->writes.Add(page, lo, hi);
                         kept->emulator = true;
                     }
                 }
                 continue;
             }
             if (kept_now >= KeepCapPerCall) {
-                keep_stats.capped.fetch_add(1, std::memory_order_relaxed);
+                if constexpr (Common::Log::Enabled) {
+                    keep_stats.capped.fetch_add(1, std::memory_order_relaxed);
+                }
                 Common::MemoryWriteTrace::Event("gpu.keep.capped", page,
                                                TRACKER_BYTES_PER_PAGE);
                 continue;
             }
             ++kept_now;
-            keep_stats.kept.fetch_add(1, std::memory_order_relaxed);
+            if constexpr (Common::Log::Enabled) {
+                keep_stats.kept.fetch_add(1, std::memory_order_relaxed);
+            }
             std::scoped_lock lk{kept_lock};
             KeptPage* kept = FindKept(page);
             if (kept == nullptr) {
                 kept = &AcquireKept(page);
             }
-            kept->write_lo = lo;
-            kept->write_hi = hi;
+            kept->writes.Reset(page, lo, hi);
             kept->emulator = emulator;
             std::memcpy(kept->bytes.data(), reinterpret_cast<const void*>(page),
                         TRACKER_BYTES_PER_PAGE);
@@ -738,20 +742,20 @@ private:
                       Lost& lost) {
         const u64 kept_bytes = EmitKeptPageUpload(
             kept.page, TRACKER_BYTES_PER_PAGE, kept.bytes.data(),
-            reinterpret_cast<const void*>(kept.page), kept.write_lo, kept.write_hi,
-            lo, hi, gpu_ranges, emit, [&](VAddr start, VAddr stop, bool touched) {
+            reinterpret_cast<const void*>(kept.page), kept.writes, lo, hi, gpu_ranges, emit,
+            [&](VAddr start, VAddr stop, bool touched) {
                 lost(start, stop, touched ? LostWhy::WroteInside : LostWhy::Changed);
             });
         if (kept_bytes != 0) {
             Common::MemoryWriteTrace::Event("gpu.keep.preserved", kept.page, kept_bytes);
-            const u64 n = kept_logs.fetch_add(1, std::memory_order_relaxed);
-            if (n < 64 || (n & 1023) == 0) {
-                LOG_INFO(Render_Vulkan,
-                         "FAST_GPU_PAGE_KEEP: page {:#x}: {} GPU-written bytes kept (the {} "
-                         "write at {:#x}..{:#x} beside them would have replaced them with the "
-                         "guest's stale bytes); {} kept so far",
-                         kept.page, kept_bytes, kept.emulator ? "emulator's" : "guest",
-                         kept.write_lo, kept.write_hi, n + 1);
+            if constexpr (Common::Log::Enabled) {
+                const u64 n = kept_logs.fetch_add(1, std::memory_order_relaxed);
+                if (n < 64 || (n & 1023) == 0) {
+                    LOG_INFO(Render_Vulkan,
+                             "FAST_GPU_PAGE_KEEP: page {:#x}: {} GPU-written bytes kept alongside "
+                             "{} writes; {} pages preserved so far",
+                             kept.page, kept_bytes, kept.emulator ? "emulator" : "guest", n + 1);
+                }
             }
         }
     }

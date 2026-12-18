@@ -337,9 +337,8 @@ struct QuickSettings {
     float throw_assist{0.39f};
     float throw_assist_deg{9.0f};
     float throw_assist_knife_deg{15.0f};
-    // Not locked on, every throw but the knives (Molotovs, oil, pebbles, ...): the same yaw-only
-    // turn, this share, toward the game's lock-on candidate whose heading is nearest the throw's
-    // (PickYawTarget: the knife assist's list), within throw_assist_deg; 0 = lock-on only.
+    // Base correction without lock-on. Bottles and stones get drift and arc assistance.
+    // Zero disables both. Knives use their own setting.
     float throw_assist_unlocked{0.35f};
     // Throwing and Poison Knives (KnifeAssist; 0 = the yaw assist above, lock-on only): the
     // throw's direction, yaw AND pitch, is turned this share of the way toward the direction that

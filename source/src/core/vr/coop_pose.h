@@ -1429,6 +1429,154 @@ inline bool DecodeLaunch(const std::uint8_t* data, std::size_t size, Launch& l) 
     return true;
 }
 
+// ---- A partner's bottle shot out of the air -------------------------------------------------------
+// BX v2: the thrower announces a throw ID. A gun or lash echoes that ID with the burst
+// position. The native projectile handle and the thrower's network address are local to each
+// game. A v1 burst has no identity and cannot safely select a bottle in a shared fight.
+inline constexpr std::size_t BottleBurstWire = 28;
+// How far the bottle on the receiving game may be from where the shooter saw it (his copy runs
+// late by the trip there and back: 0.3 s of a 30 m/s throw, and room to spare).
+inline constexpr float BottleBurstReachM = 15.0f;
+inline constexpr std::int64_t BottleBurstFreshNs = 500'000'000; // a packet older than this is dropped
+struct BottleBurst {
+    std::uint64_t id{};
+    bool launch{};
+    std::int32_t bullet{0};
+    Vec3 pos{};
+};
+inline bool EncodeBottleBurst(const BottleBurst& b, std::uint8_t* out) {
+    if (!out || !b.id) {
+        return false;
+    }
+    const float v[3] = {b.pos.x, b.pos.y, b.pos.z};
+    for (const float f : v) {
+        if (!std::isfinite(f) || std::fabs(f) > 2.0e6f) {
+            return false;
+        }
+    }
+    out[0] = 'B';
+    out[1] = 'X';
+    out[2] = 2;
+    out[3] = b.launch;
+    std::memcpy(out + 20, &b.id, 8);
+    std::memcpy(out + 4, &b.bullet, 4);
+    for (int a = 0; a < 3; ++a) {
+        const auto p = static_cast<std::int32_t>(std::lround(static_cast<double>(v[a]) * 1000.0));
+        std::memcpy(out + 8 + 4 * a, &p, 4);
+    }
+    return true;
+}
+inline bool DecodeBottleBurst(const std::uint8_t* data, std::size_t size, BottleBurst& b) {
+    if (data == nullptr || size != BottleBurstWire || data[0] != 'B' || data[1] != 'X' ||
+        data[2] != 2 || data[3] > 1) {
+        return false;
+    }
+    std::memcpy(&b.id, data + 20, 8);
+    if (!b.id) {
+        return false;
+    }
+    b.launch = data[3] != 0;
+    std::memcpy(&b.bullet, data + 4, 4);
+    std::int32_t p[3]{};
+    std::memcpy(p, data + 8, 12);
+    b.pos = {static_cast<float>(p[0] * 0.001), static_cast<float>(p[1] * 0.001), static_cast<float>(p[2] * 0.001)};
+    return true;
+}
+// Only pair a throw announcement with that hunter's native launch, in either arrival order.
+// Never use the distance to the later explosion to choose between two different throws.
+struct BottleInbox {
+    struct Packet {
+        BottleBurst event{};
+        PeerRoute sender{};
+        std::int64_t ns{};
+        bool used{true};
+    };
+    std::array<Packet, 16> packets{}; // one announcement and one burst per tracked flight
+    std::size_t next{};
+
+    bool Receive(const BottleBurst& event, PeerRoute sender, std::int64_t now) {
+        if (!event.id || !sender.endpoint) {
+            return false;
+        }
+        for (const auto& p : packets) {
+            if (p.event.id == event.id && p.event.launch == event.launch &&
+                now - p.ns < 2'000'000'000) {
+                return false; // duplicate, including after consumption
+            }
+        }
+        packets[next++ % packets.size()] = {event, sender, now, false};
+        return true;
+    }
+
+    // Called on a new packet or partner projectile. Touch only the local registry here.
+    template <class Flight, std::size_t N>
+    void Pair(std::array<Flight, N>& flights, std::int64_t now) {
+        std::array<Packet*, N> candidates{};
+        for (auto& p : packets) {
+            const auto& e = p.event;
+            if (p.used || !e.launch) {
+                continue;
+            }
+            if (now - p.ns >= LaunchPairNs) {
+                p.used = true;
+                continue;
+            }
+            std::size_t found = N;
+            for (std::size_t i = 0; i < N; ++i) {
+                const auto& f = flights[i];
+                if (!f.p || f.enemy) {
+                    continue;
+                }
+                if (f.throw_id == e.id) {
+                    p.used = true;
+                    break;
+                }
+                if (f.throw_id || !LaunchMatches(f.partner, p.sender, f.bullet, e.bullet,
+                                                 std::abs(f.ns - p.ns))) {
+                    continue;
+                }
+                const float dx = f.from[0] - e.pos.x, dy = f.from[1] - e.pos.y, dz = f.from[2] - e.pos.z;
+                if (!(dx * dx + dy * dy + dz * dz < 4.0f)) {
+                    continue; // same 2 m tolerance as a native launch
+                }
+                if (found != N) {
+                    p.used = true; // one announcement fits two native projectiles
+                    break;
+                }
+                found = i;
+            }
+            if (found != N && !p.used) {
+                if (auto* prior = candidates[found]) {
+                    prior->used = p.used = true; // two announcements fit one projectile
+                } else {
+                    candidates[found] = &p;
+                }
+            }
+        }
+        for (std::size_t i = 0; i < N; ++i) {
+            if (auto* p = candidates[i]; p && !p->used) {
+                flights[i].throw_id = p->event.id;
+                p->used = true;
+            }
+        }
+    }
+
+    bool Take(std::uint64_t id, std::int32_t bullet, std::int64_t now, Packet& out) {
+        if (!id) {
+            return false;
+        }
+        for (auto& p : packets) {
+            if (!p.used && !p.event.launch && p.event.id == id && p.event.bullet == bullet &&
+                now - p.ns < BottleBurstFreshNs) {
+                p.used = true;
+                out = p;
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
 // ---- When a frame is worth sending ----------------------------------------------------------------
 // 30 frames a second while he moves; while nothing of his moved since the frame last sent (hands
 // within 1.5 cm and 4 degrees, his eye within 1.5 cm, his look within 3 degrees, the same fingers,

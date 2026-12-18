@@ -28,6 +28,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <openssl/rand.h>
 #include <string>
 #include <xbyak/xbyak.h>
 
@@ -714,6 +715,8 @@ struct Armed {
     float scale{1.0f}; // world units per metre
     std::array<float, 3> v{};     // the throw (world units / s), before the soft cap
     std::array<float, 3> carry{}; // the hunter's own horizontal velocity, added after the cap
+    std::array<float, 2> release_xz{}; // hand heading in world space for unlocked throws
+    float throw_pitch_weight{1.0f};
     bool target{false};           // locked on (or VR_THROW_FAKE_TARGET): the lock point ...
     bool fake_target{false};
     std::array<float, 3> target_p{}; // ... (world)
@@ -1029,7 +1032,12 @@ struct Flying {
     std::array<float, 3> from{}; // where it was launched
     bool tested{false};          // VR_BURST_TEST's shot taken
     bool enemy{false};           // an enemy's bottle: the hunter's once it is shot
+    // Another player's of our build (co-op): it stays his. Our shot bursts our copy for show and
+    // tells his game, which bursts the real one (CoopSendBottle, CoopBurstTick).
+    Coop::PeerRoute partner{};
+    u64 throw_id{};
 };
+std::atomic<bool> g_coop_burst_new{};
 std::mutex g_flying_mutex;
 std::array<Flying, 8> g_flying{}; // under g_flying_mutex
 u32 g_flying_next = 0;
@@ -1084,9 +1092,13 @@ bool EnemyBottle(const u8* p, u32 owner, u32 hunter) {
     return Plausible(row, 4) && VR::Deflect::IsBottle(Read<s32>(row + RowFlyEffect));
 }
 
-void RegisterMolotov(u8* p, s32 bullet, s64 now, bool enemy) {
+void CoopSendBottle(s32 bullet, const std::array<float, 3>& at, u64 id, bool launch);
+
+void RegisterMolotov(u8* p, s32 bullet, s64 now, bool enemy, Coop::PeerRoute partner = {},
+                     u64 throw_id = 0) {
     // (molotov_fire_scale's children are learned from the hunter's own throws only.)
-    const u8* const row = enemy ? nullptr : Read<u8*>(p + OffsetPMode2 + OffsetModeRow);
+    const u8* const row =
+        enemy || partner.endpoint ? nullptr : Read<u8*>(p + OffsetPMode2 + OffsetModeRow);
     if (const s32 child = Plausible(row, 4) ? Read<s32>(row + RowHitBullet) : -1; child > 0) {
         bool known = false;
         for (const auto& c : g_fire_children) {
@@ -1110,8 +1122,57 @@ void RegisterMolotov(u8* p, s32 bullet, s64 now, bool enemy) {
     Flying& slot = g_flying[g_flying_next++ % g_flying.size()];
     slot = {p, Read<u32>(p + OffsetPHandle), bullet, now, Read3(p + OffsetPPos)};
     slot.enemy = enemy;
-    if (enemy) {
+    slot.partner = partner;
+    slot.throw_id = throw_id;
+    if (partner.endpoint) {
+        g_coop_burst_new.store(true, std::memory_order_relaxed); // announcement may already be here
+    }
+    if (enemy || partner.endpoint) {
         g_enemy_bottle.store(true, std::memory_order_release);
+    }
+}
+
+// At a projectile's launch (VR's hook; the flat one with `flat`): the hunter's own Molotov, an
+// enemy's bottle (VR only: the flat screen has no shot or lash of ours to burst it), and another
+// player's Molotov. Never from inside the air burst's own spawn (MolotovBurstTick and
+// CoopBurstTick hold g_flying_mutex around it, on this thread).
+void BottleLaunched(u8* p, bool flat) {
+    if (g_end_flight == nullptr || p == nullptr ||
+        g_burst_spawning.load(std::memory_order_relaxed) >= 0) {
+        return;
+    }
+    const s32 bullet = Read<s32>(p + OffsetPBullet);
+    const u32 owner = Read<u32>(p + OffsetPOwner);
+    const u32 hunter = g_player_handle.load(std::memory_order_relaxed);
+    const bool mine = owner == hunter;
+    // (The row is the mode-2 object's: read only once the mode is known to be 2.)
+    if (!(mine ? IsMolotov(bullet) : Q::GetQuickSettings().molotov_burst) ||
+        Read<s32>(p + OffsetPMode) != 2) {
+        return;
+    }
+    if (mine) {
+        // Independent IDs distinguish simultaneous throws by different hunters.
+        u64 id = 0;
+        if (hunter && CoopInSession() && Q::GetQuickSettings().molotov_burst &&
+            RAND_bytes(reinterpret_cast<u8*>(&id), sizeof(id)) != 1) {
+            id = 0;
+        }
+        RegisterMolotov(p, bullet, NowNs(), false, {}, id);
+        if (id) {
+            CoopSendBottle(bullet, Read3(p + OffsetPPos), id, true);
+        }
+        return;
+    }
+    const bool bottle = EnemyBottle(p, owner, hunter);
+    if (!bottle && !IsMolotov(bullet)) {
+        return;
+    }
+    const s64 now = NowNs();
+    const auto partner = hunter != 0 && (owner >> 28) == 1 && CoopInSession()
+                             ? CoopHunterRoutes(now).Find(owner)
+                             : Coop::PeerRoute{};
+    if (partner.endpoint || (bottle && !flat)) {
+        RegisterMolotov(p, bullet, now, !partner.endpoint, partner);
     }
 }
 
@@ -1177,7 +1238,10 @@ bool BurstFlying(Flying& f, const std::array<float, 3>& at, const Q::QuickSettin
     LOG_INFO(Core,
              "VR quick: BURST bullet {}{} at ({:.2f},{:.2f},{:.2f}), {} (hit filter {:#x} -> {}): "
              "bullet {} (its own child {}) {}{}{}{} [{}]",
-             f.bullet, f.enemy ? " (an enemy's bottle, the hunter's now)" : "", at[0], at[1],
+             f.bullet,
+             f.enemy ? " (an enemy's bottle, the hunter's now)"
+                     : f.partner.endpoint ? " (another player's bottle: our copy, for show)" : "",
+             at[0], at[1],
              at[2], how, filter, hit, burst, child,
              spawned ? "spawned in the air" : "NOT spawned",
              g_burst_owner != 0 ? fmt::format(", owner {:#x}", g_burst_owner) : std::string{},
@@ -1190,8 +1254,83 @@ bool BurstFlying(Flying& f, const std::array<float, 3>& at, const Q::QuickSettin
     return true;
 }
 
+// Announce the throw, then echo its ID when another hunter shoots or lashes it.
+void CoopSendBottle(s32 bullet, const std::array<float, 3>& at, u64 id, bool launch) {
+    if (!id || !CoopInSession()) {
+        return;
+    }
+    Coop::BottleBurst b{};
+    b.id = id;
+    b.launch = launch;
+    b.bullet = bullet;
+    b.pos = {at[0], at[1], at[2]};
+    std::array<u8, VR::Coop::BottleBurstWire> w{};
+    if (!VR::Coop::EncodeBottleBurst(b, w.data())) {
+        return;
+    }
+    for (int i = 0; i < 3; ++i) {
+        Libraries::Net::P2PSideSend(w.data(), static_cast<u32>(w.size()));
+    }
+    if (!launch) {
+        LOG_INFO(Core, "VR coop: another player's bottle (bullet {}) burst by us at ({:.2f},{:.2f},{:.2f})",
+                 bullet, at[0], at[1], at[2]);
+    }
+}
+
+std::mutex g_coop_burst_mutex;
+Coop::BottleInbox g_coop_bursts; // under g_coop_burst_mutex
+
+// The game thread (VR: the render tick; the flat screen: its own tick): a bottle another player
+// shot out of the air bursts here too, where he saw it. Ours (we threw it): the real burst and
+// fire, with our damage. A third player's: our copy, for show. Never an enemy's.
+void CoopBurstTick(s64 now) {
+    if (!g_coop_burst_new.load(std::memory_order_relaxed) ||
+        !g_coop_burst_new.exchange(false, std::memory_order_relaxed) || !g_end_flight ||
+        !Q::GetQuickSettings().molotov_burst) {
+        return;
+    }
+    std::scoped_lock lock{g_flying_mutex};
+    std::array<Coop::BottleInbox::Packet, g_flying.size()> todo{};
+    {
+        // No guest reads or game callbacks under the packet lock. Pair first even if a
+        // third hunter's burst arrived before the thrower's announcement.
+        std::lock_guard packets(g_coop_burst_mutex);
+        g_coop_bursts.Pair(g_flying, now);
+        for (size_t i = 0; i < g_flying.size(); ++i) {
+            const Flying& f = g_flying[i];
+            if (f.p && !f.enemy) {
+                g_coop_bursts.Take(f.throw_id, f.bullet, now, todo[i]);
+            }
+        }
+    }
+    for (size_t i = 0; i < g_flying.size(); ++i) {
+        const auto& e = todo[i].event;
+        if (!e.id) {
+            continue;
+        }
+        Flying& f = g_flying[i];
+        if (!StillFlying(f, now)) {
+            f = {};
+            continue;
+        }
+        const auto at = Read3(f.p + OffsetPPos);
+        const float dx = at[0] - e.pos.x, dy = at[1] - e.pos.y, dz = at[2] - e.pos.z;
+        const float dist2 = dx * dx + dy * dy + dz * dz;
+        if (!(dist2 <= Coop::BottleBurstReachM * Coop::BottleBurstReachM)) {
+            continue;
+        }
+        const std::array<float, 3> hit{e.pos.x, e.pos.y, e.pos.z};
+        std::memcpy(f.p + OffsetPPos, hit.data(), sizeof(float) * 3);
+        if (BurstFlying(f, hit, Q::GetQuickSettings(),
+                        fmt::format("shot out of the air by another player, {:.1f} m away ({:.0f} ms)",
+                                    std::sqrt(dist2), static_cast<float>(now - todo[i].ns) * 1e-6f))) {
+            f = {};
+        }
+    }
+}
+
 // The render tick: the whip's newest lash against the enemy bottles in flight (those only: his
-// own Molotov leaves his other hand beside the whip). Nothing while no enemy bottle flies.
+// own Molotov leaves his other hand beside the whip) and another player's. Nothing while none flies.
 void LashBottles(s64 now) {
     if (!g_enemy_bottle.load(std::memory_order_acquire)) {
         return;
@@ -1213,7 +1352,7 @@ void LashBottles(s64 now) {
     bool any = false;
     std::scoped_lock lock{g_flying_mutex};
     for (Flying& f : g_flying) {
-        if (f.p == nullptr || !f.enemy) {
+        if (f.p == nullptr || !(f.enemy || f.partner.endpoint)) {
             continue;
         }
         if (!StillFlying(f, now)) {
@@ -1225,10 +1364,18 @@ void LashBottles(s64 now) {
             continue;
         }
         const auto at = Read3(f.p + OffsetPPos);
+        if (f.partner.endpoint && !f.throw_id) {
+            continue; // no matching announcement, so no safe way to burst the real bottle
+        }
+        const u64 partner_id = f.partner.endpoint ? f.throw_id : 0;
+        const s32 bullet = f.bullet;
         if (VR::Deflect::LashReaches(chain.data(), lash.n, {at[0], at[1], at[2]},
                                      VR::Deflect::BottleSwatM) &&
             BurstFlying(f, at, s, "lashed by the whip's chain")) {
             f = {};
+            if (partner_id) {
+                CoopSendBottle(bullet, at, partner_id, false);
+            }
         }
     }
     if (!any) {
@@ -1301,6 +1448,7 @@ void MolotovBurstTick(s64 now) {
             QuickItemsGunShotAt(from, ray);
         }
     }
+    CoopBurstTick(now);
     LashBottles(now);
     if (g_gun_shot_serial.load(std::memory_order_acquire) == g_gun_shot_taken) {
         return;
@@ -1336,12 +1484,20 @@ void MolotovBurstTick(s64 now) {
         if (cos_off < cos_max) {
             continue;
         }
+        if (f.partner.endpoint && !f.throw_id) {
+            continue; // no matching announcement, so no safe way to burst the real bottle
+        }
+        const u64 partner_id = f.partner.endpoint ? f.throw_id : 0;
+        const s32 bullet = f.bullet;
         if (BurstFlying(f, at, s,
                         fmt::format("{:.1f} m out, {:.1f} deg off the shot ({:.0f} ms after it)",
                                     dist,
                                     std::acos(std::clamp(cos_off, -1.0f, 1.0f)) * 57.2957795f,
                                     static_cast<float>(now - shot.ns) * 1e-6f))) {
             f = {};
+            if (partner_id) {
+                CoopSendBottle(bullet, at, partner_id, false);
+            }
         }
     }
 }
@@ -1757,19 +1913,8 @@ void PS4_SYSV_ABI LaunchHook(u8* p, u8* saved_ymm) {
         return; // installed for melee_deflect alone (quick items off or not installed)
     }
     const s32 burst = g_burst_spawning.load(std::memory_order_relaxed);
-    // molotov_burst: his own Molotovs, and an enemy's bottles. Never from inside the air burst's
-    // own spawn (burst >= 0: MolotovBurstTick holds g_flying_mutex around it, on this thread).
-    if (g_end_flight != nullptr && p != nullptr && burst < 0) {
-        const s32 bullet = Read<s32>(p + OffsetPBullet);
-        const u32 owner = Read<u32>(p + OffsetPOwner);
-        const u32 hunter = g_player_handle.load(std::memory_order_relaxed);
-        const bool mine = owner == hunter;
-        // (The row is the mode-2 object's: read only once the mode is known to be 2.)
-        if ((mine ? IsMolotov(bullet) : Q::GetQuickSettings().molotov_burst) &&
-            Read<s32>(p + OffsetPMode) == 2 && (mine || EnemyBottle(p, owner, hunter))) {
-            RegisterMolotov(p, bullet, NowNs(), !mine);
-        }
-    }
+    // molotov_burst: his own Molotovs, an enemy's bottles, another player's Molotovs.
+    BottleLaunched(p, false);
     if (burst >= 0 && p != nullptr && Read<s32>(p + OffsetPBullet) == burst) {
         g_burst_owner = Read<u32>(p + OffsetPOwner); // (the burst tick's log; the same thread)
         WidenBurst(p, burst); // molotov_burst_radius_m
@@ -1911,8 +2056,8 @@ void PS4_SYSV_ABI LaunchHook(u8* p, u8* saved_ymm) {
                                     : std::string{" (kept at the palm)"});
     }
     // Locked on: the very gentle yaw assist (direction only, never range), from where it starts;
-    // not locked on, the same toward the candidate nearest the throw's heading
-    // (throw_assist_unlocked; not knives). Knives (knife_assist): the strong one, yaw and drop,
+    // unlocked bottles and stones pick by hand heading before movement is added.
+    // Knives (knife_assist): the strong one, yaw and drop,
     // toward the lock-on target or the candidate nearest the throw's line, locked on or not.
     float turn_deg = 0.0f;
     float off_deg = 0.0f;
@@ -1965,8 +2110,7 @@ void PS4_SYSV_ABI LaunchHook(u8* p, u8* saved_ymm) {
                        a.target_p[2] - position[2]};
         v = Q::YawAssist(v, to, locked_strength, cone, turn_deg, off_deg);
     } else if (cls != Q::ThrowClass::Knife && s.throw_assist_unlocked > 0.0f) {
-        // Not locked on (every throw but the knives): the same yaw-only turn toward the lock-on
-        // candidate whose heading is nearest the throw's (throw_assist_unlocked).
+        // Reuse the game's existing candidates for unlocked throws.
         std::array<Q::V3, 8> points{};
         int count = 0;
         for (u32 i = 0; i < a.candidates && i < a.candidate_p.size(); ++i) {
@@ -1974,18 +2118,31 @@ void PS4_SYSV_ABI LaunchHook(u8* p, u8* saved_ymm) {
             points[static_cast<size_t>(count++)] = {c[0], c[1], c[2]};
         }
         const Q::V3 from{position[0], position[1], position[2]};
-        float yaw_off = 0.0f;
-        const int pick = Q::PickYawTarget(v, from, points.data(), count, s.throw_assist_deg,
-                                          40.0f * a.scale, yaw_off);
-        if (pick >= 0) {
-            const Q::V3 to = points[static_cast<size_t>(pick)] - from;
-            v = Q::YawAssist(v, to, unlocked_strength, s.throw_assist_deg, turn_deg, off_deg);
+        int pick = -1;
+        if (Q::UsesReleaseHeading(cls)) {
+            Q::UnlockedAim aim{};
+            // Only predict the trajectory when we installed constant-gravity flight.
+            const Q::ThrowArc arc{a.scale, copied ? s.throw_gravity : 0.0f, cap.reach,
+                                  ThrowHeightM, a.throw_pitch_weight};
+            v = Q::UnlockedThrowAssist(v, capped, {a.release_xz[0], 0.0f, a.release_xz[1]},
+                                       from, points.data(), count, unlocked_strength,
+                                       s.throw_assist_deg, 40.0f * a.scale, aim, arc);
+            pick = aim.target;
+            off_deg = aim.off_deg;
+            turn_deg = aim.turn_deg;
+        } else {
+            pick = Q::PickYawTarget(v, from, points.data(), count, s.throw_assist_deg,
+                                    40.0f * a.scale, off_deg);
+            if (pick >= 0) {
+                const Q::V3 to = points[static_cast<size_t>(pick)] - from;
+                v = Q::YawAssist(v, to, unlocked_strength, s.throw_assist_deg, turn_deg, off_deg);
+            }
         }
         knife_text =
             pick < 0 ? fmt::format("no lock-on; unlocked assist: no candidate within {:.0f} deg "
                                    "({} candidate(s))",
                                    s.throw_assist_deg, a.candidates)
-                     : fmt::format("no lock-on; unlocked assist: nearest candidate {:.1f} m away, "
+                     : fmt::format("no lock-on; unlocked assist: candidate {:.1f} m away, "
                                    "{:.1f} deg off -> turned {:+.2f} deg ({:.2f}; {} "
                                    "candidate(s))",
                                    Q::Length(points[static_cast<size_t>(pick)] - from) / a.scale,
@@ -2776,6 +2933,13 @@ void Act(u8* player, const Pointers& p, const Q::Request& r) {
                     a.candidate_p[a.candidates++] = at;
                 }
                 e = Read<u8*>(e + OffsetLockNext);
+            }
+            if (a.candidates && Q::UsesReleaseHeading(cls.throw_class)) {
+                const auto hand = VR::Body::TrackingToWorld(
+                    {r.release_xz[0], 0.0f, r.release_xz[1]},
+                    have_anchor ? anchor.base_yaw : 0.0f, world_scale);
+                a.release_xz = {hand.x, hand.z};
+                a.throw_pitch_weight = r.throw_pitch_weight;
             }
         }
         g_armed.Store(a);
@@ -3911,7 +4075,7 @@ struct GoodsLook {
     float longest{0.10f};                    // metres (the hold ring)
     std::array<float, 3> lo{}, hi{};         // its parts' bounds (mesh metres): the belt's holder
 };
-GoodsLook GoodsLookOf(s32 goods, bool stored = false) {
+constexpr GoodsLook GoodsLookOf(s32 goods, bool stored = false) {
     using M = F::MeshId;
     // The tubes' chamber is the vial's (vr_syringe_mesh.h); the bottle's its body.
     constexpr float TubeBottom = 0.0352f, TubeTop = 0.1408f, TubeRadius = 0.0146f;
@@ -4906,56 +5070,89 @@ VR::Body::Vec3 HeldGloveOffset(s32 armor, bool eye) {
     }
 }
 
-// Co-op: the quick item another player holds, in his hunter's fist (CoopRemoteHeld): the game's
-// own model of it, or ours, placed as BuildHeld places it in your own hand, with none of the hand's
-// own state (no ring, no liquid's slosh, no use effects) and not carried with your hand.
+constexpr s32 MusicBoxModel = 11012;
+constexpr VR::Body::Vec3 MusicBoxMid{.0175745f, .01475f, .033567f};
+
+// Use the same grip as the local special renderers, without driving their interaction state.
+constexpr s32 RemoteModel(s32 goods, const Q::HeldLook& look) {
+    return goods == VR::MusicBox::Goods ? MusicBoxModel : look.model;
+}
+
+constexpr GoodsLook RemoteGoodsLook(s32 goods) {
+    if (const auto rub = RubLookOf(goods); rub.mesh != F::MeshId::Count) {
+        return {{{{rub.mesh}}}, 1};
+    }
+    // Belt/X vials use VialInHand instead. Only a generic quick-slot vial needs this mesh.
+    return GoodsLookOf(goods, goods == 1000);
+}
+
+static_assert([] {
+    for (const auto goods : Q::QuickUsableGoods) {
+        if (RemoteModel(goods, Q::HeldLookOf(goods)) <= 0 && RemoteGoodsLook(goods).count == 0)
+            return false;
+    }
+    return true;
+}(), "Every usable item needs a co-op hand model");
+
+// Co-op: another hunter's left palm. Never apply our own hand carry, glow or use effects.
 void BuildRemoteHeld(F::List& list, const Mapping& map, const std::array<float, 12>& m, s32 goods) {
     const Q::HeldLook look = TunedLook(goods);
-    const float k = look.scale * Q::GetQuickSettings().held_scale;
-    const VR::Body::Vec3 dx = VR::Body::Normalize(VR::Body::Vec3{m[0], m[4], m[8]});
-    const VR::Body::Vec3 dy = VR::Body::Normalize(VR::Body::Vec3{m[1], m[5], m[9]});
-    const VR::Body::Vec3 dz = VR::Body::Normalize(VR::Body::Vec3{m[2], m[6], m[10]});
-    const VR::Body::Vec3 origin{m[3], m[7], m[11]};
-    if (!VR::Body::IsFinite(origin) || !VR::Body::IsFinite(dx) || !VR::Body::IsFinite(dy) ||
-        !VR::Body::IsFinite(dz) || !(k > 0.0f) || !(k < 20.0f)) {
+    const float scale = Q::GetQuickSettings().held_scale;
+    const float k = look.scale * scale;
+    const auto frame = Q::ItemFrameOf(m, look, scale);
+    if (!VR::Body::IsFinite(frame.origin) || !VR::Body::IsFinite(frame.x) ||
+        !VR::Body::IsFinite(frame.y) || !VR::Body::IsFinite(frame.z) || !(k > 0.0f && k < 20.0f)) {
         return;
     }
-    const VR::Body::Vec3 centre_d{Q::GripCentre[0] + look.side_m, Q::GripCentre[1] + look.lift_m,
-                                  Q::GripCentre[2] + look.out_m};
-    const auto to_world_dir = [&](VR::Body::Vec3 d) { return dx * d.x + dy * d.y + dz * d.z; };
-    const float deg = 3.14159265f / 180.0f;
-    const VR::Body::Quat turn = VR::Body::AxisAngle({1.0f, 0.0f, 0.0f}, look.pitch_deg * deg) *
-                                VR::Body::AxisAngle({0.0f, 0.0f, 1.0f}, look.roll_deg * deg) *
-                                VR::Body::AxisAngle({0.0f, 1.0f, 0.0f}, look.yaw_deg * deg);
-    const VR::Body::Vec3 hold_d =
-        VR::Body::Rotate(turn, {look.hold_x * k, look.hold_y * k, look.hold_z * k});
-    const VR::Body::Vec3 at = origin + to_world_dir(centre_d - hold_d);
-    const Q::V3 c = map.WorldToView(at);
-    std::array<Q::V3, 3> cols{};
-    for (int a = 0; a < 3; ++a) {
-        const VR::Body::Vec3 axis = VR::Body::Rotate(
-            turn, {a == 0 ? 1.0f : 0.0f, a == 1 ? 1.0f : 0.0f, a == 2 ? 1.0f : 0.0f});
-        cols[static_cast<size_t>(a)] = map.DirToView(to_world_dir(axis)) * k;
-    }
-    F::Item item{};
-    item.mv = {cols[0].x, cols[1].x, cols[2].x, c.x,       cols[0].y, cols[1].y,
-               cols[2].y, c.y,       cols[0].z, cols[1].z, cols[2].z, c.z};
+    F::Item item = MakeItem(F::MeshId::Model, map.WorldToView(frame.origin), map.DirToView(frame.x),
+                            map.DirToView(frame.y), map.DirToView(frame.z), k, k, k);
+    const s32 model = RemoteModel(goods, look);
     static s32 told = -1;
-    const bool have_model = look.model > 0 && VR::Assets::GetModel(look.model) != nullptr;
-    const GoodsLook goods_look = GoodsLookOf(goods);
+    const bool have_model = model > 0 && VR::Assets::GetModel(model) != nullptr;
+    [[maybe_unused]] const auto first = list.count;
     if (have_model) {
-        item.mesh = F::MeshId::Model;
         item.tex = F::Tex::Model;
-        item.tex_key = static_cast<u32>(look.model);
+        item.tex_key = static_cast<u32>(model);
         item.shade = F::Shade::Model;
         item.color = {1.0f, 1.0f, 1.0f, 1.0f};
         list.Add(item);
+    } else if (goods == VR::MusicBox::Goods) {
+        // Same wooden case as the local fallback, without the lid or moving crank.
+        const VR::MusicBox::Geometry g{};
+        const auto centre = frame.origin + (frame.x * MusicBoxMid.x + frame.y * MusicBoxMid.y +
+                                             frame.z * MusicBoxMid.z) * k;
+        auto box = MakeItem(F::MeshId::Plaque, map.WorldToView(centre), map.DirToView(frame.x),
+                            map.DirToView(frame.y), map.DirToView(frame.z), g.width_m * k,
+                            g.height_m * k, g.depth_m * k);
+        box.shade = F::Shade::Lit;
+        box.color = Linear(0.17f, 0.085f, 0.035f);
+        list.Add(box);
     } else {
+        const GoodsLook goods_look = RemoteGoodsLook(goods);
         for (int i = 0; i < goods_look.count; ++i) {
             const GoodsPart& part = goods_look.parts[static_cast<size_t>(i)];
             item.mesh = part.mesh;
             item.tex = F::Tex::None;
-            if (part.icon != 0) {
+            if (i == goods_look.liquid) {
+                // Its glass and what is in it, as in the holder's own hand (BuildHeld), at rest:
+                // the surface level with the world, as full as the item comes (his sips and
+                // its slosh are not sent). Without this the bottle was one flat-coloured solid
+                // (the mock, 2026-12-16).
+                namespace L = VR::Held::Liquid;
+                const L::V3 normal{frame.x.y, frame.y.y, frame.z.y};
+                const bool beer = goods == VR::ColdOne::Goods;
+                const float half = 0.5f * (goods_look.top - goods_look.bottom);
+                const float distance = L::Plane(normal, goods_look.radius, half, goods_look.fill);
+                item.shade = F::Shade::Syringe;
+                item.color = {normal[0], normal[1], normal[2], distance};
+                item.uv = {goods_look.bottom, goods_look.top,
+                           beer ? VR::ColdOne::Ripple(0.0f, 0.0f) : goods_look.radius,
+                           goods_look.fill};
+                item.emissive = {0.0f, 0.0f, 0.0f, look.hold_y};
+                if (beer) {
+                    item.uv[0] = item.uv[1] = 0.0f; // (no eye in it: PutColdOneEye's "none")
+                }
+            } else if (part.icon != 0) {
                 ShadeAsPicture(item, part);
             } else {
                 item.shade = F::Shade::Goods;
@@ -4969,7 +5166,7 @@ void BuildRemoteHeld(F::List& list, const Mapping& map, const std::array<float, 
     if (told != goods) {
         told = goods;
         LOG_INFO(Core, "VR coop: another player's quick item {} is drawn in his hand ({})", goods,
-                 have_model ? "the game's model" : goods_look.count > 0 ? "our model" : "no model of it: nothing");
+                 have_model ? "the game's model" : list.count > first ? "our model" : "nothing drawn");
     }
 }
 
@@ -6184,7 +6381,6 @@ void InstallSoundTrace() {
 // a small wooden box where it is not loaded; and our brass crank on its side toward the right hand
 // at the angle the presenter turned it to (the hand on it, or where it was left), its knob
 // brighter while the right hand holds it and the box glowing warm for a moment when it plays.
-constexpr s32 MusicBoxModel = 11012;
 s32 g_music_box_logged = 0; // the model's bounds (once)
 
 void BuildMusicBox(F::List& list, const Mapping& map, const VR::MusicBox::Scene& mb, s64 now,
@@ -6198,7 +6394,7 @@ void BuildMusicBox(F::List& list, const Mapping& map, const VR::MusicBox::Scene&
         ? VR::Body::Vec3{.5f*(model->min[0]+model->max[0]),
                         .5f*(model->min[1]+model->max[1]),
                         .5f*(model->min[2]+model->max[2])}
-        : VR::Body::Vec3{.0175745f, .01475f, .033567f};
+        : MusicBoxMid;
     const auto centre = attachment.origin +
         (attachment.x*mid.x + attachment.y*mid.y + attachment.z*mid.z)*k_model;
     const auto track_origin = map.ToTracking(attachment.origin);
@@ -7564,6 +7760,8 @@ void AddBladeShine(F::List& list, const Mapping& map, u8* chr, const VR::DualBla
 void PS4_SYSV_ABI CoopFlatLaunch(u8* p, u8*) {
     if (p != nullptr) {
         CoopRemoteLaunch(p);
+        // Our own Molotov and another player's: one of them may shoot it out of the air.
+        BottleLaunched(p, true);
         // The flat screen with our graphics: an explosion parts the fog as in VR (three loads a
         // launch while the fog is not listening). This hook is never installed in VR.
         if (VR::GraphicsOn()) {
@@ -7607,6 +7805,11 @@ void InstallFlatCoopLaunch(u64 base, u64 size) {
     if (g_launch_hook || module == nullptr || size < LaunchCtxRva + LaunchCtxSig.size() ||
         std::memcmp(module + LaunchCtxRva, LaunchCtxSig.data(), LaunchCtxSig.size()) != 0) {
         return; // installed already, or not the code we know
+    }
+    // (The game's end of a flight: our Molotov bursts where another player shot it, CoopBurstTick.)
+    if (g_end_flight == nullptr && size > EndFlightRva + EndFlightSig.size() &&
+        std::memcmp(module + EndFlightRva, EndFlightSig.data(), EndFlightSig.size()) == 0) {
+        g_end_flight = reinterpret_cast<EndFlightFn>(module + EndFlightRva);
     }
     u8* const site = module + LaunchRva;
     if (!Hook::MakeWritable(site, LaunchLen)) {
@@ -7662,7 +7865,27 @@ bool CoopLaunchPacket(u32 addr, u16 port, s64 peer_since, const u8* data, size_t
     return true;
 }
 
+bool CoopBurstPacket(u32 addr, u16 port, s64 peer_since, const u8* data, size_t size) {
+    VR::Coop::BottleBurst b{};
+    if (!VR::Coop::DecodeBottleBurst(data, size, b)) {
+        return false;
+    }
+    if (IsMolotov(b.bullet)) {
+        const Coop::PeerRoute sender{(static_cast<u64>(addr) << 16) | port, peer_since};
+        std::lock_guard lock(g_coop_burst_mutex);
+        if (g_coop_bursts.Receive(b, sender, NowNs())) {
+            g_coop_burst_new.store(true, std::memory_order_relaxed);
+        }
+    }
+    return true;
+}
+
 void CoopLaunchTick() {
+    // The flat screen (and a headset whose quick items did not install) has no render tick of
+    // ours: a bottle another player shot bursts from here.
+    if (!g_ready) {
+        CoopBurstTick(NowNs());
+    }
     if (g_coop_launch_new.load(std::memory_order_relaxed) == 0 ||
         g_coop_launch_new.exchange(0, std::memory_order_relaxed) == 0) {
         return; // the usual case: one load
@@ -8171,11 +8394,14 @@ void QuickItemsRenderTick(u64 record_id, const float* rows, const float* positio
         static s64 said_ns = 0;
         const bool holding = held_mesh && scene.held_goods == Beer::Goods;
         if (holding && !held) {
-            VR::ItemAudio::Play(VR::ItemAudio::Fizz, now);
+            // The held mesh can reappear after a brief tracking interruption.
+            if (scene.cold_one_level > 0.0f) {
+                VR::ItemAudio::Play(VR::ItemAudio::Fizz, now);
+                LOG_INFO(Core, "VR Great Cold One: opened (its hiss)");
+            }
             gulps = scene.cold_one_gulps;
             said = scene.cold_one_fizz;
             said_ns = now;
-            LOG_INFO(Core, "VR Great Cold One: opened (its hiss)");
         } else if (holding) {
             if (scene.cold_one_gulps > gulps && scene.cold_one_gulps <= Beer::Swallows.size()) {
                 const auto& sip = Beer::Swallows[scene.cold_one_gulps - 1];

@@ -18,10 +18,17 @@ struct Lease {
     u32 seconds{};
     bool no_reply{};
     std::string_view failure{}; // local diagnostic, never router-supplied text
+    int result{}; // protocol result code, never router-supplied strings
     std::string_view Problem() const {
+        if (!failure.empty())
+            return failure;
         if (no_reply)
             return "no router reply";
-        return failure.empty() ? "no verified short lease" : failure;
+        if (port && port < 1024)
+            return "reserved external port";
+        if (port && (seconds < 30 || seconds > Lifetime))
+            return "lease outside 30-300 seconds";
+        return "no verified short lease";
     }
     // A transient loss can justify one quick retry, never a lease extension.
     bool RetryRenewal(bool retried, s64 now, s64 expires) const {
@@ -56,11 +63,10 @@ Lease MapUpnp(u16 port, Query query, Add add) {
         return {.failure = "port already in use"};
     if (before.state != Entry::Missing && before.state != Entry::Owned)
         return {.failure = "cannot verify port ownership"};
-    if (!add(Lifetime)) {
-        return {};
-    }
+    if (!add(Lifetime))
+        return {.failure = "UPnP add failed"};
     const auto after = query();
-    return after.state == Entry::Owned ? Lease{port, after.seconds} : Lease{};
+    return after.state == Entry::Owned ? Lease{port, after.seconds} : Lease{.failure = "UPnP verification failed"};
 }
 
 // PCP (RFC 6887 MAP) and NAT-PMP (RFC 6886), IPv4 UDP only. The gateway
@@ -102,6 +108,34 @@ inline bool UsableGateway(Ip lan, Ip source, Ip gateway) {
     return source == lan && Private(lan) && Private(gateway) && gateway != lan;
 }
 
+// RFC 6887 sections 7 and 8. Ignore unknown response options, but never
+// accept a truncated option, missing alignment padding or an oversized packet.
+constexpr size_t MaxPcpSize = 1100;
+inline bool ValidMapOptions(std::span<const u8> reply) {
+    if (reply.size() < 60 || reply.size() > MaxPcpSize)
+        return false;
+    auto options = reply.subspan(60);
+    while (!options.empty()) {
+        if (options.size() < 4 || !options[0])
+            return false;
+        const size_t size = 4 + ((Read16(options.data() + 2) + 3u) & ~3u);
+        if (size > options.size())
+            return false;
+        options = options.subspan(size);
+    }
+    return true;
+}
+
+// One bounded retransmission of the identical initial MAP (including nonce).
+// Renewals have their own expiry-aware retry. Never retry a refusal or I/O error.
+template <typename Exchange>
+auto InitialMap(Exchange exchange, bool renewal, const bool& timed_out) {
+    auto reply = exchange();
+    if (!renewal && reply.empty() && timed_out)
+        reply = exchange();
+    return reply;
+}
+
 // Exchange returns the received bytes, or an empty span on timeout.
 template <typename Exchange>
 Lease MapGateway(const Request& r, Exchange exchange, bool& pmp, u16 previous = 0) {
@@ -124,27 +158,34 @@ Lease MapGateway(const Request& r, Exchange exchange, bool& pmp, u16 previous = 
         if (reply.empty())
             return {.no_reply = true};
         // Only downgrade on an explicit NAT-PMP unsupported-version response.
-        if (reply.size() == 8 && reply[0] == 0 && reply[1] == 129 && Read16(&reply[2]) == 1) {
+        // RFC 6886 section 3.5 specifies 0. Some gateways echo MAP | 0x80.
+        if (reply.size() == 8 && reply[0] == 0 && (reply[1] == 0 || reply[1] == 129) &&
+            Read16(&reply[2]) == 1) {
             pmp = true;
         } else {
-            if (reply.size() >= 24 && reply[0] == 2 && reply[1] == 129 && reply[3] == 2)
-                return {.failure = "router denied permission"};
-            if (reply.size() != 60 || reply[0] != 2 || reply[1] != 129 || reply[3] != 0 ||
-                std::memcmp(&reply[24], &req[24], 18) || std::memcmp(&reply[44], &req[44], 16)) {
-                return {};
-            }
+            if (reply.size() < 24 || reply[0] != 2 || reply[1] != 129)
+                return {.failure = "unexpected PCP response"};
+            if (reply[3] != 0)
+                return {.failure = reply[3] == 2 ? "router denied permission" : "PCP MAP refused",
+                        .result = reply[3]};
+            if (!ValidMapOptions(reply))
+                return {.failure = "invalid PCP MAP size or options"};
+            if (std::memcmp(&reply[24], &req[24], 18))
+                return {.failure = "PCP nonce, protocol or internal port mismatch"};
+            if (std::memcmp(&reply[44], &req[44], 16))
+                return {.failure = "router and STUN report different public addresses"};
             return {Read16(&reply[42]), Read32(&reply[4])};
         }
     }
     const auto ip = exchange(std::array<u8, 2>{});
     if (ip.empty())
-        return {.no_reply = true};
+        return {.no_reply = true, .failure = "no NAT-PMP address reply"};
     if (ip.size() != 12 || ip[0] || ip[1] != 128)
-        return {};
+        return {.failure = "invalid NAT-PMP address response"};
     if (Read16(&ip[2]) == 2)
-        return {.failure = "router denied permission"};
+        return {.failure = "router denied permission", .result = 2};
     if (Read16(&ip[2]))
-        return {};
+        return {.failure = "NAT-PMP address refused", .result = Read16(&ip[2])};
     if (std::memcmp(&ip[8], r.pub.data(), 4))
         return {.failure = "router and STUN report different public addresses"};
     std::array<u8, 12> req{0, 1};
@@ -155,10 +196,11 @@ Lease MapGateway(const Request& r, Exchange exchange, bool& pmp, u16 previous = 
     if (reply.empty())
         return {.no_reply = true};
     if (reply.size() == 16 && !reply[0] && reply[1] == 129 && Read16(&reply[2]) == 2)
-        return {.failure = "router denied permission"};
+        return {.failure = "router denied permission", .result = 2};
     if (reply.size() != 16 || reply[0] || reply[1] != 129 || Read16(&reply[2]) ||
         Read16(&reply[8]) != r.port) {
-        return {};
+        return {.failure = "invalid or refused NAT-PMP mapping",
+                .result = reply.size() == 16 ? Read16(&reply[2]) : 0};
     }
     return {Read16(&reply[10]), Read32(&reply[12])};
 }

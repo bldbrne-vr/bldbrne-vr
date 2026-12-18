@@ -13,48 +13,32 @@
 #include <cmath>
 #include <cstddef>
 
-// Lean to dodge (experimental, standing play, off by default: vr.ini lean_dodge=1). A quick
-// sideways or backward lean or step of the head is a dodge: the headset's horizontal speed at
-// least `speed` for `hold_s`, at least `dist_m` of travel within `window_s`, while the head is
-// not turning (yaw rate below `max_yaw_rate`), the right stick is centred, no swing is in progress
-// and the dodge button is not held. Forward leans never count. The caller sends the left stick in
-// the lean direction (relative to the current view) and one Circle press a game frame later.
-// One dodge per lean; then `cooldown_s`.
+// The optional quickstep requires sustained speed and sends a stick direction and Circle.
+// In-place protection starts with a short lean and can grow into a full or long lean.
+// A duck has its own detector and shares the protection cooldown.
 //
 // Pure (no OpenXR or emulator dependencies) so unit tests can drive it
 // (tests/test_lean_dodge.cpp). Conventions: OpenXR LOCAL space (+x right, +y up, +z back),
 // meters, radians, seconds; the stick is +x right, +y forward.
 namespace VR::Lean {
 
-inline constexpr float DefaultSpeed = 0.895f; // m/s of horizontal head motion for a full lean
-
-// The early lean (Config::early_hold_s > 0; lean i-frames): the same speed held EarlyHoldS with
-// EarlyDistM of travel, through the same gates, is Output::early, once per lean, before the full
-// lean's fire: a short grant at once (EarlyMs), which the full lean extends (the user,
-// 2026-11-20: "register sooner ... shorter invincibility and extend it if we lean more").
-// Since 2026-11-29 it takes less than the full lean (the user: "trigger for 0.1m/s less speed and
-// 0.5cm less distance (at least the first part of it that is shorter, and then if we keep leaning
-// towards more direction with good speed to get the rest of the bonus?)"): its own speed, lower by
-// EarlySpeedLess (Config::early_speed), and 4.5 cm (5 before). The full lean is as it was: its own
-// speed, held its own time, its own distance.
+inline constexpr float DefaultSpeed = 0.875f;
+inline constexpr float DefaultDistance = 0.10f;
 inline constexpr float EarlyHoldS = 0.030f;
-inline constexpr float EarlyDistM = 0.045f;
-inline constexpr float EarlySpeedLess = 0.10f; // m/s under the full lean's speed
-inline constexpr float BackEarlySpeedLess = 0.08f; // extra allowance for an early rearward lean
-inline constexpr unsigned EarlyMs = 100; // (120 for one build; the user: "100ms")
-
-// The early lean's speed for a full lean's `speed`.
-[[nodiscard]] constexpr float EarlySpeedOf(float speed) {
-    return speed - EarlySpeedLess > 0.3f ? speed - EarlySpeedLess : 0.3f;
-}
-
-// The long lean (Config::extra_dist_m > 0; lean i-frames): a lean that has fired and goes on, at
-// the lean's own speed (the early lean's is enough), to ExtraDistM more travel than the full lean
-// takes, through the same gates, is Output::extra, once per lean, after the fire: ExtraMs more
-// (the user, 2026-11-29: "a third bonus, 80ms more, for +3cm of extra total travel (with lower
-// speed is fine) after reaching the 280ms target").
-inline constexpr float ExtraDistM = 0.033f; // (0.03 for one build; the user: "14.3cm")
+inline constexpr float EarlyDistM = 0.050f;
+// Within 30 degrees of straight back, allow a slightly slower start while keeping
+// a 0.70 m/s recoil below the ordinary early threshold (0.715 m/s by default).
+// Full and long leans still need more speed than sideways leans.
+inline constexpr float BackEarlySpeedLess = 0.035f;
+inline constexpr float BackFullSpeedMore = 0.04f;
+inline constexpr unsigned EarlyMs = 90;
+inline constexpr float ExtraDistM = 0.035f;
 inline constexpr unsigned ExtraMs = 80;
+inline constexpr float ProtectionYawRate = 2.18166156f; // 125 degrees/s
+
+[[nodiscard]] constexpr float EarlySpeedOf(float speed) {
+    return std::max(0.3f, speed - 0.125f);
+}
 
 struct Config {
     float early_hold_s{0.0f};    // the early lean (0: none)
@@ -62,13 +46,30 @@ struct Config {
     float early_speed{0.0f};     // ... its own speed, under `speed` (0: the full lean's)
     float extra_dist_m{0.0f};    // the long lean: this much more travel than dist_m (0: none)
     float speed{DefaultSpeed};   // m/s, headset horizontal speed ...
-    float hold_s{0.080f};        // ... held this long
+    float hold_s{0.080f};        // ... averaged for protection, sustained for a quickstep
     float dist_m{0.15f};         // horizontal travel ...
     float window_s{0.250f};      // ... within this window
     float max_yaw_rate{1.5708f}; // rad/s (90 deg/s): a turning head is not a lean
     float cooldown_s{0.6f};
     float forward_deg{50.0f}; // leans within this angle of the view's forward are ignored
     float stick_dead{0.3f};   // the right stick counts as centred below this
+};
+
+// Both hands feed the same guard. Only an ordinary grant arms cancellation.
+// A committed window renews the guard while open, but cuts a given lean or duck only once.
+struct Counterattack {
+    double blocked_until{-1.0};
+    bool ordinary{};
+    void OnGrant(bool granted, bool blade_equipped) {
+        ordinary = granted && !blade_equipped;
+    }
+    bool Commit(double now, bool keep_iframes) {
+        blocked_until = now + 0.20;
+        const bool cut = ordinary && !keep_iframes;
+        ordinary = false;
+        return cut;
+    }
+    bool Blocks(double now) const { return now < blocked_until; }
 };
 
 struct Input {
@@ -104,13 +105,24 @@ public:
     static constexpr size_t Capacity = 128;
     static constexpr float YawTau = 0.030f; // yaw-rate smoothing
 
-    Output Update(const Input& in, const Config& cfg, float ordinary_speed = 0.f) {
+    Output Update(const Input& in, const Config& cfg) {
         Output out{};
-        if (!in.enabled || !in.head_ok) {
+        if (!in.enabled || !in.head_ok || !std::isfinite(in.t) ||
+            !std::isfinite(in.x) || !std::isfinite(in.z) ||
+            !std::isfinite(in.fwd_x) || !std::isfinite(in.fwd_z)) {
             EndLean(out);
             count = 0;
             have_yaw = false;
+            yaw_rate = 0.f;
             return out;
+        }
+        if (have_yaw && in.t == last_t) return out;
+        if (have_yaw && (in.t < last_t || in.t - last_t > 0.080)) {
+            // Never interpolate across a stalled or restarted tracking stream.
+            EndLean(out);
+            count = 0;
+            have_yaw = false;
+            yaw_rate = 0.f;
         }
         // Yaw rate (finite difference of the forward's heading, smoothed).
         const float yaw = std::atan2(-in.fwd_x, -in.fwd_z);
@@ -146,7 +158,7 @@ public:
         }
 
         float motion_x = 0.0f, motion_z = 0.0f, speed = 0.0f;
-        if (in.velocity_ok) {
+        if (in.velocity_ok && std::isfinite(in.vx) && std::isfinite(in.vz)) {
             motion_x = in.vx;
             motion_z = in.vz;
             speed = std::hypot(motion_x, motion_z);
@@ -157,13 +169,17 @@ public:
             motion_z = b.z - a.z;
             speed = std::hypot(motion_x, motion_z) / static_cast<float>(b.t - a.t);
         }
-        // A lean lasts while the head keeps the early lean's speed (with no early lean, or none
-        // of its own: the full lean's). The full lean's hold counts only the time at its own speed:
-        // dipping under it starts that hold again, the lean (and its early grant) goes on.
+        // A lean already under way may slow towards its end. Full and long still
+        // require forward progress along the original lean and their own average.
+        const bool finishing = cfg.early_hold_s > 0.f && (early_fired || fired) && speed >= 0.45f;
         const float lean_speed = cfg.early_hold_s > 0.0f && cfg.early_speed > 0.0f
                                      ? std::min(cfg.early_speed, cfg.speed)
                                      : cfg.speed;
-        if (speed < lean_speed) {
+        if (finishing && motion_x * lean_x + motion_z * lean_z <= 0.f) {
+            EndLean(out);
+            return out;
+        }
+        if (speed < lean_speed && !finishing) {
             if (fired || cfg.early_hold_s <= 0.f || cfg.early_speed <= 0.f ||
                 speed < std::max(0.3f, lean_speed - BackEarlySpeedLess) ||
                 !ClearlyBack(-(motion_x * in.fwd_x + motion_z * in.fwd_z),
@@ -176,14 +192,7 @@ public:
         if (lean_since < 0.0) {
             lean_since = in.t;
         }
-        if (speed < cfg.speed) {
-            fast_since = -1.0;
-        } else if (fast_since < 0.0) {
-            fast_since = in.t;
-        }
-        const bool full_time = fast_since >= 0.0 && in.t - fast_since >= cfg.hold_s;
-        if (ordinary_speed <= 0.f || speed < ordinary_speed) ordinary_since = -1.0;
-        else if (ordinary_since < 0.0) ordinary_since = in.t;
+        const bool full_time = in.t - lean_since >= cfg.hold_s;
         const bool early_time = cfg.early_hold_s > 0.0f && !early_fired &&
                                 in.t - lean_since >= cfg.early_hold_s;
         const bool extra_time = fired && !extra_fired && cfg.extra_dist_m > 0.0f;
@@ -199,13 +208,14 @@ public:
             }
             const float ex = in.x - samples[i].x;
             const float ez = in.z - samples[i].z;
-            const float d = std::hypot(ex, ez);
+            const float d = ex * ex + ez * ez;
             if (d > dist) {
                 dist = d;
                 dx = ex;
                 dz = ez;
             }
         }
+        dist = std::sqrt(dist);
         // The lean direction in the view's frame: forward = the headset's flattened forward,
         // right = forward x up.
         const float fl = std::hypot(in.fwd_x, in.fwd_z);
@@ -218,12 +228,15 @@ public:
         out.dist = dist;
         out.yaw_rate = yaw_rate;
         out.angle_deg = angle;
+        if (cfg.early_hold_s > 0.f && motion_x * dx + motion_z * dz <= 0.f) return out;
         if (extra_time) {
             // The long lean: fired, still going, that much further (the fire's gates but its hold
             // and its cooldown: it is the same lean).
             if (dist >= cfg.dist_m + cfg.extra_dist_m && yaw_rate < cfg.max_yaw_rate &&
                 std::abs(in.look_x) < cfg.stick_dead && std::abs(in.look_y) < cfg.stick_dead &&
-                !in.swing && !in.circle_held && std::abs(angle) >= cfg.forward_deg) {
+                !in.swing && !in.circle_held && std::abs(angle) >= cfg.forward_deg &&
+                DirectionalSpeed(in, cfg.hold_s, dx, dz, dist) >=
+                    lean_speed + (ClearlyBack(-sy, sx) ? BackFullSpeedMore : 0.f)) {
                 extra_fired = true;
                 out.extra = true;
                 out.stick_x = sx;
@@ -231,7 +244,6 @@ public:
             }
             return out;
         }
-        candidate = out;
 
         // The early lean: everything but the full lean's hold and distance (its own, shorter).
         if (early_time && !early_fired && dist >= cfg.early_dist_m && yaw_rate < cfg.max_yaw_rate &&
@@ -240,6 +252,8 @@ public:
             std::abs(in.look_x) < cfg.stick_dead && std::abs(in.look_y) < cfg.stick_dead &&
             !in.swing && !in.circle_held && in.t - last_fire >= cfg.cooldown_s &&
             std::abs(angle) >= cfg.forward_deg) {
+            lean_x = dx;
+            lean_z = dz;
             early_fired = true;
             last_fire = in.t; // (its cooldown; the full lean of the same lean still extends it)
             out.early = true;
@@ -249,6 +263,14 @@ public:
         }
         if (!full_time) {
             return out;
+        }
+        if (cfg.early_hold_s > 0.f) {
+            // Measure progress along the lean. Side-to-side jitter must not add up to
+            // a full dodge, and a return to centre must not upgrade the outgoing lean.
+            out.speed = DirectionalSpeed(in, cfg.hold_s, dx, dz, dist);
+            if (out.speed < cfg.speed + (ClearlyBack(-sy, sx) ? BackFullSpeedMore : 0.f)) {
+                return out;
+            }
         }
         const char* refused = nullptr;
         if (dist < cfg.dist_m) {
@@ -267,9 +289,12 @@ public:
             refused = "forward";
         }
         if (refused != nullptr) {
+            candidate = out;
             rejected = refused; // still leaning: a later frame may pass
             return out;
         }
+        lean_x = dx;
+        lean_z = dz;
         fired = true;
         rejected = nullptr;
         last_fire = in.t;
@@ -281,9 +306,6 @@ public:
 
     void Reset() {
         *this = Detector{};
-    }
-    bool MetOrdinaryHold(double now, float hold_s) const {
-        return ordinary_since >= 0.0 && now - ordinary_since >= hold_s;
     }
 
 private:
@@ -298,6 +320,22 @@ private:
         float x, z;
     };
 
+    // Interpolate the edge of the window so every refresh rate uses the same duration.
+    float DirectionalSpeed(const Input& in, float window, float dx, float dz, float dist) const {
+        if (count < 2 || dist <= 0.f || window <= 0.f) return 0.f;
+        const double start = in.t - window;
+        for (size_t i = count - 1; i > 0; --i) {
+            const Sample& a = samples[i - 1];
+            if (a.t > start) continue;
+            const Sample& b = samples[i];
+            const float f = static_cast<float>((start - a.t) / (b.t - a.t));
+            const float x = in.x - (a.x + f * (b.x - a.x));
+            const float z = in.z - (a.z + f * (b.z - a.z));
+            return (x * dx + z * dz) / (dist * window);
+        }
+        return 0.f;
+    }
+
     // The speed fell: a lean that was refused on every frame reports its last refusal.
     void EndLean(Output& out) {
         if (lean_since >= 0.0 && !fired && rejected != nullptr) {
@@ -307,8 +345,6 @@ private:
         }
         lean_since = -1.0;
         last_eased_back = -1.0;
-        fast_since = -1.0;
-        ordinary_since = -1.0;
         fired = false;
         early_fired = false;
         extra_fired = false;
@@ -321,10 +357,9 @@ private:
     float last_yaw{0.0f};
     double last_t{0.0};
     float yaw_rate{0.0f};
+    float lean_x{}, lean_z{}; // last recognized stage, in LOCAL space
     double lean_since{-1.0}; // this lean's start: at the early lean's speed or more
     double last_eased_back{-1.0}; // a sideways lean must earn its own unassisted hold
-    double fast_since{-1.0}; // ... at the full lean's speed since then, without a dip (-1: not)
-    double ordinary_since{-1.0};
     bool fired{false};
     bool early_fired{false}; // this lean's early one (Config::early_hold_s)
     bool extra_fired{false}; // this lean's long one (Config::extra_dist_m)
@@ -339,11 +374,10 @@ private:
 // `dist_m` below its highest point within `window_s`, with no swing in progress. One per drop: the
 // next waits until this one has ended (the average speed under half of `speed`). The caller's
 // cooldown is the lean i-frames' own (lean_iframes_cooldown_ms), shared by both.
+inline constexpr float DefaultDuckSpeed = 1.24f;
+inline constexpr unsigned DefaultDuckMs = 160;
 struct DuckConfig {
-    // m/s down, on average over ... (1.0 until 2026-10-27: bending to look low fired it, the
-    // user's "fires too easily"; then 1.3 until 2026-11-20, "a tiny tiny bit easier to trigger";
-    // vr.ini duck_speed)
-    float speed{1.27f};
+    float speed{DefaultDuckSpeed}; // m/s down, averaged over hold_s
     float hold_s{0.060f};   // ... this long
     float dist_m{0.18f};    // below the highest point ... (15 cm until 2026-10-26: the user's 18)
     float window_s{0.250f}; // ... within this window
@@ -373,7 +407,7 @@ public:
 
     DuckOutput Update(const DuckInput& in, const DuckConfig& cfg) {
         DuckOutput out{};
-        if (!in.enabled || !in.neck_ok || !std::isfinite(in.neck_y)) {
+        if (!in.enabled || !in.neck_ok || !std::isfinite(in.t) || !std::isfinite(in.neck_y)) {
             Reset();
             return out;
         }

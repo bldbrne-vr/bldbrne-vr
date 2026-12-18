@@ -67,6 +67,10 @@ inline Vec3 operator*(const Vec3& a, float s) {
 inline float Dot(const Vec3& a, const Vec3& b) {
     return a.x * b.x + a.y * b.y + a.z * b.z;
 }
+
+inline Vec3 Cross(const Vec3& a, const Vec3& b) {
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
 inline float Length(const Vec3& a) {
     return std::sqrt(Dot(a, a));
 }
@@ -336,6 +340,112 @@ struct BodyShapes {
     float floor_d{0.0f};
 };
 
+// Conservative image-space bounds for the turn mask. Capsules lie in the convex
+// hull of their endpoint spheres. Held meshes use the corners of their oriented
+// boxes. A near-plane crossing must not project to a small or inverted rectangle.
+struct TurnBounds {
+    float x0{1e30f}, y0{1e30f}, x1{-1e30f}, y1{-1e30f};
+    bool full{};
+
+    bool operator==(const TurnBounds&) const = default;
+
+    // Merge only after checking each shape against this eye. Otherwise a
+    // holstered weapon below the image can widen the mask across both arms.
+    void MergeVisible(const TurnBounds& shape, const std::array<float, 4>& f) {
+        if (full || shape.full || !(f[1] > f[0] && f[2] > f[3])) {
+            full = true;
+            return;
+        }
+        if (shape.x1 < f[0] || shape.x0 > f[1] || shape.y1 < f[3] || shape.y0 > f[2])
+            return;
+        x0 = std::min(x0, shape.x0);
+        x1 = std::max(x1, shape.x1);
+        y0 = std::min(y0, shape.y0);
+        y1 = std::max(y1, shape.y1);
+        full = x0 <= f[0] && x1 >= f[1] && y0 <= f[3] && y1 >= f[2];
+    }
+
+    // If a shape crosses the eye plane, its projection may be unbounded
+    // on one side. On the other side the farthest depth gives a safe limit.
+    void Crossing(float left, float right, float bottom, float top, float far_z) {
+        if (!(far_z > 1e-5f) || !std::isfinite(left) || !std::isfinite(right) ||
+            !std::isfinite(bottom) || !std::isfinite(top)) {
+            full = true;
+            return;
+        }
+        x0 = std::min(x0, left <= 0.f ? -1e30f : left / far_z);
+        x1 = std::max(x1, right >= 0.f ? 1e30f : right / far_z);
+        y0 = std::min(y0, bottom <= 0.f ? -1e30f : bottom / far_z);
+        y1 = std::max(y1, top >= 0.f ? 1e30f : top / far_z);
+    }
+
+    void Include(Vec3 p) {
+        const float z = -p.z;
+        if (!(z > 1e-5f) || !std::isfinite(p.x) || !std::isfinite(p.y)) {
+            full = true;
+            return;
+        }
+        x0 = std::min(x0, p.x / z);
+        x1 = std::max(x1, p.x / z);
+        y0 = std::min(y0, p.y / z);
+        y1 = std::max(y1, p.y / z);
+    }
+
+    void Box(Vec3 c, Vec3 x, Vec3 y, Vec3 z) {
+        const float dz = std::abs(x.z) + std::abs(y.z) + std::abs(z.z);
+        if (c.z >= dz)
+            return;
+        if (c.z + dz >= -1e-5f) {
+            const float dx = std::abs(x.x) + std::abs(y.x) + std::abs(z.x);
+            const float dy = std::abs(x.y) + std::abs(y.y) + std::abs(z.y);
+            Crossing(c.x - dx, c.x + dx, c.y - dy, c.y + dy, dz - c.z);
+            return;
+        }
+        for (int k = 0; k < 8; ++k) {
+            Include(c + x * ((k & 1) ? 1.f : -1.f) + y * ((k & 2) ? 1.f : -1.f) +
+                    z * ((k & 4) ? 1.f : -1.f));
+        }
+    }
+
+    void Add(const Capsule& c) {
+        const float r = c.radius;
+        if (std::min(c.a.z, c.b.z) >= r)
+            return;
+        if (std::max(c.a.z, c.b.z) + r >= -1e-5f) {
+            Crossing(std::min(c.a.x, c.b.x) - r, std::max(c.a.x, c.b.x) + r,
+                     std::min(c.a.y, c.b.y) - r, std::max(c.a.y, c.b.y) + r,
+                     r - std::min(c.a.z, c.b.z));
+            return;
+        }
+        // Tangents from the eye to a circle around each endpoint satisfy
+        // (x - slope*z)^2 = r^2*(1 + slope^2). Use doubles near z == r.
+        for (const auto p : {c.a, c.b}) {
+            const double z = -p.z, d = (z - r) * (z + r);
+            const auto tangent = [&](double x, float& lo, float& hi) {
+                const double delta = r * std::sqrt(x * x + d);
+                lo = std::min(lo, static_cast<float>((x * z - delta) / d));
+                hi = std::max(hi, static_cast<float>((x * z + delta) / d));
+            };
+            tangent(p.x, x0, x1);
+            tangent(p.y, y0, y1);
+        }
+    }
+
+    // Half-open, clamped, padded for all 12 growth pixels and rounding.
+    std::array<int32_t, 4> Pixels(const std::array<float, 4>& f, int32_t w, int32_t h) const {
+        if (full || !(f[1] > f[0] && f[2] > f[3]))
+            return {0, 0, w, h};
+        if (x0 > x1)
+            return {};
+        const auto edge = [](float x, float a, float b, int32_t n, float pad) {
+            const float p = (x - a) * float(n) / (b - a) + pad;
+            return static_cast<int32_t>(std::clamp(p, 0.f, float(n)));
+        };
+        return {edge(x0, f[0], f[1], w, -13), edge(y1, f[2], f[3], h, -13),
+                edge(x1, f[0], f[1], w, 14), edge(y0, f[2], f[3], h, 14)};
+    }
+};
+
 inline float SegmentDistance(const Vec3& p, const Vec3& a, const Vec3& b) {
     const Vec3 ab = b - a;
     const float len2 = Dot(ab, ab);
@@ -421,22 +531,39 @@ struct HunterPose {
 
 /// His body capsules in a capture's camera frame (rs_t: tracking -> camera rotation, c_s the
 /// camera point, upm game units per metre).
-inline BodyShapes HunterBodyShapes(const HunterPose& h, BodyDrawn drawn, const Mat3& rs_t,
-                                   const Vec3& c_s, float upm) {
-    const auto to_s = [&](const Vec3& x) { return (rs_t * (x - c_s)) * upm; };
-    BodyShapes shapes{};
+/// `weapon`: each hand's (left, right) weapon capsule; false leaves it out (the native turn warp
+/// has the held model's own box for that hand).
+template <std::size_t N>
+inline void HunterBodyViews(const HunterPose& h, BodyDrawn drawn, const Mat3& rs_t,
+                            const std::array<Vec3, N>& eyes, float upm,
+                            std::array<bool, 2> weapon, std::array<BodyShapes, N>& views) {
+    // Build the tracking-space rig once. Only its projection, floor and reach
+    // depend on the individual eye. DIBR uses a single centre camera.
+    const auto add = [&](Vec3 a, Vec3 b, float radius, float behind = -1.0f) {
+        for (std::size_t i = 0; i < N; ++i)
+            AddCapsule(views[i], (rs_t * (a - eyes[i])) * upm, (rs_t * (b - eyes[i])) * upm,
+                       radius, behind);
+    };
+    const Vec3 normal = rs_t * Vec3{0.0f, 1.0f, 0.0f};
+    const Vec3 floor{0.0f, h.soles_y + kBodyFloorM, 0.0f};
+    for (std::size_t i = 0; i < N; ++i) {
+        auto& shapes = views[i];
+        shapes = {};
+        shapes.floor_n = normal;
+        shapes.floor_d = -Dot(normal, (rs_t * (floor - eyes[i])) * upm);
+        if (drawn == BodyDrawn::Whole) {
+            // Keep the eye-centred capsule bit-identical to the other camera
+            // transforms, including signed zero (mask reuse compares bytes).
+            const Vec3 centre = (rs_t * Vec3{}) * upm;
+            AddCapsule(shapes, centre, centre, kBodyEyeM * upm);
+        }
+    }
     const Vec3 right{std::cos(h.yaw), 0.0f, -std::sin(h.yaw)};
     const Vec3 hip{0.0f, h.soles_y + 0.95f, 0.0f};
     if (drawn == BodyDrawn::Whole) {
-        // Around the eye: the hat brim, the collar, the shoulders, the chest below.
-        AddCapsule(shapes, to_s(c_s), to_s(c_s), kBodyEyeM * upm);
-        // Torso (leaning with the head), then the legs down to the floor.
-        AddCapsule(shapes, to_s(h.head + Vec3{0.0f, -0.25f, 0.0f}), to_s(hip), kBodyTorsoM * upm);
-        AddCapsule(shapes, to_s(hip), to_s(Vec3{0.0f, h.soles_y, 0.0f}), kBodyLegsM * upm);
+        add(h.head + Vec3{0.0f, -0.25f, 0.0f}, hip, kBodyTorsoM * upm);
+        add(hip, Vec3{0.0f, h.soles_y, 0.0f}, kBodyLegsM * upm);
     }
-    // The floor: tracking up, kBodyFloorM above his soles, in the capture's frame.
-    shapes.floor_n = rs_t * Vec3{0.0f, 1.0f, 0.0f};
-    shapes.floor_d = -Dot(shapes.floor_n, to_s(Vec3{0.0f, h.soles_y + kBodyFloorM, 0.0f}));
     for (uint32_t side = 0; side < 2; ++side) {
         if (!h.own[side]) {
             continue;
@@ -449,23 +576,31 @@ inline BodyShapes HunterBodyShapes(const HunterPose& h, BodyDrawn drawn, const M
         // stays the world. The weapon and the gun keep their whole capsules: the game holds them
         // off the grip's blade axis (a limit there cut off part of a Saw Cleaver's blade).
         if (drawn == BodyDrawn::Whole) {
-            AddCapsule(shapes, to_s(shoulder), to_s(grip), kBodyArmM * upm, kBodyArmBehindM * upm);
+            add(shoulder, grip, kBodyArmM * upm, kBodyArmBehindM * upm);
         } else if (drawn == BodyDrawn::Forearms) {
             const Vec3 to_shoulder = shoulder - grip;
             const float len = Length(to_shoulder);
             const Vec3 elbow =
                 len > 1e-4f ? grip + to_shoulder * (std::min(kBodyForearmM, len) / len) : grip;
-            AddCapsule(shapes, to_s(grip), to_s(elbow), kBodyForearmR * upm,
-                       kBodyArmBehindM * upm);
+            add(grip, elbow, kBodyForearmR * upm, kBodyArmBehindM * upm);
+        }
+        if (!weapon[side]) {
+            continue;
         }
         if (side == 1) {
-            AddCapsule(shapes, to_s(grip - blade * 0.3f), to_s(grip + blade * kBodyWeaponM),
-                       0.24f * upm);
+            add(grip - blade * 0.3f, grip + blade * kBodyWeaponM, 0.24f * upm);
         } else {
-            AddCapsule(shapes, to_s(grip - blade * 0.2f), to_s(grip + blade * 0.6f), 0.26f * upm);
+            add(grip - blade * 0.2f, grip + blade * 0.6f, 0.26f * upm);
         }
     }
-    return shapes;
+}
+
+inline BodyShapes HunterBodyShapes(const HunterPose& h, BodyDrawn drawn, const Mat3& rs_t,
+                                   const Vec3& c_s, float upm,
+                                   std::array<bool, 2> weapon = {true, true}) {
+    std::array<BodyShapes, 1> view;
+    HunterBodyViews(h, drawn, rs_t, std::array{c_s}, upm, weapon, view);
+    return view[0];
 }
 
 /// A render's pinhole in continuous pixel coordinates (texel i's centre at i + 0.5): pixel x =

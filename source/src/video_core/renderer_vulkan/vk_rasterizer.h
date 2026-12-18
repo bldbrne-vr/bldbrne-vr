@@ -231,6 +231,8 @@ public:
     // PrepareFrame / PrepareBlankFrame: the frame is over, nothing of it is captured any more.
     void VrEndFrame(bool used_layer_scene = false);
     const S1Drs::FrameState& DrsFrame() const { return drs; }
+    // Valid only for this flip, before VrEndFrame clears the capture generation.
+    u64 NativeTurnCapture() const { return vr_dibr.turn_capture; }
     // The DIBR centre was reconstructed by the upscaler (vr_dibr_upscale.h) at its output size.
     bool VrDibrUpscaledFrame() const { return vr_dibr.upscaled; }
 
@@ -1192,6 +1194,9 @@ private:
     s64 flat_ui_hidden_ns{};                 // the last time the lamp's box was to be hidden
     s64 flat_ui_hidden_since_ns{};           // ... and when that stretch of hiding began
     // `depth`: also the scene depth candidates (DIBR frames).
+    void VrNativeTurnDepth(vk::Extent2D world, u32 drop);
+    void VrHeldModel(const GraphicsPipeline* pipeline, u32 index_offset, float ox, float oy,
+                     float oz, const float* rot);
     void VrTrackTargets(const GraphicsPipeline* pipeline, const RenderState& state, bool depth);
     // The camera update the frame's main-view draws really use: the one whose render position and
     // view direction its vertex shader's constants hold (the frame's first draw can come after the
@@ -1657,6 +1662,8 @@ private:
         u64 uid{};
     } vr_scene_home;
     struct VrDibrFrame {
+        bool native_turn{};
+        u64 turn_capture{};
         bool upscaled{};
         vk::Extent2D depth_output_extent{};
         bool captured{};   // the composite was seen (captured or refused)

@@ -59,6 +59,8 @@ struct Frame {
     // for those frames, dropped once the eyes fit). Owned like native_eyes.
     std::array<std::unique_ptr<VideoCore::UniqueImage>,2> native_fit_eyes;
     std::array<vk::UniqueImageView, 2> native_eye_views;
+    std::array<vk::UniqueImageView, 2> native_turn_views;
+    std::weak_ptr<const VrNativeTurn::SlotView> native_turn_lease;
     std::array<vk::Image, 2> vr_eye_image{};
     std::array<vk::Extent2D, 2> vr_eye_extent{};
     std::array<vk::Rect2D, 2> vr_eye_rect{}; // each eye's crop of the render
@@ -167,6 +169,7 @@ private:
     // VR DIBR stereo (vk_presenter_vr.cpp): warps both eyes of the flipped frame from the
     // rasterizer's capture into the frame's eye images; anything missing leaves it mono.
     void RecordVrStereo(vk::CommandBuffer cmdbuf, Frame& frame, vk::Extent2D game_size);
+    void RetireNativeTurn();
     bool RecordNativeStereo(vk::CommandBuffer, Frame&, VideoCore::Image&, vk::Extent2D, vk::Format);
     // ... eye_upscale / eye_sharpen: `eyes` (eTransferSrcOptimal, left so) enlarged to `out` and
     // sharpened into vr_eye_scaled (eTransferSrcOptimal). False: not done (copy them as they are).
@@ -224,6 +227,15 @@ private:
     // (RecordStereoCopy): FSR 1 from the warped eyes into these (VrEyeUpscale, made at first use).
     std::unique_ptr<VrEyeUpscale> vr_upscale;
     std::unique_ptr<VrNativeFsr1Probe> native_fsr1_probe;
+    // Present completion can precede the last XR refresh of the same game frame.
+    // At most one extra pair per leased capture slot. Draw thread only.
+    struct TurnSpare {
+        std::array<std::unique_ptr<VideoCore::UniqueImage>, 2> images;
+        std::array<vk::UniqueImageView, 2> views;
+        std::weak_ptr<const VrNativeTurn::SlotView> lease;
+    };
+    std::vector<TurnSpare> turn_spares;
+    u32 turn_upgrade_cooldown{}; // Draw thread, in native stereo frames.
     bool vr_upscale_failed{false};
     VrStereoWarp::EyeImages vr_eye_scaled;
     // VR UI layer: K/W targets, scene copy, resolve (recorded into draw_scheduler).

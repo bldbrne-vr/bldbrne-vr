@@ -212,6 +212,38 @@ inline float WeakArmFactor(float hand_peak, const DamageConfig& c) {
     return c.floor + (1.0f - c.floor) * Smoothstep(c.hand_weakest, c.hand_weak, hand_peak);
 }
 
+// Per hand. Cache the position on the attack, so extra capsules and enemies in one
+// sweep neither advance the streak nor refresh its clock. Zero means unscored.
+struct WeakSwingChain {
+    static constexpr std::uint64_t ResetNs = 1'100'000'000;
+    std::uint64_t last_ns{};
+    std::uint8_t count{};
+
+    void Record(std::uint8_t& position, bool weak, float damage, std::uint64_t now) {
+        if (position || !(damage > 0.0f) || !std::isfinite(damage)) return;
+        if (!weak) {
+            count = 0;
+            position = 1;
+            return;
+        }
+        if (now - last_ns >= ResetNs) count = 0;
+        last_ns = now;
+        if (count < 5) ++count;
+        position = count;
+    }
+};
+
+// Relative to the existing weak-arm scale (0.90 at the slow end). Keep the first
+// two hits, then ease 0.80, 0.75 and 0.70 back towards full damage as the arm speeds up.
+inline float WeakRepeatScale(std::uint8_t position, float hand_peak, const DamageConfig& c) {
+    if (position < 3 || !WeakArm(hand_peak, c)) return 1.0f;
+    const float softness = c.hand_weak > c.hand_weakest
+                               ? 1.0f - Smoothstep(c.hand_weakest, c.hand_weak, hand_peak)
+                               : 1.0f;
+    const float penalty = position == 3 ? 1.0f / 9.0f : position == 4 ? 1.0f / 6.0f : 2.0f / 9.0f;
+    return 1.0f - softness * penalty;
+}
+
 // The penalty eases in below an ordinary swing, the bonus above it (its share the lower of the
 // blade's and the arm's, `hand_peak` < 0: unknown, the blade's); one ramp without an ordinary swing.
 // A weak arm (WeakArmFactor) has the lower of that and its own penalty.
@@ -816,6 +848,11 @@ struct TrackerOutput {
     bool paid_late{false}; // ... or it could at the commit (it registers after all)
     bool refunded{false};  // the window's charges came back this frame (aborted, judged light)
     bool miss_refunded{false}; // ... because the swing ended having hit nothing (miss_refund)
+
+    // A paid strike, including a commit and close on the same step. Preparation is free.
+    bool BlocksLean(const Window& w) const {
+        return !w.unpaid && (committed || (w.open && w.committed));
+    }
 };
 
 enum class PoweredMove { Discharge, CuttingDraw };

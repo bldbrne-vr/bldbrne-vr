@@ -599,6 +599,7 @@ u64 Sound(s32 id, B::Vec3 pos, s32 sound_type = -1) {
 struct Attack {
     s32 weapon_variation{-1};
     bool form_b{false};
+    u8 weak_position{};
     u32 serial{0};
     s32 bid{-1};
     u32 handle{0xFFFFFFFFu};
@@ -685,6 +686,7 @@ std::array<Attack, 4> g_attacks{}; // the newest four (a ring)
 u32 g_attack_next = 0;
 // The whip forms' damage pace (vr.ini whip_pace): one meter, every whip window that hurt.
 VR::Whip::PaceMeter g_whip_pace; // (g_attack_mutex)
+M::WeakSwingChain g_right_weak; // same lock as the attack's hit count
 
 Attack* FindAttack(s32 bid, u32 handle, s64 now) {
     // handle 0 (a whip's capsules 1-3, which come with other handles): the newest such attack (two
@@ -3528,6 +3530,8 @@ struct LeftTick {
     M::LatchState latch{};
     u32 visceral_held_serial{0}; // only a deferred stroke loses the closed-window grace
     // The live attack (its identity also under g_attack_mutex: the damage step reads it).
+    M::WeakSwingChain weak_chain{};
+    u8 weak_position{};
     bool live{false};
     u32 serial{0};
     s32 bid{-1};
@@ -3726,6 +3730,7 @@ void LeftOpen(u8* chr, LeftTick& l, const Combat::MeleeWindow& w, s64 now) {
         l.frames = 0;
         l.paid = ok != 0 ? std::max(before - after, 0) : 0;
         l.hits = 0;
+        l.weak_position = 0;
         l.tip_peak = 0.0f;
         l.arc_peak = 0.0f;
         l.hand_peak = w.hand_peak;
@@ -4222,8 +4227,8 @@ bool LeftMeleeHit(u8* res, float& damage, s64 now, DualBlades::LeanHit& blade_hi
     bool gun = false;
     bool shield = false;
     bool charged = false;
-    bool split = false;
-    bool hand_tracking_lost = false;
+    bool weak_arm = false;
+    float weak_scale = 1.0f;
     float hand_peak = 0.0f;
     float scale = 1.0f;
     t_bash = {};
@@ -4240,10 +4245,16 @@ bool LeftMeleeHit(u8* res, float& damage, s64 now, DualBlades::LeanHit& blade_hi
         if (l.sure && l.split_variation) {
             blade_hit = {l.created_ns, l.split_variation, true};
         }
-        split = l.split_variation != 0 && !l.gun;
-        if (split) {
+        if (l.split_variation && !l.gun) {
             hand_peak = l.hand_peak;
-            hand_tracking_lost = l.hand_tracking_lost;
+            const auto& ms = VR::Melee::GetMeleeSettings();
+            const auto cfg = M::SwingDamageConfig(false, false, ms.weak_arm_speed);
+            weak_arm = ms.speed_damage && !l.hand_tracking_lost && M::WeakArm(hand_peak, cfg);
+            l.weak_chain.Record(l.weak_position, weak_arm, damage, now);
+            if (weak_arm) {
+                weak_scale = M::WeakArmFactor(hand_peak, cfg) *
+                             M::WeakRepeatScale(l.weak_position, hand_peak, cfg);
+            }
         }
         ++l.hits;
         // A shield bash (core/vr/shield_bash.h): its first hit takes a waiting charge, and every
@@ -4281,14 +4292,10 @@ bool LeftMeleeHit(u8* res, float& damage, s64 now, DualBlades::LeanHit& blade_hi
     }
     // A split blade's weak arm (melee_weak_arm_speed: a wrist flick of the left hand), as the
     // right hand's: less damage and no stagger.
-    const auto& ms = VR::Melee::GetMeleeSettings();
-    const M::DamageConfig weak_cfg = M::SwingDamageConfig(false, false, ms.weak_arm_speed);
-    const bool weak_arm = split && ms.speed_damage && !hand_tracking_lost &&
-                          M::WeakArm(hand_peak, weak_cfg);
     s32 weak_level = 0;
     if (weak_arm) {
         if (std::isfinite(damage) && damage > 0.0f) {
-            damage *= M::WeakArmFactor(hand_peak, weak_cfg);
+            damage *= weak_scale;
         }
         weak_level = Read<s32>(res + ResDamageLevel);
         const s32 no_level = 0;
@@ -4304,7 +4311,7 @@ bool LeftMeleeHit(u8* res, float& damage, s64 now, DualBlades::LeanHit& blade_hi
              scale != 1.0f ? fmt::format(" ({:.1f} x{:.2f}: split blades)", before, scale)
                            : std::string{},
              weak_arm ? fmt::format(", weak arm {:.1f} m/s: x{:.2f}, no stagger (reaction {} -> 0)",
-                                    hand_peak, M::WeakArmFactor(hand_peak, weak_cfg), weak_level)
+                                    hand_peak, weak_scale, weak_level)
                       : std::string{});
     return true;
 }
@@ -7034,6 +7041,7 @@ void MeleePoseTick(u8* chr, const MeleeBody& body) {
         std::scoped_lock lock{g_attack_mutex};
         const M::LatchState left_latch = g_left.latch;
         g_left = {};
+        g_right_weak = {};
         g_left.latch.serial = left_latch.serial;
         g_left.latch.done = true;
     }
@@ -8437,8 +8445,21 @@ bool MeleeDamage(u8* res, u8* target, float* damage, DualBlades::LeanHit& blade_
         std::scoped_lock lock{g_attack_mutex};
         for (Attack& r : g_attacks) {
             if (r.serial == a.serial && r.created_ns == a.created_ns) {
+                // Score once, under the same lock as the damage tally. Passive pulses
+                // aren't swings and mustn't reset a streak. No extra attack lookup.
+                if (!a.saw && !a.grind && !a.blood_blast) {
+                    g_right_weak.Record(r.weak_position, weak_arm, after, now);
+                }
+                if (weak_arm && r.weak_position >= 3 && after > 0.0f && std::isfinite(after)) {
+                    const float repeat = M::WeakRepeatScale(r.weak_position, hand_peak, cfg);
+                    factor *= repeat;
+                    felt *= repeat;
+                    after *= repeat;
+                    *damage = after;
+                }
                 ++r.hits;
                 r.damage += after;
+                break;
             }
         }
     }

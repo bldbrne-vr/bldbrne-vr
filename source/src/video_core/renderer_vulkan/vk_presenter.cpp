@@ -19,6 +19,7 @@
 #include "core/libraries/system/systemservice.h"
 #include "core/vr/bloodborne_quickitems.h"
 #include "core/vr/desktop_mirror.h"
+#include "core/vr/eye_cant.h"
 #include "core/vr/graphics_settings.h"
 #include "core/vr/graphics_status.h"
 #include "core/vr/live_tune.h"
@@ -39,6 +40,7 @@
 #include "sdl_window.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderdoc.h"
+#include "video_core/renderer_vulkan/vr_native_turn.h"
 #include "video_core/renderer_vulkan/openxr_presenter.h"
 #include "video_core/renderer_vulkan/vk_flat_lamp.h"
 #include "video_core/renderer_vulkan/vk_gpu_frame_timer.h"
@@ -604,6 +606,7 @@ Presenter::~Presenter() {
     draw_scheduler.Finish();
     present_scheduler.Finish();
     flip_scheduler.Finish();
+    VrNativeTurn::Shutdown(draw_scheduler); // stopped XR reader and drained capture writers
     native_fsr1_probe.reset(); // destroy imported views before their Frame images
     rasterizer->SetVrStereoWarp(nullptr);
     rasterizer->SetVrUiLayer(nullptr);
@@ -769,9 +772,26 @@ static vk::Format GetFrameViewFormat(const Libraries::VideoOut::PixelFormat form
 
 #include "video_core/native_stereo/native_present.inl"
 
+void Presenter::RetireNativeTurn() {
+    if (VrNativeTurn::RetirementPending()) {
+        // XR has finished its last read. The ordinary stereo pair stays in
+        // service. Raw views may still be in recorded canted-eye copies.
+        for (auto& output : present_frames) {
+            output.native_turn_lease.reset();
+            if (output.native_turn_views[0] || output.native_turn_views[1])
+                draw_scheduler.DeferOperation([views = std::move(output.native_turn_views)] {});
+        }
+        if (!turn_spares.empty())
+            draw_scheduler.DeferOperation([spares = std::move(turn_spares)] {});
+        turn_upgrade_cooldown = 0;
+        VrNativeTurn::RetireCaptures(draw_scheduler);
+    }
+}
+
 Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& attribute,
                                VAddr cpu_address, const VR::FrameTag& vr_tag) {
     rasterizer->DrainDrawPipe();
+    RetireNativeTurn();
     rasterizer->FlatUiNewFrame(); // (the flat lamp page: the frame's UI phase is over)
     auto desc = VideoCore::TextureCache::ImageDesc{attribute, cpu_address};
     const auto image_id = texture_cache.FindImage(desc);
@@ -1094,6 +1114,8 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
 
 Frame* Presenter::PrepareBlankFrame(bool present_thread) {
     rasterizer->DrainDrawPipe();
+    if (!present_thread)
+        RetireNativeTurn();
     rasterizer->FlatUiNewFrame(); // (the flat lamp page: the frame's UI phase is over)
     // Request a free presentation frame (the present thread's own; the GPU thread's reserved one).
     Frame* frame = present_thread ? GetRenderFrame() : TakeRenderFrame();

@@ -1016,6 +1016,60 @@ bool ShaderCacheReady(const Paths &paths) {
             return true;
     return false;
 }
+// A game's folder of compiled shaders: named by its title ID (CUSA03173), or holding the cache's
+// own profile.bin. The cache folder's other tenants (red-zone, zar_meta, vr-dlss) are not shaders
+// and stay.
+static std::vector<fs::path> ShaderCacheFolders(const Paths &paths) {
+    std::vector<fs::path> out;
+    std::error_code error;
+    for (const auto &entry : fs::directory_iterator(paths.User() / "cache", error)) {
+        if (!entry.is_directory(error))
+            continue;
+        const auto name = entry.path().filename().string();
+        const bool title = name.size() == 9 &&
+            std::all_of(name.begin(), name.begin() + 4,
+                        [](unsigned char c) { return c >= 'A' && c <= 'Z'; }) &&
+            std::all_of(name.begin() + 4, name.end(),
+                        [](unsigned char c) { return c >= '0' && c <= '9'; });
+        if (title || IsFile(entry.path() / "profile.bin"))
+            out.push_back(entry.path());
+    }
+    return out;
+}
+uint64_t ShaderCacheBytes(const Paths &paths) {
+    uint64_t bytes = 0;
+    for (const auto &folder : ShaderCacheFolders(paths)) {
+        std::error_code error;
+        for (fs::recursive_directory_iterator at(folder, error), end; !error && at != end;
+             at.increment(error)) {
+            std::error_code size_error;
+            const auto size = at->is_regular_file(size_error) ? at->file_size(size_error) : 0;
+            if (!size_error)
+                bytes += size;
+        }
+    }
+    return bytes;
+}
+uint64_t ClearShaderCache(const Paths &paths) {
+    const auto folders = ShaderCacheFolders(paths);
+    std::error_code error;
+    // A running game keeps its folder's lock file open without sharing (common/shader_cache_lock.h).
+    // Every lock file goes first: if one is held, nothing else has been removed yet.
+    for (const auto &folder : folders) {
+        const auto lock = folder / ".bbvr-cache.lock";
+        if (fs::exists(lock, error) && !fs::remove(lock, error))
+            throw std::runtime_error(
+                "The game is using its shader cache. Close the game, then try again.");
+    }
+    const uint64_t bytes = ShaderCacheBytes(paths);
+    for (const auto &folder : folders) {
+        fs::remove_all(folder, error);
+        if (error)
+            throw std::runtime_error("Could not remove the shader cache in " + folder.string() +
+                                     ": " + error.message());
+    }
+    return bytes;
+}
 std::string OpenXrRuntime() {
     wchar_t value[4096]{};
     DWORD size = sizeof(value);

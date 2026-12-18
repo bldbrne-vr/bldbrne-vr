@@ -322,7 +322,7 @@ inline const std::vector<Row>& Rows() {
                      Widget::Choice, {"hit_vignette", nullptr},
                      {{"On", {"1", nullptr}}, {"Off", {"0", nullptr}}}});
         r.push_back({"dodge_glow", "Dodge glow",
-                     "A blue glow on the side you lean or duck to while the dodge protects you.",
+                     "A blue glow shows the direction of a full lean or duck while it protects you.",
                      Widget::Choice, {"dodge_glow", nullptr},
                      {{"On", {"1", nullptr}}, {"Off", {"0", nullptr}}}});
         r.push_back({"hud_size", "HUD size", "The size of the health bars, items and prompts.",
@@ -492,6 +492,10 @@ inline const std::vector<Row>& Rows() {
                       {"Light", {"3", nullptr}},
                       {"On", {"1", nullptr}},
                       {"Performance", {"2", nullptr}}}});
+        r.push_back({"native_turn_warp", "Smooth stick turning",
+                     "Reduce double images during smooth stick turns in native stereo.",
+                     Widget::Choice, {"native_turn_warp", nullptr},
+                     {{"Off", {"0", nullptr}}, {"On", {"1", nullptr}}}});
         // Graphics (2026-10-24): the shadow atlas's farthest cascade, live (shadows_far).
         r.push_back({"shadows_far",
                      "Far shadows",
@@ -999,7 +1003,7 @@ inline const std::vector<Tab>& Tabs() {
                      {},
                      defaults,
                      {{{"Rendering", "Shadows"},
-                       {RowIndex("foveation"), -1, RowIndex("shadows_far"),
+                       {RowIndex("foveation"), RowIndex("native_turn_warp"), RowIndex("shadows_far"),
                         RowIndex("shadows_busy"), -1}},
                       // New graphics (2026-11-10, the user): the lighting this mod adds; since
                       // 2026-11-11 the reflections too (water and wet streets off by default).
@@ -1303,6 +1307,11 @@ inline bool AreaFogKeepsMoonGlow(const Row& row, Store& store) {
 
 inline bool Enabled(const Row& row, Store& store) {
     const std::string_view id = row.id;
+    // (With a snap turn chosen it has nothing to do: locked, the saved choice kept for the
+    // next time a Smooth speed is picked.)
+    if (id == "native_turn_warp")
+        return store.Get("native_turn_available") != "0" && store.Get("snap_turn_deg") == "0" &&
+               (store.Get("late_warp_motion") != "0" || store.Get("native_turn_motion_forced") == "1");
     if (row.widget == Widget::ReadOnly || FogRequiresMoonGlow(row, store))
         return false;
     // A gamepad play style sets it (core/vr/play_style.h): shown, locked. A row of two settings
@@ -1478,6 +1487,14 @@ inline std::string RowHelp(const Row& row, Store& store) {
     const std::string_view id = row.id != nullptr ? row.id : "";
     if (id == "upscale_focus" && store.Get("upscale_focus_live_path") == "0")
         help = "Your choice is saved. Live preview needs native stereo with whole-frame DLSS or FSR active.";
+    if (id == "native_turn_warp" && !Enabled(row, store)) {
+        if (store.Get("native_turn_available") == "0")
+            help = "Unavailable in this session. Requires native stereo with unmirrored eyes.";
+        else if (store.Get("late_warp_motion") == "0" && store.Get("native_turn_motion_forced") != "1")
+            help = "Enable Smooth motion in You > Comfort to use smooth stick turning.";
+        else
+            help = "Works with smooth turning only. Choose a Smooth speed under Turning to use it.";
+    }
     if (id == "foveation") {
         const auto feedback = store.Get("foveation_feedback");
         if (!feedback.empty()) help += " " + feedback;
@@ -1742,8 +1759,12 @@ inline Change Defaults(const Tab& tab, Store& store) {
     std::vector<int> enabled;
     for (const int r : tab.AllRows()) { // every page's
         const Row& row = Rows()[static_cast<size_t>(r)];
-        // A full Picture reset also restores the Moon glow preference hidden by Fog.
-        if (std::string_view(row.id) == "moon_glow" || Enabled(row, store)) enabled.push_back(r);
+        // A full Picture reset also restores the Moon glow preference hidden by Fog, and takes
+        // a locked Smooth stick turning choice back to Off (else a saved On would wake up the
+        // next time a Smooth speed is picked, after a reset).
+        const std::string_view id = row.id;
+        if (id == "moon_glow" || id == "native_turn_warp" || Enabled(row, store))
+            enabled.push_back(r);
     }
     for (const int r : enabled) {
         const Row& row = Rows()[static_cast<size_t>(r)];

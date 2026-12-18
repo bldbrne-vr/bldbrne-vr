@@ -33,13 +33,13 @@ constexpr float LeanDistanceScale = 0.85f;
 // The transformed Blade of Mercy and Rakuyo lengthen leans. A landed hit earns a longer
 // lean. Durations in ms with lean_iframes_ms set to its default of 280.
 //              early  full  long
-//   any other    100   280   360
+//   any other     90   280   360
 //   split        120   320   364
 //   earned       135   370   405
-constexpr u32 SplitEarlyExtraMs = 20;
+constexpr u32 SplitEarlyMs = 120;
 constexpr u32 SplitLeanMs = 40;
 constexpr u32 SplitLongBonusMs = 44;
-constexpr u32 LeanEarlyExtraMs = 35;
+constexpr u32 EarnedEarlyMs = 135;
 constexpr u32 LeanExtraMs = 90;
 constexpr u32 LeanLongBonusMs = 35;
 // What an earned lean's request loses when its hit is not claimed (it stays a split lean).
@@ -51,9 +51,8 @@ constexpr s32 FullLeanMs(s32 base_ms, bool split, bool earned) {
 }
 
 constexpr u32 EarlyGrantMs(u32 configured_ms, bool split, bool earned) {
-    return std::min(configured_ms, Lean::EarlyMs + (earned  ? LeanEarlyExtraMs
-                                                    : split ? SplitEarlyExtraMs
-                                                            : 0u));
+    const u32 duration = earned ? EarnedEarlyMs : split ? SplitEarlyMs : Lean::EarlyMs;
+    return std::min(configured_ms, duration);
 }
 
 inline void EaseFullLean(Lean::Config& config) {

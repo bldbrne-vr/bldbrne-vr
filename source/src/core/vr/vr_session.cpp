@@ -90,6 +90,7 @@
 #include "core/vr/vr_ini.h"
 #include "core/vr/bloodborne_frame_rate.h"
 #include "core/vr/vr_session.h"
+#include "core/vr/native_turn.h"
 #include "core/vr/weapon_voice.h"
 #include "core/vr/whip_settings.h"
 #include "input/controller.h"
@@ -756,9 +757,9 @@ void ParseSettingsLine(Settings& s, const std::string& key, const std::string& v
     } else if (key == "pitch_limit_down_deg") {
         s.pitch_limit_down_deg = f();
     } else if (key == "snap_turn_deg") {
-        s.snap_turn_deg = f();
+        s.snap_turn_deg.Store(f());
     } else if (key == "smooth_turn_deg_per_s") {
-        s.smooth_turn_deg_per_s = f();
+        s.smooth_turn_deg_per_s.Store(f());
     } else if (key == "pose_lag_frames") {
         s.pose_lag_frames = static_cast<s32>(f());
     } else if (key == "camera_stale_ms") {
@@ -807,7 +808,9 @@ void ParseSettingsLine(Settings& s, const std::string& key, const std::string& v
     } else if (key == "late_warp") {
         s.late_warp = std::clamp(static_cast<s32>(f()), 0, 1);
     } else if (key == "late_warp_motion") {
-        s.late_warp_motion = value == "1" || value == "true";
+        s.late_warp_motion.Store(value == "1" || value == "true");
+    } else if (key == "native_turn_warp") {
+        s.native_turn_warp.Store(value == "1" || value == "true");
     } else if (key == "late_warp_fetch_once") {
         s.late_warp_fetch_once = value == "1" || value == "true";
     } else if (key == "late_warp_edge_blend") {
@@ -1468,10 +1471,16 @@ void ParseSettingsLine(Settings& s, const std::string& key, const std::string& v
         s.lean_0925_seen = value == "1" || value == "true";
     } else if (key == "lean_0895_seen") {
         s.lean_0895_seen = value == "1" || value == "true";
+    } else if (key == "lean_0875_seen") {
+        s.lean_0875_seen = value == "1" || value == "true";
     } else if (key == "lean_cd_470_seen") {
         s.lean_cd_470_seen = value == "1" || value == "true";
+    } else if (key == "lean_cd_500_seen") {
+        s.lean_cd_500_seen = value == "1" || value == "true";
     } else if (key == "duck_127_seen") {
         s.duck_127_seen = value == "1" || value == "true";
+    } else if (key == "duck_124_seen") {
+        s.duck_124_seen = value == "1" || value == "true";
     } else if (key == "heavy_130_seen") {
         s.heavy_130_seen = value == "1" || value == "true";
     } else if (key == "duck_iframes_ms") {
@@ -2156,8 +2165,8 @@ void LoadSettings() {
                 << "pitch_limit_up_deg=" << d.pitch_limit_up_deg << "\n"
                 << "pitch_limit_down_deg=" << d.pitch_limit_down_deg << "\n"
                 << "# 0 = smooth turning\n"
-                << "snap_turn_deg=" << d.snap_turn_deg << "\n"
-                << "smooth_turn_deg_per_s=" << d.smooth_turn_deg_per_s << "\n"
+                << "snap_turn_deg=" << d.snap_turn_deg.Load() << "\n"
+                << "smooth_turn_deg_per_s=" << d.smooth_turn_deg_per_s.Load() << "\n"
                 << "pose_lag_frames=" << d.pose_lag_frames << "\n"
                 << "camera_stale_ms=" << d.camera_stale_ms << "\n"
                 << "# 1 = after a hitch longer than camera_stale_ms the view keeps its heading and "
@@ -2185,7 +2194,8 @@ void LoadSettings() {
                 << "# 1 = with late_warp, a game frame shown for 2-3 refreshes also moves on with "
                    "your walking\n# and turning in the game (your own body stays put); 0 = head "
                    "motion only\n"
-                << "late_warp_motion=" << (d.late_warp_motion ? 1 : 0) << "\n"
+                << "late_warp_motion=" << (d.late_warp_motion.Load() ? 1 : 0) << "\n"
+                << "native_turn_warp=" << (d.native_turn_warp.Load() ? 1 : 0) << "\n"
                 << "# with late_warp: depth edges that move apart by less than this many pixels "
                    "between the\n# game frame and your view are blended, not stepped (less edge "
                    "crawl); 0 = off\n"
@@ -2995,7 +3005,7 @@ void LoadSettings() {
                 << "# a quick sideways or backward lean of the head (lean_dodge_speed / _dist_m) "
                    "makes you invulnerable for this\n# many ms of game time, at most once per the "
                    "cooldown; no dodge and no animation (0 .. 300, 0 = off;\n# standing, motion "
-                   "controls). A lean that goes on 3.3 cm further: 80 ms more\n"
+                   "controls). A lean that goes on 3.5 cm further: 80 ms more\n"
                 << "lean_iframes_ms=" << d.lean_iframes_ms << "\n"
                 << "# the one-time switch of an older default lean_iframes_ms (180, 200) to 250 "
                    "already happened\n"
@@ -3009,7 +3019,9 @@ void LoadSettings() {
                 << "lean_096_seen=1\n"
                 << "lean_0925_seen=1\n"
                 << "lean_0895_seen=1\n"
+                << "lean_0875_seen=1\n"
                 << "lean_cd_470_seen=1\n"
+                << "lean_cd_500_seen=1\n"
                 << "lean_iframes_cooldown_ms=" << d.lean_iframes_cooldown_ms << "\n"
                 << "# a quick duck of the head (down at least duck_speed m/s and 18 cm) makes "
                    "you invulnerable for this many ms of game\n# time, sharing the lean's "
@@ -3017,6 +3029,7 @@ void LoadSettings() {
                 << "duck_iframes_ms=" << d.duck_iframes_ms << "\n"
                 << "duck_speed=" << d.duck_speed << "\n"
                 << "duck_127_seen=1\n"
+                << "duck_124_seen=1\n"
                 << "# 1 = a swing or a gun shot works at any moment of a dodge (the dodge goes on), "
                    "0 = they wait for the dodge's attack window\n# (needs arm_keep_on_dodge=1: "
                    "a dodge that takes the arms takes no attack)\n"
@@ -3461,11 +3474,23 @@ void LoadSettings() {
         // The user, 2026-12-09: the lean triggers at 0.03 m/s less. A vr.ini written before
         // carries lean_dodge_speed=0.925, the old default. Another value stays.
         if (std::abs(loaded.lean_dodge_speed - 0.925f) < 1e-4f) {
-            loaded.lean_dodge_speed = Lean::DefaultSpeed;
+            loaded.lean_dodge_speed = 0.895f;
             SaveSetting("lean_dodge_speed", "0.895");
         }
         loaded.lean_0895_seen = true;
         SaveSetting("lean_0895_seen", "1");
+    }
+    if (!loaded.lean_0875_seen) {
+        if (std::abs(loaded.lean_dodge_speed - 0.895f) < 1e-4f) {
+            loaded.lean_dodge_speed = Lean::DefaultSpeed;
+            SaveSetting("lean_dodge_speed", "0.875");
+        }
+        if (std::abs(loaded.lean_dodge_dist_m - 0.11f) < 1e-4f) {
+            loaded.lean_dodge_dist_m = Lean::DefaultDistance;
+            SaveSetting("lean_dodge_dist_m", "0.10");
+        }
+        loaded.lean_0875_seen = true;
+        SaveSetting("lean_0875_seen", "1");
     }
     if (!loaded.lean_cd_470_seen) {
         // One time (2026-11-20: "it would be nice if the cooldown is 0.47s"): a vr.ini
@@ -3477,6 +3502,17 @@ void LoadSettings() {
         }
         loaded.lean_cd_470_seen = true;
         SaveSetting("lean_cd_470_seen", "1");
+    }
+    if (!loaded.lean_cd_500_seen) {
+        // One time (the user, 2026-12-17: "make the cooldown 500ms"): a vr.ini written before
+        // carries the old default 470. Other values stay.
+        if (std::abs(loaded.lean_iframes_cooldown_ms - 470.0f) < 0.5f) {
+            LOG_INFO(Core, "VR: lean_iframes_cooldown_ms 470 -> 500 (the new default)");
+            loaded.lean_iframes_cooldown_ms = 500.0f;
+            SaveSetting("lean_iframes_cooldown_ms", "500");
+        }
+        loaded.lean_cd_500_seen = true;
+        SaveSetting("lean_cd_500_seen", "1");
     }
     if (!loaded.duck_127_seen) {
         // One time (2026-11-20: "make the duck dodge a tiny tiny bit easier to trigger
@@ -3494,6 +3530,19 @@ void LoadSettings() {
         }
         loaded.duck_127_seen = true;
         SaveSetting("duck_127_seen", "1");
+    }
+    if (!loaded.duck_124_seen) {
+        // Upgrade each former default independently, preserving custom values and off (0).
+        if (std::abs(loaded.duck_speed - 1.27f) < 1e-4f) {
+            loaded.duck_speed = Lean::DefaultDuckSpeed;
+            SaveSetting("duck_speed", "1.24");
+        }
+        if (loaded.duck_iframes_ms == 145) {
+            loaded.duck_iframes_ms = Lean::DefaultDuckMs;
+            SaveSetting("duck_iframes_ms", "160");
+        }
+        loaded.duck_124_seen = true;
+        SaveSetting("duck_124_seen", "1");
     }
     if (!loaded.heavy_130_seen) {
         // One time (2026-11-01: heavies "special, not easy to trigger"): a vr.ini
@@ -4383,6 +4432,8 @@ std::array<float, 2> MonocularShift(const Quat& head) {
 float TakeSmoothTurn(s64 now) {
     auto& st = S();
     const s64 from = st.smooth_from_ns.exchange(now);
+    if (st.settings.snap_turn_deg.Load() > 0.0f)
+        return 0.0f; // Ignore the previous XR sample after switching to snap.
     const float turn = SmoothTurn::Step(st.smooth_rate.load(std::memory_order_relaxed),
                                         st.smooth_rate_ns.load(std::memory_order_acquire), from, now);
     return GameOwnsCamera() ? 0.0f : turn;
@@ -4612,13 +4663,13 @@ void PollPadTurn(float dt) {
         st.pad_turn_armed = true;
         return;
     }
-    if (s.snap_turn_deg > 0.0f) {
+    if (const float snap = s.snap_turn_deg.Load(); snap > 0.0f) {
         if (st.pad_turn_armed && std::abs(x) > 0.7f) {
-            AddTurn((x > 0.0f ? 1.0f : -1.0f) * s.snap_turn_deg * DegToRad);
+            AddTurn((x > 0.0f ? 1.0f : -1.0f) * snap * DegToRad);
             st.pad_turn_armed = false;
         }
     } else {
-        AddTurn(x * s.smooth_turn_deg_per_s * DegToRad * dt);
+        AddTurn(x * s.smooth_turn_deg_per_s.Load() * DegToRad * dt);
     }
 }
 
@@ -4844,7 +4895,7 @@ CameraOverride OnCameraTick(float game_pitch, float game_yaw, float game_vfov, b
     }
     // The render camera's own aspect sets the horizontal FOV of the projection; an implausible
     // value (not a render camera) falls back to the frame's W/H.
-    const bool aspect_known = game_aspect > 0.25f && game_aspect < 5.0f;
+    const bool aspect_known = EyeFov::ValidGameAspect(game_aspect);
     if (aspect_known) {
         st.camera_aspect.store(game_aspect, std::memory_order_relaxed);
     }
@@ -5699,9 +5750,9 @@ CameraOverride OnCameraTick(float game_pitch, float game_yaw, float game_vfov, b
                                                        head.eye_pose[1].orientation}
                                  : st.last_eye_cant);
         static const bool native_asymmetric_env = std::getenv("VR_NATIVE_ASYMMETRIC") != nullptr;
-        if (((native_stereo && native_asymmetric_env) ||
-             (!native_stereo && record.dibr)) &&
-            stereo.stereo && !menu_hold) {
+        const bool native_remap = native_stereo && native_asymmetric_env && stereo.stereo && !menu_hold;
+        record.aspect = EyeFov::RecordAspect(game_aspect, render_aspect, native_remap);
+        if (native_remap || (!native_stereo && record.dibr)) {
             record.monocular_eye = MonocularEye(head.space_serial, now);
             if (record.monocular_eye >= 0) {
                 record.monocular_zoom = MonocularZoom();
@@ -5725,10 +5776,10 @@ CameraOverride OnCameraTick(float game_pitch, float game_yaw, float game_vfov, b
         // Not driving: no pair is open, so a live mode switch applies at once.
         st.stereo_word.store(st.stereo_request.load(), std::memory_order_release);
         record.vfov = game_vfov;
+        record.aspect = aspect_known ? game_aspect : 0.0f;
         if (KeepEyeFov())
             SetRecordEyes(record, st.last_valid_eye_fov, st.last_eye_cant);
     }
-    record.aspect = aspect_known ? game_aspect : 0.0f;
     record.tick_ns = now;
 
     {
@@ -5755,7 +5806,7 @@ u64 OnGameCamera(float game_vfov, float game_aspect) {
     CameraRecord record{};
     record.space_serial = st.shift_applied;
     record.vfov = game_vfov > 0.05f && game_vfov < 3.1f ? game_vfov : 0.0f;
-    record.aspect = game_aspect > 0.25f && game_aspect < 5.0f ? game_aspect : 0.0f;
+    record.aspect = EyeFov::ValidGameAspect(game_aspect) ? game_aspect : 0.0f;
     record.tick_ns = NowNs();
     std::scoped_lock lk{st.record_mutex};
     record.id = st.next_record_id++;
@@ -6163,6 +6214,12 @@ bool GetRecord(u64 id, CameraRecord& record) {
     }
     record = stored;
     return true;
+}
+
+bool RecentNativeTurn(u64 id) {
+    auto& st = S();
+    std::scoped_lock lk{st.record_mutex};
+    return NativeTurn::RecentTurn(st.records, id);
 }
 
 // Debug: VR_DEBUG_DRAWS=1 logs the display-buffer draws of two gameplay frames; =menu also logs
@@ -6780,6 +6837,10 @@ bool ApplySetting(const std::string& key, const std::string& value) {
             return true;
         }
         ParseSettingsLine(S().settings, std::string{Ini::Trim(key)}, std::string{Ini::Trim(value)});
+        if (name == "native_turn_warp") {
+            LOG_INFO(Core, "VR native turn: Smooth stick turning {} (live)",
+                     S().settings.native_turn_warp.Load() ? "on" : "off");
+        }
         LoadingTips::PublishControls();
         if (Ini::Trim(key) == "fog_banks") {
             PublishGraphicsAsked(AskFogBanks, S().settings.fog_banks);

@@ -487,8 +487,9 @@ std::vector<Section> Interactions(Platform platform, const Lookup &value, std::s
     line("Dodge with your body",
          "Let the blade pass you by. Lean left, right or back, step aside, or bend your knees "
          "to duck under a swing. In standing Motion controls, a quick lean or duck just "
-         "before impact can make you briefly invulnerable. Listen for a soft whoosh. With "
-         "Dodge glow on, a blue rim shows which way you dodged while you are protected. "
+         "before impact can make you briefly invulnerable. A quick lean starts protecting "
+         "you silently at 5 cm. Listen for one whoosh when you reach a full lean (normally "
+         "10 cm) or duck. With Dodge glow on, a blue rim shows which way you dodged. "
          "You can still press {A} for a regular dodge.",
          "lean left right backward duck dodge evade sidestep crouch body invulnerable");
     line("Ragdoll kills",

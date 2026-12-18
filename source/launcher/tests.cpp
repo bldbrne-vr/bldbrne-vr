@@ -1696,7 +1696,8 @@ int main() {
                         mine.push_back(&row);
                 for (const int r : tab.AllRows()) {
                     const auto &game = rows[size_t(r)];
-                    if (std::string_view(game.id) == "smooth_motion")
+                    if (std::string_view(game.id) == "smooth_motion" ||
+                        std::string_view(game.id) == "native_turn_warp")
                         continue;
                     Check(next < mine.size() && mine[next]->id &&
                               std::string_view(mine[next]->id) == game.id,
@@ -1765,6 +1766,12 @@ int main() {
                     return row;
             throw std::runtime_error(std::string("no row for ") + key);
         };
+        const auto turn = row_of("native_turn_warp");
+        Check(std::string_view(turn.category) == "Graphics" && turn.group &&
+                  std::string_view(turn.group) == "Headset" && turn.options.size() == 2 &&
+                  CodeDefault("native_turn_warp") == "0" &&
+                  VR::Page::RowIndex("native_turn_warp") >= 0,
+              "live stick turning shares its setting with Graphics > Headset");
         const auto drs = row_of("dynamic_resolution");
         Check(std::string_view(drs.category) == "Graphics" && drs.options.size() == 2 &&
                   CodeDefault("dynamic_resolution") == "1" && VR::Page::RowIndex("dynamic_resolution") < 0,
@@ -2344,6 +2351,44 @@ int main() {
             fs::create_directories(logs.User() / "cache" / "CUSA03173");
             std::ofstream(logs.User() / "cache" / "CUSA03173" / "profile.bin") << "x";
             Check(ShaderCacheReady(logs), "shader cache found");
+            // Clear shader cache: the game folders' shaders only, and all or nothing.
+            const auto cache = logs.User() / "cache";
+            std::ofstream(cache / "CUSA03173" / "0x1_0.spv") << "12345";
+            fs::create_directories(cache / "CUSA03173" / "pack");
+            std::ofstream(cache / "CUSA03173" / "pack" / "blobs.bin") << "1234";
+            fs::create_directories(cache / "CUSA00900"); // (another title, no profile.bin yet)
+            std::ofstream(cache / "CUSA00900" / "0x2_0.spv") << "12";
+            for (const char *other : {"red-zone", "zar_meta", "vr-dlss"}) {
+                fs::create_directories(cache / other);
+                std::ofstream(cache / other / "keep.bin") << "keep";
+            }
+            Check(ShaderCacheBytes(logs) == 12, "the shader cache's size counts the game folders only");
+            {
+                // As a running game holds it: no sharing.
+                const HANDLE held = CreateFileW((cache / "CUSA03173" / ".bbvr-cache.lock").c_str(),
+                                                GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+                                                FILE_ATTRIBUTE_NORMAL, nullptr);
+                bool refused = false;
+                try {
+                    ClearShaderCache(logs);
+                } catch (const std::runtime_error &) {
+                    refused = true;
+                }
+                Check(held != INVALID_HANDLE_VALUE && refused && ShaderCacheReady(logs) &&
+                          fs::is_regular_file(cache / "CUSA03173" / "0x1_0.spv") &&
+                          fs::is_regular_file(cache / "CUSA00900" / "0x2_0.spv"),
+                      "a running game's shader cache is left whole");
+                CloseHandle(held);
+            }
+            Check(ClearShaderCache(logs) == 12, "clearing reports the bytes freed");
+            Check(!ShaderCacheReady(logs) && !fs::exists(cache / "CUSA03173") &&
+                      !fs::exists(cache / "CUSA00900"),
+                  "the shader cache is gone");
+            Check(fs::is_regular_file(cache / "red-zone" / "keep.bin") && fs::is_regular_file(cache / "zar_meta" / "keep.bin") &&
+                      fs::is_regular_file(cache / "vr-dlss" / "keep.bin"),
+                  "the other cached data stays");
+            Check(ClearShaderCache(logs) == 0 && ShaderCacheBytes(logs) == 0,
+                  "clearing an empty shader cache is fine");
         }
 
         // Save backups: made, not repeated, pruned, restored.

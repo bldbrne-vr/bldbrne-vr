@@ -126,6 +126,10 @@ enum class UseKind : std::uint8_t {
 // Release speed classes of throwables (plan_throwables.md 1.3).
 enum class ThrowClass : std::uint8_t { None, Bottle, Knife, Stone, Coin };
 
+constexpr bool UsesReleaseHeading(ThrowClass c) {
+    return c == ThrowClass::Bottle || c == ThrowClass::Stone;
+}
+
 // Our own mesh for an item the game has no held model for (in-frame fallback).
 enum class MeshKind : std::uint8_t {
     Token,
@@ -379,7 +383,7 @@ constexpr ThrowLimits LimitsOf(ThrowClass c) {
     case ThrowClass::Knife:
         return {1.3f, 17.7f, 20.9f};
     case ThrowClass::Stone:
-        return {1.2f, 16.0f, 17.33f};
+        return {1.14f, 16.0f, 17.33f};
     case ThrowClass::Coin:
         return {0.8f, 6.0f, 0.0f};
     default:
@@ -655,42 +659,175 @@ inline V3 YawAssist(V3 v, V3 to_target, float strength, float cone_deg, float& t
     return {h * std::sin(yaw1), v.y, h * std::cos(yaw1)};
 }
 
-// The unlocked yaw assist's target (throw_assist_unlocked: a throw that is not a knife, not locked
-// on): of `points` (the game's lock-on candidates' lock points, the knife assist's list; `from` =
-// where the throw starts), the one whose heading is nearest the throw's (the yaw only, what
-// YawAssist turns), strictly within `cone_deg` of it, 0.5 .. `max_dist` away and at least 0.5
-// away horizontally (straight above or below has no heading). -1 when none; `off_deg` its yaw off.
+struct ThrowArc {
+    float scale{}; // world units per metre
+    float gravity_mps2{};
+    float reach_m{};
+    float height_m{}; // reference height used for the item's range cap
+    float pitch_weight{1.0f}; // hand direction before the usual VR lift
+
+    bool Valid() const {
+        return scale > 0 && gravity_mps2 > 0 && reach_m > 0;
+    }
+
+    float VerticalMissM(float speed_y, float time, float target_y) const {
+        const float y = (speed_y - 0.5f * gravity_mps2 * scale * time) * time;
+        return std::abs(y - target_y) / scale;
+    }
+};
+
+// Gravity pulls a throw down by k*d² at distance d. Score the actual k and
+// the k needed to pass through each candidate on the same bounded scale.
+// Once the throw clears both points, their score difference stays constant.
+// A negative k means the point is above even the straight line of the throw.
+inline float ThrowDropScore(float k, float reference) {
+    return k * std::abs(k) / (k * k + reference * reference);
+}
+
+inline bool OrdinaryThrowPitch(V3 v) {
+    constexpr float slope = 0.62486935f; // tan(32 degrees), as in AssistThrowArc
+    return v.y > 0 && v.y * v.y < slope * slope * (v.x * v.x + v.z * v.z);
+}
+
+// Only consider candidates inside the hand's yaw cone. When flight is known, use
+// the unassisted arc to distinguish enemies nearly in line with each other.
 inline int PickYawTarget(V3 v, V3 from, const V3* points, int count, float cone_deg, float max_dist,
-                         float& off_deg) {
+                         float& off_deg, V3 launch = {}, const ThrowArc& arc = {},
+                         float* pitch_confidence = nullptr) {
     off_deg = 0.0f;
+    if (pitch_confidence) *pitch_confidence = 1.0f;
     const float h = std::hypot(v.x, v.z);
     if (points == nullptr || cone_deg <= 0.0f || !(h >= 1e-3f)) {
         return -1;
     }
     constexpr float Deg = 180.0f / 3.14159265f;
-    const float yaw = std::atan2(v.x, v.z);
+    const float speed_xz = arc.Valid() && count > 1 ? std::hypot(launch.x, launch.z) : 0.0f;
+    const bool compare_drop =
+        speed_xz >= 1e-3f && arc.pitch_weight > 0 && OrdinaryThrowPitch(launch);
+    const float yaw = compare_drop ? 0.0f : std::atan2(v.x, v.z);
+    float slope{}, reference{}, drop{}, short_weight{};
+    if (compare_drop) {
+        slope = launch.y / speed_xz;
+        // Centre the scale on a mid-range point 8 m ahead and 0.5 m below release.
+        reference = (8.0f * slope + 0.5f) / (8.0f * 8.0f);
+        const float seconds_per_m = arc.scale / speed_xz;
+        drop = ThrowDropScore(0.5f * arc.gravity_mps2 * seconds_per_m * seconds_per_m, reference);
+        // Falling short is more costly than passing a little high. Keep both
+        // penalties within half a cone so a clear sideways aim always wins.
+        short_weight = 1.0f / std::max(0.5f, drop);
+    }
+    struct Rank {
+        float score;
+        float required_drop;
+    };
     int best = -1;
-    float best_off = cone_deg;
+    Rank first{2.0f * cone_deg, 0.0f};
+    Rank second = first;
     for (int i = 0; i < count; ++i) {
         const V3 to = points[i] - from;
         const float dist = Length(to);
-        if (!(dist >= 0.5f && dist <= max_dist) || !(std::hypot(to.x, to.z) >= 0.5f)) {
+        const float horizontal_sq = to.x * to.x + to.z * to.z;
+        if (!(dist >= 0.5f && dist <= max_dist && horizontal_sq >= 0.25f)) {
             continue; // (NaN fails every test)
         }
-        const float off =
-            std::abs(std::remainder(std::atan2(to.x, to.z) - yaw, 2.0f * 3.14159265f)) * Deg;
-        if (off < best_off) {
+        // Measure small separations directly for competing arcs. Subtracting
+        // two headings near +/-pi loses precision on nearly tied candidates.
+        const float off = compare_drop
+            ? std::atan2(std::abs(v.x * to.z - v.z * to.x), v.x * to.x + v.z * to.z) * Deg
+            : std::abs(std::remainder(std::atan2(to.x, to.z) - yaw, 2.0f * 3.14159265f)) * Deg;
+        if (!(off < cone_deg)) continue;
+        float score = off;
+        float required = 0.0f;
+        if (compare_drop) {
+            const float fall = std::sqrt(horizontal_sq) * slope - to.y;
+            // Multiply both arguments by d² to avoid dividing by d² for each point.
+            required = ThrowDropScore(fall * arc.scale, reference * horizontal_sq);
+            const float error = required - drop;
+            const float penalty = error < 0.0f ? std::min(1.0f, -error * short_weight) : error;
+            score += 0.5f * cone_deg * penalty;
+        } else if (speed_xz >= 1e-3f) {
+            const float miss = arc.VerticalMissM(launch.y, std::sqrt(horizontal_sq) / speed_xz, to.y);
+            // A 75 cm miss costs a quarter cone. Even a huge miss can only
+            // outweigh half the cone, so a neighbour can't steal a clear aim.
+            score += 0.5f * cone_deg * (miss / (0.75f + miss));
+        }
+        if (score < first.score || (score == first.score && off < off_deg)) {
+            second = first;
+            first = {score, required};
             best = i;
-            best_off = off;
+            off_deg = off;
+        } else if (score < second.score) {
+            second = {score, required};
         }
     }
-    if (best >= 0) {
-        off_deg = best_off;
+    // Fade the pitch pull at a close call between different arcs. Two
+    // neighbours on the same arc still get the usual help.
+    if (compare_drop && pitch_confidence && second.score < 2.0f * cone_deg) {
+        const float separation = std::abs(second.required_drop - first.required_drop);
+        const float band = cone_deg * std::min(0.03f, 0.125f * separation);
+        if (band > 0.0f) {
+            *pitch_confidence = SmoothStep(0.0f, band, second.score - first.score);
+        }
     }
     return best;
 }
 
-// ---- Knife assist (knife_assist) -------------------------------------------------------------
+// Aim from the hand before locomotion. Only correct a throw when the game
+// has a candidate inside the usual cone. This step only changes yaw.
+struct UnlockedAim {
+    int target{-1};
+    float off_deg{};  // hand to candidate
+    float turn_deg{}; // applied to the actual launch
+    float pitch_confidence{1.0f};
+};
+
+inline V3 AssistThrowYaw(V3 launch, V3 stroke, V3 release, V3 from, const V3* points,
+                         int count, float strength, float cone_deg, float max_dist,
+                         UnlockedAim& out, const ThrowArc& arc) {
+    out = {};
+    if (count <= 0 || !(strength > 0.0f)) return launch;
+    const float h = std::hypot(launch.x, launch.z);
+    if (!(h >= 1e-3f)) return launch;
+    // A vertical throw has no useful left/right direction. Don't let a
+    // strafe turn it into a targeted throw.
+    const float flat = stroke.x * stroke.x + stroke.z * stroke.z;
+    if (!(flat > 0.0625f * Dot(stroke, stroke))) return launch;
+    const V3 hand = release.x != 0.0f || release.z != 0.0f ? release : stroke;
+    out.target = PickYawTarget(hand, from, points, count, cone_deg, max_dist, out.off_deg,
+                               launch, arc, &out.pitch_confidence);
+    if (out.target < 0) return launch;
+
+    const V3 to = points[out.target] - from;
+    if (launch.x == hand.x && launch.z == hand.z) {
+        return YawAssist(launch, to, strength, cone_deg, out.turn_deg, out.off_deg);
+    }
+    constexpr float Deg = 180.0f / 3.14159265f;
+    constexpr float Tau = 2.0f * 3.14159265f;
+    const float target = std::atan2(to.x, to.z);
+    const float yaw = std::atan2(launch.x, launch.z);
+    const float delta = std::remainder(target - yaw, Tau);
+    const float error = std::abs(delta) * Deg;
+    // Only the extra error earns extra help. If movement already lined
+    // things up, never steer back toward the original hand direction.
+    const float extra = std::max(0.0f, error - out.off_deg);
+    const float fade = SmoothStep(cone_deg, 0.6f * cone_deg, out.off_deg);
+    float amount = error * strength;
+    if (extra > 0.0f) {
+        const float before = std::abs(std::remainder(target - std::atan2(stroke.x, stroke.z), Tau))
+                             * Deg;
+        const float windup = std::clamp(before - out.off_deg, 0.0f, extra);
+        const float drift = extra - windup;
+        // At the default 35%, remove 87.5% of wind-up error and 70% of
+        // sideways drift. Fade out extreme changes and never turn past centre.
+        amount = (error - extra) * strength + windup * std::min(1.0f, 2.5f * strength) +
+                 std::min(9.0f, drift * std::min(1.0f, 2.0f * strength));
+        amount *= SmoothStep(30.0f, 20.0f, extra);
+    }
+    out.turn_deg = std::copysign(std::min(error, amount * fade), delta);
+    if (out.turn_deg == 0.0f) return launch;
+    const float result = yaw + out.turn_deg / Deg;
+    return {h * std::sin(result), launch.y, h * std::cos(result)};
+}
 
 // The launch direction (unit) at `speed` whose arc under gravity `g` (along -Y) passes through
 // `to` (relative to the launch), on the low arc; false when no launch at that speed reaches it or
@@ -714,6 +851,84 @@ inline bool BallisticDir(V3 to, float speed, float g, V3& dir) {
     dir = {to.x / x * c, tan_p * c, to.z / x * c};
     return true;
 }
+
+// After yaw assistance, gently move a near miss toward the low arc at the SAME speed.
+// Only use this for the mod's constant-gravity flight and an already selected target.
+inline V3 AssistThrowArc(V3 launch, V3 stroke, V3 to, const ThrowArc& arc, float strength,
+                         float cone_deg, float off_deg) {
+    if (!arc.Valid() || !(arc.pitch_weight > 0 && strength > 0 && off_deg < cone_deg)) return launch;
+
+    // A running start can flatten a lob. Respect both the gesture and the final launch.
+    const float pitch = PitchOf(launch);
+    const float gesture = PitchOf(stroke);
+    if (!(pitch > 0 && pitch < 32 && gesture > 0 && gesture < 32)) return launch;
+    const float h = std::hypot(launch.x, launch.z);
+    const float distance = std::hypot(to.x, to.z);
+    const float metres = distance / arc.scale;
+    if (!(h > 0 && metres > 1.5f && metres < arc.reach_m &&
+          launch.x * to.x + launch.z * to.z > 0)) return launch;
+
+    // Don't change range for a throw passing well to one side, a hit already close
+    // to the lock point, or an arc passing clearly above or below it.
+    const float lateral = std::abs(launch.x * to.z - launch.z * to.x) / h / arc.scale;
+    const float g = arc.gravity_mps2 * arc.scale;
+    const float miss = arc.VerticalMissM(launch.y, distance / h, to.y);
+    if (!(lateral < 0.9f && miss > 0.18f && miss < 2.5f)) return launch;
+
+    V3 ideal{};
+    const float speed = Length(launch);
+    if (!BallisticDir(to, speed, g, ideal)) return launch; // out of reach
+    const float delta = PitchOf(ideal) - pitch;
+    // Ease out over the last metre so a target stepping beyond reach doesn't
+    // suddenly switch the entire correction off.
+    const float range_fade = SmoothStep(1.5f, 3.0f, metres) *
+                             SmoothStep(0.0f, 1.0f, arc.reach_m - metres);
+    const float aim_fade = SmoothStep(cone_deg, 0.6f * cone_deg, off_deg) *
+                           SmoothStep(0.9f, 0.35f, lateral) * SmoothStep(2.5f, 1.65f, miss) *
+                           SmoothStep(22.0f, 15.0f, std::abs(delta));
+    const float gesture_fade = arc.pitch_weight * SmoothStep(0.0f, 5.0f, std::min(pitch, gesture)) *
+                               SmoothStep(32.0f, 21.0f, std::max(pitch, gesture));
+    // Leave the first 18 cm alone. Correcting only the excess keeps slightly higher
+    // releases higher instead of snapping a whole band of throws to the same point.
+    const float correction = delta * (1.0f - 0.18f / miss) * std::min(1.0f, 2.25f * strength);
+    // A fast pebble needs a little more room to come down than a short toss needs to rise.
+    const float change = std::clamp(correction, -10.0f, 9.0f) * range_fade * aim_fade * gesture_fade;
+    if (!(std::abs(change) > 0.001f)) return launch;
+    const float angle = (pitch + change) * (3.14159265f / 180.0f);
+    float horizontal = speed * std::cos(angle);
+    float vertical = speed * std::sin(angle);
+    // Clamp only the excess lift. Dropping the entire correction at the range
+    // boundary made a slightly harder throw land several metres shorter.
+    if (change > 0) {
+        const V3 limit{arc.reach_m * arc.scale, -arc.height_m * arc.scale, 0};
+        const float t = limit.x / horizontal;
+        if ((vertical - 0.5f * g * t) * t > limit.y) {
+            V3 boundary{};
+            if (!BallisticDir(limit, speed, g, boundary) || boundary.y * speed <= launch.y) {
+                return launch; // already at or beyond the cap, e.g. from running
+            }
+            horizontal = speed * boundary.x;
+            vertical = speed * boundary.y;
+        }
+    }
+    const float k = horizontal / h;
+    return {launch.x * k, vertical, launch.z * k};
+}
+
+inline V3 UnlockedThrowAssist(V3 launch, V3 stroke, V3 release, V3 from, const V3* points,
+                              int count, float strength, float cone_deg, float max_dist,
+                              UnlockedAim& out, ThrowArc arc = {}) {
+    // Locomotion can flatten the launch even when the hand made a deliberate lob.
+    if (count > 1 && !OrdinaryThrowPitch(stroke)) arc.pitch_weight = 0.0f;
+    const V3 yaw = AssistThrowYaw(launch, stroke, release, from, points, count, strength,
+                                  cone_deg, max_dist, out, arc);
+    if (out.target < 0) return yaw;
+    arc.pitch_weight *= out.pitch_confidence;
+    return AssistThrowArc(yaw, stroke, points[out.target] - from, arc, strength, cone_deg,
+                          out.off_deg);
+}
+
+// ---- Knife assist (knife_assist) -------------------------------------------------------------
 
 // Where a throw `v` should go to land on `to` (relative to the launch) at its own speed: the arc
 // that drops onto it (gravity compensated) or, beyond the throw's reach, the target's heading at
@@ -1006,6 +1221,29 @@ public:
         }
         return sum * (1.0f / static_cast<float>(n));
     }
+    // Release() can still be a peak from 120 ms ago. Prefer the end of the
+    // stroke for yaw when several recent readings agree. Ignore a slow tail,
+    // a reversal, an isolated twitch or predictions beyond the grip opening.
+    [[nodiscard]] V3 FinalHeading(double now, V3 release) const {
+        const V3 base{release.x, 0.0f, release.z};
+        const float speed = Length(base);
+        if (speed < 0.5f || speed < 0.5f * Length(release)) return {};
+        V3 sum{};
+        int n = 0;
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto& sample = At(i);
+            if (sample.t > now + 1e-4 || now - sample.t > 0.040 || Spike(i, now)) continue;
+            const V3 flat{sample.v.x, 0.0f, sample.v.z};
+            const float h = Length(flat);
+            if (h < std::max(0.5f, 0.5f * speed)) continue;
+            if (Dot(flat, base) < 0.8f * h * speed) return release;
+            sum = sum + flat * (1.0f / h);
+            ++n;
+        }
+        // A tight cluster of unit headings has a mean length close to one.
+        return n >= 2 && Length(sum) > 0.99f * n ? sum : release;
+    }
+
     // The hand peaks before it is fully extended and is already slowing down when the fingers
     // open (the tester's 2026-10-04 observation; HIGGS and SteamVR also look back for the peak): the
     // strongest velocity of the last `window_s` (averaged like Release), counted only while it
@@ -3387,6 +3625,8 @@ struct Request {
     std::int32_t slot{-1};
     std::int8_t dmy{-1};
     std::array<float, 3> v_world{}; // throw: launch velocity, game world units per second
+    std::array<float, 2> release_xz{}; // LOCAL hand heading for unlocked assist only
+    float throw_pitch_weight{1.0f};
     std::uint8_t throw_class{0};
     std::uint8_t mouth{0}; // a use at the mouth (MouthKind): the game side plays its drink sound
     std::uint8_t wipe{0};  // a use wiped along the blade: the game side checks the buff
@@ -6021,6 +6261,9 @@ private:
             }
             if (held_goods_ == ColdOne::Goods) {
                 // Shaken it fizzes; its mouth at yours and tipped, it is drunk (cold_one.h).
+                if (cold_one_sip_.Level() <= 0.0f) {
+                    return; // Empty until the next pickup. Throw and put-away run above.
+                }
                 cold_one_shake_.Update(in.dt, in.hand_valid, in.hand_v.x, in.hand_v.y, in.hand_v.z);
                 const bool ready = arm && in.hand_valid && in.mouth_valid && in.cold_one_valid &&
                                    in.snapshot_fresh;
@@ -6044,6 +6287,7 @@ private:
                             std::to_string(100.0f * gap).substr(0, 4) + " cm from yours, tipped " +
                             std::to_string(in.cold_one_tip).substr(0, 5));
                     if (cold_one_sip_.Level() <= 0.0f) { // the last swallow
+                        cold_one_shake_ = {}; // Publish zero fizz alongside the final gulp.
                         ColdOne::World().emptied.fetch_add(1, std::memory_order_relaxed);
                         out.Log("COLD ONE: drunk to the last swallow");
                     }
@@ -6922,6 +7166,19 @@ private:
             StartSquare(c, in, out);
         } else if (speed >= c.throw_min_speed && arm) {
             Throw(c, in, out, v, fresh, Length(v_fresh), Length(v_display));
+            // Keep the original launch for lock-on, disabled assistance and
+            // throws into empty space. Send the release heading separately.
+            if (UsesReleaseHeading(held_class_.throw_class)) {
+                // Judge downward intent before LiftPitch. A one-degree blend below
+                // level avoids a sudden jump from tiny tracking fluctuations.
+                const float rise = std::min(v.y / std::max(speed, 1e-4f),
+                                            v_release.y / std::max(release_speed, 1e-4f));
+                out.request.throw_pitch_weight = SmoothStep(-0.0174524f, 0.0f, rise);
+                if (c.throw_peak_window_s > 0.0f && c.throw_peak_turn_deg > 0.0f) {
+                    const V3 end = fresh && use_gap ? v_release : h.FinalHeading(release_t_, v_release);
+                    out.request.release_xz = {end.x, end.z};
+                }
+            }
         } else if (grip_held_) {
             // quick_grip_hold: no throw, the grip let go of it: back.
             PutAway(out,

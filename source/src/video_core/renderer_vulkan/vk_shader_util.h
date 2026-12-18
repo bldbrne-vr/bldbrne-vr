@@ -27,7 +27,8 @@ vk::ShaderModule Compile(std::string_view code, vk::ShaderStageFlagBits stage, v
                          std::vector<std::string> defines = {});
 
 /// Optional GLSL pass with a fallback. Returns a null handle if compilation or creation fails.
-vk::ShaderModule TryCompile(std::string_view code, vk::ShaderStageFlagBits stage, vk::Device device);
+vk::ShaderModule TryCompile(std::string_view code, vk::ShaderStageFlagBits stage, vk::Device device,
+                            std::vector<std::string> defines = {});
 
 /**
  * @brief Creates a vulkan shader module from SPIR-V bytecode.

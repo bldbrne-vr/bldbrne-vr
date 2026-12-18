@@ -4978,6 +4978,9 @@ void CoopSideHandler(u32 addr, u16 port, s64 peer_since, const u8* data, size_t 
     if (CoopLaunchPacket(addr, port, peer_since, data, size)) {
         return; // a throw (bloodborne_quickitems.cpp)
     }
+    if (CoopBurstPacket(addr, port, peer_since, data, size)) {
+        return; // a player's bottle shot out of the air (bloodborne_quickitems.cpp)
+    }
     if (size >= 7 && data[0] == 'B' && data[1] == 'P' && (data[6] & 0x40) != 0) {
         // A bone of his own skeleton: the Chikage's scabbard as he carries it.
         VR::Coop::Bones bones{};
@@ -6201,6 +6204,7 @@ void PS4_SYSV_ABI OnPoseWritten(u8* chr) {
     if (!Plausible(world) || Read<u8*>(world + OffsetMainPlayer) != chr) {
         g_other_calls.fetch_add(1, std::memory_order_relaxed);
         CoopRemotePoseWritten(chr);
+        VR::Bloodborne::SeamlessKeepDownedBody(chr); // (a downed partner stays in sight)
         return;
     }
     UndoLateFix(chr); // a throttled frame (no copy) keeps no render shift into its refresh and solve
@@ -7086,6 +7090,7 @@ void PS4_SYSV_ABI OnPoseWrittenFlat(u8* chr) {
     }
     if (Read<u8*>(world + OffsetMainPlayer) != chr) {
         CoopRemotePoseWritten(chr);
+        VR::Bloodborne::SeamlessKeepDownedBody(chr); // (a downed partner stays in sight)
         return;
     }
     // The lamp page on the flat screen (vk_flat_lamp.cpp): the lamp code's site, as the headset's

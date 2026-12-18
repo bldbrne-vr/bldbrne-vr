@@ -28,6 +28,8 @@ Coop::HunterRoutes CoopHunterRoutes(s64 now);
 // speed and line: the real start, velocity and gravity go beside it and are put on that copy.
 // CoopLaunchPacket: a side-channel packet that is a launch (receive thread; false: not one).
 bool CoopLaunchPacket(u32 addr, u16 port, s64 peer_since, const u8* data, size_t size);
+// CoopBurstPacket: a Molotov throw ID or a shot or lash naming that throw.
+bool CoopBurstPacket(u32 addr, u16 port, s64 peer_since, const u8* data, size_t size);
 // Once a game update (game thread): launches that arrived after their projectile.
 void CoopLaunchTick();
 // With VR off: the launch hook for the other players' projectiles alone, and who we are.

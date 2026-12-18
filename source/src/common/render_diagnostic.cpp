@@ -167,7 +167,21 @@ struct CoopNote {
     std::size_t length;
 };
 
-constexpr unsigned CoopNoteLimit = 3000;
+// One file's worth of notes. Past it the file starts over ("it gets cleared when it hits 30000
+// notes, and then starts being written again", 2026-12-17): a long session keeps its latest notes
+// (a summon alone writes 40-50 lines) where it used to lose every one after the 3000th.
+// (TEST VR_COOP_TEST_NOTE_LIMIT=<n>: a small file.)
+unsigned CoopNoteLimit() noexcept {
+    static const unsigned limit = [] {
+        if (const char* const v = std::getenv("VR_COOP_TEST_NOTE_LIMIT")) {
+            const unsigned long n = std::strtoul(v, nullptr, 10);
+            if (n >= 2 && n <= 1'000'000)
+                return static_cast<unsigned>(n);
+        }
+        return 30000u;
+    }();
+    return limit;
+}
 void AppendCoopNote(const CoopNote& note, unsigned index) noexcept {
     try {
         const auto dir = Common::FS::GetUserPath(Common::FS::PathType::LogDir);
@@ -192,18 +206,21 @@ void AppendCoopNote(const CoopNote& note, unsigned index) noexcept {
 #endif
         char stamp[32]{};
         std::strftime(stamp, sizeof(stamp), "%H:%M:%S", &utc);
+        // The file is full: this note begins it again.
+        const bool over = index != 0 && index % CoopNoteLimit() == 0;
         std::string line;
-        if (index == 0) {
-            line = fmt::format("Bldbrne-VR co-op notes (times UTC), release {} build {}\n",
-                               g_scm_desc[0] ? g_scm_desc : "unknown", g_version);
+        if (index == 0 || over) {
+            line = fmt::format("Bldbrne-VR co-op notes (times UTC), release {} build {}{}\n",
+                               g_scm_desc[0] ? g_scm_desc : "unknown", g_version,
+                               over ? fmt::format(" (started over after {} notes)", CoopNoteLimit())
+                                    : std::string{});
         }
         line += fmt::format("{}.{:03} {}\n", stamp, ms,
                             MaskAddresses({note.text.data(), note.length}));
-        if (index + 1 == CoopNoteLimit) line += "(no more notes this launch)\n";
 #ifdef _WIN32
-        FILE* file = _wfopen(path.c_str(), L"ab");
+        FILE* file = _wfopen(path.c_str(), over ? L"wb" : L"ab");
 #else
-        FILE* file = std::fopen(path.c_str(), "ab");
+        FILE* file = std::fopen(path.c_str(), over ? "wb" : "ab");
 #endif
         if (file) {
             std::fwrite(line.data(), 1, line.size(), file);
@@ -248,7 +265,7 @@ public:
     // Caller holds coop_mutex. Drop diagnostic notes on overload instead
     // of waiting for queue space or allocating more memory.
     void Push(std::string_view message) {
-        if (written >= CoopNoteLimit || written - read == queue.size())
+        if (written - read == queue.size())
             return;
         auto& note = queue[written % queue.size()];
         note.timestamp = std::chrono::system_clock::now();

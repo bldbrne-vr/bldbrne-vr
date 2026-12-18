@@ -535,6 +535,7 @@ struct App {
             controls_select = controls_platform =
                 static_cast<int>(ControlsGuide::PlatformOf(headset->system));
         shaders_ready = ShaderCacheReady(paths);
+        shader_cache_bytes.reset();
         if (!shaders_ready)
             status = FirstLaunchNote;
     }
@@ -893,6 +894,7 @@ struct App {
                 status = "The hunt has ended. Ready for your next journey.";
             last_exit.reset();
             shaders_ready = ShaderCacheReady(paths);
+            shader_cache_bytes.reset();
             if (edits.empty())
                 Try([&] { Reload(); });
             ShowWindow(window_handle, SW_RESTORE);
@@ -1125,6 +1127,61 @@ struct App {
                    "The one-time job runs on your GPU for a few minutes and stores about 500 MB on your PC. "
                    "The game uses the copies on its next launch. Remove restores the original textures.",
                    "Sharper weapons removed: the game uses its own weapon textures.");
+    }
+    // The Play page's last section (the user, 2026-12-17: "add a clear shader cache button to the
+    // launcher ... the very bottom of the main screen's scrollview"): a picture that draws wrong
+    // after an update or a change of rendering mode is tried against a fresh cache in one click.
+    std::optional<uint64_t> shader_cache_bytes; // (read from disk once, again after a clear or a game)
+    static std::string SizeOnDisk(uint64_t bytes) {
+        return bytes < 1024 * 1024 ? "less than 1 MB" : std::to_string(bytes / (1024 * 1024)) + " MB";
+    }
+    void ShaderCacheSection() {
+        if (!shader_cache_bytes)
+            shader_cache_bytes = ShaderCacheBytes(paths);
+        const bool empty = *shader_cache_bytes == 0;
+        Hint(empty ? "Nothing stored yet. The game builds its shaders on its first launch."
+                   : "The game's compiled shaders. Clearing them is safe: the game builds them "
+                     "again on its next launch, with some stutter at first. Worth a try if things "
+                     "draw wrong after an update or a change of rendering mode.");
+        ImGui::BeginDisabled(running || Working() || empty);
+        // (The utility face centres its label in a fixed-height plaque and lifts the ink a pixel:
+        // on the standard face a button shorter than the font plus its padding sets the text low.)
+        const float clear_height = S(32);
+        constexpr float clear_lift = 1.f; // (the user, 2026-12-17: its text one pixel higher)
+        if (HunterTheme::Button("Clear shader cache", {S(190), clear_height}, theme_art, S(1),
+                                HunterTheme::ButtonFace::Utility, false, clear_lift))
+            ImGui::OpenPopup("Clear the shader cache?");
+        ImGui::EndDisabled();
+        if (!empty) {
+            ImGui::SameLine();
+            // On the label's own line: the plaque centres its text and lifts it a pixel, while
+            // text beside a button starts one frame padding down.
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (clear_height - ImGui::GetFontSize()) * .5f -
+                                 HunterTheme::PlaqueLabelLift(S(1)) - std::round(S(clear_lift)) -
+                                 ImGui::GetStyle().FramePadding.y);
+            Hint((SizeOnDisk(*shader_cache_bytes) + " on disk").c_str());
+        }
+        if (Modal("Clear the shader cache?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::PushTextWrapPos(S(460));
+            ImGui::TextWrapped("The game builds its shaders again on its next launch. Expect some "
+                               "stutter for the first minutes, as on a first launch. Your saves "
+                               "and settings are not touched.");
+            ImGui::PopTextWrapPos();
+            if (Button("Clear", {S(100), 0}, HunterTheme::ButtonFace::Gilt)) {
+                Try([&] {
+                    const uint64_t freed = ClearShaderCache(paths);
+                    status = "Shader cache cleared (" + SizeOnDisk(freed) +
+                             "). The next launch builds it again.";
+                });
+                shaders_ready = ShaderCacheReady(paths);
+                shader_cache_bytes.reset();
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (Button("Cancel", {S(100), 0}))
+                ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
     }
     void StartGame(bool bypass_mods = false) {
         if (preview) throw std::runtime_error("Open the regular launcher to play.");

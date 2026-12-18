@@ -22,6 +22,7 @@
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/buffer_cache/buffer_eviction.h"
+#include "video_core/buffer_cache/kept_page_upload.h"
 #include "video_core/buffer_cache/memory_tracker.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -324,15 +325,7 @@ void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool emulator_wr
 }
 
 void BufferCache::NoteFreshRange(VAddr addr, u64 size) {
-    // Pages wholly inside: no GPU byte of theirs survives a CPU write from now on (a fault keeps
-    // nothing aside). Pages shared with older data keep their GPU state; their dead byte ranges go
-    // in ProcessFresh.
-    memory_tracker->ForgetKept(addr, size);
-    const VAddr pages_start = Common::AlignUp(addr, TRACKER_BYTES_PER_PAGE);
-    const VAddr pages_end = Common::AlignDown(addr + size, TRACKER_BYTES_PER_PAGE);
-    if (pages_start < pages_end) {
-        memory_tracker->UnmarkRegionAsGpuModified(pages_start, pages_end - pages_start);
-    }
+    RetireWholeFreshPages(*memory_tracker, addr, size);
     std::scoped_lock lk{fresh_mutex};
     fresh_ranges.emplace_back(addr, size);
     fresh_pending.store(true, std::memory_order_release);

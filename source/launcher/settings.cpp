@@ -257,7 +257,8 @@ std::optional<std::string> CodeDefault(const std::string &key) {
             {"body_align", "1"},             {"body_posture", "lean"},
             {"quick_arc_pick", "fan"},       {"quick_fan_style", "lancet"},
             {"x_button", "fan"},
-            {"canted_eyes", "1"},            {"cinematic_ladder_skip", "1"},
+            {"native_turn_warp", "0"},       {"canted_eyes", "1"},
+            {"cinematic_ladder_skip", "1"},
             {"vr_interactions", "1"}};
         // Every other choice row's (the user, 2026-11-25: "Game default" names the value it
         // stands for): read from the game's own settings, in vr.ini's words as the VR page's
@@ -661,10 +662,11 @@ const RowNote Notes[]{
     {"hit_flash", "On: the edges of your view flash red when you take a hit.",
      "damage red flash vignette"},
     {"dodge_glow",
-     "On: the edge of your view glows blue on the side you lean or duck to, for as long as that "
-     "dodge protects you. Off: only the split Blade of Mercy and Rakuyo show it. The dodge's "
-     "sound always plays.",
-     "lean duck dodge blue glow vignette invincible"},
+     "On: the edge of your view glows blue on the side you dodged to, from the moment you reach "
+     "a full lean or duck and for as long as it protects you. The short protection at the very "
+     "start of a lean shows no glow. Off: only the split Blade of Mercy and Rakuyo show it. "
+     "Either way you hear one whoosh when you reach a full lean or duck.",
+     "lean duck dodge blue glow vignette invincible whoosh sound"},
     {"hud_size",
      "The size of the health bars, item icons and prompts. Medium is the game default.",
      "ui scale size hud"},
@@ -747,6 +749,14 @@ const RowNote Notes[]{
      "Yharnam. Off: each frame waits until the graphics card is done; try it if the headset shows "
      "doubled or stuttering images while the graphics card runs near its limit.",
      "stutter hitch fps smooth performance"},
+    {"native_turn_warp",
+     "Experimental. Uses extra GPU time and memory to turn the scenery between game frames "
+     "while keeping hands and weapons steady. Toggle it in the headset under Picture > Performance. "
+     "Works with smooth turning only: locked while a snap turn is chosen. Requires Smooth "
+     "motion and the standard eye handoff. "
+     "Supports angled-screen correction. "
+     "Unavailable with mirrored eyes.",
+     "turning ghosting motion reprojection native warp"},
     {"canted_eyes",
      "For headsets whose screens are angled outward (Pimax); the game finds them itself. "
      "On (the default): the game turns each eye to its screen itself, which looks right whatever "
@@ -938,9 +948,8 @@ std::string LeftHandedDetails(const Setting &row) {
     return {};
 }
 
-// Built from the in-game VR page (vr_page.h Tabs and Rows). Not offered: Smooth motion
-// (late_warp_motion), which needs late_warp=1 while the headset preset runs late_warp=0, and the
-// Upscaling tab's rows (the Graphics tab draws graphics_config itself).
+// Built from the in-game VR page (vr_page.h Tabs and Rows). The native
+// turn warp has a separate launcher choice. Upscaling uses graphics_config.
 const std::vector<Setting> &Settings() {
     static const std::vector<Setting> all = [] {
         std::vector<Setting> out;
@@ -955,7 +964,8 @@ const std::vector<Setting> &Settings() {
             // A tab with pages: each page's name is the heading of its rows.
             for (int page = 0; page < tab.Pages(); ++page)
                 for (const int r : tab.RowsOf(page))
-                    if (r >= 0 && std::string_view(rows[size_t(r)].id) != "smooth_motion")
+                    if (r >= 0 && std::string_view(rows[size_t(r)].id) != "smooth_motion" &&
+                        std::string_view(rows[size_t(r)].id) != "native_turn_warp")
                         out.push_back(FromPage(rows[size_t(r)], tab.name,
                                                tab.Pages() > 1 ? tab.PageName(page) : nullptr));
             for (const auto &[in, id] : LauncherOnly)
@@ -980,6 +990,7 @@ const std::vector<Setting> &Settings() {
         dynamic_resolution.words = "adaptive resolution scale gpu frame time fps performance";
         out.push_back(std::move(dynamic_resolution));
         add("upscale_focus", "Graphics", "Upscaling"); // the in-game Upscaling tab's own row
+        add("native_turn_warp", "Graphics", "Headset");
         add("canted_eyes", "Graphics", "Headset");
         // Launcher only: the page has no row for them.
         auto camera = Choice("Extras", "Camera", "Choose the initial perspective.",

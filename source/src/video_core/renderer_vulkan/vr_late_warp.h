@@ -15,9 +15,11 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <openxr/openxr.h>
 
+#include "common/polyfill_thread.h"
 #include "common/types.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 #include "video_core/renderer_vulkan/vr_eye_cant.h"
@@ -27,6 +29,7 @@
 #include "video_core/renderer_vulkan/vr_stereo_warp.h"
 #include "video_core/renderer_vulkan/vr_vignette_warp.h"
 #include "video_core/renderer_vulkan/vr_warp_reuse.h"
+#include "video_core/renderer_vulkan/vr_xr_size.h"
 
 VK_DEFINE_HANDLE(VmaAllocator)
 VK_DEFINE_HANDLE(VmaAllocation)
@@ -160,6 +163,7 @@ public:
         u32 vignettes{};       // warps that blended vignettes into the eyes (vignette_in_warp)
         u32 fetch_once{};      // warps through the fetch-once pass 2 (late_warp_fetch_once)
         u32 canted{};          // warps whose eyes were turned into a canted display's views
+        u32 native{};          // native turn warps (RenderNative)
         std::array<vk::Extent2D, 2> out{}; // the last warp's eye sizes in the swapchain
     };
 
@@ -171,14 +175,21 @@ public:
     // Compiles the two pipelines and creates the frame resources (the swapchain and the images
     // come with the first capture, sized from it). `format`: the eye swapchains' (an 8-bit sRGB
     // format; the warp stores the bytes in that order). False (logged): off for the session.
-    bool Init(const DeviceContext& device, XrSession session, s64 format);
+    bool Init(const DeviceContext& device, XrSession session, s64 format, bool native_only = false,
+              std::stop_token stop = {});
     // Waits for its own GPU work, destroys everything including the swapchain. Before
     // xrDestroySession.
     void Shutdown();
+    // Frame thread, queue lock held. Keep a busy warp alive until a later refresh.
+    bool PollNativeIdle();
     [[nodiscard]] bool IsActive() const {
         return initialized && !failed;
     }
     void Disable(std::string_view reason);
+
+    void SetSwapchainLimit(vk::Extent2D limit) {
+        swapchain_limit = limit;
+    }
 
     // Left-handed play (core/vr/mirror_world.h): the finished eyes made in the swapchain's own
     // format and put into it by mirrored blits, each eye flipped within its own rect (the
@@ -199,9 +210,43 @@ public:
     // Queue lock held: warps `source` and fills both views (pose, FOV, swapchain rect). False: no
     // pair this frame (the caller shows the game-rate pair).
     bool Render(const Source& source, std::array<XrCompositionLayerProjectionView, 2>& views);
+    // The native turn warp (vr_native_turn.h, the presenter's NativeTurnWarp): both eyes of the
+    // shown native pair (their own images and 1/z), the world turned by each eye's M (source ray =
+    // M * output ray, eye space), the hunter's body (his capsules, `body`) as drawn; submitted with
+    // `eye_poses` as they are (the runtime corrects the head only). Queue lock held, like Render.
+    // False: none this frame (the caller shows the pair as it is).
+    struct NativeSource {
+        u64 generation{};
+        std::array<VrLate::TurnBounds, 2> bounds{};
+        vk::ImageView inv_z{};                       // R32F 2D array (layer = eye), eGeneral
+        std::array<vk::Image, 2> borrowed{};
+        std::array<vk::ImageView, 2> colour{};       // 8-bit UNORM, eShaderReadOnlyOptimal
+        std::array<vk::Extent2D, 2> eye_size{}; // parallel source and masks
+        std::array<vk::Extent2D, 2> output_size{}; // submitted projection
+        bool canted{};
+        std::array<std::array<float, 9>, 2> body_uv{}; // located to parallel when canted
+        std::array<vk::Rect2D, 2> crops{};           // each eye image's part of inv_z
+        std::array<VrLate::BodyShapes, 2> body{};    // the hunter, each eye's camera frame
+        // ... and the models he holds: per eye up to 4 boxes (centre, then M^-1's rows; vec4s).
+        std::array<std::array<std::array<float, 16>, 4>, 2> boxes{};
+        std::array<u32, 2> box_count{};
+        std::array<std::array<float, 12>, 2> m{};    // homogeneous world UV rows for both paths
+        std::array<std::array<float, 4>, 2> tan{};   // tan(left), tan(right), tan(up), tan(down)
+        std::array<XrPosef, 2> eye_poses{};
+        std::array<XrFovf, 2> fovs{};
+        vk::Semaphore gpu{}; // the pair's draw-stream timeline ...
+        u64 gpu_tick{0};     // ... and the tick that finished it (and its capture)
+        u32 space{0};        // the tracking space of eye_poses (Reuse)
+    };
+    bool RenderNative(const NativeSource& source,
+                      std::array<XrCompositionLayerProjectionView, 2>& views);
     // The last warp again (at most ReuseFrames frames after it), only in its original tracking
     // space. After a recenter the caller's game-rate pair has rebased poses; this cache does not.
     bool Reuse(std::array<XrCompositionLayerProjectionView, 2>& views, u32 current_space);
+
+    // Only while this exact native pair is still on screen. No new GPU work.
+    bool RepeatNative(std::array<XrCompositionLayerProjectionView, 2>& views, u32 current_space,
+                      u64 generation);
 
     Stats TakeStats();
     // VR latency (VR_LATENCY_GPU=1, the presenter's warp-done watcher): every warp's submission
@@ -229,7 +274,7 @@ public:
         // the acquired image) and signal (for the XR queue's wait before the release).
         std::function<QueueSync()> before_submit;
         // After a successful submit, before the release: the XR queue waits for the signal.
-        std::function<void(const QueueSync&)> after_submit;
+        std::function<bool(const QueueSync&)> after_submit;
     };
     void SetQueueHooks(QueueHooks hooks) {
         queue_hooks = std::move(hooks);
@@ -258,6 +303,7 @@ private:
         vk::Image image;
         VmaAllocation allocation{};
         vk::ImageView view;
+        vk::ImageView right_view{}; // only for a two-layer native turn fallback
         vk::Extent2D extent{};
         vk::Format format{vk::Format::eUndefined}; // its view's (what every pass reads and writes)
         // Left-handed play: the image made in this format (the headset's 8-bit sRGB), mutable to
@@ -275,20 +321,48 @@ private:
     bool CreateFrameResources();
     bool EnsureImage(Image& image, vk::Extent2D extent, vk::Format format,
                      vk::ImageUsageFlags usage, std::string_view name,
-                     vk::Format typed = vk::Format::eUndefined);
+                     vk::Format typed = vk::Format::eUndefined, bool layered = false);
     void DestroyImage(Image& image);
-    bool EnsureSwapchain(vk::Extent2D extent);
+    bool EnsureSwapchain(vk::Extent2D extent, bool layered = false);
     void DestroySwapchain();
     bool AcquireImage();
     // False on device loss/disabled renderer; pending work is never retired on timeout.
-    bool WaitIdle();
+    bool WaitIdle(bool poll = false);
     void ReadTimestamps(u32 slot);
     bool Record(Slot& slot, u32 index, const Source& source, bool scaling,
                 const std::array<vk::Extent2D, 2>& out, const std::array<vk::Extent2D, 2>& shown);
     void FillViews(std::array<XrCompositionLayerProjectionView, 2>& views) const;
+    bool CreateNativePipeline(std::stop_token stop);
+    bool CreateTurnGraphicsPipelines(std::stop_token stop);
+    // Empty when the runtime needs a copy from an intermediate image.
+    std::vector<vk::UniqueImageView> direct_turn_views;
+    bool RecordNative(Slot& slot, u32 index, const NativeSource& source);
+    bool native_only_mode{};
+    bool masks_valid{};
+    NativeSource mask_source{};
+    std::array<bool, 2> mask_built{};
+    struct TurnTimings {
+        u32 fresh{}, cached{};
+        double fresh_ms{}, cached_ms{}, classify_ms{}, grow_ms{}, rotate_ms{}, finish_ms{};
+        double worst_fresh{}, worst_cached{};
+    } turn_timings;
+    vk::Sampler native_sampler{};
+    vk::DescriptorSetLayout native_set_layout;
+    vk::PipelineLayout native_layout;
+    vk::Pipeline native_pipeline;
+    vk::Pipeline native_canted_pipeline;
+    Buffer native_uniforms{}; // per slot and eye: the body capsules (vr_native_body.comp)
+    // The body mask (vr_native_body.comp): per eye classified (a) and grown (b); eGeneral.
+    vk::DescriptorSetLayout body_set_layout;
+    vk::PipelineLayout body_layout;
+    std::array<vk::Pipeline, 2> body_pipelines{}; // classify, grow
+    std::array<Image, 2> mask_a{};
+    std::array<Image, 2> mask_b{};
+    bool masks_general{false};
 
     static constexpr u32 ReuseFrames = 2;
     static constexpr u32 QueriesPerSlot = 7;
+    static constexpr u32 NativeQueries = 5; // start, classified, grown, rotated, finished
 
     DeviceContext dev{};
     XrSession session{XR_NULL_HANDLE};
@@ -299,7 +373,11 @@ private:
     bool initialized{false};
     bool failed{false};
 
-    // Swapchain: left eye at x = 0, right eye at x = eye_width[0].
+    // The native pair normally shares a single layer. Use two when its combined
+    // width exceeds the runtime limit (each eye must still fit independently).
+    vk::Extent2D swapchain_limit{4096, 4096};
+    bool layered_turn{};
+    VrXrSize::ArrayRetry array_retry{};
     XrSwapchain swapchain{XR_NULL_HANDLE};
     std::vector<vk::Image> swapchain_images;
     vk::Extent2D swapchain_extent{};

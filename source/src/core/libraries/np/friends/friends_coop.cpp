@@ -2,11 +2,20 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "core/libraries/np/friends/friends_coop.h"
+#include "core/vr/coop_walls.h"
 #include "core/libraries/np/friends/chalice_catalog.h"
 #include "core/libraries/np/friends/community_glyphs.h"
 #include "core/libraries/np/friends/friends_discovery.h"
 #include "core/libraries/np/friends/rejoin_party.h"
 #include "core/libraries/np/friends/peer_probe.h"
+#include "core/libraries/np/friends/direct_check.h"
+#include "core/libraries/np/friends/friends_mutex.h"
+#include "core/libraries/network/coop_trace.h"
+#include "core/libraries/network/p2p_receive_stats.h"
+#include "core/libraries/network/relay_clock.h"
+#ifdef BBVR_UDP_RELAY
+#include "core/libraries/network/udp_relay_game.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -275,13 +284,57 @@ Keys KeysNow(u32* generation = nullptr) {
 }
 
 // ---- state --------------------------------------------------------------------------------------
-struct Peer {
+// All snapshots are taken under g.mutex. Pre-claim traffic has no reliable
+// peer identity yet, so keep it separate from per-peer post-claim totals.
+struct ProbeCounts {
+    u64 unknown{}, ineligible{}, stale{}, auth{}, verified{};
+    void Record(Probe::Result result) {
+        switch (result) {
+        case Probe::Result::Unknown: Net::Trace::Note("probe unknown peer"); ++unknown; break;
+        case Probe::Result::Ineligible: Net::Trace::Note("probe ineligible"); ++ineligible; break;
+        case Probe::Result::Stale: Net::Trace::Note("probe stale sequence"); ++stale; break;
+        case Probe::Result::Authentication: Net::Trace::Note("probe authentication failed"); ++auth; break;
+        case Probe::Result::Accepted: Net::Trace::Note("probe verified"); ++verified; break;
+        }
+    }
+};
+
+struct PeerCounts {
+    u64 verified_probes{}, other_ip{}, rejected_sources{}, accepted_sources{}, verified_checks{};
+    u64 wrong_ip{}, wrong_port{}, stale_source{};
+};
+
+struct SummonSample {
+    s64 time;
+    Net::Direct::Counts socket;
+    Net::Receive::Stats::Sample rx;
+    Net::Receive::Sends::Sample tx;
+    FriendsMutex::Sample lock;
+    ProbeCounts probes;
+    PeerCounts peer;
+};
+
+struct SummonWindow {
+    u64 id, serial;
+    SummonSample baseline;
+    Net::Trace::Cursor trace;
+};
+
+struct Peer : PeerCounts {
     std::string sender;
     s64 started_ms{};
     u64 address_seq{};
     Probe::Route route;
     Probe::ReturnPath back;
     bool supports_back{};
+    bool supports_checks{};
+#ifdef BBVR_UDP_RELAY
+    bool supports_relay{};
+    Net::UdpRelay::Key relay_public{};
+#endif
+    Net::Direct::Endpoint ipv6{};
+    Check::State direct;
+    std::unique_ptr<SummonWindow> attempt;
     bool probe_reported{};
     bool correction_reported{};
     u64 account{};
@@ -304,6 +357,7 @@ struct Sign {
     bool claimed{};
     std::string name;
     u64 recovery{};
+    std::unique_ptr<SummonWindow> early;
 };
 // Display names are unique within a room, but discovery can move to another
 // password while the room stays alive. Keep the host's process IDs with the
@@ -322,6 +376,7 @@ struct RemoteRoom {
     u64 revision{};
     std::string sender;
     GuestOwners owners{};
+    bool open_walls{};
 };
 
 struct Login {
@@ -382,15 +437,17 @@ struct State {
     GuestOwners seat_owners, joined_owners;
     bool seat_full{};
     u64 hosted_revision{}, seat_revision{}, joined_revision{};
+    VR::Coop::Walls::Guests wall_guests{};
+    bool seat_walls{};
     bool joined_delivered{};
     std::array<GuestMembership, 33> joined_members; // indexed by the game's member ID
-    std::mutex mutex;
+    FriendsMutex mutex;
     bool started{false};
     bool router_ready{}; // the signed-in client allowed router discovery
     std::string name;
     std::string profile_name_base; // name tagged before signing in without discovery
     std::string name_typed;      // as the player chose it (a clash with a friend's adds digits)
-    s64 start_ms{};              // this run's start: a friend who started earlier keeps a shared name
+    s64 start_tick_ms{};         // this run's start: a friend who started earlier keeps a shared name
     bool name_settled{false};    // signed in under `name`: it no longer changes
     bool clash_logged{false};
     u64 account{};
@@ -401,6 +458,8 @@ struct State {
     u64 seq{};
     std::string service_base;
     DiscoveryRoute route;
+    std::string ipv6;
+    bool checks_enabled{};
     Clock::time_point summon_discovery_until{};
     bool mapping_enabled{};
     u16 mapped_port{};
@@ -418,6 +477,8 @@ struct State {
     std::map<std::string, Sign> signs;              // by SessionId:UserId
     std::map<std::pair<u64, std::string>, s64> closed_rooms; // rejects reordered room and seat adverts
     std::map<u64, RemoteRoom> rooms;                // by room id
+    ProbeCounts probes;
+    std::unique_ptr<SummonWindow> early;
     std::string my_bell, my_claim;
     s64 claim_retry_ms{}; // Steady deadline, armed on first delivery to the game.
     u64 next_bell{};
@@ -564,6 +625,163 @@ struct Worker {
 };
 Worker g_worker;
 
+SummonSample SampleSummon(PeerCounts peer = {}) {
+    return {LeaseMs(), Net::Direct::Snapshot(), Net::Receive::socket_stats.Snapshot(),
+            Net::Receive::direct_sends.Snapshot(), g.mutex.Snapshot(), g.probes, peer};
+}
+
+// The local serial also distinguishes re-arming the same bell following
+// a network change. A delayed timer can only finish its own window.
+std::unique_ptr<SummonWindow> BeginWindow(const std::string& bell, PeerCounts peer = {}) {
+    static u64 serial = 0;
+    return std::make_unique<SummonWindow>(SummonWindow{
+        Probe::AttemptId(bell), ++serial, SampleSummon(peer), Net::Trace::timeline.Mark()});
+}
+
+// Group events into bounded lines. Times are relative to the start of
+// this interval, not to when the writer happens to reach the file.
+void WriteTimeline(u64 id, s64 start, bool armed, const Net::Trace::Batch& batch) {
+    if (!batch.count && !batch.missed && !batch.omitted)
+        return;
+    const auto tag = fmt::format("summon {:016x} {} timeline", id, armed ? "armed" : "early");
+    if (batch.missed || batch.omitted)
+        COOP_NOTE(LOG_INFO, "{}: gaps (busy {}, omitted {})", tag, batch.missed, batch.omitted);
+    std::string line;
+    for (size_t i = 0; i < batch.count; ++i) {
+        const auto& event = batch.events[i];
+        using Net::Trace::Action;
+        if (line.size() > 800) {
+            COOP_NOTE(LOG_INFO, "{}: {}", tag, line);
+            line.clear();
+        }
+        if (!line.empty())
+            line += " | ";
+        line += fmt::format("+{}ms ", event.time - start);
+        if (event.family)
+            line += fmt::format("IPv{} ", event.family);
+        switch (event.action) {
+        case Action::Received: line += "rx "; break;
+        case Action::Sent: line += "sent "; break;
+        case Action::Failed: line += "failed "; break;
+        case Action::Deferred: line += "deferred "; break;
+        case Action::Note: break;
+        }
+        line += event.label;
+        if (event.value)
+            line += fmt::format(" {}", event.value);
+    }
+    if (!line.empty())
+        COOP_NOTE(LOG_INFO, "{}: {}", tag, line);
+}
+
+// This runs on the worker with owned snapshots only. In particular, logging
+// a progress report must not make a concurrent UDP handler miss g.mutex.
+void WriteWindow(const SummonWindow& window, std::string_view phase, const SummonSample& end,
+                 bool armed, const Net::Trace::Batch& events) {
+    const auto& w = window.baseline;
+    const auto& before = w.socket;
+    const auto& counts = end.socket;
+    const auto& rx = end.rx;
+    const auto& tx = end.tx;
+    const auto& busy = end.lock;
+    const auto tag = fmt::format("summon {:016x} {} +{}ms", window.id, phase, end.time - w.time);
+    COOP_NOTE(LOG_INFO, "{}: IPv4 datagrams {}, receive errors [{}], IPv6 datagrams {}, "
+              "receive errors [{}], malformed {}, unbound vport {}, poll gaps >=50ms {} ({} ms total)",
+              tag, rx.ipv4.datagrams - w.rx.ipv4.datagrams, rx.ipv4.ErrorsSince(w.rx.ipv4),
+              rx.ipv6.datagrams - w.rx.ipv6.datagrams, rx.ipv6.ErrorsSince(w.rx.ipv6),
+              rx.malformed - w.rx.malformed, rx.unbound - w.rx.unbound,
+              rx.stalled - w.rx.stalled, rx.stalled_ms - w.rx.stalled_ms);
+    COOP_NOTE(LOG_INFO, "{}: Friends lock misses probe {}, check {}, source {}, return {}, retry {}. "
+              "Holds >=5ms {} ({} ms total), >=100ms {}",
+              tag, busy.probe - w.lock.probe, busy.check - w.lock.check, busy.source - w.lock.source,
+              busy.back - w.lock.back, busy.retry - w.lock.retry, busy.slow - w.lock.slow,
+              busy.slow_ms - w.lock.slow_ms, busy.long_holds - w.lock.long_holds);
+    COOP_NOTE(LOG_INFO, "{}: socket sent probes {} errors [{}], challenges {} errors [{}], "
+              "replies {} errors [{}], all UDP send errors {}",
+              tag, tx.probes.datagrams - w.tx.probes.datagrams, tx.probes.ErrorsSince(w.tx.probes),
+              tx.challenges.datagrams - w.tx.challenges.datagrams,
+              tx.challenges.ErrorsSince(w.tx.challenges), tx.replies.datagrams - w.tx.replies.datagrams,
+              tx.replies.ErrorsSince(w.tx.replies), counts.send_errors - before.send_errors);
+    COOP_NOTE(LOG_INFO, "{}: socket received probes {}, checks {}, signaling {}. Probes verified {}, "
+              "unknown peer {}, ineligible {}, stale sequence {}, authentication failed {}",
+              tag, counts.probes - before.probes, counts.checks - before.checks,
+              counts.signaling - before.signaling, end.probes.verified - w.probes.verified,
+              end.probes.unknown - w.probes.unknown, end.probes.ineligible - w.probes.ineligible,
+              end.probes.stale - w.probes.stale, end.probes.auth - w.probes.auth);
+    COOP_NOTE(LOG_INFO, "{}: socket activation/offer sent {}/{}, send errors {}/{}, "
+              "received {}/{}, queue drops {}, unverified IPv6 {}, no active owner {}, "
+              "offer without matching link {}, pinned mismatch {}",
+              tag, counts.activation_sent - before.activation_sent, counts.offer_sent - before.offer_sent,
+              counts.activation_errors - before.activation_errors, counts.offer_errors - before.offer_errors,
+              counts.activation_in - before.activation_in, counts.offer_in - before.offer_in,
+              counts.queue_drops - before.queue_drops, counts.unverified_v6 - before.unverified_v6,
+              counts.no_owner - before.no_owner, counts.no_link - before.no_link,
+              counts.pinned_mismatch - before.pinned_mismatch);
+    if (armed) {
+        COOP_NOTE(LOG_INFO, "{}: peer verified probes {}, other IP {}, authenticated checks {}, "
+                  "initial sources accepted {}, rejected {}, IP mismatch {}, port mismatch {}, stale {}",
+                  tag, end.peer.verified_probes - w.peer.verified_probes, end.peer.other_ip - w.peer.other_ip,
+                  end.peer.verified_checks - w.peer.verified_checks, end.peer.accepted_sources - w.peer.accepted_sources,
+                  end.peer.rejected_sources - w.peer.rejected_sources, end.peer.wrong_ip - w.peer.wrong_ip,
+                  end.peer.wrong_port - w.peer.wrong_port, end.peer.stale_source - w.peer.stale_source);
+    }
+    WriteTimeline(window.id, window.trace.start, armed, events);
+}
+
+// Under g.mutex, freeze the counters and advance the cursor before a peer
+// can disappear or re-ring. The early interval ends exactly at the arm sample.
+void ReportWindow(SummonWindow& window, std::string_view phase, const Peer* peer = nullptr,
+                  const SummonWindow* boundary = nullptr) {
+    const auto end = boundary ? boundary->baseline : SampleSummon(peer ? PeerCounts(*peer) : PeerCounts{});
+    const auto events = Net::Trace::timeline.Read(
+        window.trace, boundary ? boundary->trace : Net::Trace::timeline.Mark());
+    g_worker.Post(std::chrono::milliseconds(0),
+                  [window, phase = std::string(phase), end, armed = peer != nullptr, events] {
+                      WriteWindow(window, phase, end, armed, events);
+                  });
+}
+
+void FinishSummon(Peer& p, std::string_view reason) {
+    if (auto window = std::move(p.attempt))
+        ReportWindow(*window, reason, &p);
+}
+
+void RemovePeer(const std::string& name) {
+    if (const auto it = g.peers.find(name); it != g.peers.end()) {
+#ifdef BBVR_UDP_RELAY
+        Net::UdpRelay::game_routes.Invalidate(name);
+#endif
+        FinishSummon(it->second, "peer removed");
+        g.peers.erase(it);
+    }
+}
+
+void EndGuestWindow() {
+    if (auto early = std::move(g.early))
+        ReportWindow(*early, "withdrawn before arm");
+    if (g.my_bell.empty())
+        return;
+    for (auto& [_, peer] : g.peers) {
+        if (peer.back.bell == g.my_bell && peer.attempt) {
+            // Withdrawal can be a normal join handoff. Preserve late coverage.
+            if (g.pending_join || g.joined_room)
+                ReportWindow(*peer.attempt, "sign withdrawn", &peer);
+            else
+                FinishSummon(peer, "sign withdrawn");
+        }
+    }
+}
+
+void StartGuestWindow() {
+    g.early = BeginWindow(g.my_bell);
+    COOP_NOTE(LOG_INFO, "summon {:016x} guest sign opened", g.early->id);
+    g_worker.Post(std::chrono::seconds(31), [bell = g.my_bell] {
+        std::lock_guard lock(g.mutex);
+        if (g.early && g.my_bell == bell)
+            ReportWindow(*g.early, "waiting for claim");
+    });
+}
+
 template <typename F>
 void PostForLogin(const LoginPtr& login, std::chrono::milliseconds delay, F job) {
     if (!login) {
@@ -586,8 +804,8 @@ void PostForLogin(const LoginPtr& login, std::chrono::milliseconds delay, F job)
 //  - ntfy (https://ntfy.sh, or http://... on this PC for tests): POST /<topic>, and ONE long-lived
 //    GET /<topic>/json stream (ntfy.sh allows a burst of 60 requests, then one every 5-10 s, and
 //    bans addresses that keep asking: no polling, and our own sends are rationed).
-//  - MQTT over a secure WebSocket (wss://broker.emqx.io:8084/mqtt, wss://test.mosquitto.org:8081/
-//    mqtt): one connection, the topic bbvr/<room>, QoS 0.
+//  - MQTT over a secure WebSocket (wss://broker.emqx.io:8084/mqtt): one connection, the topic
+//    bbvr/<room>, QoS 0.
 // Called with g.mutex held. A party can span multiple password edits.
 std::vector<Keys> HostRoutes() {
     std::vector<Keys> routes;
@@ -691,6 +909,7 @@ struct Relay {
     // ntfy: the open stream and its subscription revision, under mutex.
     httplib::Client* stream{nullptr};
     u32 stream_revision{};
+    Net::RelayClock::Stream clock_stream; // under mutex, shared with this relay's sender
 
     bool Take() {
         std::lock_guard lock(mutex);
@@ -825,6 +1044,7 @@ void RefreshOnConnect(Relay* r) {
 }
 
 void ForgetSign() {
+    EndGuestWindow();
     g.my_bell.clear();
     g.my_claim.clear();
     g.my_sign_key.clear();
@@ -932,9 +1152,64 @@ std::pair<std::string, std::string> SplitBase(const std::string& url) {
     return p == std::string::npos ? std::pair{url, std::string{}} : std::pair{url.substr(0, p), url.substr(p)};
 }
 
+// Never take time from a streamed "message": it may be minutes old.
+// A direct reply to our own POST can corroborate a pending stream reading.
+// (TEST VR_COOP_TEST_CLOCK_NOFIX=1: the clock is never corrected, as before.)
+void LearnRelayClock(Relay* r, const json& ev, std::string_view published_topic = {}) {
+    namespace RC = Net::RelayClock;
+    const auto kind = ev.find("event");
+    const auto time = ev.find("time");
+    if (kind == ev.end() || !kind->is_string() || time == ev.end() || !time->is_number_integer())
+        return;
+    const auto& name = kind->get_ref<const std::string&>();
+    const bool reply = !published_topic.empty();
+    if (reply) {
+        const auto topic = ev.find("topic");
+        if (name != "message" || topic == ev.end() || !topic->is_string() ||
+            topic->get_ref<const std::string&>() != published_topic)
+            return;
+    } else if (name != "open" && name != "keepalive") {
+        return;
+    }
+    static const bool off = !Env("VR_COOP_TEST_CLOCK_NOFIX").empty();
+    if (off)
+        return;
+    static std::mutex mutex;
+    static RC::Estimate estimate;
+    s64 before = 0, now = 0;
+    {
+        std::scoped_lock lock(mutex, r->mutex);
+        const auto sample = reply ? RC::Sample::PublishReply
+                                  : name == "open" ? RC::Sample::Open : RC::Sample::Keepalive;
+        const auto reading = estimate.Observe(r->clock_stream, RC::SystemSeconds(), LeaseMs(),
+                                              time->get<s64>(), sample);
+        if (!reading)
+            return;
+        now = RC::Correction(*reading);
+        before = RC::correction_s.exchange(now);
+    }
+    if (now == before)
+        return;
+    if (std::llabs(now - before) >= RC::Tolerance) {
+        // A sign or presence message already sent on MQTT may have had the wrong timestamp.
+        std::lock_guard lock(g.mutex);
+        RefreshDiscovery();
+    }
+    if (now == 0) {
+        COOP_NOTE(LOG_INFO, "this PC's clock agrees with the relay's again");
+    } else if (before == 0 || std::llabs(now - before) >= RC::Tolerance) {
+        COOP_NOTE(LOG_WARNING,
+                  "this PC's clock is {} s {} by the relay's time: Friends and UDP relay "
+                  "requests use the corrected time",
+                  std::llabs(now), now > 0 ? "behind" : "ahead");
+    }
+}
+
 void NtfyRun(Relay* r) {
     const auto [base, prefix] = SplitBase(r->url);
-    std::string since = std::to_string(UnixMs() / 1000 - 45); // (with a friend's last 30 s "here")
+    // Let the stream choose the time window before we have a clock sample.
+    constexpr auto recent = "45s";
+    std::string since = recent;
     int backoff = 5;
     for (;;) {
         httplib::Client cli(base);
@@ -950,10 +1225,11 @@ void NtfyRun(Relay* r) {
         {
             std::lock_guard lock(r->mutex);
             if (gen != g_stream_revision.load()) {
-                since = std::to_string(UnixMs() / 1000 - 45);
+                since = recent;
                 continue;
             }
             r->stream_revision = gen;
+            r->clock_stream.requested_ms = LeaseMs();
             r->stream = &cli;
         }
         const auto res = cli.Get(path,
@@ -974,6 +1250,8 @@ void NtfyRun(Relay* r) {
                                      while ((nl = partial.find('\n')) != std::string::npos) {
                                          json ev = json::parse(partial.substr(0, nl), nullptr, false);
                                          partial.erase(0, nl + 1);
+                                         if (ev.is_object())
+                                             LearnRelayClock(r, ev);
                                          if (!ev.is_object() || ev["event"] != "message" ||
                                              !ev["message"].is_string())
                                              continue;
@@ -990,9 +1268,10 @@ void NtfyRun(Relay* r) {
         {
             std::lock_guard lock(r->mutex);
             r->stream = nullptr;
+            r->clock_stream = {};
         }
         if (g_stream_revision.load() != gen) {
-            since = std::to_string(UnixMs() / 1000 - 45);
+            since = recent;
             backoff = 5;
             continue;
         }
@@ -1013,6 +1292,7 @@ void RelaySender(Relay* r) {
     const auto [base, prefix] = SplitBase(r->url);
     for (;;) {
         Relay::Message m;
+        bool check_clock;
         {
             std::unique_lock lock(r->mutex);
             r->outbound_cv.wait(lock, [&] { return r->refresh_topics || !r->outbound.empty(); });
@@ -1026,6 +1306,7 @@ void RelaySender(Relay* r) {
             }
             m = std::move(r->outbound.front());
             r->outbound.pop_front();
+            check_clock = !r->mqtt && r->clock_stream.NeedsReply();
         }
         if (m.scope != Relay::Scope::Withdrawal && m.topic != KeysNow().topic) {
             if (m.scope != Relay::Scope::Party)
@@ -1047,10 +1328,16 @@ void RelaySender(Relay* r) {
             cli.set_connection_timeout(5);
             cli.set_read_timeout(8);
             cli.set_write_timeout(8);
+            const auto started = check_clock ? LeaseMs() : 0;
             const auto res = cli.Post(prefix + "/" + m.topic, m.text, "text/plain");
             if (!res || res->status / 100 != 2) {
                 COOP_NOTE(LOG_WARNING, "relay {} refused a message ({})", HostOf(r->url),
                             res ? std::to_string(res->status) : httplib::to_string(res.error()));
+            } else if (check_clock && LeaseMs() - started <= 2000 && !res->body.empty() &&
+                       res->body.size() <= 8192) {
+                const auto reply = json::parse(res->body, nullptr, false);
+                if (reply.is_object())
+                    LearnRelayClock(r, reply, m.topic);
             }
         }
     }
@@ -1087,13 +1374,34 @@ void Stamp(json& msg) {
     // Here() messages can be queued for several seconds. Snapshot the route
     // with the sequence so a retried claim or seat request cannot supersede
     // a newer STUN announcement with its original LAN-only address.
+    const auto stamp = Net::RelayClock::MessageTime(UnixMs());
     if (auto lan = msg.find("lan"); lan != msg.end()) {
-        const bool mapped = g.mapped_until > LeaseMs();
+        const auto tick = LeaseMs();
+        const bool mapped = g.mapped_until > tick;
+        msg["since"] = stamp - (tick - g.start_tick_ms);
         *lan = g.route.lan;
         msg["lan_port"] = g.route.lan_port;
         msg["pub"] = g.route.pub;
         msg["pub_port"] = mapped ? g.mapped_port : g.route.pub_port;
         msg["strict"] = g.route.strict;
+#ifdef BBVR_UDP_RELAY
+        const auto& routes = Net::UdpRelay::game_routes;
+        if (routes.Enabled()) {
+            msg["udp_relay"] = routes.Config().Auto() ? 3 : 2;
+            if (routes.Config().Auto()) {
+                msg["relay_key"] = ToB64(routes.PublicKey().data(), 32);
+                msg["relay_pin"] = Hex(routes.Config().server_key.data(), 16);
+            }
+        }
+#endif
+        if (g.checks_enabled)
+            msg["checks"] = 1;
+        else
+            msg.erase("checks");
+        if (!g.ipv6.empty())
+            msg["ipv6"] = g.ipv6;
+        else
+            msg.erase("ipv6");
         if (mapped)
             msg["mapped"] = true;
         const Probe::PublicPorts ports{g.route.pub_port, g.route.alternate_port};
@@ -1103,7 +1411,14 @@ void Stamp(json& msg) {
     msg["v"] = 1;
     msg["from"] = g.me;
     msg["seq"] = ++g.seq;
-    msg["t"] = UnixMs();
+    msg["t"] = stamp;
+}
+
+// The legacy packet logger masks dotted IPv4 only.
+std::string RelayLogText(json message) {
+    if (message.is_object())
+        message.erase("ipv6");
+    return message.dump();
 }
 
 void SendToRelays(const Keys& keys, const json& msg, bool mqtt_only,
@@ -1113,7 +1428,7 @@ void SendToRelays(const Keys& keys, const json& msg, bool mqtt_only,
         return;
     }
     if (Net::PacketLogOn()) {
-        Net::PacketLogLine(mqtt_only ? "RELAY OUT (mqtt only)" : "RELAY OUT", msg.dump());
+        Net::PacketLogLine(mqtt_only ? "RELAY OUT (mqtt only)" : "RELAY OUT", RelayLogText(msg));
     }
     for (auto& rp : g_relays) {
         Relay* r = rp.get();
@@ -1198,6 +1513,8 @@ void ApplyRoomKeys(const Keys& k, u64 revision, std::string password) {
             g_keys_now = k;
             g_keys_gen.fetch_add(1, std::memory_order_relaxed);
         }
+        for (auto& [_, peer] : g.peers)
+            FinishSummon(peer, "group changed");
         std::erase_if(g.peers, [](const auto& e) { return !LivePeer(e.second); });
         if (g.peers.empty())
             g.mapped_until = 0;
@@ -1259,24 +1576,44 @@ std::string Dotted(u32 addr_nbo) {
     return fmt::format("{}.{}.{}.{}", b[0], b[1], b[2], b[3]);
 }
 
+bool HasCurrentBell(const Peer& p, s64 now);
+void OnCheck(Check::Endpoint source, const u8* bytes, size_t size);
+Probe::Result TryAlternate(Peer& p, Check::Endpoint source, const Probe::Packet& packet, s64 now);
+
 // Never stall the game socket behind relay handling. A missed probe is retried.
 void OnStun(u32 addr, u16 port, const u8* d, size_t n) {
     if (Probe::Sequence(std::span<const u8>{d, n})) {
         std::unique_lock lock(g.mutex, std::try_to_lock);
         if (!lock || g.route.pub.empty()) {
+            if (!lock) {
+                ++g.mutex.missed_probe;
+                Net::Trace::Note("probe lock busy");
+            } else
+                g.probes.Record(Probe::Result::Ineligible);
             return;
         }
         Probe::Packet packet;
         std::memcpy(packet.data(), d, packet.size());
         const auto ip = Dotted(addr);
         const auto now = LeaseMs();
+        // Count a datagram once, even with several peers behind one router.
+        // A successful match wins over earlier rejected candidates.
+        auto result = Probe::Result::Unknown;
         for (auto& [name, p] : g.peers) {
             const bool lan = p.pub == g.route.pub && ip == p.lan && ntohs(port) == p.lan_port;
             const auto path = lan ? Probe::Path::Lan : p.pub == g.route.pub ? Probe::Path::SharedWan
                                                                       : Probe::Path::Internet;
-            if ((!lan && p.pub != ip) || !p.pub_port ||
-                !p.route.Accept(packet, PeerKeys(p).key, p.sender, g.me, ntohs(port), now, path))
+            if (!lan && p.pub != ip) {
+                result = std::max(result, TryAlternate(p, {addr, port}, packet, now));
                 continue;
+            }
+            const auto match = p.pub_port
+                ? p.route.Inspect(packet, PeerKeys(p).key, p.sender, g.me, ntohs(port), now, path)
+                : Probe::Result::Ineligible;
+            result = std::max(result, match);
+            if (match != Probe::Result::Accepted)
+                continue;
+            ++p.verified_probes;
             if (lan)
                 break;
             const bool changed = p.route.port != p.pub_port;
@@ -1290,6 +1627,7 @@ void OnStun(u32 addr, u16 port, const u8* d, size_t n) {
             }
             break;
         }
+        g.probes.Record(result);
         return;
     }
     if (n < 20 || d[0] != 0x01 || d[1] != 0x01) {
@@ -1375,6 +1713,30 @@ std::string LanAddress(u32 destination) {
     return out;
 }
 
+// Ask the OS which address it would use for global IPv6. UDP connect
+// selects a route locally. No packet is sent and no DNS is needed.
+std::string LocalIPv6() {
+    const auto socket = ::socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+    if (socket == static_cast<net_socket>(-1))
+        return {};
+    sockaddr_in6 to{}, local{};
+    to.sin6_family = AF_INET6;
+    to.sin6_port = htons(53);
+    inet_pton(AF_INET6, "2606:4700:4700::1111", &to.sin6_addr);
+    socklen_t size = sizeof(local);
+    std::string result;
+    if (::connect(socket, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == 0 &&
+        ::getsockname(socket, reinterpret_cast<sockaddr*>(&local), &size) == 0) {
+        Net::Direct::Address6 ip{};
+        std::memcpy(ip.data(), &local.sin6_addr, ip.size());
+        char address[INET6_ADDRSTRLEN]{};
+        if (Net::Direct::Global(ip) && inet_ntop(AF_INET6, &local.sin6_addr, address, sizeof(address)))
+            result = address;
+    }
+    CloseUdp(socket);
+    return result;
+}
+
 std::vector<std::string> StunServers() {
     std::string list = Setting("BBVR_FRIENDS_STUN", "friends_stun");
     if (list.empty()) {
@@ -1402,8 +1764,12 @@ bool AskStun() {
         }
     }
     const auto own = loopback ? ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) : decltype(::socket(0, 0, 0)){};
+    std::string ipv6;
     if (!loopback) {
         Net::P2PSetStunHandler(&OnStun);
+        ipv6 = LocalIPv6();
+        if (!Net::Direct::Start(&OnCheck, !ipv6.empty()))
+            ipv6.clear();
     }
     for (size_t i = 0; i < servers.size(); ++i) {
         const size_t colon = servers[i].rfind(':');
@@ -1467,6 +1833,7 @@ bool AskStun() {
     Probe::PublicPorts candidates;
     u32 destination = 0;
     std::set<u16> ports;
+    bool different_ips = false;
     int answered = 0;
     {
         std::lock_guard lock(g_stun_mutex);
@@ -1474,6 +1841,7 @@ bool AskStun() {
             if (a.done && a.destination) {
                 ++answered;
                 destination = a.destination;
+                different_ips |= !route.pub.empty() && route.pub != a.mapped;
                 candidates.Add(a.mapped_port, route.pub == a.mapped);
                 route.pub = a.mapped;
                 ports.insert(a.mapped_port);
@@ -1500,14 +1868,20 @@ bool AskStun() {
         if (change.reset_paths) {
             // A delayed mapping request belongs to the old network.
             for (auto& [_, peer] : g.peers) {
-                if (!g.route.pub.empty())
+                if (!g.route.pub.empty()) {
+                    FinishSummon(peer, "local network changed");
                     peer.back = {};
+                }
                 peer.route.ForgetPaths();
+                if (!peer.direct.route || !peer.direct.route->physical.IsV6() || ipv6 != g.ipv6)
+                    peer.direct = {};
             }
             g.mapped_until = 0;
         }
-        if (change.announce)
+        if (change.announce || ipv6 != g.ipv6)
             RefreshDiscovery();
+        g.ipv6 = ipv6;
+        g.checks_enabled = !loopback;
         g.route = route;
         if (change.wake_mapping)
             g.mapping_changed.notify_all();
@@ -1527,12 +1901,21 @@ bool AskStun() {
               route.lan.empty() ? "?" : route.lan.c_str(), route.lan_port,
               !have_lan && !route.lan.empty() ? " (cached IP)" : "",
               loopback ? " (the game's port is this PC only: a test)" : "");
+    if (different_ips)
+        COOP_NOTE(LOG_INFO, "STUN servers saw different public IPv4 addresses");
+    if (!ipv6.empty())
+        COOP_NOTE(LOG_INFO, "native IPv6 candidate available");
     return answered != 0 && !route.lan.empty();
 }
 
 // Prefer LAN on a shared public IP until a signed probe proves another path.
 std::pair<std::string, u16> Reach(const Peer& p, unsigned attempt = 0) {
+    if (const auto& route = p.direct.route)
+        return {Dotted(route->logical.ip), ntohs(route->logical.port)};
     const auto now = LeaseMs();
+    if (p.lan.empty() && (p.pub.empty() || g.route.pub.empty() || p.pub == g.route.pub) &&
+        !g.ipv6.empty() && p.ipv6.port)
+        return {Dotted(Net::Direct::VirtualAddress(p.sender)), ntohs(p.ipv6.port)};
     if (p.pub.empty() || g.route.pub.empty())
         return {p.lan, p.lan_port};
     if (p.pub == g.route.pub) {
@@ -1602,6 +1985,130 @@ bool HasCurrentBell(const Peer& p, s64 now) {
     return g.hosting && seat != g.seats.end() && seat->second.id;
 }
 
+// All check state belongs to a single peer and bell, under g.mutex. The
+// receive thread uses try_lock and the existing retry schedule absorbs loss.
+bool CanCheck(const Peer& p, s64 now) {
+    return g.login && g.checks_enabled && p.supports_checks &&
+           HasCurrentBell(p, now) && UnixMs() - p.seen_ms <= 120'000;
+}
+
+void SendCheck(const Peer& p, Check::Endpoint target, const Check::Nonce& nonce, bool response) {
+    Check::Packet bytes;
+    if (Check::Encode(bytes, PeerKeys(p).key, g.me, p.sender, p.back.bell, nonce, response))
+        Net::Direct::Send(target, bytes.data(), bytes.size());
+}
+
+void Challenge(Peer& p, Check::Endpoint target, s64 now) {
+    auto& pending = target.IsV6() ? p.direct.v6 : p.direct.v4;
+    if ((!p.direct.route || p.direct.FollowingHost(!p.back.sign_key.empty(), target)) &&
+        pending.Start(target, now))
+        SendCheck(p, target, pending.nonce, false);
+}
+
+bool PublicSource(Check::Endpoint source) {
+    Net::Router::Ip ip{};
+    std::memcpy(ip.data(), &source.ip, ip.size());
+    return ntohs(source.port) >= 1024 && Net::Router::PublicCandidate(ip);
+}
+
+Probe::Result TryAlternate(Peer& p, Check::Endpoint source, const Probe::Packet& packet, s64 now) {
+    if (!CanCheck(p, now))
+        return Probe::Result::Unknown; // no matching address or eligible alternate peer
+    if (p.pub.empty() || p.pub == g.route.pub || !p.pub_port ||
+        p.direct.route || !PublicSource(source) || Dotted(source.ip) == g.route.pub)
+        return Probe::Result::Ineligible;
+    // Authenticate without touching the current route or its replay window.
+    auto candidate = p.route;
+    candidate.last_seq = std::max(candidate.last_seq, p.direct.alternate_seq);
+    const auto result =
+        candidate.Inspect(packet, PeerKeys(p).key, p.sender, g.me, ntohs(source.port), now);
+    if (result != Probe::Result::Accepted)
+        return result;
+    p.direct.alternate_seq = candidate.last_seq;
+    ++p.other_ip;
+    Net::Trace::Note("alternate IPv4 probe matched");
+    if (!p.back.contacted && (p.back.sign_key.empty() || p.direct.unanswered))
+        Challenge(p, source, now);
+    return Probe::Result::Accepted;
+}
+
+void OnCheck(Check::Endpoint source, const u8* bytes, size_t size) {
+    std::unique_lock lock(g.mutex, std::try_to_lock);
+    if (!lock) {
+        ++g.mutex.missed_check;
+        Net::Trace::Note("route check lock busy");
+        return;
+    }
+    const auto now = LeaseMs();
+    bool eligible = false;
+    bool candidate = false;
+    for (auto& [name, p] : g.peers) {
+        if (!CanCheck(p, now))
+            continue;
+        eligible = true;
+        // IPv6 is an explicit encrypted advertisement. IPv4 may be learned
+        // from a signed probe, but its challenge must return from that tuple.
+        if (source.IsV6() ? (!p.ipv6.port || source != p.ipv6 || g.ipv6.empty())
+                          : !PublicSource(source))
+            continue;
+        candidate = true;
+        Check::Message msg;
+        if (!msg.Decode({bytes, size}, PeerKeys(p).key, p.sender, g.me, p.back.bell))
+            continue;
+        ++p.verified_checks;
+        // Once a host has received a native answer, a delayed check must
+        // never migrate a working IPv4 connection. A guest may have heard
+        // the host even while all of its own answers are still being lost.
+        const bool host = !p.back.sign_key.empty();
+        if (host && !p.direct.route && (p.back.contacted || (source.IsV6() && !p.direct.unanswered))) {
+            Net::Trace::Note(p.back.contacted ? "direct contact already made" : "fallback not due");
+            return;
+        }
+        if (!msg.response) {
+            if (p.direct.CanAnswer(host, source) && now >= p.direct.next_reply) {
+                p.direct.next_reply = now + 150;
+                SendCheck(p, source, msg.nonce, true);
+                // Both ends must learn a v6 route. A lost response can be
+                // recovered even after one end has already selected it.
+                if (source.IsV6())
+                    Challenge(p, source, now);
+            } else {
+                Net::Trace::Note(p.direct.CanAnswer(host, source) ? "reply rate limited" :
+                                                                      "route choice pending or pinned");
+            }
+            return;
+        }
+        auto& pending = source.IsV6() ? p.direct.v6 : p.direct.v4;
+        if (p.direct.route && !p.direct.FollowingHost(host, source)) {
+            Net::Trace::Note("route already pinned");
+            return;
+        }
+        if (!pending.Consume(msg, source, now)) {
+            Net::Trace::Note("no matching live challenge");
+            return;
+        }
+        const auto [ip, port] = Reach(p);
+        in_addr addr{};
+        if (!port || inet_pton(AF_INET, ip.c_str(), &addr) != 1 || !addr.s_addr) {
+            Net::Trace::Note("no logical route");
+            return;
+        }
+        if (auto binding = Net::Direct::Install({addr.s_addr, htons(port)}, source, p.direct.route)) {
+            p.direct.route = std::move(binding);
+            Net::Trace::Note(source.IsV6() ? "IPv6 confirmed" : "alternate IPv4 confirmed");
+            g_worker.Post(std::chrono::milliseconds(0), [name, six = source.IsV6(), bell = p.back.bell] {
+                COOP_NOTE(LOG_INFO, "confirmed direct {} route for {} (attempt {:016x})",
+                          six ? "IPv6" : "alternate IPv4", name, Probe::AttemptId(bell));
+            });
+        } else {
+            Net::Trace::Note("route install refused");
+        }
+        return;
+    }
+    Net::Trace::Note(candidate ? "route authentication failed" :
+                     eligible ? "route source mismatch" : "no eligible route check");
+}
+
 // Caller holds g.mutex. Never resolve a hostname supplied through a relay.
 ProbeTarget PrepareProbe(const Peer& p, unsigned attempt = 0, bool summon = false) {
     auto [addr, port] = Reach(p, attempt);
@@ -1619,7 +2126,8 @@ ProbeTarget PrepareProbe(const Peer& p, unsigned attempt = 0, bool summon = fals
         }
     }
     in_addr to{};
-    if (!port || addr == "127.0.0.1" || inet_pton(AF_INET, addr.c_str(), &to) != 1 || !to.s_addr) {
+    if (!port || addr == "127.0.0.1" || inet_pton(AF_INET, addr.c_str(), &to) != 1 ||
+        !to.s_addr || Net::Direct::Virtual(to.s_addr)) {
         return {};
     }
     static u64 seq = 0; // protected by g.mutex, across room changes
@@ -1638,25 +2146,42 @@ ProbeTarget PrepareProbe(const Peer& p, unsigned attempt = 0, bool summon = fals
 // Recheck on retries so a newly learned port takes effect during the same summon.
 enum class ProbeBurst { Discovery, Summon };
 
-void PunchTo(const std::string& name, const Peer& p, ProbeBurst burst) {
+void PunchTo(const std::string& name, Peer& p, ProbeBurst burst,
+             const std::string& summon_bell = {}) {
     const std::span<const int> retries_ms = burst == ProbeBurst::Summon
         ? std::span<const int>(SummonRetriesMs) : std::span<const int>(DiscoveryRetriesMs);
     const auto first = PrepareProbe(p);
-    if (!first.size && (burst != ProbeBurst::Summon || g.route.pub.empty() || p.pub != g.route.pub))
+    if (!first.size && (burst != ProbeBurst::Summon ||
+                        (!p.ipv6.port && (g.route.pub.empty() || p.pub != g.route.pub))))
         return;
+    u64 schedule = 0;
+    if (burst == ProbeBurst::Summon) {
+        static u64 serial = 0; // g.mutex protects all callers, including discovery.
+        schedule = ++serial;
+        if (!p.back.StartProbes(summon_bell, LeaseMs(), retries_ms.back(), schedule))
+            return;
+    }
     first.Send();
     if (first.size && burst == ProbeBurst::Summon) {
         const char* route = Dotted(first.addr) == p.lan ? "LAN"
                             : p.route.Current(LeaseMs()) ? "verified inbound probe"
                                                          : "advertised port, no fresh verified probe";
-        COOP_NOTE(LOG_INFO, "summon UDP destination for {} is {}:{} ({})", name, Dotted(first.addr),
-                  ntohs(first.port), route);
+        COOP_NOTE(LOG_INFO, "summon UDP destination for {} is {}:{} ({}, attempt {:016x})",
+                  name, Dotted(first.addr), ntohs(first.port), route, Probe::AttemptId(summon_bell));
     }
-    unsigned attempt = 0;
-    for (int delay_ms : retries_ms) {
-        ++attempt;
+    const auto generation = g_keys_gen.load(std::memory_order_relaxed);
+    // A slow claim may not have reached the guest during the initial
+    // burst. Retry checks only, with the same bell and original deadline.
+    constexpr int late_checks[] = {12'000, 16'000, 20'000, 24'000, 28'000};
+    const bool late = burst == ProbeBurst::Summon && p.supports_checks &&
+                      p.ipv6.port && !g.ipv6.empty();
+    const auto count = retries_ms.size() + (late ? std::size(late_checks) : 0);
+    for (unsigned attempt = 1; attempt <= count; ++attempt) {
+        const bool probe = attempt <= retries_ms.size();
+        const int delay_ms = probe ? retries_ms[attempt - 1]
+                                   : late_checks[attempt - 1 - retries_ms.size()];
         g_worker.Post(std::chrono::milliseconds(delay_ms),
-                      [name, sender = p.sender, generation = first.generation, attempt, burst] {
+                      [name, sender = p.sender, generation, attempt, burst, probe, schedule] {
             ProbeTarget target;
             {
                 std::lock_guard lock(g.mutex);
@@ -1665,7 +2190,27 @@ void PunchTo(const std::string& name, const Peer& p, ProbeBurst burst) {
                     it == g.peers.end() || it->second.sender != sender) {
                     return;
                 }
-                target = PrepareProbe(it->second, attempt, burst == ProbeBurst::Summon);
+                auto& peer = it->second;
+                // Also reject timers from a previous arm of the same bell.
+                if (burst == ProbeBurst::Summon &&
+                    (peer.back.probe_burst != schedule ||
+                     (!peer.back.bell.empty() && !HasCurrentBell(peer, LeaseMs()))))
+                    return;
+                if (probe)
+                    target = PrepareProbe(peer, attempt, burst == ProbeBurst::Summon);
+                if (burst == ProbeBurst::Summon && peer.ipv6.port && !g.ipv6.empty() &&
+                    CanCheck(peer, LeaseMs())) {
+                    const auto step = peer.direct.NextIPv6(!peer.back.sign_key.empty(),
+                                                           peer.back.contacted, attempt);
+                    if (step == Check::IPv6Step::Challenge) {
+                        Challenge(peer, peer.ipv6, LeaseMs());
+                    } else if (step == Check::IPv6Step::Prime) {
+                        // An ordinary Binding request cannot authorize a route.
+                        std::array<u8, 20> prime{0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42};
+                        if (RAND_bytes(prime.data() + 8, 12) == 1)
+                            Net::Direct::Send(peer.ipv6, prime.data(), prime.size());
+                    }
+                }
             }
             target.Send();
         });
@@ -1996,9 +2541,18 @@ void RefreshGuestRoute(const std::string& name, const Peer& peer) {
     }
 }
 
-// Optional relay metadata only. Two-player rooms already know the host and
-// guest from their handshake. Never include departed seats or their tickets.
+// Optional on the existing admission messages. Older builds omit the field.
+bool SupportsWalls(const json& msg) {
+    const auto it = msg.find("walls_v1");
+    return it != msg.end() && it->is_boolean() && it->get<bool>();
+}
+
 void AddGuestRoutes(json& msg) {
+    if (g.hosting && g.room.room_data().room_id() &&
+        VR::Coop::Walls::room.load() == g.room.room_data().room_id())
+        msg["walls_v1"] = true;
+    // Two-player rooms already know the host and guest from their handshake.
+    // Never include departed seats or their tickets.
     if (g.room.members_size() < 3)
         return;
     for (const auto& [sender, seat] : g.seats) {
@@ -2132,7 +2686,7 @@ void BindGuestOwners(const GuestOwners& owners) {
     for (const auto& [name, owner] : owners) {
         const auto peer = g.peers.find(name);
         if (peer != g.peers.end() && peer->second.sender != owner.sender)
-            g.peers.erase(peer);
+            RemovePeer(name);
     }
 }
 
@@ -2284,6 +2838,7 @@ void SyncGuestMembers(u64 room, const RemoteRoom& ad) {
         return;
     }
     g.joined_revision = ad.revision;
+    VR::Coop::Walls::Publish(room, ad.open_walls);
     BindGuestOwners(ad.owners);
     const auto notify = [room](u32 event, shadnet::MatchingRoomMemberData member) {
         PostForLogin(g.login, std::chrono::milliseconds(0),
@@ -2307,6 +2862,9 @@ void SyncGuestMembers(u64 room, const RemoteRoom& ad) {
             continue;
         }
         if (!old.name.empty()) {
+#ifdef BBVR_UDP_RELAY
+            Net::UdpRelay::game_routes.Invalidate(old.name);
+#endif
             shadnet::MatchingRoomMemberData left;
             left.set_member_id(id);
             left.set_npid(old.name);
@@ -2355,11 +2913,18 @@ void RemoveGuest(u32 member_id, u32 cause, const std::string& sender) {
     if (it == members->end() || member_id < 2 || member_id > 32) {
         return;
     }
+#ifdef BBVR_UDP_RELAY
+    Net::UdpRelay::game_routes.Invalidate(it->npid());
+#endif
+    if (auto peer = g.peers.find(it->npid()); peer != g.peers.end() && peer->second.sender == sender) {
+        FinishSummon(peer->second, "guest left");
+        peer->second.direct = {};
+    }
     if (auto route = g.host_routes.extract(member_id)) {
         RememberRoute(sender, it->npid(), g.room.room_data().room_id(), route.mapped(), false, false);
         // Its old start timestamp must not shadow a legitimate namesake in
         // the new group after the original seat has actually been released.
-        g.peers.erase(it->npid());
+        RemovePeer(it->npid());
         if (!PartyRoute(route.mapped().topic))
             g_worker.Post(std::chrono::milliseconds(0), RefreshSubscriptions);
     }
@@ -2368,6 +2933,8 @@ void RemoveGuest(u32 member_id, u32 cause, const std::string& sender) {
     ++g.hosted_revision;
     auto* rd = g.room.mutable_room_data();
     rd->set_joined_slot_mask(rd->joined_slot_mask() & ~(1u << (member_id - 1)));
+    const bool open = g.wall_guests.Update(member_id, false, rd->joined_slot_mask());
+    VR::Coop::Walls::Publish(rd->room_id(), open);
     rd->set_open_public_slots(rd->open_public_slots() + 1);
     g.room_changed = true;
     PostForLogin(g.login, std::chrono::milliseconds(40),
@@ -2378,10 +2945,18 @@ void RemoveGuest(u32 member_id, u32 cause, const std::string& sender) {
 }
 
 void ReleaseGuestRoute() {
+#ifdef BBVR_UDP_RELAY
+    Net::UdpRelay::game_routes.Invalidate();
+#endif
+    if (auto peer = g.peers.find(g.joined_host);
+        peer != g.peers.end() && peer->second.sender == g.host_from) {
+        FinishSummon(peer->second, "room left");
+        peer->second.direct = {};
+    }
     g.joined_owners.clear();
     if (g.guest_route) {
         RememberRoute(g.host_from, g.joined_host, g.joined_room, *g.guest_route, true, true);
-        g.peers.erase(g.joined_host);
+        RemovePeer(g.joined_host);
         g.guest_route.reset();
         g_worker.Post(std::chrono::milliseconds(0), RefreshSubscriptions);
     }
@@ -2399,6 +2974,7 @@ void LoseHostedRoom(u64 room, u32 cause) {
         return;
     }
     ReleaseGuestRoute();
+    VR::Coop::Walls::Leave(g.joined_room);
     g.joined_room = g.joined_ticket = g.joined_member = 0;
     g.joined_host.clear();
     PostForLogin(g.login, std::chrono::milliseconds(0), [ctx = g.ctx_id, room, cause](auto& client) {
@@ -2413,9 +2989,15 @@ void CloseHostedRoom() {
     if (!g.hosting) {
         return;
     }
+#ifdef BBVR_UDP_RELAY
+    Net::UdpRelay::game_routes.Invalidate();
+#endif
     for (auto& [_, peer] : g.peers) {
-        if (!peer.back.sign_key.empty())
+        if (!peer.back.sign_key.empty()) {
+            FinishSummon(peer, "room closed");
             peer.back = {};
+            peer.direct = {};
+        }
     }
     const auto room = g.room.room_data().room_id();
     // (The party a rejoin rings for: the guests of this room as it closes, the host's Dream trip
@@ -2433,7 +3015,7 @@ void CloseHostedRoom() {
             const auto guest = g.room_guests.find(sender);
             if (route != g.host_routes.end() && guest != g.room_guests.end()) {
                 RememberRoute(sender, guest->second.name, room, route->second, false, true);
-                g.peers.erase(guest->second.name);
+                RemovePeer(guest->second.name);
             }
         }
         bool wake = false;
@@ -2447,6 +3029,8 @@ void CloseHostedRoom() {
             g_worker.Post(std::chrono::milliseconds(0), RefreshSubscriptions);
         g.room_guests.clear();
     }
+    VR::Coop::Walls::Leave(room);
+    g.wall_guests = {};
     g.hosting = false;
     g.room.Clear();
     g.seats.clear();
@@ -2520,7 +3104,51 @@ void ArmSummon(Peer& p, const std::string& bell, const std::string& key) {
     in_addr initial{};
     if (p.pub.empty() || g.route.pub.empty())
         inet_pton(AF_INET, p.lan.c_str(), &initial);
+    if (p.back.bell == bell || bell.empty() || bell.size() > 64)
+        return;
+    FinishSummon(p, "superseded");
+    p.direct = {};
     p.back.Arm(bell, key, LeaseMs(), initial.s_addr);
+    p.attempt = BeginWindow(bell, p);
+    COOP_NOTE(LOG_INFO, "summon {:016x} {} armed", p.attempt->id, key.empty() ? "guest" : "host");
+    auto sign = g.signs.find(key);
+    if (key.empty()) {
+        if (auto early = std::move(g.early))
+            ReportWindow(*early, "before guest arm", nullptr, p.attempt.get());
+    } else if (sign != g.signs.end() && sign->second.bell == bell) {
+        if (auto early = std::move(sign->second.early))
+            ReportWindow(*early, "before host arm", nullptr, p.attempt.get());
+    }
+    COOP_NOTE(LOG_INFO, "summon {:016x} options: reverse {}, route checks {}/{}, IPv6 {}/{}, "
+              "shared public IP {}, strict router {}/{}, temporary mapping {}, prior verified port {}",
+              p.attempt->id, p.supports_back, g.checks_enabled, p.supports_checks, !g.ipv6.empty(),
+              p.ipv6.port != 0, !g.route.pub.empty() && g.route.pub == p.pub, g.route.strict,
+              p.strict, g.mapping_enabled, p.route.Current(LeaseMs()) != 0);
+    // Keep the timeline available even if the game exits before the timeout.
+    for (const int seconds : {1, 3, 6, 9, 12, 16, 20, 24, 28, 31}) {
+        g_worker.Post(std::chrono::seconds(seconds), [serial = p.attempt->serial, seconds] {
+            std::unique_lock lock(g.mutex);
+            for (auto& [_, peer] : g.peers) {
+                if (!peer.attempt || peer.attempt->serial != serial)
+                    continue;
+                if (seconds == 31)
+                    FinishSummon(peer, "final");
+                else if (seconds == 12)
+                    ReportWindow(*peer.attempt, "progress", &peer);
+                else {
+                    auto& window = *peer.attempt;
+                    const auto id = window.id;
+                    const auto start = window.trace.start;
+                    const auto events =
+                        Net::Trace::timeline.Read(window.trace, Net::Trace::timeline.Mark());
+                    lock.unlock();
+                    WriteTimeline(id, start, true, events);
+                    return;
+                }
+                break;
+            }
+        });
+    }
 }
 
 bool ActiveSummon(const Peer& p, s64 now, bool require_back = true) {
@@ -2538,8 +3166,10 @@ bool ActiveSummon(const Peer& p, s64 now, bool require_back = true) {
 // Only the mapping worker can touch the gateway.
 void RequestMapping(Peer& peer, s64 now) {
     if (g.mapping_enabled && g.mapped_until <= now && ActiveSummon(peer, now, false) &&
-        peer.back.RequestMapping(now))
+        peer.back.RequestMapping(now)) {
+        Net::Trace::Note("mapping requested");
         g.mapping_changed.notify_all();
+    }
 }
 
 // No guest signaling context is synthesized. Only the initiator with the
@@ -2607,12 +3237,14 @@ bool PartyMessage(const json& m, const std::string& from, std::string_view kind,
 void Dispatch(const json& m, u32 generation, const Keys& keys) {
     const auto& topic = keys.topic;
     if (Net::PacketLogOn()) {
-        Net::PacketLogLine("RELAY IN ", m.dump());
+        Net::PacketLogLine("RELAY IN ", RelayLogText(m));
     }
     const std::string from = m.value("from", "");
     const u64 seq = m.value("seq", 0ull);
     const s64 t = m.value("t", 0ll);
     const s64 now = UnixMs();
+    const auto wire_now = Net::RelayClock::MessageTime(now);
+    const bool timely = Net::RelayClock::Fresh(t, wire_now);
     std::string kind = m.value("kind", "");
     std::unique_lock lock(g.mutex);
     const bool party_only = topic != g_keys_now.topic;
@@ -2625,15 +3257,15 @@ void Dispatch(const json& m, u32 generation, const Keys& keys) {
     // before we started: ignored below), or a friend who chose the same name. Of two friends the
     // one who started later takes digits, before signing in (OnlineName waits for this): two
     // players under one name would never see each other.
-    if (!party_only && !from.empty() && from != g.me && m.value("name", "") == g.name &&
-        std::abs(now - t) <= 120'000) {
+    if (!party_only && timely && !from.empty() && from != g.me && m.value("name", "") == g.name) {
         const std::string pub = m.value("pub", "");
-        const bool earlier_run = t < g.start_ms && m.value("lan", "") == g.route.lan &&
+        const auto our_start = wire_now - (LeaseMs() - g.start_tick_ms);
+        const bool earlier_run = t < our_start && m.value("lan", "") == g.route.lan &&
                                  m.value("lan_port", 0) == g.route.lan_port &&
                                  (pub.empty() || g.route.pub.empty() || pub == g.route.pub);
         if (!earlier_run) {
             const s64 their_start = m.value("since", 0ll);
-            if (!g.name_settled && (their_start < g.start_ms || (their_start == g.start_ms && from < g.me))) {
+            if (!g.name_settled && (their_start < our_start || (their_start == our_start && from < g.me))) {
                 const std::string was = g.name;
                 SetName(g.name_typed.substr(0, 13) + std::to_string(100 + std::random_device{}() % 900));
                 g.announce = true;
@@ -2646,7 +3278,7 @@ void Dispatch(const json& m, u32 generation, const Keys& keys) {
         }
         return;
     }
-    if (from.empty() || from == g.me || std::abs(now - t) > 120'000 || m.value("name", "") == g.name ||
+    if (from.empty() || from == g.me || !timely || m.value("name", "") == g.name ||
         !g.seen.insert({from, seq}).second) {
         return; // ours (this run, or an earlier one under our name), stale, or a second copy
     }
@@ -2684,8 +3316,11 @@ void Dispatch(const json& m, u32 generation, const Keys& keys) {
         const auto it = g.peers.find(name);
         if (!nonce || m.value("to", "") != g.me || it == g.peers.end() ||
             it->second.sender != from || it->second.back.bell != bell ||
-            it->second.back.answered || !ActiveSummon(it->second, LeaseMs()))
+            it->second.back.answered || !ActiveSummon(it->second, LeaseMs())) {
+            Net::Trace::Note("return invitation stale or unmatched");
             return;
+        }
+        Net::Trace::Note("return invitation accepted");
         it->second.back.answered = true;
         it->second.back.return_nonce = nonce;
         // The passive side may have no native connection yet. Give both the
@@ -2725,13 +3360,22 @@ void Dispatch(const json& m, u32 generation, const Keys& keys) {
         if (fresh || seq > p.address_seq) {
             const auto pub = m.value("pub", "");
             if (fresh) {
+#ifdef BBVR_UDP_RELAY
+                if (!p.sender.empty())
+                    Net::UdpRelay::game_routes.Invalidate(name);
+#endif
+                FinishSummon(p, "peer replaced");
                 p = {};
                 p.sender = from;
                 p.started_ms = started;
             } else if (p.pub != pub) {
-                if (!p.pub.empty())
+                if (!p.pub.empty()) {
+                    FinishSummon(p, "peer network changed");
                     p.back = {};
+                }
                 p.route.ForgetPaths();
+                if (!p.direct.route || !p.direct.route->physical.IsV6())
+                    p.direct = {};
                 p.probe_reported = p.correction_reported = false;
             }
             p.address_seq = seq;
@@ -2757,6 +3401,37 @@ void Dispatch(const json& m, u32 generation, const Keys& keys) {
                 p.route.lan_until = 0;
             p.lan = lan;
             p.lan_port = lan_port;
+            const auto checks = m.find("checks");
+            p.supports_checks = checks != m.end() && checks->is_number_unsigned() && *checks == 1;
+#ifdef BBVR_UDP_RELAY
+            const auto relay = m.find("udp_relay");
+            const auto& routes = Net::UdpRelay::game_routes;
+            const bool automatic = routes.Enabled() && routes.Config().Auto();
+            p.supports_relay = relay != m.end() && relay->is_number_unsigned() &&
+                               *relay == (automatic ? 3 : 2);
+            p.relay_public = {};
+            if (automatic && p.supports_relay) {
+                const auto key = m.find("relay_key");
+                const auto pin = m.find("relay_pin");
+                std::vector<u8> decoded;
+                p.supports_relay = key != m.end() && key->is_string() &&
+                    key->get_ref<const std::string&>().size() == 44 &&
+                    pin != m.end() && *pin == Hex(routes.Config().server_key.data(), 16) &&
+                    FromB64(key->get_ref<const std::string&>(), decoded) && decoded.size() == 32;
+                if (p.supports_relay)
+                    std::copy_n(decoded.begin(), 32, p.relay_public.begin());
+            }
+#endif
+            p.ipv6 = {};
+            const auto ip6 = m.find("ipv6");
+            if (p.supports_checks && ip6 != m.end() && ip6->is_string() && lan_port >= 1024) {
+                const auto& text = ip6->get_ref<const std::string&>();
+                Net::Direct::Address6 address{};
+                if (text.size() < INET6_ADDRSTRLEN && text.find('\0') == std::string::npos &&
+                    inet_pton(AF_INET6, text.c_str(), address.data()) == 1 &&
+                    Net::Direct::Global(address))
+                    p.ipv6 = {0, htons(lan_port), address};
+            }
             if (g.hosting && (changed_wan || changed_lan))
                 RefreshGuestRoute(name, p);
             p.strict = m.value("strict", false);
@@ -2805,22 +3480,30 @@ void Dispatch(const json& m, u32 generation, const Keys& keys) {
         const json obj = json::parse(raw, nullptr, false);
         if (obj.is_object()) {
             const std::string key = obj.value("SessionId", "") + ":" + std::to_string(obj.value("UserId", 0ll));
-            if (!g.signs.count(key)) {
+            const auto bell = m.value("bell", "");
+            const bool first = !g.signs.count(key);
+            auto& sign = g.signs[key];
+            const bool same = sign.from == from && sign.bell == bell;
+            auto early = same ? std::move(sign.early) : nullptr;
+            if (!same && !bell.empty() && bell.size() <= 64)
+                early = BeginWindow(bell);
+            if (first) {
                 COOP_NOTE(LOG_INFO, "a summon sign from {}", m.value("name", "?"));
                 if (const auto it = g.peers.find(m.value("name", ""));
                     it != g.peers.end() && it->second.sender == from) {
                     PunchTo(it->first, it->second, ProbeBurst::Discovery);
                 }
             }
-            const auto bell = m.value("bell", "");
-            auto& sign = g.signs[key];
-            const bool claimed = sign.claimed && sign.from == from && sign.bell == bell;
-            sign = {raw, obj, from, now, bell, claimed, m.value("name", ""),
-                    recovering ? g_rejoin_origin : 0};
+            sign = {raw, obj, from, now, bell, same && sign.claimed, m.value("name", ""),
+                    recovering ? g_rejoin_origin : 0, std::move(early)};
         }
     } else if (kind == "unsign") {
         const auto it = g.signs.find(m.value("key", ""));
         if (it != g.signs.end() && it->second.from == from && it->second.bell == m.value("bell", "")) {
+            auto peer = g.peers.find(it->second.name);
+            if (peer != g.peers.end() && peer->second.sender == from &&
+                peer->second.back.bell == it->second.bell && peer->second.attempt)
+                ReportWindow(*peer->second.attempt, "remote sign withdrawn", &peer->second);
             g.signs.erase(it);
         }
     } else if (kind == "claim") {
@@ -2838,20 +3521,18 @@ void Dispatch(const json& m, u32 generation, const Keys& keys) {
                      m.value("name", "?"));
             return;
         }
-        if (g.my_claim.empty()) {
-            COOP_NOTE(LOG_INFO, "{} summons us", m.value("name", "?"));
-            // (His game's activation is on its way to us: our router must let it in.)
-            if (const auto it = g.peers.find(m.value("name", "")); it != g.peers.end()) {
-                PunchTo(it->first, it->second, ProbeBurst::Summon);
-            }
-        }
-        if (!g.my_claim.empty()) {
+        if (!g.my_claim.empty())
             return;
-        }
+        COOP_NOTE(LOG_INFO, "{} summons us (attempt {:016x})", m.value("name", "?"),
+                  Probe::AttemptId(bell));
         g.my_claim = m.value("raw", "");
         if (auto it = g.peers.find(m.value("name", "")); it != g.peers.end() &&
             it->second.sender == from && !g.my_claim.empty()) {
+            // Bind even the first outgoing probe to the accepted claim.
             ArmSummon(it->second, bell, {});
+            PunchTo(it->first, it->second, ProbeBurst::Summon, bell);
+        } else if (g.early) {
+            ReportWindow(*g.early, "guest cannot arm claim");
         }
         g.claim_retry_ms = 0;
         std::vector<u8> bytes;
@@ -2914,7 +3595,7 @@ void Dispatch(const json& m, u32 generation, const Keys& keys) {
                 owners = ReadGuestRoutes(m, details);
             if (id == g.joined_room && revision > ad.revision)
                 RememberReplacedRoutes(ad, details, owners);
-            ad = {name, std::move(details), now, revision, from, std::move(owners)};
+            ad = {name, std::move(details), now, revision, from, std::move(owners), SupportsWalls(m)};
             if (id == g.joined_room) {
                 SyncGuestMembers(id, ad);
             }
@@ -2944,6 +3625,7 @@ void Dispatch(const json& m, u32 generation, const Keys& keys) {
             g.pending_host = m.value("name", "");
             g.seat_from = from;
             g.seat_revision = m.value("revision", 0ull);
+            g.seat_walls = SupportsWalls(m);
             g.seat_owners = ReadGuestRoutes(m, details);
             g.seat_reply = std::move(details);
         }
@@ -3047,6 +3729,9 @@ void Dispatch(const json& m, u32 generation, const Keys& keys) {
             ++g.hosted_revision;
             auto* rd = g.room.mutable_room_data();
             rd->set_joined_slot_mask(rd->joined_slot_mask() | (1u << (member.member_id() - 1)));
+            const bool supported = kind == "join_request" && SupportsWalls(m);
+            const bool open = g.wall_guests.Update(member.member_id(), supported, rd->joined_slot_mask());
+            VR::Coop::Walls::Publish(rd->room_id(), open);
             rd->set_open_public_slots(rd->open_public_slots() > 0 ? rd->open_public_slots() - 1 : 0);
             if (const auto p = g.peers.find(member.npid());
                 p != g.peers.end() && p->second.sender == from) {
@@ -3095,8 +3780,7 @@ json Here() {
     Net::EnsureP2PTransport();
     std::lock_guard lock(g.mutex);
     // Stamp fills the LAN marker and all other route fields on each send.
-    return {{"name", g.name}, {"account", g.account}, {"lan", nullptr},
-            {"since", g.start_ms}, {"back", true}};
+    return {{"name", g.name}, {"account", g.account}, {"lan", nullptr}, {"back", true}};
 }
 
 // An empty native body means a discovery refresh. Recheck after Here() as a
@@ -3140,6 +3824,10 @@ void PublishSign(const std::string& bell, const std::string& native = {}) {
 std::string RoomBlob() {
     return ToB64(reinterpret_cast<const u8*>(g.room.SerializeAsString().data()), g.room.ByteSizeLong());
 }
+
+#ifdef BBVR_UDP_RELAY
+void RefreshUdpRelay();
+#endif
 
 // Sends only what changed, and who we are now and then: the public relays ration requests.
 void Heartbeat(bool discovered) {
@@ -3254,12 +3942,24 @@ void Heartbeat(bool discovered) {
             std::erase_if(g.seats, [lease_now](const auto& s) {
                 return !s.second.id && lease_now - s.second.seen_ms > RoomLeaseMs;
             });
+            for (auto& [_, peer] : g.peers) {
+                if (peer.attempt && now - peer.seen_ms > 120'000 && !LivePeer(peer))
+                    FinishSummon(peer, "peer expired");
+                if (peer.direct.route && !LivePeer(peer) && !HasCurrentBell(peer, lease_now))
+                    peer.direct = {};
+            }
             std::erase_if(g.last_sign, [now](const auto& s) { return now - s.second.second > 120'000; });
-            std::erase_if(g.peers, [now](const auto& p) { return now - p.second.seen_ms > 120'000 && !LivePeer(p.second); });
+            std::erase_if(g.peers, [now](const auto& p) {
+                return now - p.second.seen_ms > 120'000 && !LivePeer(p.second);
+            });
             if (g.seen.size() > 4096) {
                 g.seen.clear();
             }
         }
+#ifdef BBVR_UDP_RELAY
+        if (Net::UdpRelay::game_routes.Enabled())
+            RefreshUdpRelay();
+#endif
         if (!lookup.valid() && Clock::now() >= stun_due)
             lookup = std::async(std::launch::async, AskStun);
         if (!refresh_bell.empty()) {
@@ -3299,8 +3999,96 @@ void Heartbeat(bool discovered) {
     }
 }
 
+#ifdef BBVR_UDP_RELAY
+// The host name the relay's address is looked up by. Empty: the configured
+// address only. Set once, before the heartbeat starts.
+std::string g_relay_name;
+
+// The pinned key is what the game trusts, never the address: a wrong answer
+// can only leave the relay unreachable, as when it is down. Look the name up
+// on a thread of its own (a lookup can block for seconds), at the earliest
+// when a co-op partner is there, then every ten minutes while one is. The
+// configured address stays until a lookup gives a usable public one.
+void LocateRelay() {
+    static std::atomic<bool> looking{};
+    static std::atomic<s64> next_ms{};
+    static bool first = true; // heartbeat thread only
+    const s64 now = UnixMs();
+    if (g_relay_name.empty() || now < next_ms.load() || looking.exchange(true))
+        return;
+    auto& routes = Net::UdpRelay::game_routes;
+    if (first)
+        routes.Locating(true);
+    first = false;
+    std::thread([] {
+        static u32 noted = 1; // 1: nothing noted yet (never a valid address)
+        auto& routes = Net::UdpRelay::game_routes;
+        const u32 ip = Resolve(g_relay_name);
+        Net::Router::Ip bytes{};
+        std::memcpy(bytes.data(), &ip, 4);
+        const bool usable = ip && Net::Router::PublicCandidate(bytes);
+        const u32 built_in = routes.Config().server.ip;
+        const auto text = [](u32 at) {
+            const auto* b = reinterpret_cast<const u8*>(&at);
+            return fmt::format("{}.{}.{}.{}", b[0], b[1], b[2], b[3]);
+        };
+        if (usable)
+            routes.Locate(ip);
+        routes.Locating(false);
+        if (const u32 result = usable ? ip : 0; result != noted) {
+            noted = result;
+            if (!usable) {
+                COOP_NOTE(LOG_INFO, "UDP relay: {} gave no usable address, keeping {}", g_relay_name,
+                          text(routes.Server().ip));
+            } else if (ip == built_in) {
+                COOP_NOTE(LOG_INFO, "UDP relay: {} is at {}, the built-in address", g_relay_name,
+                          text(ip));
+            } else {
+                COOP_NOTE(LOG_INFO, "UDP relay: {} is at {} (built in: {})", g_relay_name, text(ip),
+                          text(built_in));
+            }
+        }
+        next_ms.store(UnixMs() + (usable ? 600'000 : 60'000));
+        looking.store(false);
+    }).detach();
+}
+#endif
+
 // One discovery loop per process, started at boot or on the first in-game password.
 void StartDiscovery() {
+#ifdef BBVR_UDP_RELAY
+    const bool allow_relay = Env("BBVR_RELAY_OFF") != "1";
+    const auto file = Env("BBVR_RELAY_FILE");
+    const bool test = Env("BBVR_RELAY_TEST") == "1";
+    if (allow_relay && !file.empty()) {
+        const bool ok = Net::UdpRelay::game_routes.Configure(
+            file.c_str(), Net::UdpRelay::WallSeconds(), Net::P2PIsLoopbackOnly(), test);
+        COOP_NOTE(LOG_INFO, "UDP fallback {}", !ok ? "unavailable, using direct" :
+                  test ? "configured (prefer relay for testing)" : "configured");
+#ifdef BBVR_RELAY_PIN
+    } else if (allow_relay) {
+        constexpr std::string_view pin = BBVR_RELAY_PIN;
+        static_assert(pin.size() == 84);
+        std::array<u8, 42> profile{};
+        const auto digit = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
+        for (size_t i = 0; i < profile.size(); ++i)
+            profile[i] = static_cast<u8>(16 * digit(pin[2 * i]) + digit(pin[2 * i + 1]));
+        const bool ok = Net::UdpRelay::game_routes.ConfigureProfile(
+            profile, Net::P2PIsLoopbackOnly(), test);
+        COOP_NOTE(LOG_INFO, "automatic UDP fallback {}", !ok ? "unavailable, using direct" :
+                  test ? "configured (prefer relay for testing)" : "configured");
+#ifdef BBVR_RELAY_HOST
+        g_relay_name = BBVR_RELAY_HOST;
+#endif
+#endif
+    }
+    // BBVR_RELAY_HOST=<name> looks another name up, =0 none. A one-PC test
+    // (loopback only) keeps its explicit local address.
+    if (const auto host = Env("BBVR_RELAY_HOST"); !host.empty())
+        g_relay_name = host == "0" ? std::string{} : host;
+    if (!Net::UdpRelay::game_routes.Enabled() || Net::P2PIsLoopbackOnly())
+        g_relay_name.clear();
+#endif
     const bool discovered = AskStun();
     for (auto& r : g_relays) {
         std::thread(RelaySender, r.get()).detach();
@@ -3412,9 +4200,11 @@ void WithdrawSign(bool ring_again = false) {
     // Only the game can extend the original validity window.
     if (ring_again && !g.my_bell.empty() && (g.my_claim.empty() || g.pending_join) && !g.joined_room &&
         !g.hosting && !g.sign_refresh.body.empty() && LeaseMs() < g.sign_refresh.expires) {
+        EndGuestWindow();
         g.my_claim.clear();
         g.claim_retry_ms = 0;
         g.my_bell = g.me + "/" + std::to_string(++g.next_bell);
+        StartGuestWindow();
         g.sign_refresh.requested = true;
     } else {
         ForgetSign();
@@ -3440,6 +4230,7 @@ void LeaveGuestRoom() {
     }
     g.rooms.erase(g.joined_room);
     ReleaseGuestRoute();
+    VR::Coop::Walls::Leave(g.joined_room);
     g.joined_room = g.joined_member = g.joined_ticket = 0;
 }
 
@@ -3495,7 +4286,7 @@ void DeliverSeat(ShadNet::ShadNetClient& client, u64 pkt_id, u64 room, u64 ticke
         auto& roster = g.rooms[room];
         if (roster.sender != g.seat_from || roster.revision <= g.seat_revision)
             roster = {g.pending_host, *details, UnixMs(), g.seat_revision, g.seat_from,
-                      std::move(owners)};
+                      std::move(owners), g.seat_walls};
         if (!g.joined_owners.empty()) {
             for (auto& member : *details->mutable_members()) {
                 const auto it = g.joined_owners.find(member.npid());
@@ -3508,6 +4299,8 @@ void DeliverSeat(ShadNet::ShadNetClient& client, u64 pkt_id, u64 room, u64 ticke
         g.guest_route = std::move(route);
         ClearRecovery();
         g.joined_room = g.last_joined_room = room;
+        // If a newer roster beat this reply, SyncGuestMembers validates it below.
+        VR::Coop::Walls::Publish(room, g.seat_walls && roster.revision == g.seat_revision);
         PrioritizeDiscovery();
         g.host_from = std::move(g.seat_from);
         g.host_name = g.pending_host;
@@ -3745,6 +4538,7 @@ std::string Summon(const std::string& route, const std::string& body) {
                 // Hosts hide claimed bells by ID. A new ID also rejects late copies of the old claim.
                 ForgetSign();
                 g.my_bell = g.me + "/" + std::to_string(++g.next_bell);
+                StartGuestWindow();
                 const auto field = [&](const char* k) {
                     return req.contains(k) && !req[k].is_null() ? req[k].dump() : std::string{"-"};
                 };
@@ -3850,7 +4644,7 @@ std::string Summon(const std::string& route, const std::string& body) {
         return out + R"(],"ResKind":0,"MessageId":"SummonDataGetListResponse"})";
     }
     if (route == "request") {
-        std::string target, bell, recipient;
+        std::string target, bell, recipient, guest_name;
         u32 generation{};
         {
             std::lock_guard lock(g.mutex);
@@ -3873,11 +4667,14 @@ std::string Summon(const std::string& route, const std::string& body) {
                 } else {
                     sign.claimed = true;
                     recipient = sign.from;
+                    guest_name = sign.name;
                     bell = sign.bell;
                     generation = g_keys_gen.load(std::memory_order_relaxed);
                     if (auto it = g.peers.find(sign.name); it != g.peers.end() &&
                         it->second.sender == sign.from) {
                         ArmSummon(it->second, bell, target);
+                    } else if (sign.early) {
+                        ReportWindow(*sign.early, "host missing peer");
                     }
                 }
             }
@@ -3899,13 +4696,14 @@ std::string Summon(const std::string& route, const std::string& body) {
                 g_worker.Post(std::chrono::milliseconds(300 * i),
                               [c, generation, recipient] { Publish(c, false, generation, recipient); });
             }
-            COOP_NOTE(LOG_INFO, "we summon {}", target);
+            COOP_NOTE(LOG_INFO, "we summon {} (attempt {:016x})", guest_name, Probe::AttemptId(bell));
             {
                 std::lock_guard lock(g.mutex);
                 if (const auto s = g.signs.find(target); s != g.signs.end() && s->second.bell == bell &&
                     generation == g_keys_gen.load(std::memory_order_relaxed)) {
-                    if (const auto it = g.peers.find(s->second.name); it != g.peers.end()) {
-                        PunchTo(it->first, it->second, ProbeBurst::Summon);
+                    if (const auto it = g.peers.find(s->second.name);
+                        it != g.peers.end() && it->second.sender == recipient) {
+                        PunchTo(it->first, it->second, ProbeBurst::Summon, bell);
                     }
                 }
             }
@@ -4574,6 +5372,134 @@ std::optional<GuestRoutes> GuestFallback(const std::string& name, const Peer* pe
     return guest;
 }
 
+#ifdef BBVR_UDP_RELAY
+// A password change drops discovery for the other guest. Continue only
+// if both our delivered roster and the current host still name that process.
+// GameRoutes also requires an existing ticket for this exact pair of seats.
+const std::string* GuestRelaySender(const std::string& name) {
+    const auto owner = g.joined_owners.find(name);
+    const auto room = g.rooms.find(g.joined_room);
+    if (owner == g.joined_owners.end() || room == g.rooms.end())
+        return nullptr;
+    const auto& current = room->second.owners;
+    const auto it = current.find(name);
+    const auto& sender = owner->second.sender;
+    return it != current.end() && it->second.sender == sender ? &sender : nullptr;
+}
+
+// The discovery worker owns publication. No file access, crypto, socket calls
+// or waits for the receiver under the Friends lock. A sign alone is insufficient.
+void RefreshUdpRelay() {
+    auto& routes = Net::UdpRelay::game_routes;
+    const auto& config = routes.Config();
+    const auto wall = Net::UdpRelay::WallSeconds();
+    std::array<Net::UdpRelay::Candidate, 2> candidates{};
+    bool wrong_name = false;
+    {
+        std::lock_guard lock(g.mutex);
+        const auto now = LeaseMs();
+        wrong_name = !config.Auto() && g.login && g.name != config.owner;
+        const bool eligible = g.login && !wrong_name && wall < config.expires;
+        if (eligible && config.Auto()) {
+            // Keep existing slot ownership through roster gaps. Replace a name
+            // only for another accepted bell or a host-confirmed guest.
+            const auto current = [&](const std::string& name, const Peer* peer) {
+                if (peer && (!peer->supports_relay || peer->sender.size() != 16))
+                    return false;
+                if (peer && !peer->back.bell.empty() && (HasCurrentBell(*peer, now) || LivePeer(*peer)))
+                    return true;
+                return g.joined_room && JoinedEndpoint(name, peer).has_value() &&
+                       (peer || GuestRelaySender(name));
+            };
+            for (size_t i = 0; i < candidates.size(); ++i) {
+                const auto& name = routes.Partner(i);
+                if (!name.empty() && current(name, FindPeer(name)))
+                    continue;
+                for (const auto& [next, peer] : g.peers) {
+                    if (next != routes.Partner(i ^ 1) && current(next, &peer)) {
+                        routes.Assign(i, next);
+                        break;
+                    }
+                }
+            }
+        }
+        for (size_t i = 0; eligible && i < candidates.size(); ++i) {
+            const auto& name = routes.Partner(i);
+            if (name.empty())
+                continue;
+            const auto* p = FindPeer(name);
+            if (p && (!p->supports_relay || p->sender.size() != 16))
+                continue;
+            auto [ip, port] = p ? Reach(*p) : std::pair<std::string, u16>{};
+            const auto* sender = p ? &p->sender : nullptr;
+            std::string scope;
+            if (p && !p->back.bell.empty() && (HasCurrentBell(*p, now) || LivePeer(*p))) {
+                scope = "bell/" + p->back.bell;
+            } else if (const auto roster = JoinedEndpoint(name, p);
+                       roster && roster->seat && g.joined_member < g.joined_members.size()) {
+                if (!p)
+                    sender = GuestRelaySender(name);
+                if (!sender || sender->size() != 16 || *sender == g.host_from)
+                    continue;
+                // Two guests share the same current roster, but no private bell.
+                const auto mine = g.joined_members[g.joined_member].joined_at;
+                const auto theirs = roster->seat->joined_at;
+                if (!mine || !theirs)
+                    continue;
+                scope = fmt::format("room/{}/{}/{}/{}", g.host_from, g.joined_room,
+                                    std::min(mine, theirs), std::max(mine, theirs));
+                if (!p) {
+                    ip = roster->selected.address;
+                    port = static_cast<u16>(roster->selected.port);
+                } else if (const auto member = GuestFallback(name, p)) {
+                    ip = member->selected.address;
+                    port = static_cast<u16>(member->selected.port);
+                }
+            } else {
+                continue;
+            }
+            in_addr addr{};
+            if (port < 1024 || inet_pton(AF_INET, ip.c_str(), &addr) != 1 ||
+                Net::Direct::Virtual(addr.s_addr))
+                continue;
+            candidates[i] = {{addr.s_addr, htons(port)}, g.me, *sender, std::move(scope),
+                             routes.Revision(i), !p, p ? p->relay_public : Net::UdpRelay::Key{}};
+        }
+    }
+    if (candidates[0].peer.ip || candidates[1].peer.ip)
+        LocateRelay();
+    routes.Update(std::move(candidates), wall);
+    // Only the heartbeat worker logs transitions. Never log inside Send/Receive.
+    static bool mismatch = false;
+    if (wrong_name && !mismatch)
+        COOP_NOTE(LOG_WARNING, "private UDP relay disabled: Friends name differs from invitation");
+    mismatch = wrong_name;
+    static std::array<bool, 2> selected{};
+    for (size_t i = 0; i < selected.size(); ++i) {
+        const bool active = routes.Selected(i);
+        if (selected[i] != active) {
+            selected[i] = active;
+            COOP_NOTE(LOG_INFO, "{} UDP relay {} for {}", config.Auto() ? "automatic" : "private",
+                      active ? "active" : "inactive", routes.Partner(i));
+        }
+    }
+    // Asked for 30 s and never up (each side must get in): said once per try, where the notes
+    // were silent.
+    static std::array<bool, 2> silent{};
+    for (size_t i = 0; i < silent.size(); ++i) {
+        const bool quiet = routes.Unanswered(i);
+        if (silent[i] != quiet) {
+            silent[i] = quiet;
+            if (quiet)
+                COOP_NOTE(LOG_WARNING,
+                          "{} UDP relay did not come up in 30 s for {} (blocked on the way, relay "
+                          "full, or a PC's clock is wrong)",
+                          config.Auto() ? "automatic" : "private", routes.Partner(i));
+        }
+    }
+}
+#endif
+
 // Fellow guests never ring a bell for one another. Allow an unanswered
 // connection to leave its exact LAN endpoint only while both seats are live.
 bool CanRetryGuest(const std::string& name, const Peer& peer, const std::string& current, u16 port_nbo) {
@@ -4592,8 +5518,13 @@ std::map<std::string, std::string> g_page;
 bool KnownSignalSource(const std::string& name, u32 addr_nbo, u16 port_nbo) {
     // Never wait on relay work while holding the signaling lock. Initial packets retry.
     std::unique_lock lock(g.mutex, std::try_to_lock);
-    if (!lock || !g.login || !addr_nbo || !port_nbo)
+    if (!lock || !g.login || !addr_nbo || !port_nbo) {
+        if (!lock) {
+            ++g.mutex.missed_source;
+            Net::Trace::Note("source lock busy");
+        }
         return false;
+    }
     auto* peer = FindPeer(name);
     if (const auto member = GuestFallback(name, peer)) {
         const auto ip = Dotted(addr_nbo);
@@ -4602,14 +5533,31 @@ bool KnownSignalSource(const std::string& name, u32 addr_nbo, u16 port_nbo) {
                 port_nbo == htons(member->advertised_port)) ||
                (member->verified_lan && member->other->Matches(ip, port_nbo));
     }
-    if (!peer)
+    if (!peer) {
+        Net::Trace::Note("unknown signaling peer");
         return false;
+    }
     auto& p = *peer;
     const auto now = LeaseMs();
-    if (UnixMs() - p.seen_ms > 120'000 ||
-        !p.route.Allows(now, Dotted(addr_nbo), ntohs(port_nbo), g.route.pub,
-                        p.pub, p.pub_port, p.lan, p.lan_port))
+    const bool direct = p.direct.route &&
+                        p.direct.route->logical == Check::Endpoint{addr_nbo, port_nbo};
+    const auto ip = Dotted(addr_nbo);
+    const bool stale = UnixMs() - p.seen_ms > 120'000;
+    if (stale || (!direct && !p.route.Allows(now, ip, ntohs(port_nbo), g.route.pub,
+                                             p.pub, p.pub_port, p.lan, p.lan_port))) {
+        if (stale)
+            ++p.stale_source;
+        else if (ip == p.pub || ip == p.lan)
+            ++p.wrong_port;
+        else
+            ++p.wrong_ip;
+        Net::Trace::Note(stale ? "signaling source stale" :
+                         ip == p.pub || ip == p.lan ? "signaling port mismatch" : "signaling IP mismatch");
+        ++p.rejected_sources;
         return false;
+    }
+    ++p.accepted_sources;
+    Net::Trace::Note(direct ? "verified route accepted" : "signaling source accepted");
     if (!p.back.contacted && !p.back.bell.empty()) {
         p.back.Contact(g.mapped_until > now && ActiveSummon(p, now, false));
         if (p.back.mapping == Probe::ReturnPath::Mapping::Linked)
@@ -4621,6 +5569,8 @@ bool KnownSignalSource(const std::string& name, u32 addr_nbo, u16 port_nbo) {
 u16 RetryPort(const std::string& name, u32& addr_nbo, u16 port_nbo, unsigned& attempt, s32 connection) {
     std::unique_lock lock(g.mutex, std::try_to_lock);
     if (!lock) {
+        ++g.mutex.missed_retry;
+        Net::Trace::Note("retry lock busy");
         return 0;
     }
     auto* peer = FindPeer(name);
@@ -4664,6 +5614,25 @@ u16 RetryPort(const std::string& name, u32& addr_nbo, u16 port_nbo, unsigned& at
         if (target == &guest->selected && !guest->VerifiedReplacement())
             attempt = 0;
         return htons(static_cast<u16>(target->port));
+    }
+    // Only an unanswered native activation can start the host's fallback.
+    // Guest-to-guest Matching2 retries have no signaling connection ID.
+    if (peer && connection && attempt >= 2 && !peer->back.sign_key.empty() &&
+        !peer->back.contacted && CanCheck(*peer, LeaseMs())) {
+        const auto current = Dotted(addr_nbo);
+        if (current == peer->pub || current == peer->lan ||
+            addr_nbo == Net::Direct::VirtualAddress(peer->sender))
+            peer->direct.unanswered = true;
+    }
+    if (peer && peer->direct.route && g.login) {
+        const auto& logical = peer->direct.route->logical;
+        if (addr_nbo == logical.ip || addr_nbo == Net::Direct::VirtualAddress(peer->sender) ||
+            Dotted(addr_nbo) == peer->lan ||
+            Dotted(addr_nbo) == peer->pub) {
+            addr_nbo = logical.ip;
+            return logical.port;
+        }
+        return 0;
     }
     if (!peer || peer->pub.empty() || g.route.pub.empty())
         return 0;
@@ -4727,6 +5696,7 @@ u16 RetryPort(const std::string& name, u32& addr_nbo, u16 port_nbo, unsigned& at
                            {"bell", bell}, {"nonce", nonce}};
             }
             proof.Send();
+            Net::Trace::Note("requesting return path");
             COOP_NOTE(LOG_INFO, "asking {} to initiate the return path", name);
             Publish(std::move(request), false, generation, sender);
         });
@@ -4740,13 +5710,21 @@ u16 RetryPort(const std::string& name, u32& addr_nbo, u16 port_nbo, unsigned& at
 
 bool TakeReturnPath(const std::string& name, u32 addr_nbo, u16 port_nbo, s32 connection, u64 nonce) {
     std::unique_lock lock(g.mutex, std::try_to_lock);
-    if (!lock || !addr_nbo || !port_nbo)
+    if (!lock || !addr_nbo || !port_nbo) {
+        if (!lock) {
+            ++g.mutex.missed_return;
+            Net::Trace::Note("return lock busy");
+        }
         return false;
+    }
     const auto it = g.peers.find(name);
     const auto now = LeaseMs();
     if (it == g.peers.end() || it->second.pub != Dotted(addr_nbo) ||
-        !ActiveSummon(it->second, now) || !it->second.back.Take(connection, nonce, now))
+        !ActiveSummon(it->second, now) || !it->second.back.Take(connection, nonce, now)) {
+        Net::Trace::Note("return proof rejected");
         return false;
+    }
+    Net::Trace::Note("return proof accepted");
     // The one-time challenge proves receipt of our encrypted invitation.
     // Learn only the port on the peer's existing IP, just like a signed probe.
     it->second.route.port = ntohs(port_nbo);
@@ -4914,7 +5892,7 @@ void Start() {
             }
         }
         g.name_typed = g.name;
-        g.start_ms = UnixMs();
+        g.start_tick_ms = LeaseMs();
         SetName(g.name);
         std::array<u8, 8> me{};
         RAND_bytes(me.data(), static_cast<int>(me.size()));
@@ -4925,7 +5903,9 @@ void Start() {
         if (list == "-") {
             list.clear();
         } else if (list.empty()) {
-            list = "https://ntfy.sh,wss://broker.emqx.io:8084/mqtt,wss://test.mosquitto.org:8081/mqtt";
+            // (Not test.mosquitto.org any more: since 2026-12-10 it closes every connection
+            // of ours a second after accepting it. It still works when a list names it.)
+            list = "https://ntfy.sh,wss://broker.emqx.io:8084/mqtt";
         }
         for (size_t pos = 0; pos <= list.size();) {
             const size_t end = list.find(',', pos);
@@ -4984,7 +5964,7 @@ const std::string& OnlineName() {
     for (;;) {
         {
             std::lock_guard lock(g.mutex);
-            if (g.name_settled || UnixMs() - g.start_ms >= 4000) {
+            if (g.name_settled || LeaseMs() - g.start_tick_ms >= 4000) {
                 g.name_settled = true;
                 return g.name;
             }
@@ -5072,6 +6052,8 @@ static void HandleRequest(const LoginPtr& login, ShadNet::CommandType cmd, u64 p
             g.room = details;
             g.hosted_revision = 1;
             g.room_changed = true;
+            // Before the reply: the game raises the owner's walls as soon as it hosts.
+            VR::Coop::Walls::Publish(id, true);
         }
         COOP_NOTE(LOG_INFO, "our room {:#x} is open ({} slots)", id, max);
         Reply(login, cmd, pkt_id, E::NoError, Blob(rep));
@@ -5104,6 +6086,8 @@ static void HandleRequest(const LoginPtr& login, ShadNet::CommandType cmd, u64 p
         }
         auto j = Here();
         j["kind"] = "join_request";
+        if (VR::Coop::Walls::installed.load())
+            j["walls_v1"] = true;
         j["room"] = req.room_id();
         j["ticket"] = ticket;
         const auto member = Member(0, false, req.team_id(), req.member_bin_attrs()).SerializeAsString();
@@ -5569,8 +6553,11 @@ void StartRouterMapping() {
             FinishMappingRequests();
             const auto expires = start + static_cast<s64>(lease.seconds) * 1000;
             if (!lease || expires <= LeaseMs() + 5000) {
-                COOP_NOTE(LOG_INFO, "temporary UDP mapping {} failed ({})",
-                          renewal ? "renewal" : "request", lease.Problem());
+                COOP_NOTE(LOG_INFO, "temporary UDP mapping {} failed ({}: {}, result {}, {} ms)",
+                          renewal ? "renewal" : "request",
+                          protocol == Net::Router::Protocol::Upnp ? "UPnP" :
+                          protocol == Net::Router::Protocol::NatPmp ? "NAT-PMP" : "PCP",
+                          lease.Problem(), lease.result, LeaseMs() - start);
                 renew_at = g.mapped_until; // no repeat after refusal
                 continue;
             }
@@ -5594,8 +6581,14 @@ void SignIn(const std::shared_ptr<ShadNet::ShadNetClient>& client) {
     {
         std::lock_guard lock(g.mutex);
         if (g.login) {
-            for (auto& [_, peer] : g.peers)
+#ifdef BBVR_UDP_RELAY
+            Net::UdpRelay::game_routes.Invalidate();
+#endif
+            for (auto& [_, peer] : g.peers) {
+                FinishSummon(peer, "new login");
                 peer.back = {};
+                peer.direct = {};
+            }
             g.mapped_until = 0;
         }
         g.login = login;
@@ -5628,8 +6621,14 @@ void SignOut(const std::shared_ptr<ShadNet::ShadNetClient>& client) {
     LeaveGuestRoom();
     WithdrawSign();
     g.login.reset();
-    for (auto& [_, peer] : g.peers)
+#ifdef BBVR_UDP_RELAY
+    Net::UdpRelay::game_routes.Invalidate();
+#endif
+    for (auto& [_, peer] : g.peers) {
+        FinishSummon(peer, "sign out");
         peer.back = {};
+        peer.direct = {};
+    }
     g.mapped_until = 0;
     g.mapping_changed.notify_all();
     g_rejoin_any_until.store(0, std::memory_order_relaxed);

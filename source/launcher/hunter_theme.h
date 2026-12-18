@@ -588,8 +588,11 @@ inline float PlaqueLabelLift(float scale) {
 }
 
 // Keep ImGui's real button behavior, navigation, disabled handling and focus outline.
+// `label_lift`: more logical pixels up for a utility plaque's label (one whose own text
+// would otherwise sit a touch low).
 inline bool Button(const char* label, ImVec2 size, const Art& art, float scale,
-                   ButtonFace face = ButtonFace::Standard, bool selected = false) {
+                   ButtonFace face = ButtonFace::Standard, bool selected = false,
+                   float label_lift = 0.f) {
     const ImU32 normal = ImGui::GetColorU32(ImGuiCol_Button);
     const ImU32 hover = ImGui::GetColorU32(ImGuiCol_ButtonHovered);
     const ImU32 active = ImGui::GetColorU32(ImGuiCol_ButtonActive);
@@ -607,7 +610,7 @@ inline bool Button(const char* label, ImVec2 size, const Art& art, float scale,
         if (lift_label && ImGui::GetItemID() == id && ImGui::IsItemVisible()) {
             const ImRect rect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
             const auto& style = ImGui::GetStyle();
-            const float lift = PlaqueLabelLift(scale);
+            const float lift = PlaqueLabelLift(scale) + std::round(label_lift*scale);
             // The fixed-height sidebar plaques can be shorter than the font plus the
             // default padding. Leave enough room to center the text on those too.
             const float pad_y = std::clamp((rect.GetHeight()-ImGui::GetFontSize())*.5f,

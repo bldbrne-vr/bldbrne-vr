@@ -80,30 +80,27 @@ constexpr bool BaseAlone(bool ready, bool device_lost) {
     return ready && device_lost;
 }
 
-// xrEndFrame rejecting the frames with the base layer (Submit; the overlay's probe alike): not yet
-// seen on a runtime (a 16x16 projection, views wider than the eyes', an image released once). A
-// frame with it rejected (not a loss, not the session's state) and the next frame that would have
-// it goes without it (`probe`); that one accepted twice in a row (no accepted base frame in
-// between) and the base layer is off for the session; rejected too, the base layer was not the
-// cause.
-struct BaseProbe {
+// Shared by the black base layer and native turn projection. Only count a rejection
+// if a comparable frame succeeds without the suspect layer. An accepted frame with
+// it, or a failed probe without it, clears the streak.
+struct LayerProbe {
     enum class Verdict {
         NotCause, // the frame without it was rejected too
-        Again,    // accepted without it once: the base layer is tried again
+        Again,    // accepted without it once: try the layer again
         Off,      // accepted without it twice: off for the session
     };
-    bool probe{false}; // this frame goes without the base layer
+    bool probe{false}; // omit the layer on the next comparable frame
     u32 strikes{0};
 
-    // A frame with the base layer was rejected: the next that would have it goes without it.
+    // The next comparable frame goes without the suspect layer.
     constexpr void Rejected() {
         probe = true;
     }
-    // A frame with the base layer was accepted.
+    // An accepted frame with the layer breaks the streak.
     constexpr void Accepted() {
         strikes = 0;
     }
-    // The probe frame's (without the base layer) xrEndFrame.
+    // The probe frame's xrEndFrame.
     constexpr Verdict Probed(bool accepted) {
         probe = false;
         if (!accepted) {

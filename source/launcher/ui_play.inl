@@ -200,9 +200,12 @@
         if (setup_open) OptionalSetup();
         ImGui::EndDisabled();
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {S(10), S(5)});
-        const auto section_heading = [section_gap](const char* title) {
-            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + section_gap);
-            ImGui::Separator();
+        // `line`: the rule above the title. `more`: extra space above it.
+        const auto section_heading = [section_gap](const char* title, bool line = true,
+                                                   float more = 0.f) {
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + section_gap + more);
+            if (line)
+                ImGui::Separator();
             ImGui::SetCursorPosY(ImGui::GetCursorPosY() + S(4));
             ImGui::PushFont(brand_font);
             ImGui::TextUnformatted(title);
@@ -212,6 +215,11 @@
         StatusCards();
         section_heading("Texture upgrades");
         TextureUpgrades();
+#ifdef _WIN32 // (the Linux launcher keeps its data through its own helper: no button there yet)
+        // (No rule here: the last texture row closes with its own. 5 px more space.)
+        section_heading("Shader cache", false, S(5));
+        ShaderCacheSection();
+#endif
         ImGui::PopStyleVar();
         ImGui::PopStyleVar();
     }

@@ -14,15 +14,23 @@
 
 namespace VR {
 
+// Another player is in this world (co-op; core/vr/bloodborne_solo.h PartnerHere, three atomic
+// reads: any thread). Declared here so the presenter need not include the game headers.
+bool SharedWorld();
+
 class SessionPausePolicy {
 public:
-    bool Update(bool focused, bool available) {
+    // `shared`: another player is in this world (co-op). The game is never paused then: a paused
+    // game sends nothing, and the partner's link to it times out (the user, 2026-12-16: "taking
+    // off the headset disconnected me"). It runs on with the headset off, as it did before
+    // the pause existed, and pauses again by itself once the partner is gone.
+    bool Update(bool focused, bool available, bool shared = false) {
         if (!available) {
             was_focused = false;
             return false;
         }
         was_focused |= focused;
-        return was_focused && !focused;
+        return was_focused && !focused && !shared;
     }
 
 private:

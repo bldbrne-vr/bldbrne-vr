@@ -420,6 +420,11 @@ fs::path LogFile(const Paths &paths);
 std::vector<std::string> LogProblems(const Paths &paths, size_t max = 6);
 // The game has built its shaders at least once (user/cache/<serial>/profile.bin).
 bool ShaderCacheReady(const Paths &paths);
+// The game's compiled shaders on disk, in bytes (its own folders under user/cache only).
+uint64_t ShaderCacheBytes(const Paths &paths);
+// Removes them and returns the bytes freed. The game builds them again on its next start.
+// Throws while a game still holds its cache: nothing is removed then.
+uint64_t ClearShaderCache(const Paths &paths);
 // The active OpenXR runtime's name ("Oculus", "SteamVR"...), empty when none is set.
 std::string OpenXrRuntime();
 struct LaunchPlan {

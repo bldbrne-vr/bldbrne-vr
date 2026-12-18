@@ -63,6 +63,21 @@ inline V3 Apply(const std::array<float, 9>& m, V3 v) {
             m[6] * v.x + m[7] * v.y + m[8] * v.z};
 }
 
+// Map located eye UV to a parallel image in homogeneous coordinates. With
+// rotation = eye-to-head this keeps the body still. For the world apply the
+// game turn in head space after eye-to-head. Divide by the third component
+// only after interpolation, so even an asymmetric frustum stays projective.
+inline std::array<float, 9> ProjectUV(const std::array<float, 9>& rotation,
+                                      const std::array<float, 4>& located,
+                                      const std::array<float, 4>& parallel) {
+    const V3 u = Apply(rotation, {located[1] - located[0], 0, 0});
+    const V3 v = Apply(rotation, {0, located[3] - located[2], 0});
+    const V3 origin = Apply(rotation, {located[0], located[2], -1});
+    const auto x = [&](V3 d) { return (d.x + parallel[0] * d.z) / (parallel[1] - parallel[0]); };
+    const auto y = [&](V3 d) { return (d.y + parallel[2] * d.z) / (parallel[3] - parallel[2]); };
+    return {x(u), x(v), x(origin), y(u), y(v), y(origin), -u.z, -v.z, -origin.z};
+}
+
 // The eye's view seen from the head: the FOV (head frame) that holds the eye's located FOV
 // (`eye`, its own frame) for an eye turned `eye_to_head` from the head. A rotated frustum lands on
 // the head's image plane as the quadrilateral of its four corner rays, so their bounding box is

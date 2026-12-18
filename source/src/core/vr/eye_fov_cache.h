@@ -10,6 +10,19 @@
 #include <cmath>
 
 namespace VR::EyeFov {
+constexpr bool ValidGameAspect(float aspect) {
+    return aspect > 0.25f && aspect < 5.0f;
+}
+
+// Native draw remapping and presentation must agree with the aspect used to
+// compute the driven camera's FOV, even when the game supplied no aspect.
+constexpr float RecordAspect(float game_aspect, float render_aspect, bool native_remap) {
+    if (ValidGameAspect(game_aspect)) {
+        return game_aspect;
+    }
+    return native_remap && render_aspect > 0.1f && render_aspect < 10.0f ? render_aspect : 0.0f;
+}
+
 // Deliberately generic: the same validity contract is used at publication and
 // by the game-thread cache, and can be tested without an OpenXR/Vulkan device.
 template <class Fov>

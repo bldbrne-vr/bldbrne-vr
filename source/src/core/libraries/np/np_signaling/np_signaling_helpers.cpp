@@ -17,6 +17,9 @@
 #include "core/libraries/kernel/memory.h"
 #include "core/libraries/network/net.h"
 #include "core/libraries/network/net_util.h"
+#ifdef BBVR_UDP_RELAY
+#include "core/libraries/network/udp_relay_game.h"
+#endif
 #include "core/libraries/np/friends/friends_coop.h"
 #include "core/libraries/np/np_common.h"
 #include "core/libraries/np/np_error.h"
@@ -351,6 +354,9 @@ static void ReceiveThreadMain() {
                     it->second.addr != from_addr || it->second.port != from_port ||
                     static_cast<u64>(it->second.last_echo_ping_us) != pong.orig_ts_us)
                     continue;
+#ifdef BBVR_UDP_RELAY
+                Net::UdpRelay::game_routes.NativeEcho({from_addr, from_port});
+#endif
             }
             RecordRttSampleLocked(id, static_cast<s32>(elapsed));
             continue;

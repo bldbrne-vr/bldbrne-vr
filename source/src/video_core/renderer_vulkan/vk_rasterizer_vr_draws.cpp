@@ -111,7 +111,9 @@
 #include "video_core/renderer_vulkan/vr_body_table.h"
 #include "video_core/renderer_vulkan/vr_cape_table.h"
 #include "video_core/renderer_vulkan/vr_hands_table.h"
+#include "video_core/renderer_vulkan/vr_held_bounds.h"
 #include "video_core/renderer_vulkan/vr_pouch_table.h"
+#include "video_core/renderer_vulkan/vr_native_turn.h"
 
 namespace Vulkan {
 
@@ -558,6 +560,7 @@ constexpr u32 TheirsFrames = 30;
 struct CapeState {
     s32 env{-1}; // VR_HIDE_CAPE: -1 = unset (vr.ini hide_cape decides), 0 = off, 1 = on
     bool frame_checked{};
+    bool held_models{}; // producer's decision for record_id, shared with the bone lookup
     bool frame_on{};
     bool pouch_on{};
     bool shown_logged{}; // the last logged state (switch lines)
@@ -1047,11 +1050,125 @@ u32 CutCode(CapeState& cs) {
 
 } // Anonymous namespace
 
+// The native turn warp's held models (vr_held_bounds.h): a tilted piece of his whose
+// object origin lies within HeldGripM of a hand's weapon point (R_Weapon / L_Weapon; measured: the
+// Hunter Pistol 0.02 m, the Saw Cleaver's two parts 0.13 m) in the camera's colour pass: its mesh's
+// bounds (the position attribute over the index range) placed by its object
+// transform, a margin round it. Nothing without his bones, a 32-bit float position or readable
+// data: the hand keeps its capsule then.
+void Rasterizer::VrHeldModel(const GraphicsPipeline* pipeline, u32 index_offset, float ox, float oy,
+                             float oz, const float* rot) {
+    const VR::Vec3 object{ox, oy, oz};
+    constexpr float HeldGripM = 0.45f;
+    constexpr float HeldMarginM = 0.02f;
+    CapeState& cs = Cape();
+    const auto& regs = std::as_const(ScratchDraw::Registers(liverpool));
+    const float vp_w =
+        regs.viewport_control.xscale_enable ? 2.0f * std::abs(regs.viewports[0].xscale) : 0.0f;
+    const float vp_h =
+        regs.viewport_control.yscale_enable ? 2.0f * std::abs(regs.viewports[0].yscale) : 0.0f;
+    if (!VrBodySplit::HeadHiddenPass(pipeline->GetGraphicsKey().mrt_mask != 0, vp_w, vp_h,
+                                     VR::MainAspect()) ||
+        !pipeline->GetFetchShader()) {
+        return;
+    }
+    LoadPlayerBones(cs);
+    if (!cs.has_bones) {
+        return;
+    }
+    const float rel[3] = {object.x - cs.player.x, object.y - cs.player.y, object.z - cs.player.z};
+    int hand = -1;
+    const float radius = HeldGripM * cs.units_per_m;
+    float best = radius * radius;
+    for (int h = 0; h < 2; ++h) {
+        const auto& g = cs.bones[h ? VR::Body::C0000::R_Weapon : VR::Body::C0000::L_Weapon];
+        const float dx = rel[0] - g[0], dy = rel[1] - g[1], dz = rel[2] - g[2];
+        const float d = dx * dx + dy * dy + dz * dz;
+        if (d <= best) {
+            best = d;
+            hand = h;
+        }
+    }
+    // Never apply bones from the first camera to a later camera's mesh.
+    if (hand < 0 || VR::DrawFrameRecord().id != cs.record_id) {
+        return;
+    }
+    // The mesh's bounds in model space.
+    const auto& vs = pipeline->GetStage(Shader::LogicalStage::Vertex);
+    const auto& fetch = *pipeline->GetFetchShader();
+    u32 vertex_offset = regs.index_offset;
+    if (vertex_offset == 0 && fetch.vertex_offset_sgpr != -1) {
+        const auto words = vs.UserData();
+        const auto reg = static_cast<u32>(fetch.vertex_offset_sgpr);
+        if (reg >= words.size())
+            return;
+        vertex_offset = words[reg];
+    }
+    const u32 index_size = regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16 ? 2 : 4;
+    VrNativeTurn::HeldMesh mesh{
+        .indices = regs.index_base_address.Address<VAddr>() + VAddr(index_offset) * index_size,
+        .count = regs.num_indices,
+        .index_size = index_size,
+        .vertex_offset = vertex_offset,
+    };
+    for (const auto& attr : fetch.attributes) {
+        if (attr.semantic != 0 || attr.GetStepRate() != Shader::Gcn::VertexAttribute::None)
+            continue;
+        const auto buffer = attr.GetSharp(vs);
+        if ((buffer.GetDataFmt() != AmdGpu::DataFormat::Format32_32_32 &&
+             buffer.GetDataFmt() != AmdGpu::DataFormat::Format32_32_32_32) ||
+            buffer.GetNumberFmt() != AmdGpu::NumberFormat::Float)
+            return;
+        mesh.positions = buffer.base_address; // GetSharp already added inst_offset.
+        mesh.buffer_size = buffer.GetSize();
+        mesh.instruction_offset = attr.inst_offset;
+        mesh.stride = buffer.GetStride();
+        break;
+    }
+    VrNativeTurn::HeldBounds b{};
+    const auto cache = VrNativeTurn::Models().Acquire();
+    if (!cache || !cache->Read(*memory, mesh, b))
+        return;
+    // Into the world: centre R c + t, the half extents' axes R's columns times them.
+    VrNativeTurn::HeldBox box{};
+    box.record = cs.record_id;
+    box.hand = static_cast<u32>(hand);
+    float c[3], h[3];
+    for (int i = 0; i < 3; ++i) {
+        c[i] = 0.5f * (b.lo[i] + b.hi[i]);
+        h[i] = 0.5f * (b.hi[i] - b.lo[i]);
+    }
+    const float t[3] = {object.x, object.y, object.z};
+    for (int r = 0; r < 3; ++r) {
+        box.center[r] = rot[r * 3] * c[0] + rot[r * 3 + 1] * c[1] + rot[r * 3 + 2] * c[2] + t[r];
+    }
+    for (int i = 0; i < 3; ++i) {
+        // The column's length (the model's scale) turns the margin into model units.
+        const float len =
+            std::sqrt(rot[i] * rot[i] + rot[3 + i] * rot[3 + i] + rot[6 + i] * rot[6 + i]);
+        const float half = h[i] + (len > 1e-4f ? HeldMarginM * cs.units_per_m / len : 0.0f);
+        for (int r = 0; r < 3; ++r) {
+            box.axes[i * 3 + r] = rot[r * 3 + i] * half;
+        }
+    }
+    // Reject singular boxes before they can suppress the weapon capsule.
+    const auto& a = box.axes;
+    const float det = a[0] * (a[4] * a[8] - a[5] * a[7]) +
+                      a[1] * (a[5] * a[6] - a[3] * a[8]) +
+                      a[2] * (a[3] * a[7] - a[4] * a[6]);
+    if (std::isfinite(det) && std::abs(det) > 1e-9f &&
+        std::isfinite(box.center[0]) && std::isfinite(box.center[1]) && std::isfinite(box.center[2]))
+        VrNativeTurn::Models().Add(cache, box);
+}
+
 bool Rasterizer::VrCapeSkip(const GraphicsPipeline* pipeline, u32 index_offset) {
     CapeState& cs = Cape();
     if (!cs.frame_checked) {
         cs.frame_checked = true;
         const bool first_person = FirstPersonFrame(cs);
+        // The recording worker may still be processing earlier draws. Its vr_dibr
+        // state cannot tell the producer whether this camera is turning.
+        cs.held_models = first_person && VrNativeTurn::Turning(cs.record_id);
         cs.monocular_eye = first_person ? VR::DrawFrameRecord().monocular_eye : -1;
         cs.honed = {};
         VR::DualBlades::Shine shine{};
@@ -1147,8 +1264,11 @@ bool Rasterizer::VrCapeSkip(const GraphicsPipeline* pipeline, u32 index_offset) 
     const bool body_maps = Shader::Optimization::BodyShadow::Enabled() &&
                            Shader::Optimization::BodyShadow::MapsEnabled() && vr_body_maps &&
                            vr_body_maps->Ready();
+    // (The native turn warp's held models, VrHeldModel: his pieces are looked at for it too.)
+    const bool held_models = cs.held_models && VrNativeTurn::Enabled();
     if (!cs.frame_on && cs.cut_code == 0 && !cs.head_on && !cs.hands_on && !cs.pouch_on &&
-        cs.monocular_eye < 0 && !body_maps && !cs.blade_clip.normal && !cs.any_honed) {
+        cs.monocular_eye < 0 && !body_maps && !cs.blade_clip.normal && !cs.any_honed &&
+        !held_models) {
         return false;
     }
     // The main player: the model standing under the first-person camera (an NPC or another hunter
@@ -1276,6 +1396,12 @@ bool Rasterizer::VrCapeSkip(const GraphicsPipeline* pipeline, u32 index_offset) 
         const float py = (object.y - cs.player.y) / cs.units_per_m;
         const float pz = (object.z - cs.player.z) / cs.units_per_m;
         bool his = VrBodySplit::IsPlayersObject(px, py, pz, upright);
+        // The native turn warp (vr_native_turn.h): a model he holds (a tilted piece at one of
+        // his hands' weapon points, in the camera's colour pass) as its mesh's box, so the warp
+        // leaves that model where it was drawn whatever the weapon.
+        if (!upright && px * px + py * py + pz * pz <= 6.25f && held_models) {
+            VrHeldModel(pipeline, index_offset, object.x, object.y, object.z, tilted_rot);
+        }
         if (!his && upright && cs.others_next.size() < 128) {
             cs.others_next.push_back(object);
         }

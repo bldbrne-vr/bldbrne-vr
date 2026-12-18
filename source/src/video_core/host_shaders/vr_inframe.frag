@@ -1085,11 +1085,12 @@ float BeerStreams(vec3 q, float half_h, float phase, float cols, float live, flo
 // the fizz: shaken hard, two and a half times the fine bubbles and three times the large ones.
 // (Their own clock's offset, so no two streams rise in step. Only asked for while it fizzes.)
 float BeerBubbles(vec3 q, float half_h, float phase, float fizz, float px, bool large) {
+    // A little more coverage for the fine streams through dark glass at arm's length.
     float bubbles = BeerStreams(q,half_h,phase,56.0,0.66+0.45*fizz,0.0030,0.0028,16.0,
-                                0.62+0.33*fizz,0.00020*(1.0+0.5*fizz),px);
+                                0.62+0.33*fizz,0.00022*(1.0+0.5*fizz),px);
     if (fizz > 0.02) {
         bubbles = max(bubbles,BeerStreams(q,half_h,phase+0.31,83.0,1.10*fizz,0.0026,0.0026,16.0,
-                                          0.50+0.42*fizz,0.00021*(1.0+0.5*fizz),px));
+                                          0.50+0.42*fizz,0.00023*(1.0+0.5*fizz),px));
     }
     if (!large) return bubbles;
     bubbles = max(bubbles,BeerStreams(q,half_h,phase,14.0,0.10+0.30*fizz,0.011,0.007,8.0,
@@ -1100,6 +1101,10 @@ float BeerBubbles(vec3 q, float half_h, float phase, float fizz, float px, bool 
     }
     return bubbles;
 }
+
+// Same warm highlights through the glass and looking down onto the surface.
+const vec3 BeerBubbleTint = vec3(0.29,0.16,0.06);
+const vec3 BeerFoamTint = vec3(0.25,0.158,0.062);
 
 // Two numbers (0 .. 1, 12 bits each) from one float (core/vr/cold_one.h Pack12).
 vec2 Unpack12(float v) {
@@ -1436,7 +1441,7 @@ vec4 ShadeSyringeFn(float exposure, int native_profile) {
                                          BeerBubbles(p+ray*blood_leave,half_h,phase+0.37,fizz,px,
                                                      false))*
                                  smoothstep(0.0,0.0025,wall_below);
-            glass = mix(glass,vec3(0.26,0.14,0.05)*e*tint,bubble*0.8);
+            glass = mix(glass,BeerBubbleTint*e*tint,bubble*0.8);
         }
         // Its head: froth standing on the beer once it is shaken (none at rest: a still beer
         // has none), deeper the harder; between the beer's surface and `head` above it, inside
@@ -1456,7 +1461,7 @@ vec4 ShadeSyringeFn(float exposure, int native_profile) {
             const float cell = 0.6*VialNoise(at*1400.0)+0.4*VialNoise(at*480.0);
             // (Thinner toward its top: large bubbles there, the glass showing between them.)
             const float up = clamp((f0*denom-below)/max(head,1e-4),0.0,1.0);
-            const vec3 froth = vec3(0.23,0.145,0.056)*(0.50+0.85*cell)*diffuse*e*tint;
+            const vec3 froth = BeerFoamTint*(0.50+0.85*cell)*diffuse*e*tint;
             glass = mix(glass,froth,(1.0-exp(-froth_len*300.0))*smoothstep(0.0,0.06,fizz)*
                                         (1.0-0.55*up*up));
         }
@@ -1588,8 +1593,8 @@ vec4 ShadeSyringeFn(float exposure, int native_profile) {
             const float off = length(fract(g)-0.5-0.25*(hh.yz-0.5));
             const float burst = step(hh.x,0.12+0.75*fizz)*(1.0-smoothstep(0.6*br,br,off))*
                                 (0.45+0.55*smoothstep(0.3*br,0.9*br,off));
-            top = mix(top,vec3(0.26,0.14,0.05)*e*tint,burst*0.8);
-            const vec3 froth = vec3(0.23,0.145,0.056)*(0.50+0.85*cell)*skin_lit*e*tint;
+            top = mix(top,BeerBubbleTint*e*tint,burst*0.8);
+            const vec3 froth = BeerFoamTint*(0.50+0.85*cell)*skin_lit*e*tint;
             // (The head comes in with the fizz as islands that close: just opened, 0.1, the
             // beer still shows between them; all over it from 0.6. From 0.06, as the side's head
             // is, the mouth showed nothing but froth: the mock run, 2026-12-01.)

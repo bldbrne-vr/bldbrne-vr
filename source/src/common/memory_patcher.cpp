@@ -384,9 +384,9 @@ static void ApplyHeadsetResolution(pugi::xml_document& doc, std::string_view ver
     for (auto& [line, value] : edits) line.attribute("Value").set_value(value.c_str());
     if (!fixed && !dibr && heap1 && heap2 && !custom_heaps &&
         VR::Graphics::SmallGraphicsHeaps(output.width, output.height)) {
-        heap1.set_value("00C0"); // 3072 MiB, little-endian upper half of byte size
-        heap2.set_value("0060"); // 1536 MiB
-        RENDER_DIAGNOSTIC_ONCE("VR graphics heaps: 3072 + 1536 MiB for {}x{} maximum output",
+        heap1.set_value("00E0"); // 3584 MiB, little-endian upper half of byte size
+        heap2.set_value("0070"); // 1792 MiB
+        RENDER_DIAGNOSTIC_ONCE("VR graphics heaps: 3584 + 1792 MiB for {}x{} maximum output",
                                output.width, output.height);
     }
     VR::Graphics::SetGameExtent(target);

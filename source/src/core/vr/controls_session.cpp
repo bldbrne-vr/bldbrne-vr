@@ -47,7 +47,7 @@ Config CurrentConfig() {
     c.physical_evasion = s.physical_evasion;
     c.lean_dodge = s.lean_dodge && !s.physical_evasion;
     c.grip_adjust = b.body && b.grip_adjust;
-    c.snap_turn_deg = s.snap_turn_deg;
+    c.snap_turn_deg = s.snap_turn_deg.Load();
     c.seated = s.seated;
     // A gamepad play style with a gamepad connected (its type known at connect: UNKNOWN = none):
     // the gamepad's page, and the VR controllers' as that style plays them (no grip adjust: the

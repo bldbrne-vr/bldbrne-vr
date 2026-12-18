@@ -40,6 +40,9 @@ set(SHADER_FILES
     vr_eye_cant.comp
     vr_mirror_wide.comp
     vr_late_reproject.comp
+    vr_native_body.comp
+    vr_native_depth.comp
+    vr_native_turn.frag
     vr_overlay.frag
     vr_overlay.vert
     vr_overlay_batch.frag

@@ -46,6 +46,18 @@
                                  : "Right-click to restore the game default.");
         });
     }
+    // Smooth stick turning works with smooth turning only: with a snap turn chosen its row is
+    // locked, as on the game's own page (vr_page.h). What the game will turn by: the play
+    // style's value, else the file's (or the pending edit), else the game default.
+    static constexpr const char *NeedsSmoothTurningText = "Needs smooth turning";
+    bool SnapTurningChosen() {
+        std::optional<std::string> snap;
+        if (const auto forced = VR::PlayStyle::ForcedValue(PlayStyleNow(), "snap_turn_deg"))
+            snap = std::string(*forced);
+        else if (snap = Value("snap_turn_deg"); !snap)
+            snap = CodeDefault("snap_turn_deg");
+        return snap && !SameValue(*snap, "0");
+    }
     void SettingRow(const Setting &row, const ControlsGuide::RowText &words) {
         if (row.keys.front() == "dynamic_resolution") {
             const auto& key = row.keys.front();
@@ -137,7 +149,8 @@
         const auto& key = row.keys[0];
         const bool style_locked = LockedByPlayStyle(row);
         const bool fog_locked = key == "moon_shafts" && FogEnabled(Value("fog_banks"), vram);
-        bool locked = style_locked || fog_locked;
+        const bool turn_locked = key == "native_turn_warp" && SnapTurningChosen();
+        bool locked = style_locked || fog_locked || turn_locked;
         if (!locked && (key == "aa_mode" || key == "upscale_focus")) {
             const auto graphics = PendingGraphics();
             const auto stereo = profile.SelectedStereo(system);
@@ -158,6 +171,7 @@
             ImGui::BeginDisabled(locked);
             const int pick = Combo(fog_locked     ? VR::CardTier::MoonGlowRequired
                                    : style_locked ? PlayStyleLockedText
+                                   : turn_locked  ? NeedsSmoothTurningText
                                    : selected < 0 ? custom.c_str()
                                    : selected == 0
                                        ? game_default.c_str()
@@ -166,6 +180,8 @@
             ImGui::EndDisabled();
             if (style_locked)
                 Details("The gamepad play style sets this while it plays.");
+            else if (turn_locked)
+                Details("Choose a Smooth speed under Turning to use it. Your choice here is kept.");
             else if (style_partly)
                 Details("Third person with a gamepad always turns smoothly. The speed is still yours "
                         "to set.");

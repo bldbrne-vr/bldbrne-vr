@@ -331,6 +331,9 @@ struct LeanInput {
     bool cancel_blade{}; // input context or weapon changed
     u32 fallback_ms{};   // ordinary duration remaining if the gesture met its unassisted gates
     u32 ordinary_bonus_ms{}; // the long stage also reached its unassisted distance
+    bool counterattack{}; // committed physical strike during an in-place dodge
+    bool continuation{};  // another stage of the same gesture
+    bool early{};         // silent initial lean request
 };
 
 struct LeanOutput {
@@ -339,6 +342,7 @@ struct LeanOutput {
     bool start{};      // a request was taken this update
     bool extended{};   // the long lean added time to an active grant this update
     bool covered{};    // an update of the grant the game's own bit already covered
+    bool feedback{};   // a full lean or duck protects this update
     u64 blade_hit{};   // only on an actually protected update of an earned full lean
     const char* end{}; // the grant ended this update: "done", "dead", "hit", "attack", "no_reset",
                        // "stale"
@@ -351,21 +355,33 @@ public:
     static constexpr u32 MaxMs = 405;
     static constexpr u32 MaxUpdates = 64; // per grant, whatever dt says
     static constexpr u32 MaxWaits = 3;    // updates in a row without the reset
+    static constexpr float CounterSeconds = 0.080f;
 
     template <class Claim>
     LeanOutput Step(const LeanInput& in, Claim claim) {
+        // Most updates have no in-place dodge. A bonus or a cut alone cannot start one.
+        if (!active_ && !pending_ && !in.request) return {};
         LeanOutput o{};
         const float dt = std::isfinite(in.dt) ? std::clamp(in.dt, 0.0f, MaxDt) : GameFrame;
+        // Only an already protected lean or duck can finish its first 80 ms. A
+        // counter never starts, extends or restarts a grant, even on promotion.
+        if (in.request && !in.continuation) {
+            elapsed_ = 0.0f;
+            counter_ = false;
+        }
+        if (in.counterattack) counter_ = true;
+        const bool in_grace = elapsed_ > 0.0f && elapsed_ + 1e-7f < CounterSeconds;
+        const bool cut = in.cut || (counter_ && !in_grace);
         const char* why = !in.alive        ? "dead"
                           : in.interrupted ? "hit"
-                          : in.cut         ? "attack"
+                          : cut            ? "attack"
                                            : nullptr;
         const u64 hit = in.request ? in.blade_hit : pending_ ? pending_hit_ : blade_hit_;
         if (!why && in.cancel_blade && hit) why = "blade unequipped";
         if (why != nullptr) {
             o.clear_bit = ours_prev_ && in.tae && !in.reset_ran;
             if (active_) o.end = why;
-            if (active_ || pending_) Reset();
+            if (active_ || pending_ || counter_) Reset();
             return o;
         }
         if (in.request) waits_ = 0;
@@ -374,6 +390,7 @@ public:
             ours_prev_ = false;
             o.clear_bit = true;
             pending_ = in.request;
+            pending_early_ = in.early;
             pending_hit_ = in.blade_hit;
             pending_bonus_ = in.bonus_ms;
             pending_fallback_ms_ = in.fallback_ms;
@@ -382,6 +399,7 @@ public:
         }
         ours_prev_ = false;
         u32 request = in.request ? in.request : pending_;
+        const bool early = in.request ? in.early : pending_early_;
         const u64 hit_request = in.request ? in.blade_hit : pending_hit_;
         u64 requested_hit = hit_request;
         const u32 fallback = in.request ? in.fallback_ms : pending_fallback_ms_;
@@ -392,6 +410,7 @@ public:
         if (request && requested_hit) {
             if (!in.reset_ran && ++waits_ <= MaxWaits) {
                 pending_ = request;
+                pending_early_ = early;
                 pending_hit_ = requested_hit;
                 pending_bonus_ = bonus;
                 pending_fallback_ms_ = fallback;
@@ -421,6 +440,8 @@ public:
         pending_fallback_ms_ = 0;
         pending_ordinary_bonus_ = 0;
         if (request > 0) {
+            // A refused promotion must leave any remaining early protection silent.
+            early_ = early;
             left_ = static_cast<float>(std::min(request, MaxMs)) * 0.001f;
             updates_ = 0;
             waits_ = 0;
@@ -457,7 +478,9 @@ public:
             o.extended = true;
         }
         left_ -= dt;
+        elapsed_ += dt;
         ++updates_;
+        o.feedback = !early_;
         o.blade_hit = blade_hit_;
         if (in.tae) {
             o.covered = true;
@@ -487,6 +510,9 @@ public:
     float Left() const {
         return left_;
     }
+    float ProtectedSeconds() const {
+        return elapsed_;
+    }
     // Our bit is set from the last update (Input::tae is ours, not an F8, until a reset runs).
     bool OursPrev() const {
         return ours_prev_;
@@ -495,12 +521,18 @@ public:
 private:
     void Stop() {
         active_ = false;
+        elapsed_ = 0.0f;
+        counter_ = false;
         left_ = 0.0f;
         updates_ = 0;
         waits_ = 0;
     }
 
     bool active_{false};
+    bool counter_{false};
+    bool early_{};
+    bool pending_early_{};
+    float elapsed_{0.0f}; // protected game time across all stages of the gesture
     u64 blade_hit_{};
     u64 pending_hit_{};
     float left_{0.0f}; // game time still to cover (s)

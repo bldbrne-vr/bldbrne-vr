@@ -12,6 +12,7 @@
 
 #include <openssl/crypto.h>
 #include <openssl/hmac.h>
+#include <openssl/sha.h>
 
 #include "common/types.h"
 
@@ -70,6 +71,17 @@ inline u64 Sequence(std::span<const u8> packet) {
     return seq;
 }
 
+// Local log correlation only. Both games already know the bell, which
+// contains a random process ID and a new counter for each ring.
+inline u64 AttemptId(std::string_view bell) {
+    std::array<u8, SHA256_DIGEST_LENGTH> digest{};
+    SHA256(reinterpret_cast<const u8*>(bell.data()), bell.size(), digest.data());
+    u64 id = 0;
+    for (size_t i = 0; i < sizeof(id); ++i)
+        id = (id << 8) | digest[i];
+    return id;
+}
+
 // One encrypted invitation per direction per summon. The invitation carries
 // no destination address. Its nonce binds a UDP return to a pending activation.
 struct ReturnPath {
@@ -85,6 +97,18 @@ struct ReturnPath {
     bool contacted{};
     enum class Mapping { Idle, Pending, Tried, Linked };
     Mapping mapping{};
+    u64 probe_burst{};
+    s64 probes_until{};
+
+    // Duplicate requests share the current probe schedule. A new arm or a
+    // cleared path may reuse the bell but cannot inherit its old timers.
+    bool StartProbes(std::string_view id, s64 now, s64 duration, u64 serial) {
+        if (id != bell || (!bell.empty() && now >= until) || (probe_burst && now < probes_until))
+            return false;
+        probe_burst = serial;
+        probes_until = now + duration;
+        return true;
+    }
 
     // Idempotent per bell, including on refusal. Arm resets this only for a new bell.
     bool RequestMapping(s64 now) {
@@ -143,6 +167,10 @@ struct PublicPorts {
 
 enum class Path { Internet, Lan, SharedWan };
 
+// OnStun takes the strongest result over candidate peers. A valid tag
+// identifies the sender even when the sequence has already been seen.
+enum class Result { Unknown, Ineligible, Authentication, Stale, Accepted };
+
 struct Route {
     bool verified_shared{};
     u64 last_seq{};
@@ -193,12 +221,20 @@ struct Route {
 
     bool Accept(const Packet& packet, const std::array<u8, 32>& key, std::string_view from,
                 std::string_view to, u16 source_port, s64 now, Path path = Path::Internet) {
+        return Inspect(packet, key, from, to, source_port, now, path) == Result::Accepted;
+    }
+
+    Result Inspect(const Packet& packet, const std::array<u8, 32>& key, std::string_view from,
+                   std::string_view to, u16 source_port, s64 now, Path path = Path::Internet) {
         const u64 seq = Sequence(packet);
+        if (!source_port || !seq)
+            return Result::Ineligible;
         Packet expected;
-        if (!source_port || seq <= last_seq || !Encode(expected, key, from, to, seq) ||
-            CRYPTO_memcmp(packet.data() + 8, expected.data() + 8, 12) != 0) {
-            return false;
-        }
+        if (!Encode(expected, key, from, to, seq) ||
+            CRYPTO_memcmp(packet.data() + 8, expected.data() + 8, 12) != 0)
+            return Result::Authentication;
+        if (seq <= last_seq)
+            return Result::Stale;
         last_seq = seq;
         if (path == Path::Lan) {
             lan_until = now + 30'000;
@@ -207,7 +243,7 @@ struct Route {
             port = source_port;
             expires_ms = now + 30'000; // three regular knock intervals
         }
-        return true;
+        return Result::Accepted;
     }
 };
 } // namespace Libraries::Np::Friends::Probe

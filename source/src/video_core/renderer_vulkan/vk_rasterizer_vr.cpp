@@ -61,6 +61,8 @@
 #include "core/vr/vr_session.h"
 #include "shader_recompiler/ir/passes/fog_light.h"
 #include "video_core/amdgpu/liverpool.h"
+#include "core/vr/native_turn.h"
+#include "video_core/renderer_vulkan/vr_native_turn.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "shader_recompiler/ir/passes/light_shadow.h"
 #include "video_core/renderer_vulkan/vk_compile_trace.h"
@@ -286,6 +288,68 @@ void Rasterizer::VrLogDraw(const GraphicsPipeline* pipeline, const RenderState& 
              tex.empty() ? std::string{"-"} : tex, VrUiLogTag(), static_cast<u32>(key.logic_op));
 }
 
+// The native turn warp (vr_native_turn.h), at the composite (outside a render pass): both eyes'
+// scene depth, the frame's depth candidate with the most draws (2 layers, covering the scene's
+// `world` texels from its top-left), as 1/z for the frame's camera record. Nothing (logged once
+// per reason) when the depth or the camera does not fit: the original pair is used.
+void Rasterizer::VrNativeTurnDepth(vk::Extent2D world, u32 drop) {
+    VR::CameraRecord rec{};
+    if (!VR::GetRecord(vr_dibr.first_draw_record, rec) || !VR::NativeTurn::CanCapture(rec))
+        return;
+    static u32 warned = 0;
+    const auto warn = [](u32 bit, std::string_view why) {
+        if (!(warned & bit)) {
+            warned |= bit;
+            LOG_WARNING(Render_Vulkan, "VR native turn: no depth for a frame: {}", why);
+        }
+    };
+    // The scene's own depth: of the scene's size (a half-size one, a reduced-resolution pass's,
+    // can have more draws), then the most draws.
+    const VrDepthCandidate* best = nullptr;
+    VideoCore::Image* depth = nullptr;
+    for (const auto& candidate : vr_dibr.depth) {
+        if (!candidate.draws || !candidate.zero_to_w || !(candidate.zmax > candidate.zmin)) {
+            continue;
+        }
+        auto* image = texture_cache.TryGetImage(candidate.id, candidate.uid);
+        if (!image || !image->native_stereo || image->backing->num_samples != 1 ||
+            image->info.size.width < world.width || image->info.size.height < world.height) {
+            continue;
+        }
+        if (best == nullptr || candidate.draws > best->draws) {
+            best = &candidate;
+            depth = image;
+        }
+    }
+    if (depth == nullptr) {
+        warn(1u << 0, "no depth-writing scene draw of the scene's size before the composite");
+        return;
+    }
+    if (!rec.has_projection || !(rec.near_z > 0.0f) || !(rec.far_z > rec.near_z)) {
+        warn(1u << 2, "the frame's camera has no projection");
+        return;
+    }
+    depth->Transit(vk::ImageLayout::eDepthStencilReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead,
+                   {});
+    VideoCore::ImageViewInfo view_info{};
+    view_info.format = vk::Format::eR32Sfloat; // the view swaps to the depth format and aspect
+    const auto& found = depth->FindView(view_info, false);
+    if (!found.native_array) {
+        warn(1u << 3, "the scene depth's view has no two-eye array");
+        return;
+    }
+    const vk::ImageView view = *found.native_array;
+    const float inv_near = 1.0f / rec.near_z;
+    GpuPassProfiler::MarkAt(scheduler, 0xF11F'0000'0100ull, GpuPassProfiler::Group::VrHost,
+                            "Native turn depth capture");
+    vr_dibr.turn_capture = VrNativeTurn::CaptureDepth(
+        scheduler, scheduler.Commands(), view, vk::ImageLayout::eDepthStencilReadOnlyOptimal,
+        world, inv_near, inv_near - 1.0f / rec.far_z, best->zmin, 1.0f / (best->zmax - best->zmin),
+        rec.id, drop);
+    GpuPassProfiler::MarkAt(scheduler, 0xF11F'0000'0101ull, GpuPassProfiler::Group::VrHost,
+                            "After native turn depth capture");
+}
+
 // Every draw before the composite: its colour target is remembered by size, and a scene draw that
 // writes depth (not a clear, not a screen-space rect) into an image of the frame's aspect (not a
 // shadow map) makes that image a candidate for the frame's scene depth.
@@ -299,6 +363,7 @@ void Rasterizer::VrTrackTargets(const GraphicsPipeline* pipeline, const RenderSt
         if (vr_dibr.first_draw_record == 0) {
             vr_dibr.first_draw_record = VR::DrawFrameRecord().id;
         }
+        vr_dibr.native_turn = VrNativeTurn::Turning(vr_dibr.first_draw_record);
     }
     if (const auto color_id = cb_descs[0].first;
         color_id && state.num_color_attachments > 0 &&
@@ -328,7 +393,7 @@ void Rasterizer::VrTrackTargets(const GraphicsPipeline* pipeline, const RenderSt
         }
     }
     const auto image_id = db_desc.first;
-    if (!depth || !image_id || !state.depth_stencil_attachment.has_depth ||
+    if ((!depth && !vr_dibr.native_turn) || !image_id || !state.depth_stencil_attachment.has_depth ||
         !db_desc.second.view_info.is_storage || regs.depth_render_control.depth_clear_enable ||
         regs.IsClipDisabled()) {
         return;
@@ -680,6 +745,7 @@ void Rasterizer::VrMatchCamera(const GraphicsPipeline* pipeline, const RenderSta
     } else {
         vr_dibr.matched_record = found;
         vr_dibr.first_draw_record = found;
+        vr_dibr.native_turn = VrNativeTurn::Turning(found);
         VR::SetFrameRecord(found);
         ++stats.matched;
         const s64 offset = static_cast<s64>(found) - static_cast<s64>(first);
@@ -856,8 +922,8 @@ void Rasterizer::VrAfterDraw(const GraphicsPipeline* pipeline, const RenderState
     if (!dibr && !inframe && ui_mode == 0 && !time_it && !s1_track) {
         return;
     }
-    // The composite's own colour target counts as the last one of its size (depth candidates
-    // only for DIBR and in-frame items: the UI layer needs the colour target alone).
+    // Native turns use the UI capture. Decide once on the first draw and again
+    // only if the draw stream identifies a different camera record.
     if (dibr || inframe || ui_mode != 0 || s1_track) {
         VrTrackTargets(pipeline, state, dibr || inframe);
     }
@@ -1547,6 +1613,11 @@ void Rasterizer::VrUiArm(s32 mode) {
                                                  vk::ImageLayout::eTransferSrcOptimal, format,
                                                  {whole->width, whole->height}, components, 2);
             whole->ui_scene += captured ? 1 : 0;
+            // The native turn warp: the depth at the render's (input) size; the eyes come at the
+            // reconstruction's size (vr_native_turn.h scales between them).
+            if (captured && mode == 1 && x->native_stereo && vr_dibr.native_turn && VrNativeTurn::Enabled()) {
+                VrNativeTurnDepth(extent, drs.drop);
+            }
             if (S1Drs::enabled) drs.pair_captured = captured;
         } else {
             x->Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead,
@@ -1572,6 +1643,9 @@ void Rasterizer::VrUiArm(s32 mode) {
                     x->native_stereo ? 2 : 1, drs.native ? drs.drop : 0);
             }
             if (drs.native) drs.pair_captured = captured && drs.sample_candidate;
+            if (captured && mode == 1 && x->native_stereo && vr_dibr.native_turn && VrNativeTurn::Enabled()) {
+                VrNativeTurnDepth(extent, drs.native ? drs.drop : 0);
+            }
         }
         if (!captured) {
             vr_ui_layer->EndFrame();

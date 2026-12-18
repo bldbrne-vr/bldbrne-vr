@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cstring>
@@ -154,11 +155,11 @@ Router::Lease GatewayLease(const Router::Request& request, bool& pmp, u16 previo
     const auto sock = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
 #ifdef _WIN32
     if (sock == INVALID_SOCKET)
-        return {};
+        return {.failure = "gateway socket unavailable"};
     const DWORD timeout = 1500;
 #else
     if (sock < 0)
-        return {};
+        return {.failure = "gateway socket unavailable"};
     const timeval timeout{1, 500000};
 #endif
     sockaddr_in target{};
@@ -171,22 +172,42 @@ Router::Lease GatewayLease(const Router::Request& request, bool& pmp, u16 previo
 #else
     socklen_t size = sizeof(local);
 #endif
-    Router::Lease lease{};
+    Router::Lease lease{.failure = "gateway socket setup or source address mismatch"};
     if (::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout),
                      sizeof(timeout)) == 0 &&
         ::connect(sock, reinterpret_cast<sockaddr*>(&target), sizeof(target)) == 0 &&
         ::getsockname(sock, reinterpret_cast<sockaddr*>(&local), &size) == 0 &&
         std::memcmp(&local.sin_addr, request.lan.data(), 4) == 0) {
-        std::array<u8, 128> response{};
+        std::array<u8, Router::MaxPcpSize + 1> response{};
+        std::string_view error;
         const auto exchange = [&](std::span<const u8> bytes) -> std::span<const u8> {
-            const int len = static_cast<int>(bytes.size());
-            if (::send(sock, reinterpret_cast<const char*>(bytes.data()), len, 0) != len)
+            bool timed_out = false;
+            const auto once = [&]() -> std::span<const u8> {
+                const int len = static_cast<int>(bytes.size());
+                if (::send(sock, reinterpret_cast<const char*>(bytes.data()), len, 0) != len) {
+                    error = "gateway send failed";
+                    return {};
+                }
+                const auto n = ::recv(sock, reinterpret_cast<char*>(response.data()),
+                                      static_cast<int>(response.size()), 0);
+                if (n > 0)
+                    return {response.data(), static_cast<size_t>(n)};
+#ifdef _WIN32
+                timed_out = n < 0 && WSAGetLastError() == WSAETIMEDOUT;
+#else
+                timed_out = n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+#endif
+                if (!timed_out)
+                    error = "gateway receive failed";
                 return {};
-            const auto n = ::recv(sock, reinterpret_cast<char*>(response.data()), 128, 0);
-            return n > 0 ? std::span<const u8>(response.data(), static_cast<size_t>(n))
-                         : std::span<const u8>{};
+            };
+            if (bytes[0] == 2)
+                return Router::InitialMap(once, previous != 0, timed_out);
+            return once();
         };
         lease = Router::MapGateway(request, exchange, pmp, previous);
+        if (!error.empty())
+            lease = {.failure = error};
     }
 #ifdef _WIN32
     ::closesocket(sock);
@@ -202,7 +223,7 @@ Router::Lease UPnPClient::MapGamePort(const Router::Request& request, const std:
                                      Router::Protocol& protocol, u16 previous) {
     if (!m_p2p_features_enabled.load() || !m_done.load() || owner.empty() ||
         !Router::PublicCandidate(request.pub) || request.port < 1024 || !Router::Private(request.lan)) {
-        return {};
+        return {.failure = "mapping unavailable or ineligible local endpoint"};
     }
     if (m_discovery_denied)
         return {.failure = "router denied permission"};
@@ -219,7 +240,7 @@ Router::Lease UPnPClient::MapGamePort(const Router::Request& request, const std:
     const auto url = m_urls.controlURL;
     const auto service = m_data.first.servicetype;
     if (!url || inet_pton(AF_INET, m_lan_addr, lan.data()) != 1) {
-        return {};
+        return {.failure = "missing UPnP control endpoint"};
     }
     if (lan != request.lan) {
 #ifdef _WIN32
@@ -246,11 +267,14 @@ Router::Lease UPnPClient::MapGamePort(const Router::Request& request, const std:
     int add_result = 0;
     bool no_reply = false;
     bool denied = false;
+    int query_result = 0;
+    bool invalid_duration = false;
     const auto query = [&]() -> Router::Mapping {
         char client[16]{}, internal[6]{}, description[80]{}, enabled[4]{}, duration[16]{};
         const int rc = UPNP_GetSpecificPortMappingEntry(url, service, port.c_str(), "UDP", nullptr,
                                                        client, internal, description, enabled, duration);
         no_reply = rc == UPNPCOMMAND_HTTP_ERROR;
+        query_result = rc;
         denied = rc == 606;
         missing = rc == 714;
         if (missing)
@@ -267,6 +291,7 @@ Router::Lease UPnPClient::MapGamePort(const Router::Request& request, const std:
         if (parsed.ec != std::errc{} || parsed.ptr != end)
             return {Router::Entry::Other};
         if (!seconds || seconds > Router::Lifetime) {
+            invalid_duration = true;
             // Some devices silently substitute a permanent rule. Only undo an
             // add we just verified by LAN address, port and random owner tag.
             if (created)
@@ -292,6 +317,9 @@ Router::Lease UPnPClient::MapGamePort(const Router::Request& request, const std:
     if (add_result == 718)
         return {.failure = "port already in use"};
     lease.no_reply = no_reply;
+    if (invalid_duration)
+        lease.failure = "UPnP permanent or excessive lease";
+    lease.result = add_result ? add_result : query_result;
     return lease;
 }
 

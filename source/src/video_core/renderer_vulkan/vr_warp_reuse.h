@@ -12,6 +12,14 @@ struct Frame {
     std::uint64_t frame{};
     std::uint32_t space{};
     bool valid{};
+    std::uint64_t native_generation{};
+
+    // A native repeat is the very same game image the caller would submit
+    // uncorrected. Age cannot make that original any newer. Never carry the
+    // correction into another capture or tracking space.
+    bool SameNative(std::uint64_t generation, std::uint32_t current_space) const {
+        return valid && generation != 0 && generation == native_generation && space == current_space;
+    }
 
     bool CanReuse(std::uint64_t now, std::uint32_t current_space,
                   std::uint64_t max_age) const {

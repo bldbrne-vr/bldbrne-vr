@@ -165,4 +165,66 @@ inline Size DibrAlloc(Size need, Size max_swapchain) {
     return {up(need.width, max_swapchain.width), up(need.height, max_swapchain.height)};
 }
 
+// Preserve the single-pass layout when possible. Larger native pairs use
+// one array layer per eye, with no loss of resolution. Never round past a limit.
+struct TurnLayout {
+    Size extent{};
+    bool layered{};
+};
+inline TurnLayout NativeTurnLayout(Size left, Size right, Size limit) {
+    const u32 width = std::max(left.width, right.width);
+    const u32 height = std::max(left.height, right.height);
+    if (!left.width || !right.width || !left.height || !right.height ||
+        width > limit.width || height > limit.height)
+        return {};
+    if (left.width > limit.width - right.width)
+        return {{width, height}, true};
+    return {{left.width + right.width, height}, false};
+}
+
+// XR allocation failures can be temporary. Throttle retries per rounded array
+// extent and bound the total attempts even when the requested size keeps changing.
+// Only consulted when a new layered swapchain is needed, never on a reuse.
+class ArrayRetry {
+public:
+    bool Allowed(Size size, u64 frame) const {
+        const auto& entry = entries[Find(size)];
+        return frame >= entry.retry_at;
+    }
+
+    u32 Rejected(Size size, u64 frame) {
+        auto& entry = entries[Find(size)];
+        const u32 delay = entry.size == size ? std::min(2u * entry.delay, 480u) : 30u;
+        entry = {size, frame + delay, delay};
+        return delay;
+    }
+
+    void Accepted(Size size) {
+        auto& entry = entries[Find(size)];
+        if (entry.size == size)
+            entry = {};
+    }
+
+private:
+    struct Entry {
+        Size size{};
+        u64 retry_at{};
+        u32 delay{};
+    };
+    // On a miss, the earliest available slot controls admission. Never evict
+    // a pending retry just because the next requested extent differs.
+    size_t Find(Size size) const {
+        size_t first = 0;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (entries[i].size == size)
+                return i;
+            if (entries[i].retry_at < entries[first].retry_at)
+                first = i;
+        }
+        return first;
+    }
+
+    std::array<Entry, 4> entries{};
+};
+
 } // namespace Vulkan::VrXrSize

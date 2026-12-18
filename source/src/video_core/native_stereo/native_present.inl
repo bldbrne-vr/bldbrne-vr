@@ -199,6 +199,119 @@ bool Presenter::RecordNativeStereo(vk::CommandBuffer cmd, Frame& frame, VideoCor
         }
         ASSERT(format == native_feedback_format);
     }
+    static const bool fsr1_probe = std::getenv("VR_NATIVE_FSR1_PROBE") != nullptr;
+    const bool turn_views = !fsr1_probe && VrNativeTurn::Ready() &&
+                            (format == vk::Format::eR8G8B8A8Srgb || format == vk::Format::eB8G8R8A8Srgb);
+    // A queued or held pair can outlive present_done. Rotate only on a collision.
+    // An expired lease means all XR reads have been submitted to our graphics
+    // queue. The overwrite barrier below orders reuse against those reads.
+    if (!frame.native_turn_lease.expired()) {
+        const auto it = std::find_if(turn_spares.begin(), turn_spares.end(),
+                                     [](const TurnSpare& s) { return s.lease.expired(); });
+        auto& spare = it == turn_spares.end() ? turn_spares.emplace_back() : *it;
+        for (auto& view : frame.native_eye_views)
+            view.reset();
+        frame.native_eyes.swap(spare.images);
+        frame.native_turn_views.swap(spare.views);
+        spare.lease = std::move(frame.native_turn_lease);
+        u64 bytes = 0;
+        for (const auto& pair : turn_spares)
+            for (const auto& image : pair.images)
+                bytes += image->SizeBytes();
+        VrNativeTurn::SetSpareBytes(bytes);
+    }
+    // Share the cooldown across frame slots. A refused upgrade can use the
+    // copy path, while a missing or resized eye always gets storage immediately.
+    if (turn_upgrade_cooldown)
+        --turn_upgrade_cooldown;
+    // Prepare both output targets before changing the source layout or recording
+    // draws. The XR reader still owns any live pair parked in turn_spares.
+    for (u32 eye = 0; eye < 2; ++eye) {
+        const auto crop = crops[eye].rect;
+        auto& target = frame.native_eyes[eye];
+        const bool fits = target && target->image_ci.extent.width == crop.extent.width &&
+                          target->image_ci.extent.height == crop.extent.height &&
+                          target->image_ci.format == format;
+        if (!fits || (turn_views && !turn_upgrade_cooldown &&
+                      !(target->image_ci.flags & vk::ImageCreateFlagBits::eMutableFormat))) {
+            // Limit mutable views to the actual formats so the driver can keep
+            // compatible compression. UniqueImage retains the create info.
+            static constexpr std::array rgba{vk::Format::eR8G8B8A8Srgb, vk::Format::eR8G8B8A8Unorm};
+            static constexpr std::array bgra{vk::Format::eB8G8R8A8Srgb, vk::Format::eR8G8B8A8Unorm};
+            static const vk::ImageFormatListCreateInfo rgba_list{
+                .viewFormatCount = 2, .pViewFormats = rgba.data()};
+            static const vk::ImageFormatListCreateInfo bgra_list{
+                .viewFormatCount = 2, .pViewFormats = bgra.data()};
+            const auto* formats = format == vk::Format::eB8G8R8A8Srgb ? &bgra_list : &rgba_list;
+            auto ci = vk::ImageCreateInfo{
+                .pNext = turn_views ? formats : nullptr,
+                .flags = (fsr1_probe || turn_views) ? vk::ImageCreateFlagBits::eMutableFormat
+                                                    : vk::ImageCreateFlags{},
+                .imageType = vk::ImageType::e2D,
+                .format = format,
+                .extent = {crop.extent.width, crop.extent.height, 1},
+                .mipLevels = 1,
+                .arrayLayers = 1,
+                .samples = vk::SampleCountFlagBits::e1,
+                .tiling = vk::ImageTiling::eOptimal,
+                .usage = vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst |
+                         vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eColorAttachment,
+                .initialLayout = vk::ImageLayout::eUndefined,
+            };
+            const auto retire = [&] {
+                // A Frame is only reused once its presentation work is complete.
+                if (native_fsr1_probe) native_fsr1_probe->ReleaseInput(frame.id, eye);
+                frame.native_eye_views[eye].reset();
+                if (frame.native_turn_views[eye]) {
+                    // A previous warp may still be executing. Retire after this draw tick.
+                    draw_scheduler.DeferOperation(
+                        [old = std::move(target),
+                         view = std::move(frame.native_turn_views[eye])]() mutable {
+                            view.reset();
+                            old.reset();
+                        });
+                }
+                target.reset();
+            };
+            // Free obsolete storage first. Retain a usable immutable eye until the
+            // optional mutable upgrade succeeds. It can still use the copy path.
+            if (!fits)
+                retire();
+            auto next = std::make_unique<VideoCore::UniqueImage>(instance.GetDevice(),
+                                                                  instance.GetAllocator());
+            bool created = next->TryCreate(ci);
+            if (!created && turn_views)
+                turn_upgrade_cooldown = 120;
+            if (!created && !fits && turn_views) {
+                ci.pNext = nullptr;
+                ci.flags = vk::ImageCreateFlags{};
+                created = next->TryCreate(ci);
+            }
+            if (created) {
+                if (fits)
+                    retire();
+                target = std::move(next);
+            } else if (!fits) {
+                RENDER_DIAGNOSTIC_ONCE("native stereo: no output memory, holding the last pair");
+                frame.vr_tag.hold = true;
+                return false;
+            }
+        }
+        if (process && !frame.native_eye_views[eye]) {
+            auto made = instance.GetDevice().createImageViewUnique({
+                .image = target->image,
+                .viewType = vk::ImageViewType::e2D,
+                .format = format,
+                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+            });
+            if (made.result != vk::Result::eSuccess) {
+                RENDER_DIAGNOSTIC_ONCE("native stereo: no output view, holding the last pair");
+                frame.vr_tag.hold = true;
+                return false;
+            }
+            frame.native_eye_views[eye] = std::move(made.value);
+        }
+    }
     using S = vk::PipelineStageFlagBits2;
     using A = vk::AccessFlagBits2;
     using L = vk::ImageLayout;
@@ -254,7 +367,6 @@ bool Presenter::RecordNativeStereo(vk::CommandBuffer cmd, Frame& frame, VideoCor
                                     false, false, S::eFragmentShader);
         riposte_meter = native_riposte_meter.Buffer();
     }
-    static const bool fsr1_probe = std::getenv("VR_NATIVE_FSR1_PROBE") != nullptr;
     OpenXRPresenter::StereoEyes stereo{};
     stereo.image_format = format;
     stereo.edges_baked = edge_on; // (edge_on makes `process`: the pass below draws them)
@@ -262,19 +374,6 @@ bool Presenter::RecordNativeStereo(vk::CommandBuffer cmd, Frame& frame, VideoCor
         const auto crop=crops[eye].rect;
         ASSERT(crop.offset.x>=0 && crop.offset.y>=0 && u32(crop.offset.x)+crop.extent.width<=world_size.width && u32(crop.offset.y)+crop.extent.height<=world_size.height);
         auto& target=frame.native_eyes[eye];
-        if (!target || target->image_ci.extent.width!=crop.extent.width || target->image_ci.extent.height!=crop.extent.height || target->image_ci.format!=format) {
-            // A Frame is only reused once its presentation work is complete.
-            if (native_fsr1_probe) native_fsr1_probe->ReleaseInput(frame.id, eye);
-            frame.native_eye_views[eye].reset();
-            target=std::make_unique<VideoCore::UniqueImage>(instance.GetDevice(),instance.GetAllocator());
-            target->Create(vk::ImageCreateInfo{
-                .flags=fsr1_probe ? vk::ImageCreateFlagBits::eMutableFormat : vk::ImageCreateFlags{},
-                .imageType=vk::ImageType::e2D,.format=format,
-                .extent={crop.extent.width,crop.extent.height,1},.mipLevels=1,.arrayLayers=1,
-                .samples=vk::SampleCountFlagBits::e1,.tiling=vk::ImageTiling::eOptimal,
-                .usage=vk::ImageUsageFlagBits::eTransferSrc|vk::ImageUsageFlagBits::eTransferDst|vk::ImageUsageFlagBits::eSampled|vk::ImageUsageFlagBits::eColorAttachment,
-                .initialLayout=vk::ImageLayout::eUndefined});
-        }
         vk::ImageMemoryBarrier2 barrier{
             .srcStageMask=vk::PipelineStageFlagBits2::eAllCommands,
             .srcAccessMask=vk::AccessFlagBits2::eMemoryRead,
@@ -287,14 +386,6 @@ bool Presenter::RecordNativeStereo(vk::CommandBuffer cmd, Frame& frame, VideoCor
         cmd.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount=1,.pImageMemoryBarriers=&barrier});
         if (process) {
             auto& view = frame.native_eye_views[eye];
-            if (!view) {
-                view = Check<"native output image view">(instance.GetDevice().createImageViewUnique({
-                    .image = target->image,
-                    .viewType = vk::ImageViewType::e2D,
-                    .format = format,
-                    .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-                }));
-            }
             Frame output{};
             output.width = crop.extent.width;
             output.height = crop.extent.height;
@@ -397,13 +488,18 @@ bool Presenter::RecordNativeStereo(vk::CommandBuffer cmd, Frame& frame, VideoCor
         if (!fitted || fitted->image_ci.extent.width!=size.width ||
             fitted->image_ci.extent.height!=size.height || fitted->image_ci.format!=format) {
             fitted=std::make_unique<VideoCore::UniqueImage>(instance.GetDevice(),instance.GetAllocator());
-            fitted->Create(vk::ImageCreateInfo{
+            if (!fitted->TryCreate(vk::ImageCreateInfo{
                 .imageType=vk::ImageType::e2D,.format=format,.extent={size.width,size.height,1},
                 .mipLevels=1,.arrayLayers=1,.samples=vk::SampleCountFlagBits::e1,
                 .tiling=vk::ImageTiling::eOptimal,
                 .usage=vk::ImageUsageFlagBits::eTransferSrc|vk::ImageUsageFlagBits::eTransferDst|
                        vk::ImageUsageFlagBits::eSampled,
-                .initialLayout=vk::ImageLayout::eUndefined});
+                .initialLayout=vk::ImageLayout::eUndefined})) {
+                fitted.reset();
+                eyes_ok = false;
+                frame.vr_tag.hold = true;
+                break; // restore the input layout below, without publishing either eye
+            }
         }
         vk::ImageMemoryBarrier2 fit_barrier{
             .srcStageMask=vk::PipelineStageFlagBits2::eAllCommands,
@@ -444,10 +540,52 @@ bool Presenter::RecordNativeStereo(vk::CommandBuffer cmd, Frame& frame, VideoCor
     stereo.eye_offset_m=frame.vr_eye_offset_m;stereo.native=true;
     }
     if (eyes_ok && !frame.vr_tag.hold) {
+        const u64 capture = rasterizer->NativeTurnCapture();
+        const bool capture_turn = capture && ui_free && VrNativeTurn::Enabled();
+        const auto& cant = frame.vr_tag.record.eye_cant;
+        // The ordinary corrected pair still has to be ready if the warp is
+        // busy. Reuse the raw views for that correction even at rest.
+        const bool correct_eyes = turn_views && VR::GetSettings().canted_eyes &&
+                                  (VR::Cant::Canted(cant[0]) || VR::Cant::Canted(cant[1]));
+        if (turn_views && (capture_turn || correct_eyes)) {
+            for (u32 e = 0; e < 2; ++e) {
+                const auto& target = frame.native_eyes[e];
+                if (stereo.image[e] != target->image ||
+                    !(target->image_ci.flags & vk::ImageCreateFlagBits::eMutableFormat))
+                    break; // fitted or immutable pair, keep the copy path
+                auto& view = frame.native_turn_views[e];
+                if (!view) {
+                    // Read raw bytes, including the swapchain's BGRA byte order.
+                    auto [result, created] = instance.GetDevice().createImageViewUnique({
+                        .image = target->image,
+                        .viewType = vk::ImageViewType::e2D,
+                        .format = vk::Format::eR8G8B8A8Unorm,
+                        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+                    });
+                    if (result != vk::Result::eSuccess)
+                        break;
+                    view = std::move(created);
+                }
+                stereo.view[e] = *view;
+            }
+        }
+        if (capture_turn) {
+            const auto& views = stereo.view;
+            if (!views[0] || !views[1]) {
+                GpuPassProfiler::MarkAt(draw_scheduler, 0xF11F'0000'0102ull,
+                                        GpuPassProfiler::Group::VrHost, "Native turn colour capture");
+            }
+            stereo.native_turn = VrNativeTurn::CaptureColour(
+                draw_scheduler, cmd, stereo.image, views, stereo.extent, {crops[0].rect, crops[1].rect},
+                world_size, frame.vr_tag.record.id, capture);
+            if (stereo.native_turn && stereo.native_turn->borrowed[0])
+                frame.native_turn_lease = stereo.native_turn;
+        }
         GpuPassProfiler::MarkAt(draw_scheduler, 0xF11F'0000'0012ull,
                                 GpuPassProfiler::Group::VrHost,
                                 "VR eye copy into the XR swapchains");
-        frame.vr_published=openxr_presenter->RecordStereoCopy(cmd,stereo,frame.vr_tag);
+        frame.vr_published = openxr_presenter->RecordStereoCopy(
+            cmd, stereo, frame.vr_tag, *draw_scheduler.GetMasterSemaphore());
     }
     if (frame.vr_published) {
         RENDER_DIAGNOSTIC_ONCE("native eye copy recorded (not pixel validation): L={}x{} R={}x{} process={} ui_free={}",

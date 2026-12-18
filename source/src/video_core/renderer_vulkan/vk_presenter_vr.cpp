@@ -356,7 +356,8 @@ void Presenter::RecordVrStereo(vk::CommandBuffer cmdbuf, Frame& frame, vk::Exten
         GpuPassProfiler::MarkAt(draw_scheduler, 0xF11F'0000'0012ull,
                                 GpuPassProfiler::Group::VrHost,
                                 "VR eye copy into the XR swapchains");
-        frame.vr_published = openxr_presenter->RecordStereoCopy(cmdbuf, stereo, frame.vr_tag);
+        frame.vr_published = openxr_presenter->RecordStereoCopy(
+            cmdbuf, stereo, frame.vr_tag, *draw_scheduler.GetMasterSemaphore());
     }
 }
 

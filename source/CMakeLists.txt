@@ -1280,6 +1280,8 @@ set(CORE src/core/aerolib/stubs.cpp
          src/core/vr/card_memory.h
          src/core/vr/card_tier.h
          src/core/vr/vr_session.h
+         src/core/vr/native_turn.h
+         src/core/vr/native_turn_prepare.h
          src/core/vr/bc7_decode.h
          src/core/vr/sky_textures.cpp
          src/core/vr/sky_textures.h
@@ -1636,6 +1638,10 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
     src/video_core/renderer_vulkan/vr_body_maps.cpp
     src/video_core/renderer_vulkan/vr_depth_pyramid.h
     src/video_core/renderer_vulkan/vr_depth_pyramid.cpp
+    src/video_core/renderer_vulkan/vr_held_bounds.h
+    src/video_core/renderer_vulkan/vr_native_turn.h
+    src/video_core/renderer_vulkan/vr_native_turn_math.h
+    src/video_core/renderer_vulkan/vr_native_turn.cpp
     src/video_core/renderer_vulkan/vr_shadow_edges.h
     src/video_core/renderer_vulkan/vr_shadow_edges.cpp
     src/video_core/renderer_vulkan/vr_fog_grid.h
@@ -1866,6 +1872,9 @@ cmrc_add_resource_library(embedded-resources
 if(NOT ENABLE_TESTS)
 
 option(FRIENDS_SERVICE_TEST_DRIVER "Build the loopback Friends integration test entry point" OFF)
+option(BBVR_UDP_RELAY "Include the optional co-op UDP relay client" ${WIN32})
+set(BBVR_RELAY_PROFILE "" CACHE FILEPATH "Public 42-byte relay.public to pin in the game")
+set(BBVR_RELAY_HOST "" CACHE STRING "Host name the game looks the pinned relay's address up by")
 if(FRIENDS_SERVICE_TEST_DRIVER)
     set(SHADPS4_ENTRY_POINT tests/network/friends_service_main.cpp)
 else()
@@ -1888,6 +1897,30 @@ add_executable(shadps4
     src/sdl_window.h
     src/sdl_window.cpp
 )
+
+if(FRIENDS_SERVICE_TEST_DRIVER)
+    target_compile_definitions(shadps4 PRIVATE BBVR_LOCAL_RELAY_TEST=1)
+endif()
+if(BBVR_UDP_RELAY)
+    target_compile_definitions(shadps4 PRIVATE BBVR_UDP_RELAY=1)
+    # No relay is set by default: BBVR_RELAY_PROFILE and BBVR_RELAY_HOST take a builder's own.
+    if(BBVR_RELAY_PROFILE)
+        file(READ "${BBVR_RELAY_PROFILE}" relay_profile LIMIT 43 HEX)
+        string(LENGTH "${relay_profile}" profile_length)
+        if(NOT profile_length EQUAL 84 OR NOT relay_profile MATCHES "^42424131")
+            message(FATAL_ERROR "Expected the public BBA1 relay profile")
+        endif()
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${BBVR_RELAY_PROFILE}")
+        target_compile_definitions(shadps4 PRIVATE BBVR_RELAY_PIN="${relay_profile}")
+        # The profile's address stays as the fallback. The pinned key is the trust anchor.
+        if(BBVR_RELAY_HOST)
+            if(NOT BBVR_RELAY_HOST MATCHES "^[A-Za-z0-9.-]+$")
+                message(FATAL_ERROR "BBVR_RELAY_HOST must be a plain host name")
+            endif()
+            target_compile_definitions(shadps4 PRIVATE BBVR_RELAY_HOST="${BBVR_RELAY_HOST}")
+        endif()
+    endif()
+endif()
 
 # ThinLTO for the emulator target only, not its dependencies.
 option(BBVR_THINLTO "Emulator ThinLTO" OFF)

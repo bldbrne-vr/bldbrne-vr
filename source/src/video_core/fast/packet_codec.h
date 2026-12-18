@@ -25,7 +25,7 @@ class PacketWriter {
     // the capacity; the caller encodes again into a large enough space).
     std::size_t capacity = std::numeric_limits<std::size_t>::max();
     bool Fits(std::size_t bytes) {
-        if (output && position + bytes > capacity) output = nullptr;
+        if (output && bytes > capacity - position) output = nullptr;
         return output != nullptr;
     }
 public:

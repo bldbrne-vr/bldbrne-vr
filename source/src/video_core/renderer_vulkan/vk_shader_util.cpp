@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
 #include <memory>
+#include <mutex>
 #include <utility>
 #include <glslang/Include/ResourceLimits.h>
 #include <glslang/Public/ShaderLang.h>
@@ -142,20 +144,23 @@ EShLanguage ToEshShaderStage(vk::ShaderStageFlagBits stage) {
 }
 
 bool InitializeCompiler() {
-    static bool glslang_initialized = false;
-
-    if (glslang_initialized) {
+    // The native turn worker can race a renderer's first shader. Serialize
+    // process initialization, never the per-shader compiler work.
+    static std::atomic_bool initialized{};
+    if (initialized.load(std::memory_order_acquire))
         return true;
-    }
+
+    static std::mutex init_mutex;
+    std::scoped_lock lock{init_mutex};
+    if (initialized.load(std::memory_order_relaxed))
+        return true;
 
     if (!glslang::InitializeProcess()) {
         LOG_CRITICAL(Render_Vulkan, "Failed to initialize glslang shader compiler");
         return false;
     }
-
     std::atexit([]() { glslang::FinalizeProcess(); });
-
-    glslang_initialized = true;
+    initialized.store(true, std::memory_order_release);
     return true;
 }
 } // Anonymous namespace
@@ -268,8 +273,9 @@ static auto CreateShaderModule(std::span<const u32> code, vk::Device device) {
     });
 }
 
-vk::ShaderModule TryCompile(std::string_view code, vk::ShaderStageFlagBits stage, vk::Device device) {
-    const auto words = CompileGlsl(code, stage);
+vk::ShaderModule TryCompile(std::string_view code, vk::ShaderStageFlagBits stage, vk::Device device,
+                            std::vector<std::string> defines) {
+    const auto words = CompileGlsl(code, stage, std::move(defines));
     if (words.empty()) return {};
     const auto [result, module] = CreateShaderModule(words, device);
     if (result != vk::Result::eSuccess) {

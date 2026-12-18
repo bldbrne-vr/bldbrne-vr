@@ -33,6 +33,8 @@
 // script runs once a load, so a second death in the same load is caught by a watchdog.
 
 #include "core/vr/bloodborne_seamless.h"
+#include "core/vr/bloodborne_solo.h"
+#include "core/vr/session_pause.h"
 
 #include <algorithm>
 #include <array>
@@ -58,6 +60,7 @@
 #include "core/libraries/np/np_matching2/room_authority.h"
 #include "core/vr/coop_disconnect.h"
 #include "core/vr/coop_down.h"
+#include "core/vr/coop_walls.h"
 #include "core/vr/coop_early_hello.h"
 #include "core/vr/bloodborne_evasion.h"
 #include "core/vr/bloodborne_heal.h"
@@ -103,10 +106,11 @@ constexpr s64 KeptLatchNs = 60 * Second; // BlockClear2_1 to its last step: a fe
 // Down this long from the moment his HP hit 0, then up where he died (the user, 2026-12-14: "if
 // they die elsewhere, they stay down for 12 seconds, and 12 seconds later they get back up from
 // the point where they died, if they fell off a cliff they spawn near the other player"); 15 s
-// since (the user, later that day); never sooner than ReviveAfterStepNs after the death step (its
+// since (the user, later that day), 16 s since 2026-12-16 ("we should make the time be 16 seconds
+// (up from 15)"); never sooner than ReviveAfterStepNs after the death step (its
 // body must have run on a dead player). Up with 30% of his HP ("when we get up, we should have 30%
 // of health"); after everyone fell, at the host's lamp, all of it (as the game's own death).
-constexpr s64 DownForNs = 15 * Second;
+constexpr s64 DownForNs = 16 * Second;
 constexpr s32 UpHpPercent = 30;
 constexpr s64 VialCutNs = 5 * Second; // a partner's Blood Vial into a downed hunter: up this much sooner
 constexpr s64 ReviveAfterStepNs = 1 * Second;
@@ -123,6 +127,7 @@ enum Tag : int {
     StageEntry, CharCreate, LampEntry, // step 3: every load; a load made our character; a lamp
     StopStage, StopHelper, StopUpdate, StopFlow, StopTaskDtor, StopMatch, // CSMultiPlayMan::Stop
     CleanStage, CleanHelper, CleanUpdate, CleanMatch, DropTasks, // their cleanups
+    EventText, // the game's multiplayer notes on screen (0x1BFFE80: text id, 0)
     TagCount
 };
 enum class Kind { Entry, Call, Jmp }; // Jmp: a tail call (a skip returns from its function)
@@ -161,6 +166,7 @@ constexpr std::array<Site, TagCount> Sites{{
     {0x193C689, Kind::Call, {0xE8, 0x82, 0x26, 0xC8, 0xFF}, 0x15BED10, "stage update: cleanup"},
     {0x13809E8, Kind::Jmp, {0xE9, 0x23, 0xE3, 0x23, 0x00}, 0x15BED10, "OnMatchingCheck: cleanup"},
     {0x1947207, Kind::Call, {0xE8, 0x24, 0xD6, 0x50, 0x00}, 0x1E54830, "stage task end: member tasks"},
+    {0x1BFFE80, Kind::Entry, {0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48}, 0, "event text"},
 }};
 constexpr std::size_t Replayed = 6;
 
@@ -235,6 +241,7 @@ bool g_session = false;
 bool g_latched = false;
 bool g_no_latch = false; // a guest whose host left for his Dream: that session ends as in the game
 s64 g_unlatch_since = 0;
+bool g_keep_crossing = false; // paired stage update calls on the game thread
 bool g_keep_load = false;     // this load keeps the session (StageTransition's entry decided)
 bool g_vanilla_reload = false; // our own ReloadNow: the session ends as in the game
 bool g_was_loading = false;
@@ -1064,8 +1071,8 @@ void OnDeathStep(bool ghost, s64 now) {
              ghost ? "guest" : "host", g_death.boss ? ", a boss fight: after the boss" : "",
              g_death.fall ? ", a fall" : "", g_death.fall ? "beside the partner" : "where he died");
     Common::RenderDiagnostic::WriteCoop(g_death.boss ? "we died in a boss fight: down until the boss falls"
-                                        : g_death.fall ? "we fell to our death: up beside our partner in 15 s"
-                                                       : "we died: up where we fell in 15 s");
+                                        : g_death.fall ? "we fell to our death: up beside our partner in 16 s"
+                                                       : "we died: up where we fell in 16 s");
 }
 
 // ---- Each player's own Hunter's Dream, and back together (step 3c) ----------------------------
@@ -1482,6 +1489,7 @@ void ForgetSession() {
     g_follow = {};
     g_loads = 0;
     g_load_from = nullptr;
+    g_keep_crossing = false;
     g_keep_load = false; // (a later real end goes through: CSMultiPlayMan::Stop and the rest)
     g_keep_until = 0;
     g_host_ep.store(0, std::memory_order_relaxed);
@@ -1808,6 +1816,40 @@ void PS4_SYSV_ABI Decide(int tag, u64 arg) {
             g_vanilla_reload = true; // (his trip home: that load ends the session as in the game)
         }
         return;
+    case EventText: {
+        // The game's own notes that send the players apart (its multiplayer event texts, the
+        // menu text file's ids), not shown when our co-op keeps them together (the user,
+        // 2026-12-16: "we get the message returning to your world except we aren't ... hide that
+        // message", then all three by name):
+        //  - "You died. Returning to your world." to a guest who died (103100 a cooperator,
+        //    103200..103500 the other kinds) and "Your beckoner has died. Returning to own
+        //    world." (103101) to a guest whose host died: by the rule that keeps a death
+        //    (OnDeathStep);
+        //  - "<boss> was defeated, ending the hunt. Now, say farewell." (106100) and "The final
+        //    battle has ended. It is time to bid farewell." (106199): by the rule that keeps the
+        //    session after a boss (ClearFirst: every player here keeps sessions).
+        // Every other note, and these in the plain game or with a player who does not keep
+        // sessions, as ever: there they are true.
+        const u32 id = static_cast<u32>(arg);
+        const bool death = id == 103100 || id == 103101 || id == 103200 || id == 103300 ||
+                           id == 103400 || id == 103500;
+        const bool farewell = id == 106100 || id == 106199;
+        const bool hide = (death && (Together() || (g_latched && CanKeepSession(now)))) ||
+                          (farewell && (active || now < g_kept_until));
+        if (hide) {
+            g_skip[tag] = 1;
+        }
+        LOG_INFO(Core, "VR seamless: the game's note {}{}", id,
+                 hide ? ": not shown (our co-op keeps the players together)" : "");
+        // The notes file too (a release build has no log): each death and boss note the game
+        // asks for in a session, a handful an hour, so a note that still showed can be named.
+        if (hide || ((death || farewell || (id >= 103000 && id < 107000)) && (active || Together()))) {
+            Common::RenderDiagnostic::WriteCoop(
+                fmt::format("the game's message {} {}", id,
+                            hide ? "not shown (we stay together)" : "shown as in the game"));
+        }
+        return;
+    }
     case StepSolo:
     case StepGhost:
         OnDeathStep(tag == StepGhost, now);
@@ -1939,14 +1981,30 @@ void PS4_SYSV_ABI Decide(int tag, u64 arg) {
         }
         return;
     }
+    case StopUpdate: {
+        // A streamed boundary can change the host stage without a lamp load.
+        // Decide for both calls in this update, even if the roster changes
+        // between them. Never extend the general keep-load window.
+        g_keep_crossing = !g_keep_load && active && g_session && !g_expected_end &&
+                          !g_unlatch_since && type == 0 &&
+                          VR::Coop::Walls::Crossing(g_room_id.load(), CurrentMap()) &&
+                          SessionState() == 3 && !Loading() && MainAlive() && !BarUp() &&
+                          CanKeepSession(now);
+        if (g_keep_load || g_keep_crossing)
+            g_skip[tag] = 1;
+        return;
+    }
+    case CleanUpdate:
+        if (g_keep_load || g_keep_crossing)
+            g_skip[tag] = 1;
+        g_keep_crossing = false;
+        return;
     case StopStage:
     case StopHelper:
-    case StopUpdate:
     case StopFlow:
     case StopTaskDtor:
     case CleanStage:
     case CleanHelper:
-    case CleanUpdate:
     case DropTasks:
         if (g_keep_load) {
             g_skip[tag] = 1;
@@ -2563,6 +2621,100 @@ void FollowTick(s64 now, int partners) {
     }
 }
 
+// The downed partners whose bodies are kept in sight (DownedBodyTick), for the second place they
+// are put back each frame (SeamlessKeepDownedBody: any thread that writes a pose).
+std::array<std::atomic<u8*>, 4> g_downed{};
+
+// His fade and his draw switch as a living hunter has them. What the game had made of them.
+struct BodySeen {
+    float fade{}, fade_to{};
+    int drawn{-1};
+};
+BodySeen ShowBody(u8* chr, u8* mods) {
+    constexpr u64 Opaque = 0x3F8000003F800000ull; // 1.0f, 1.0f
+    BodySeen seen{Read<float>(chr + 0x208), Read<float>(chr + 0x20C), -1};
+    if (Read<u64>(chr + 0x208) != Opaque) {
+        Write<u64>(chr + 0x208, Opaque);
+    }
+    u8* const draw = Read<u8*>(mods + 0x58);
+    if (u8* const state = Plausible(draw) ? Read<u8*>(draw + 0x28) : nullptr; Plausible(state)) {
+        seen.drawn = state[0x0C];
+        if (seen.drawn == 0) {
+            state[0x0C] = 1;
+        }
+    }
+    return seen;
+}
+
+// A partner who is down stays to be seen where he fell (the user, 2026-12-16: "make the body not
+// disappear after dying (but be careful to not leave the body after they respawn) ... so
+// injections work nicely": a Blood Vial for a downed partner is stabbed into his body, coop_down.h
+// PartnerBody). The game fades a dead hunter's copy out and stops drawing it; while he is down and
+// still with us, his copy here is kept opaque and drawn, every game update (the fade is the
+// game's, frame by frame). Nothing is left behind: it is the same character that gets up
+// (RemoteReviveTick, or his own game's revive), that follows him to another place, and that the
+// game removes when he leaves or a load makes the world again. Only what RemoteReviveTick itself
+// puts back when he stands up is written: the two fade values and the draw switch.
+void DownedBodyTick(s64 now) {
+    // Only a hunter known as a co-op partner of ours when he fell (his frames name his hunter:
+    // CoopHunterRoutes), and he stays ours until he is up or gone. Never a summoned old hunter,
+    // an invader or anyone else in a player's slot: their bodies are the game's to take away.
+    static std::array<u8*, 4> ours{};
+    if (!g_active.load(std::memory_order_relaxed) || Loading()) {
+        ours = {};
+        for (auto& d : g_downed) {
+            d.store(nullptr, std::memory_order_relaxed);
+        }
+        return;
+    }
+    u8* const main = MainPlayer();
+    std::array<u8*, 4> seen{};
+    std::size_t seen_n = 0;
+    ForEachPlayer([&](u8* chr) {
+        u8* const control = Read<u8*>(chr + 0x58);
+        u8* const mods = Read<u8*>(chr + 0x3B0);
+        // From the moment his health is gone: the game marks him dead (control +0x114) only a
+        // few seconds in, after it has already hidden him (the mock, 2026-12-16: on the ground
+        // for 3 s, gone for 3 s, and only then ours).
+        if (chr == main || !Plausible(control) || !Plausible(mods) || ChrHp(chr) != 0) {
+            return; // (ours, up, or not to be read: nothing of ours)
+        }
+        if (std::find(ours.begin(), ours.end(), chr) == ours.end() &&
+            !CoopHunterRoutes(now).Find(Read<u32>(chr + 0x08)).endpoint) {
+            return; // (not a partner of ours)
+        }
+        if (seen_n < seen.size()) {
+            seen[seen_n++] = chr;
+        }
+        const BodySeen was = ShowBody(chr, mods);
+        // (Logs: what the game had made of him before that, at each change and twice a second.)
+        static u32 told = 0xFFFFFFFFu;
+        static s64 fell = 0, told_at = 0;
+        u8* const flags = Read<u8*>(control + 0x38);
+        const bool faded = was.fade != 1.0f || was.fade_to != 1.0f;
+        const u32 what = (faded ? 1u : 0u) | (was.drawn == 0 ? 2u : 0u) |
+                         ((Read<u16>(control + 0x114) & 1) != 0 ? 4u : 0u) |
+                         (static_cast<u32>(Plausible(flags) ? flags[0x48] : 0) << 8);
+        if (std::find(ours.begin(), ours.end(), chr) == ours.end()) {
+            fell = now;
+            told = 0xFFFFFFFFu;
+        }
+        if (what != told || (what & 3) != 0 && now - told_at > Second / 2) {
+            told = what;
+            told_at = now;
+            LOG_INFO(Core,
+                     "VR seamless: a downed partner's body kept in sight, {:.2f} s down: the game had "
+                     "its fade at {:.3f} / {:.3f}, drawn {}, marked dead {}, flags {:#04x}",
+                     static_cast<double>(now - fell) * 1e-9, was.fade, was.fade_to, was.drawn,
+                     (what & 4) != 0, Plausible(flags) ? flags[0x48] : 0);
+        }
+    });
+    ours = seen; // (up again, or no longer in the world: not ours any more)
+    for (std::size_t i = 0; i < g_downed.size(); ++i) {
+        g_downed[i].store(ours[i], std::memory_order_relaxed);
+    }
+}
+
 // The partners' copies of a hunter who got up again: his game's HP is back (the game carries it)
 // but this game's copy still lies dead. BBSC TickBbscRemoteRevive: the non-local revive steps.
 void RemoteReviveTick(s64 now) {
@@ -2625,6 +2777,71 @@ void RemoteReviveTick(s64 now) {
         ArmDeathUnlock(now);
         LOG_INFO(Core, "VR seamless: the partner got up: his copy here stands again (hp {})", ChrHp(chr));
     });
+}
+
+// Event layout and call ABI from the Windows port's seamless_rules.cpp.
+// Only the parameterized common event
+// is eligible. Never chase the raw EVD file or keep a pointer after dispatch.
+u8 PS4_SYSV_ABI DispatchWall(u64 self, const u8* event, float dt) {
+    namespace Walls = VR::Coop::Walls;
+    const auto* instruction = Read<const u8*>(event + 0xb0);
+    const auto* args = Read<const u8*>(event + 0xb8);
+    if (Plausible(instruction, 4) && Plausible(args, 4)) {
+        const u32 size = Read<u32>(instruction + 8);
+        if ((size == 4 || size == 8) &&
+            Walls::Suppress(Read<u32>(event + 0x28), Read<u32>(event + 0xa0),
+                            Read<u32>(instruction), Read<u32>(instruction + 4), size,
+                            Read<u32>(args), size == 8 ? args[4] : 0)) {
+            // The update loop advances the instruction after the call.
+            return 1;
+        }
+    }
+    using Dispatch = u8(PS4_SYSV_ABI*)(u64, const u8*, float);
+    return reinterpret_cast<Dispatch>(g_base + Walls::Dispatcher)(self, event, dt);
+}
+
+bool InstallWalls(u64 base, u64 size) {
+    using namespace Xbyak::util;
+    namespace Walls = VR::Coop::Walls;
+    const auto call = Walls::FindCall({g_base, size});
+    if (!call)
+        return false;
+
+    // Preserve the original call and return address. Only the two raising
+    // instructions of event 7600 enter host C++ in an agreed Friends room.
+    constexpr std::size_t capacity = 96;
+    auto* stub = Hook::NearAlloc(base, size, capacity);
+    s32 displacement{};
+    if (!stub || !Hook::Rel32(base + call + 5, reinterpret_cast<u64>(stub), displacement))
+        return false;
+    Xbyak::CodeGenerator c(capacity, stub);
+    Xbyak::Label native;
+    static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+    c.mov(r11, reinterpret_cast<u64>(&Walls::room));
+    c.cmp(qword[r11], 0);
+    c.je(native);
+    c.test(rsi, rsi);
+    c.jz(native);
+    c.cmp(dword[rsi + 0x28], Walls::Event);
+    c.jne(native);
+    c.mov(r11d, dword[rsi + 0xa0]);
+    c.sub(r11d, 6);
+    c.cmp(r11d, 1);
+    c.ja(native);
+    c.mov(r11, reinterpret_cast<u64>(&DispatchWall));
+    c.jmp(r11);
+    c.L(native);
+    c.mov(r11, base + Walls::Dispatcher);
+    c.jmp(r11);
+    c.ready();
+    Hook::FlushCode(stub, c.getSize());
+    auto* site = g_base + call;
+    if (!Hook::MakeWritable(site, 5))
+        return false;
+    std::memcpy(site + 1, &displacement, sizeof(displacement));
+    Hook::FlushCode(site, 5);
+    Walls::installed.store(true);
+    return true;
 }
 
 // The stub for one site: save everything, ask Decide(tag), put everything back. Entry: a skip
@@ -3300,6 +3517,18 @@ void InstallSeamless(u64 base, u64 size) {
         }
         Hook::FlushCode(site, n);
     }
+    // Wall support is optional. Failure must not disable the other seamless hooks.
+    const char* walls = std::getenv("VR_COOP_OPEN_WORLD");
+    if (!walls || std::strcmp(walls, "0") != 0) {
+        try {
+            if (!InstallWalls(base, size)) {
+                Common::RenderDiagnostic::WriteCoop("area wall hook unavailable, keeping native walls");
+            }
+        } catch (const Xbyak::Error& e) {
+            LOG_WARNING(Core, "VR seamless: retaining native walls ({})", e.what());
+            Common::RenderDiagnostic::WriteCoop("area wall hook unavailable, keeping native walls");
+        }
+    }
     LOG_INFO(Core, "VR seamless: {} hooks in (boss clear, deaths, loads): with every player on a "
                    "build of ours, a boss kill, a death or a lamp keeps co-op",
              static_cast<int>(TagCount));
@@ -3309,6 +3538,7 @@ void SeamlessNotePeers(s64 now, const Libraries::Net::P2PSidePeerInfo* peers, in
     if (g_base == nullptr) {
         return;
     }
+    g_keep_crossing = false; // a skipped Stop cannot authorize a cleanup in a later tick
     TestTick(now, n);
     FreeBeckonInsight(now);
     if (!LocalOn()) {
@@ -3358,6 +3588,19 @@ void SeamlessNotePeers(s64 now, const Libraries::Net::P2PSidePeerInfo* peers, in
                             : 0,
                         std::memory_order_relaxed);
         g_room_id.store(room.room, std::memory_order_relaxed);
+        // At most two lines per stable room, never from the event dispatcher.
+        static u64 noted_agreement{}, noted_open{};
+        const u64 agreed = VR::Coop::Walls::room.load();
+        if (room.room && room.room == agreed) {
+            if (noted_agreement != agreed) {
+                noted_agreement = agreed;
+                Common::RenderDiagnostic::WriteCoop("area walls: room agreed");
+            }
+            if (noted_open != agreed && VR::Coop::Walls::opened.load() == agreed) {
+                noted_open = agreed;
+                Common::RenderDiagnostic::WriteCoop("area walls: suppressed a boundary object");
+            }
+        }
     }
     std::array<VR::Coop::SeamlessMember, 8> members{};
     const std::size_t count = static_cast<std::size_t>(std::clamp(n, 0, 8));
@@ -3396,6 +3639,7 @@ void SeamlessNotePeers(s64 now, const Libraries::Net::P2PSidePeerInfo* peers, in
     DeathTick(now);
     VialInTick(now);
     PartnerBodyTick(now);
+    DownedBodyTick(now);
     RemoteReviveTick(now);
     UnlockTick(now);
 }
@@ -3510,3 +3754,23 @@ bool SeamlessPacket(u32 addr, u16 port, const u8* data, std::size_t size) {
 }
 
 } // namespace VR::Bloodborne
+
+// The second place a downed partner is put back in sight: when his pose is written, late in the
+// frame, after the game's own update has faded him again (the mock, 2026-12-16: with the tick
+// alone his body flickered for two seconds while the game's fade ran). One load when nobody is
+// down.
+void VR::Bloodborne::SeamlessKeepDownedBody(u8* chr) {
+    for (const auto& d : g_downed) {
+        if (d.load(std::memory_order_relaxed) == chr) {
+            if (u8* const mods = Read<u8*>(chr + 0x3B0); Plausible(mods)) {
+                ShowBody(chr, mods);
+            }
+            return;
+        }
+    }
+}
+
+// core/vr/session_pause.h: with another player in the world the headset off does not pause.
+bool VR::SharedWorld() {
+    return VR::Bloodborne::PartnerHere();
+}

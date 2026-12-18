@@ -18,6 +18,8 @@
 #include "common/singleton.h"
 #include "core/libraries/error_codes.h"
 #include "core/libraries/kernel/process.h"
+#include "core/libraries/network/coop_trace.h"
+#include "core/libraries/network/direct_route.h"
 #include "core/libraries/network/net.h"
 #include "core/libraries/network/net_util.h"
 #include "core/libraries/np/np_error.h"
@@ -699,6 +701,17 @@ static s32 StatusFromState(ConnState state) {
 }
 
 static void SetConnStateLocked(ConnectionInfo& ci, ConnState new_state) {
+    if (ci.state != new_state) {
+        switch (new_state) {
+        case ConnState::Inactive: Net::Trace::Note("link inactive"); break;
+        case ConnState::SendingOffer: Net::Trace::Note("sending offer"); break;
+        case ConnState::WaitOffer: Net::Trace::Note("waiting for offer"); break;
+        case ConnState::ConnCheck: Net::Trace::Note("checking link"); break;
+        case ConnState::SendingAccept: Net::Trace::Note("sending accept"); break;
+        case ConnState::WaitAccept: Net::Trace::Note("waiting for accept"); break;
+        case ConnState::Established: Net::Trace::Note("link established"); break;
+        }
+    }
     ci.state = new_state;
     ci.status = StatusFromState(new_state);
 }
@@ -766,6 +779,7 @@ void CloseConnectionAndDispatchDead(s32 conn_id, s32 error_code) {
             return;
         }
         const ConnectionInfo& ci = it->second;
+        Net::Trace::Note(error_code == ORBIS_NP_SIGNALING_ERROR_TIMEOUT ? "link timeout" : "link closed");
         CoopLink("'{}' at {} ended ({}); heard from them: {}", OnlineIdToString(ci.online_id),
                  CoopAddr(ci.addr, ci.port),
                  error_code == ORBIS_NP_SIGNALING_ERROR_TIMEOUT ? "timed out"
@@ -928,10 +942,19 @@ static bool AcceptSourceLocked(const ConnectionInfo& ci, const std::string& from
                                const u8* to, u32 addr, u16 port) {
     const auto ctx = g_contexts.find(ci.ctx_id);
     if (ctx == g_contexts.end() || !ctx->second.active ||
-        std::memcmp(ctx->second.owner_online_id.data, to, ORBIS_NP_ONLINEID_MAX_LENGTH))
+        std::memcmp(ctx->second.owner_online_id.data, to, ORBIS_NP_ONLINEID_MAX_LENGTH)) {
+        ++Net::Direct::no_owner;
+        Net::Trace::Note("owner inactive or mismatched");
         return false;
-    if (ci.peer_activated || ci.last_peer_rx_us || ci.state == ConnState::Established)
-        return ci.addr == addr && ci.port == port;
+    }
+    if (ci.peer_activated || ci.last_peer_rx_us || ci.state == ConnState::Established) {
+        const bool match = ci.addr == addr && ci.port == port;
+        if (!match) {
+            ++Net::Direct::pinned_mismatch;
+            Net::Trace::Note("pinned source mismatch");
+        }
+        return match;
+    }
     return Friends::KnownSignalSource(from, addr, port);
 }
 
@@ -1192,6 +1215,7 @@ void HandleHandshakePacket(u32 from_addr, u16 from_port, const SignalingHandshak
         if (!friends || !pkt.nonce)
             return;
         SignalingMutexGuard lock;
+        bool matched = false;
         for (auto& [cid, ci] : g_connections) {
             if (!ci.locally_activated || !ci.is_initiator || ci.state != ConnState::SendingOffer ||
                 ci.peer_activated || ci.last_peer_rx_us || ci.addr != from_addr ||
@@ -1205,12 +1229,15 @@ void HandleHandshakePacket(u32 from_addr, u16 from_port, const SignalingHandshak
                 continue;
             // Reply while the reverse opening is fresh. This is not a handshake
             // acknowledgement: keep the original retry and timeout callouts.
+            matched = true;
             ci.port = from_port;
             SendActivationRequestLocked(ci);
             SendHandshakeLocked(ci, MakeHandshakeLocked(ci, HandshakeKind::Offer));
             CoopLink("answering '{}' on the return path", from_id);
             break;
         }
+        if (!matched)
+            Net::Trace::Note("connect back unmatched");
         return;
     }
 
@@ -1276,6 +1303,10 @@ void HandleHandshakePacket(u32 from_addr, u16 from_port, const SignalingHandshak
 
         if (kind == HandshakeKind::Offer) {
             if (conn_id == 0) {
+                if (friends) {
+                    ++Net::Direct::no_link;
+                    Net::Trace::Note("offer without matching link");
+                }
                 return;
             }
             ConnectionInfo& ci = g_connections[conn_id];
@@ -1427,9 +1458,11 @@ static void PS4_SYSV_ABI StepCalloutHandler(u64 arg) {
                     const auto name = OnlineIdToString(ci.online_id);
                     u32 addr = ci.addr;
                     unsigned attempt = ci.route_attempt + 1u;
+                    Net::Trace::Note("activation retry", static_cast<int>(attempt));
                     const u16 port = Friends::RetryPort(name, addr, ci.port, attempt, ci.conn_id);
                     ci.route_attempt = static_cast<u8>(attempt);
                     if (port && (port != ci.port || addr != ci.addr)) {
+                        Net::Trace::Note(addr != ci.addr ? "retry address changed" : "retry port changed");
                         ci.addr = addr;
                         ci.port = port;
                         if (!ci.route_change_logged) {
@@ -1567,8 +1600,14 @@ void HandleControlPacket(u32 from_addr, u16 from_port, const SignalingControl& p
                         break;
                     }
                 }
-                if (ctx_id == 0 ||
-                    (friends && !Friends::KnownSignalSource(from_id, from_addr, from_port))) {
+                if (ctx_id == 0) {
+                    if (friends) {
+                        ++Net::Direct::no_owner;
+                        Net::Trace::Note("activation without active owner");
+                    }
+                    return;
+                }
+                if (friends && !Friends::KnownSignalSource(from_id, from_addr, from_port)) {
                     return;
                 }
                 conn_id = AllocateConnectionIdLocked();
@@ -1586,6 +1625,7 @@ void HandleControlPacket(u32 from_addr, u16 from_port, const SignalingControl& p
                 ci.npid.handle = ci.online_id;
                 g_connections[conn_id] = std::move(ci);
                 g_npid_to_conn[MakeCtxNpIdKey(ctx_id, g_connections[conn_id].npid)] = conn_id;
+                Net::Trace::Note("incoming link created");
                 CoopLink("'{}' reached us first, from {}", from_id, CoopAddr(from_addr, from_port));
                 LOG_INFO(Lib_NpSignaling,
                          "Control: ActivationRequest from '{}' -> created answerer connection {}",

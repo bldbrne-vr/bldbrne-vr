@@ -3,7 +3,7 @@
 #pragma once
 
 // A co-op player who is down, and for how long (the user, 2026-12-14: "They should see a counter on
-// their screen for the 12 seconds. This is only for multiplayer"; 15 s since). Written by the seamless death
+// their screen for the 12 seconds. This is only for multiplayer"; 15 s, then 16 s since). Written by the seamless death
 // code on the game thread (bloodborne_seamless.cpp DeathTick), read by the VR page (a text-only
 // page, vr_page_runtime.cpp) and the flat screen's window (vk_presenter.cpp). Steady clock, ns.
 
@@ -81,7 +81,7 @@ enum class PageMode : u8 { Closed, Interactive, Countdown, Passive };
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
 }
-// Whole seconds, rounded up (15 .. 1).
+// Whole seconds, rounded up (16 .. 1).
 [[nodiscard]] inline std::string Text(s64 now, Kind kind = Current()) {
     if (kind == Kind::Boss) {
         return "You are down until the boss falls";

@@ -83,10 +83,11 @@ VrEyeCant::~VrEyeCant() {
     Shutdown();
 }
 
-bool VrEyeCant::Init(vk::Device dev, VmaAllocator alloc, bool mirror) {
+bool VrEyeCant::Init(vk::Device dev, VmaAllocator alloc, bool mirror, bool sampled) {
     Shutdown();
     device = dev;
     allocator = alloc;
+    sampled_source = sampled;
     const auto fail = [this](std::string_view what) {
         LOG_ERROR(Render_Vulkan,
                   "VR canted eyes unavailable ({}): a canted display gets the parallel eyes", what);
@@ -95,7 +96,8 @@ bool VrEyeCant::Init(vk::Device dev, VmaAllocator alloc, bool mirror) {
     };
     const std::array<vk::DescriptorSetLayoutBinding, 2> bindings{{
         {.binding = 0,
-         .descriptorType = vk::DescriptorType::eStorageImage,
+         .descriptorType = sampled ? vk::DescriptorType::eSampledImage
+                                   : vk::DescriptorType::eStorageImage,
          .descriptorCount = 1,
          .stageFlags = vk::ShaderStageFlagBits::eCompute},
         {.binding = 1,
@@ -127,10 +129,14 @@ bool VrEyeCant::Init(vk::Device dev, VmaAllocator alloc, bool mirror) {
         return fail("pipeline layout");
     }
     layout = pl;
-    // (Left-handed play only: the MIRROR build; right-handed play compiles it as always.)
+    std::vector<std::string> defines;
+    if (mirror)
+        defines.emplace_back("MIRROR");
+    if (sampled)
+        defines.emplace_back("SAMPLED_SOURCE");
     const vk::ShaderModule module =
-        Compile(HostShaders::VR_EYE_CANT_COMP, vk::ShaderStageFlagBits::eCompute, device,
-                mirror ? std::vector<std::string>{"MIRROR"} : std::vector<std::string>{});
+        TryCompile(HostShaders::VR_EYE_CANT_COMP, vk::ShaderStageFlagBits::eCompute, device,
+                   std::move(defines));
     if (!module) {
         return fail("shader");
     }
@@ -158,7 +164,7 @@ void VrEyeCant::Shutdown() {
     if (!device) {
         return;
     }
-    Collect(true);
+    Collect(nullptr);
     for (auto& eye : work) {
         for (Image& image : eye) {
             Destroy(image);
@@ -200,7 +206,8 @@ void VrEyeCant::Record(vk::CommandBuffer cmd, const Eye& eye) const {
         writes[i] = {
             .dstBinding = i,
             .descriptorCount = 1,
-            .descriptorType = vk::DescriptorType::eStorageImage,
+            .descriptorType = i == 0 && sampled_source ? vk::DescriptorType::eSampledImage
+                                                       : vk::DescriptorType::eStorageImage,
             .pImageInfo = &images[i],
         };
     }
@@ -227,24 +234,20 @@ void VrEyeCant::Record(vk::CommandBuffer cmd, const Eye& eye) const {
     cmd.dispatch((eye.dst_rect.extent.width + 7) / 8, (eye.dst_rect.extent.height + 7) / 8, 1);
 }
 
-bool VrEyeCant::TurnCopy(vk::CommandBuffer cmd, u32 eye, vk::Image src, vk::ImageView src_view,
-                         vk::Extent2D src_extent, const XrFovf& src_fov, vk::Image dst,
-                         vk::Extent2D dst_extent, const XrFovf& dst_fov,
-                         const XrQuaternionf& cant) {
-    if (!src || !dst || !PrepareCopy(eye, bool(src_view), src_extent, dst_extent)) {
-        return false;
-    }
-    RecordPreparedCopy(cmd, eye, src, src_view, src_extent, src_fov, dst, dst_extent, dst_fov, cant);
-    return true;
-}
-
 bool VrEyeCant::PrepareCopy(u32 eye, bool has_src_view, vk::Extent2D src, vk::Extent2D dst,
-                           MasterSemaphore* timeline) {
+                           MasterSemaphore& timeline) {
     if (!pipeline || eye > 1) {
         return false;
     }
-    retirement_tick = timeline ? timeline->CurrentTick() : retirement_tick + 1;
-    Collect(false, timeline);
+    retirement_tick = timeline.CurrentTick();
+    Collect(&timeline);
+    // A sampled view may become available after a fitted or immutable pair.
+    // Release the obsolete full-size staging image once its queue has finished.
+    auto& staging = work[eye][0];
+    if (has_src_view && staging.image) {
+        retired.push_back({staging, retirement_tick});
+        staging = {};
+    }
     return (has_src_view || EnsureImage(work[eye][0], src)) && EnsureImage(work[eye][1], dst);
 }
 
@@ -257,16 +260,17 @@ void VrEyeCant::RecordPreparedCopy(vk::CommandBuffer cmd, u32 eye, vk::Image src
     using L = vk::ImageLayout;
     using S = vk::PipelineStageFlagBits2;
     using A = vk::AccessFlagBits2;
+    const auto read = sampled_source ? A::eShaderSampledRead : A::eShaderStorageRead;
     // `turned` again (the last frame's copy out of it, and everything before, is ordered).
     const vk::ImageMemoryBarrier2 to_write =
         Barrier(turned.image, L::eUndefined, L::eGeneral, S::eAllCommands,
                 A::eMemoryRead | A::eMemoryWrite, S::eComputeShader, A::eShaderStorageWrite);
     if (src_view) {
-        // In place: the eye from transfer reads to storage reads, and back after the turn.
+        // In place: the eye from transfer reads to shader reads, and back after the turn.
         const std::array<vk::ImageMemoryBarrier2, 2> to_turn{
             to_write,
             Barrier(src, L::eTransferSrcOptimal, L::eGeneral, S::eAllCommands, A::eMemoryWrite,
-                    S::eComputeShader, A::eShaderStorageRead),
+                    S::eComputeShader, read),
         };
         cmd.pipelineBarrier2(
             {.imageMemoryBarrierCount = 2, .pImageMemoryBarriers = to_turn.data()});
@@ -288,7 +292,7 @@ void VrEyeCant::RecordPreparedCopy(vk::CommandBuffer cmd, u32 eye, vk::Image src
                       });
         const vk::ImageMemoryBarrier2 to_turn =
             Barrier(parallel.image, L::eTransferDstOptimal, L::eGeneral, S::eCopy,
-                    A::eTransferWrite, S::eComputeShader, A::eShaderStorageRead);
+                    A::eTransferWrite, S::eComputeShader, read);
         cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_turn});
     }
     Record(cmd, {src_view ? src_view : parallel.view, {{0, 0}, src_extent}, src_fov, turned.view,
@@ -297,7 +301,7 @@ void VrEyeCant::RecordPreparedCopy(vk::CommandBuffer cmd, u32 eye, vk::Image src
         Barrier(turned.image, L::eGeneral, L::eTransferSrcOptimal, S::eComputeShader,
                 A::eShaderStorageWrite, S::eCopy, A::eTransferRead),
         Barrier(src, L::eGeneral, L::eTransferSrcOptimal, S::eComputeShader,
-                A::eShaderStorageRead, S::eAllCommands, A::eMemoryRead),
+                read, S::eAllCommands, A::eMemoryRead),
     };
     cmd.pipelineBarrier2(
         {.imageMemoryBarrierCount = src_view ? 2u : 1u, .pImageMemoryBarriers = to_out.data()});
@@ -327,7 +331,7 @@ bool VrEyeCant::EnsureImage(Image& image, vk::Extent2D extent) {
         .samples = VK_SAMPLE_COUNT_1_BIT,
         .tiling = VK_IMAGE_TILING_OPTIMAL,
         .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                 VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                 VK_IMAGE_USAGE_TRANSFER_DST_BIT | (sampled_source ? VK_IMAGE_USAGE_SAMPLED_BIT : 0u),
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
     };
@@ -367,7 +371,7 @@ void VrEyeCant::Destroy(Image& image) {
     image = {};
 }
 
-void VrEyeCant::Collect(bool all, MasterSemaphore* timeline) {
+void VrEyeCant::Collect(MasterSemaphore* timeline) {
     if (retired.empty()) {
         return;
     }
@@ -375,7 +379,7 @@ void VrEyeCant::Collect(bool all, MasterSemaphore* timeline) {
         timeline->Refresh();
     }
     std::erase_if(retired, [&](Retired& r) {
-        if (!all && (timeline ? !timeline->IsFree(r.at) : retirement_tick - r.at < RetireCalls)) {
+        if (timeline && !timeline->IsFree(r.at)) {
             return false;
         }
         Destroy(r.image);

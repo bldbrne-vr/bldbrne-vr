@@ -89,7 +89,7 @@ template <std::size_t Capacity = 16u << 20> class ByteRing {
   const RingWake wake_mode;                                        // read-only after construction
   // Producer (A) and consumer (B) fields on separate cache lines.
   alignas(64) std::uint64_t head{}; // producer only
-  std::uint32_t pending{};
+  std::uint32_t pending{}, reserved_payload{};
   alignas(64) std::atomic<std::uint64_t> published{0};
   alignas(64) std::atomic<std::uint64_t> consumed{0};
   std::uint64_t tail{}; // consumer only, same line as consumed
@@ -270,6 +270,7 @@ public:
     const Header header{size, payload};
     std::memcpy(storage->bytes + head % Capacity, &header, sizeof(header));
     pending = size;
+    reserved_payload = payload;
     return storage->bytes + head % Capacity + sizeof(Header);
   }
   void Commit() {
@@ -279,9 +280,10 @@ public:
   // Commit after Begin(reserved) with `payload` <= reserved bytes actually written: the header
   // and the slot are shrunk to them (nothing is published before this).
   void Commit(std::uint32_t payload) {
+    // Alignment padding is not part of the promised payload.
+    if (!payload || payload > reserved_payload)
+      throw std::length_error("invalid draw packet commit size");
     const auto size = std::uint32_t((payload + sizeof(Header) + 63) & ~63u);
-    if (size > pending)
-      throw std::length_error("draw packet commit larger than its reservation");
     const Header header{size, payload};
     std::memcpy(storage->bytes + head % Capacity, &header, sizeof(header));
     pending = size;

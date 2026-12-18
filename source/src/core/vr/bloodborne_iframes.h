@@ -53,16 +53,21 @@ void IframesAttackCut(const char* what, u32 serial);
 // animation) makes the hunter invulnerable for `ms` of game time at any frame rate, as a dodge's
 // F8 bit does (core/vr/iframe_extend.h LeanGrant). `what` names the lean in the log. False when
 // the hook is not installed. Any thread (one atomic, taken by the hook's thread).
+// The initial stage grants protection silently until a full lean is accepted.
+bool IframesEarlyLeanGrant(u32 ms, const char* what);
 bool IframesLeanGrant(u32 ms, const char* what, u64 blade_hit = 0, bool continuation = false,
                       bool ordinary_full = false);
 bool IframesDuckGrant(u32 ms);
 // Request the long-lean bonus. Only the game hook can extend a still-active grant.
 void IframesExtendActiveLean(u32 ms, bool ordinary_extra = false);
 void IframesCancelBladeLean();
+// End an in-place dodge on a committed strike, preserving up to its first 80 ms.
+// A button dodge keeps its own attack rules.
+void IframesCutLean();
 // The alternative lean-to-quickstep mode asks for feedback when its Circle press is accepted.
 void IframesLeanStepPressed();
 void IframesResetLeanFeedback();
-// Positive only for a game-confirmed lean/duck update. The setting and the weapon are
+// Positive only for a game-confirmed full lean or duck. The setting and the weapon are
 // presenter-owned (core/vr/dodge_glow.h). `earned`: that update is an earned blade lean's.
 float IframesLeanGlow(bool* earned = nullptr);
 s64 IframesLeanCueNs();

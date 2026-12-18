@@ -1,0 +1,166 @@
+// SPDX-FileCopyrightText: 2026 BB-VR contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
+// Copyright (C) 2026 BB-VR contributors. Part of Bldbrne-VR (https://github.com/bldbrne-vr/bldbrne-vr).
+// Licensed, at your option, under the GNU Affero General Public License v3.0 or later
+// (LICENSES/AGPL-3.0-or-later.txt) or under the General Purpose Training License 1.0 (GPTL 1.0,
+// https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
+// and meet the conditions of the licence you choose.
+
+// Native turn warp (renderer_vulkan/vr_native_turn.h), on mask changes, per eye: the hunter's body mask
+// the warp (vr_native_turn.frag) reads, in two specialized passes:
+//   0, classify: a texel is the body when its surface point lies in a held model's box or in one
+//      of his capsules
+//      (VrLate::BodyShapes in this eye's camera frame, above the floor plane; as
+//      vr_late_classify.comp tests them);
+//   1, grow: also a texel within 12 px of a classified one whose 1/z is within 12 % of its own (the
+//      same surface): the parts of a gun or blade just outside their capsules (a pistol's far rim
+//      turned with the world, 2026-12-15). A wall behind them is much farther and stays the world.
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(constant_id = 0) const uint mask_pass = 0u;
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2DArray inv_z_tex; // 1/z, the render's size, layer = eye
+layout(set = 0, binding = 1) uniform texture2D mask_in;        // grow: the classified mask
+layout(set = 0, binding = 2, r8) uniform writeonly image2D mask_out;
+layout(set = 0, binding = 3, std140) uniform BodyCapsules {
+    vec4 floor_plane; // body points above it: dot(xyz, p) + w > 0 (xyz = 0: no floor)
+    ivec4 count;      // x: capsules, y: held models' boxes
+    vec4 caps[16];    // capsule i: [2i] = a.xyz, radius; [2i + 1] = b.xyz, behind
+    vec4 boxes[16];   // box i: [4i] = centre, [4i + 1 .. 3] = the inverse of its axes, rows
+} bc;
+
+layout(push_constant) uniform Push {
+    vec4 tan;   // the eye image's FOV: tan(left), tan(right), tan(up), tan(down)
+    vec4 crop;  // the eye image in inv_z's pixels: offset x, y, size x, y
+    ivec4 dims; // the eye image's width, height, the eye (inv_z layer), unused
+    vec4 body;  // x: 1 / the capsules' reach; y: reserved; z: same-surface 1/z tolerance
+    ivec4 rect; // half-open bounds including mask growth
+} pc;
+
+float InvZ(ivec2 p) {
+    const vec2 uv = (vec2(p) + 0.5) / vec2(pc.dims.xy);
+    const ivec2 size = textureSize(inv_z_tex, 0).xy;
+    const ivec2 w = clamp(ivec2(pc.crop.xy + uv * pc.crop.zw), ivec2(0), size - 1);
+    return texelFetch(inv_z_tex, ivec3(w, pc.dims.z), 0).r;
+}
+
+vec3 ClosestOnSegment(vec3 p, vec3 a, vec3 b) {
+    const vec3 ab = b - a;
+    const float len2 = dot(ab, ab);
+    const float t = len2 > 0.0 ? clamp(dot(p - a, ab) / len2, 0.0, 1.0) : 0.0;
+    return a + ab * t;
+}
+
+bool InCapsule(ivec2 p, float w) {
+    if (!(w > 0.0) || w < pc.body.x) {
+        return false;
+    }
+    const vec2 uv = (vec2(p) + 0.5) / vec2(pc.dims.xy);
+    const vec3 x = vec3(mix(pc.tan.x, pc.tan.y, uv.x), mix(pc.tan.z, pc.tan.w, uv.y), -1.0) / w;
+    // A held model's box (its mesh's bounds, VrHeldModel): the whole model, whatever its shape.
+    for (int i = 0; i < bc.count.y; ++i) {
+        const vec3 d = x - bc.boxes[4 * i].xyz;
+        const vec3 q = vec3(dot(bc.boxes[4 * i + 1].xyz, d), dot(bc.boxes[4 * i + 2].xyz, d),
+                            dot(bc.boxes[4 * i + 3].xyz, d));
+        if (all(lessThanEqual(abs(q), vec3(1.0)))) {
+            return true;
+        }
+    }
+    if (!(dot(bc.floor_plane.xyz, x) + bc.floor_plane.w > 0.0 ||
+          dot(bc.floor_plane.xyz, bc.floor_plane.xyz) == 0.0)) {
+        return false;
+    }
+    const float dist = length(x); // the camera at the origin
+    for (int i = 0; i < bc.count.x; ++i) {
+        const vec3 axis = ClosestOnSegment(x, bc.caps[2 * i].xyz, bc.caps[2 * i + 1].xyz);
+        if (length(x - axis) <= bc.caps[2 * i].w && dist <= length(axis) + bc.caps[2 * i + 1].w) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// One 4x9 block per 16x16 tile, relative to the active rectangle. The
+// first eight rows hold one bit per pixel. The last row holds occupancy.
+// All lanes participate at partial edges, with invalid pixels set to zero.
+shared uint bits[8];
+shared uint occupied;
+bool Classified(ivec2 p) {
+    const ivec2 local = p - pc.rect.xy;
+    const ivec2 block = (local >> 4) * ivec2(4, 9);
+    const uint lane = uint((local.y & 15) * 16 + (local.x & 15));
+    const ivec2 addr = block + ivec2((lane >> 3) & 3u, lane >> 5);
+    const uint packed = uint(texelFetch(mask_in, addr, 0).r * 255.0 + 0.5);
+    return (packed & (1u << (lane & 7u))) != 0u;
+}
+
+// Fixed offsets let the compiler fold address arithmetic and avoid
+// dynamically indexing a private direction array in the inner loop.
+bool Matches(ivec2 n, float w) {
+    return all(greaterThanEqual(n, pc.rect.xy)) && all(lessThan(n, pc.rect.zw)) &&
+           Classified(n) && abs(InvZ(n) - w) <= pc.body.z * w;
+}
+
+bool Ring(ivec2 p, float w, int r, int d) {
+    return Matches(p + ivec2( r,  0), w) || Matches(p + ivec2( d,  d), w) ||
+           Matches(p + ivec2( 0,  r), w) || Matches(p + ivec2(-d,  d), w) ||
+           Matches(p + ivec2(-r,  0), w) || Matches(p + ivec2(-d, -d), w) ||
+           Matches(p + ivec2( 0, -r), w) || Matches(p + ivec2( d, -d), w);
+}
+
+void main() {
+    const ivec2 p = pc.rect.xy + ivec2(gl_GlobalInvocationID.xy);
+    const bool valid = all(lessThan(p, pc.rect.zw));
+    const uint lane = gl_LocalInvocationIndex;
+    if (mask_pass == 0u) {
+        if (lane < 8u) bits[lane] = 0u;
+        barrier();
+        if (valid && InCapsule(p, InvZ(p))) atomicOr(bits[lane >> 5], 1u << (lane & 31u));
+        barrier();
+        const ivec2 block = ivec2(gl_WorkGroupID.xy) * ivec2(4, 9);
+        if (lane < 32u) {
+            const uint b = (bits[lane >> 2] >> (8u * (lane & 3u))) & 255u;
+            imageStore(mask_out, block + ivec2(lane & 3u, lane >> 2), vec4(float(b) / 255.0));
+        } else if (lane == 32u) {
+            uint any_hit = 0u;
+            for (int i = 0; i < 8; ++i) any_hit |= bits[i];
+            imageStore(mask_out, block + ivec2(0, 8), vec4(any_hit == 0u ? 0.0 : 1.0));
+        }
+        return;
+    }
+    if (lane == 0u) occupied = 0u;
+    barrier();
+    // A 12-pixel search reaches at most one tile away. Check 9 flags
+    // cooperatively before any expensive per-pixel depth/neighbor probes.
+    if (lane < 9u) {
+        const ivec2 tile = ivec2(gl_WorkGroupID.xy) + ivec2(lane % 3u, lane / 3u) - ivec2(1, 1);
+        const ivec2 origin = pc.rect.xy + ivec2(gl_WorkGroupSize.xy) * tile;
+        if (all(greaterThanEqual(tile, ivec2(0))) && all(lessThan(origin, pc.rect.zw)) &&
+            texelFetch(mask_in, tile * ivec2(4, 9) + ivec2(0, 8), 0).r > 0.0) {
+            atomicOr(occupied, 1u);
+        }
+    }
+    barrier();
+    if (!valid) return;
+    if (occupied == 0u) {
+        imageStore(mask_out, p, vec4(0.0));
+        return;
+    }
+    const float w = InvZ(p);
+    bool body = false;
+    if (Classified(p)) {
+        body = true;
+    } else if (w > 0.0 && w >= pc.body.x) {
+        // Share one eight-tap search across the three rings. The axial
+        // steps are 4, 8, 12 pixels and the rounded diagonals are 3, 6, 8.
+        for (int i = 1; i <= 3; ++i) {
+            if (Ring(p, w, 4 * i, min(3 * i, 8))) {
+                body = true;
+                break;
+            }
+        }
+    }
+    imageStore(mask_out, p, vec4(body ? 1.0 : 0.0));
+}

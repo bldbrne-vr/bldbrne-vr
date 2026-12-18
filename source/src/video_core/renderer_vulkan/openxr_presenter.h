@@ -31,6 +31,7 @@
 #include "video_core/renderer_vulkan/vr_stereo_warp.h"
 
 namespace Vulkan {
+namespace VrNativeTurn { struct SlotView; }
 
 class Instance;
 class MasterSemaphore;
@@ -115,7 +116,7 @@ public:
     struct StereoEyes {
         std::array<vk::Image, 2> image{};    // crop-sized (or EyeOutputExtents'),
                                              // eTransferSrcOptimal, swapchain bytes
-        // Their RGBA8 UNORM storage views (null: none; vr.ini canted_eyes reads them in place).
+        // Their raw RGBA8 UNORM views (native sampled, DIBR storage) (null: none; vr.ini canted_eyes reads them in place).
         std::array<vk::ImageView, 2> view{};
         std::array<vk::Extent2D, 2> extent{};
         std::array<EyeCrop, 2> crop{};       // where each image belongs in the render
@@ -134,6 +135,7 @@ public:
         // The late warp's source (VrStereoWarp::GetLateCapture; invalid without vr.ini
         // late_warp): while the pair is shown, the frame thread warps it again every XR frame.
         VrStereoWarp::LateCapture late{};
+        std::shared_ptr<const VrNativeTurn::SlotView> native_turn;
         vk::Format image_format{vk::Format::eUndefined};
     };
     // True while DIBR eyes are submitted with their depth (vr.ini xr_depth, the runtime has
@@ -169,7 +171,7 @@ public:
     // thread. False: nothing recorded (no eye swapchains yet, headset not visible, a swapchain
     // image not ready, VR_EYE_HANDOFF=present): the present thread copies the eyes as before.
     bool RecordStereoCopy(vk::CommandBuffer command_buffer, const StereoEyes& eyes,
-                          const VR::FrameTag& tag);
+                          const VR::FrameTag& tag, MasterSemaphore& draw_gpu);
     // ---- The late warp (vr.ini late_warp, renderer_vulkan/vr_late_warp.h) ----
     // True when the frame thread warps the shown DIBR pair again every XR frame (the setting is on
     // and its pipelines are ready); the captures must then rotate through VrStereoWarp's slots

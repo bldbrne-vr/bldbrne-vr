@@ -162,27 +162,16 @@ struct RangeSet {
 
     template <typename Func>
     void ForEachInRange(VAddr base_addr, size_t size, Func&& func) const {
-        if (m_ranges_set.empty()) {
+        if (m_ranges_set.empty() || size == 0) {
             return;
         }
-        const VAddr start_address = base_addr;
-        const VAddr end_address = start_address + size;
-        const IntervalType search_interval{start_address, end_address};
-        auto it = m_ranges_set.lower_bound(search_interval);
-        if (it == m_ranges_set.end()) {
-            return;
-        }
-        auto end_it = m_ranges_set.upper_bound(search_interval);
-        for (; it != end_it; it++) {
-            VAddr inter_addr_end = it->upper();
-            VAddr inter_addr = it->lower();
-            if (inter_addr_end > end_address) {
-                inter_addr_end = end_address;
-            }
-            if (inter_addr < start_address) {
-                inter_addr = start_address;
-            }
-            func(inter_addr, inter_addr_end);
+        // A wide search key can compare equivalent to several disjoint intervals.
+        // Some standard libraries stop at the first match. Seek one byte (at
+        // most one match), then walk forward without a second tree lookup.
+        const VAddr end = base_addr + size;
+        auto it = m_ranges_set.lower_bound(IntervalType{base_addr, base_addr + 1});
+        for (; it != m_ranges_set.end() && it->lower() < end; ++it) {
+            func(std::max(base_addr, it->lower()), std::min(end, it->upper()));
         }
     }
 

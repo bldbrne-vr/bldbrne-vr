@@ -19,6 +19,7 @@
 #include "core/vr/color_settings.h"
 #include "core/vr/dlss_model.h"
 #include "core/vr/graphics_status.h"
+#include "core/vr/native_turn.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -198,9 +199,9 @@ std::string ValueIn(const Settings &s, const Body::BodySettings &b, const Quick:
     } else if (key == "left_scheme") {
         return std::to_string(s.left_scheme); // read only: the rows' control names
     } else if (key == "snap_turn_deg") {
-        return FormatIni(s.snap_turn_deg);
+        return FormatIni(s.snap_turn_deg.Load());
     } else if (key == "smooth_turn_deg_per_s") {
-        return FormatIni(s.smooth_turn_deg_per_s);
+        return FormatIni(s.smooth_turn_deg_per_s.Load());
     } else if (key == "lockon_follow") {
         return std::to_string(s.lockon_follow);
     } else if (key == "haptic_gain") {
@@ -228,7 +229,9 @@ std::string ValueIn(const Settings &s, const Body::BodySettings &b, const Quick:
     } else if (key == "doll_respec") {
         return Bool(s.doll_respec);
     } else if (key == "late_warp_motion") {
-        return Bool(s.late_warp_motion);
+        return Bool(s.late_warp_motion.Load());
+    } else if (key == "native_turn_warp") {
+        return Bool(s.native_turn_warp.Load());
     } else if (key == "body_cutaway") {
         return Bool(b.body_cutaway);
     } else if (key == "body_mode") {
@@ -420,6 +423,10 @@ public:
             return LampShadowTierName(GetLampShadowRequest().tier);
         if (key == "graphics_config")
             return Graphics::Serialize(Graphics::Saved());
+        if (key == "native_turn_available")
+            return Bool(NativeTurn::live_available.load());
+        if (key == "native_turn_motion_forced")
+            return Bool(NativeTurn::SessionOptions().force_motion);
         if (key == "graphics_native_stereo")
             return std::getenv("VR_NATIVE_STEREO") ? "1" : "0";
         // DIBR reconstructs its centre with DLSS / FSR unless VR_DIBR_UPSCALE=0 (vr_dibr_upscale.h).

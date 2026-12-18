@@ -209,7 +209,7 @@
 // cylinders keep the old <name>_quad.png / _cyl.png), and their `layers:` / `layerdump` lines also
 // carry the full colour scale and bias (`rgba`, `bias`) and the eye visibility. Checked: imageRect
 // inside its swapchain, no UNPREMULTIPLIED_ALPHA flag, at most 16 layers in a frame, swapchains
-// created with arraySize 1 (ERROR lines). A colour swapchain may have mip levels (mipCount, the UI
+// created with one layer or two colour layers (ERROR lines). A colour swapchain may have mip levels (mipCount, the UI
 // layer's mip chain; logged with the creation, dumps read level 0); a mip chain without
 // XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT is an ERROR (it cannot be blitted down). They are counted (`ui=` in the frame
 // counts). MOCKXR_REJECT_UI=1: xrEndFrame returns XR_ERROR_LAYER_INVALID once, for the 300th frame
@@ -301,6 +301,9 @@ EXPORT void BbvrBenchmarkStartupV1() {}
 namespace {
 
 std::mutex g_mutex;
+// EndFrame records diagnostic reads from copies of swapchain metadata. Serialize
+// destruction with that entire operation, including submission of the reads.
+std::mutex g_frame_mutex;
 std::mutex g_log_mutex;
 FILE* g_log = nullptr;
 
@@ -330,6 +333,7 @@ int64_t NowNs() {
 
 struct Swapchain {
     int64_t format{};
+    uint32_t layers{1};
     uint32_t width{}, height{};
     std::vector<VkImage> images;
     std::vector<VkDeviceMemory> memory;
@@ -337,7 +341,7 @@ struct Swapchain {
     int last_released{-1};
     int acquired{-1};
     bool waited{false};
-    // MOCKXR_LATCH_MS: per image, the fence submitted at its last release (never destroyed).
+    // MOCKXR_LATCH_MS: per image, the fence submitted at its last release.
     std::vector<VkFence> release_fence;
     bool depth{false}; // a depth format (XR_KHR_composition_layer_depth)
 };
@@ -502,8 +506,9 @@ void LatchThread(VkDevice dev) {
                 continue;
             }
             std::lock_guard lk{g_fence_mutex};
-            if (g_fence_serial[check.fence[v]] != check.serial[v]) {
-                continue; // released again since: the image changed, the check is moot
+            const auto it = g_fence_serial.find(check.fence[v]);
+            if (it == g_fence_serial.end() || it->second != check.serial[v]) {
+                continue; // the swapchain was destroyed or the image was released again
             }
             ++g_latch_checked;
             if (vkGetFenceStatus(dev, check.fence[v]) != VK_SUCCESS) {
@@ -1431,6 +1436,7 @@ bool DumpAsync() {
 }
 
 struct Readback {
+    VkImage source{};
     VkBuffer buffer{};
     VkDeviceMemory memory{};
     VkCommandPool pool{};
@@ -1477,7 +1483,7 @@ void PollReadbacks() {
 // (`aspect`, in `layout` before and after) into a host buffer, `bpp` bytes per texel.
 void ReadbackImage(VkImage image, VkImageAspectFlags aspect, VkImageLayout layout,
                    const XrRect2Di& rect, uint32_t bpp,
-                   std::function<void(std::vector<uint8_t>)> done) {
+                   std::function<void(std::vector<uint8_t>)> done, uint32_t layer = 0) {
     Session& s = *g_session;
     VkDevice dev = s.vk_device;
     VkQueue queue;
@@ -1485,6 +1491,7 @@ void ReadbackImage(VkImage image, VkImageAspectFlags aspect, VkImageLayout layou
     const uint32_t width = static_cast<uint32_t>(rect.extent.width);
     const uint32_t height = static_cast<uint32_t>(rect.extent.height);
     Readback r{};
+    r.source = image;
     r.size = VkDeviceSize(width) * height * bpp;
     r.done = std::move(done);
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -1518,11 +1525,11 @@ void ReadbackImage(VkImage image, VkImageAspectFlags aspect, VkImageLayout layou
     b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.image = image;
-    b.subresourceRange = {aspect, 0, 1, 0, 1};
+    b.subresourceRange = {aspect, 0, 1, layer, 1};
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          0, 0, nullptr, 0, nullptr, 1, &b);
     VkBufferImageCopy region{};
-    region.imageSubresource = {aspect, 0, 0, 1};
+    region.imageSubresource = {aspect, 0, layer, 1};
     region.imageOffset = {rect.offset.x, rect.offset.y, 0};
     region.imageExtent = {width, height, 1};
     vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, r.buffer, 1,
@@ -1535,11 +1542,21 @@ void ReadbackImage(VkImage image, VkImageAspectFlags aspect, VkImageLayout layou
                          0, 0, nullptr, 0, nullptr, 1, &b);
     vkEndCommandBuffer(cmd);
     VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    vkCreateFence(dev, &fi, nullptr, &r.fence);
+    VkFence fence{};
+    if (vkCreateFence(dev, &fi, nullptr, &fence) == VK_SUCCESS)
+        r.fence = fence;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
-    vkQueueSubmit(queue, 1, &si, r.fence);
+    if (!r.fence || vkQueueSubmit(queue, 1, &si, r.fence) != VK_SUCCESS) {
+        // No submitted work can signal the fence.
+        vkDestroyFence(dev, r.fence, nullptr);
+        vkDestroyCommandPool(dev, r.pool, nullptr);
+        vkDestroyBuffer(dev, r.buffer, nullptr);
+        vkFreeMemory(dev, r.memory, nullptr);
+        Log("MOCKXR: readback submission failed");
+        return;
+    }
     if (DumpAsync()) {
         std::lock_guard lk{g_readback_mutex};
         g_readbacks.push_back(std::move(r));
@@ -1552,7 +1569,9 @@ void ReadbackImage(VkImage image, VkImageAspectFlags aspect, VkImageLayout layou
 // Called inside xrEndFrame (the application holds its queue lock there). Dumps only `rect`,
 // the region the compositor would show.
 void DumpImage(const Swapchain& sc, int index, XrRect2Di rect, const std::string& path,
-               const std::vector<std::array<int, 2>>& marks = {}, bool alpha = false) {
+               const std::vector<std::array<int, 2>>& marks = {}, bool alpha = false,
+               uint32_t layer = 0) {
+    if (layer >= sc.layers) return;
     rect = ClampRect(sc, rect);
     const uint32_t width = static_cast<uint32_t>(rect.extent.width);
     const uint32_t height = static_cast<uint32_t>(rect.extent.height);
@@ -1585,7 +1604,7 @@ void DumpImage(const Swapchain& sc, int index, XrRect2Di rect, const std::string
             WritePng(path, width, height, copy.data(), rgba, alpha);
             Log("dumped %s (%ux%u at %d,%d of %ux%u, fmt %lld image %d)", path.c_str(), width,
                 height, rect.offset.x, rect.offset.y, sc_w, sc_h, (long long)format, index);
-        });
+        }, layer);
 }
 
 XrRect2Di FullRect(const Swapchain& sc) {
@@ -1606,6 +1625,8 @@ void CheckProjectionView(uint32_t v, const XrCompositionLayerProjectionView& vie
     }
     const XrRect2Di& r = view.subImage.imageRect;
     const XrFovf& f = view.fov;
+    if (view.subImage.imageArrayIndex >= sc.layers && problems++ < 20)
+        Log("ERROR: view %u references layer %u of %u", v, view.subImage.imageArrayIndex, sc.layers);
     if (problems < 20 &&
         (r.offset.x < 0 || r.offset.y < 0 || r.extent.width < 1 || r.extent.height < 1 ||
          r.offset.x + r.extent.width > static_cast<int32_t>(sc.width) ||
@@ -2331,32 +2352,44 @@ XrResult XRAPI_CALL CreateSwapchain(XrSession, const XrSwapchainCreateInfo* info
         Log("ERROR: depth swapchain format %lld without DEPTH_STENCIL_ATTACHMENT usage",
             (long long)info->format);
     }
-    if (info->arraySize > 1 || (sc.depth && info->mipCount > 1)) {
-        Log("ERROR: swapchain %ux%u with arraySize %u mipCount %u (the mock makes 1 and 1)",
-            info->width, info->height, info->arraySize, info->mipCount);
+    if (!info->arraySize || info->arraySize > (sc.depth ? 1u : 2u) ||
+        (sc.depth && info->mipCount > 1)) {
+        Log("ERROR: unsupported arraySize %u or mipCount %u", info->arraySize, info->mipCount);
+        return XR_ERROR_VALIDATION_FAILURE;
     }
+    sc.layers = info->arraySize;
     const uint32_t mips = sc.depth ? 1u : std::max(info->mipCount, 1u);
     if (mips > 1 && (info->usageFlags & XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT) == 0) {
         Log("ERROR: swapchain %ux%u with %u mip levels without TRANSFER_SRC usage", info->width,
             info->height, mips);
     }
+    const auto failed = [&](const char* operation) {
+        Log("%s failed for swapchain %ux%u", operation, sc.width, sc.height);
+        for (VkImage image : sc.images)
+            vkDestroyImage(s.vk_device, image, nullptr);
+        for (VkDeviceMemory memory : sc.memory)
+            vkFreeMemory(s.vk_device, memory, nullptr);
+        return XR_ERROR_RUNTIME_FAILURE;
+    };
     for (int i = 0; i < 3; ++i) {
         VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        // Native turn rendering attaches a UNORM view of the sRGB swapchain.
+        if (info->usageFlags & XR_SWAPCHAIN_USAGE_MUTABLE_FORMAT_BIT)
+            ci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
         ci.imageType = VK_IMAGE_TYPE_2D;
         ci.format = static_cast<VkFormat>(info->format);
         ci.extent = {info->width, info->height, 1};
         ci.mipLevels = mips;
-        ci.arrayLayers = 1;
+        ci.arrayLayers = sc.layers;
         ci.samples = VK_SAMPLE_COUNT_1_BIT;
         ci.usage = (sc.depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
                              : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
                    VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         VkImage image;
-        if (vkCreateImage(s.vk_device, &ci, nullptr, &image) != VK_SUCCESS) {
-            Log("vkCreateImage failed");
-            return XR_ERROR_RUNTIME_FAILURE;
-        }
+        if (vkCreateImage(s.vk_device, &ci, nullptr, &image) != VK_SUCCESS)
+            return failed("vkCreateImage");
+        sc.images.push_back(image);
         VkMemoryRequirements req;
         vkGetImageMemoryRequirements(s.vk_device, image, &req);
         VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -2364,26 +2397,17 @@ XrResult XRAPI_CALL CreateSwapchain(XrSession, const XrSwapchainCreateInfo* info
         ai.memoryTypeIndex = FindMemoryType(s.vk_physical, req.memoryTypeBits,
                                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         VkDeviceMemory mem;
-        vkAllocateMemory(s.vk_device, &ai, nullptr, &mem);
-        vkBindImageMemory(s.vk_device, image, mem, 0);
-        sc.images.push_back(image);
+        if (vkAllocateMemory(s.vk_device, &ai, nullptr, &mem) != VK_SUCCESS)
+            return failed("vkAllocateMemory");
         sc.memory.push_back(mem);
+        if (vkBindImageMemory(s.vk_device, image, mem, 0) != VK_SUCCESS)
+            return failed("vkBindImageMemory");
     }
     *out = NewHandle<XrSwapchain>();
     std::lock_guard lk{g_mutex};
     g_swapchains[*out] = std::move(sc);
     Log("xrCreateSwapchain %ux%u format %lld%s", info->width, info->height,
         (long long)info->format, mips > 1 ? (" mips " + std::to_string(mips)).c_str() : "");
-    return XR_SUCCESS;
-}
-XrResult XRAPI_CALL DestroySwapchain(XrSwapchain h) {
-    std::lock_guard lk{g_mutex};
-    auto& sc = g_swapchains[h];
-    for (size_t i = 0; i < sc.images.size(); ++i) {
-        vkDestroyImage(g_session->vk_device, sc.images[i], nullptr);
-        vkFreeMemory(g_session->vk_device, sc.memory[i], nullptr);
-    }
-    g_swapchains.erase(h);
     return XR_SUCCESS;
 }
 XrResult XRAPI_CALL EnumerateSwapchainImages(XrSwapchain h, uint32_t cap, uint32_t* count,
@@ -2422,32 +2446,44 @@ XrResult XRAPI_CALL ReleaseSwapchainImage(XrSwapchain h, const XrSwapchainImageR
         Log("ERROR: release without acquire/wait");
         return XR_ERROR_CALL_ORDER_INVALID;
     }
-    sc.last_released = sc.acquired;
-    sc.acquired = -1;
-    sc.waited = false;
     if (LatchNs() > 0) {
         // The application holds its queue lock across the release (XR_KHR_vulkan_enable): a
         // fence submitted now signals once all GPU work queued before the release is done.
         Session& s = *g_session;
-        const size_t i = static_cast<size_t>(sc.last_released);
+        const size_t i = static_cast<size_t>(sc.acquired);
         std::lock_guard fl{g_fence_mutex};
         if (sc.release_fence.size() != sc.images.size()) {
             sc.release_fence.assign(sc.images.size(), VK_NULL_HANDLE);
         }
         if (sc.release_fence[i] == VK_NULL_HANDLE) {
             VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-            vkCreateFence(s.vk_device, &fi, nullptr, &sc.release_fence[i]);
+            VkFence fence{};
+            if (vkCreateFence(s.vk_device, &fi, nullptr, &fence) != VK_SUCCESS)
+                return XR_ERROR_RUNTIME_FAILURE;
+            sc.release_fence[i] = fence;
         } else {
             // A fence still pending from the previous release (the GPU is far behind) is waited
             // for before it can be reused.
-            vkWaitForFences(s.vk_device, 1, &sc.release_fence[i], VK_TRUE, UINT64_MAX);
-            vkResetFences(s.vk_device, 1, &sc.release_fence[i]);
+            const auto* fence = &sc.release_fence[i];
+            if (vkWaitForFences(s.vk_device, 1, fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS ||
+                vkResetFences(s.vk_device, 1, fence) != VK_SUCCESS)
+                return XR_ERROR_RUNTIME_FAILURE;
         }
         VkQueue queue;
         vkGetDeviceQueue(s.vk_device, s.queue_family, s.queue_index, &queue);
-        vkQueueSubmit(queue, 0, nullptr, sc.release_fence[i]);
+        if (vkQueueSubmit(queue, 0, nullptr, sc.release_fence[i]) != VK_SUCCESS) {
+            g_fence_serial.erase(sc.release_fence[i]);
+            vkDestroyFence(s.vk_device, sc.release_fence[i], nullptr);
+            sc.release_fence[i] = VK_NULL_HANDLE;
+            return XR_ERROR_RUNTIME_FAILURE;
+        }
         g_fence_serial[sc.release_fence[i]] = ++g_release_serial;
     }
+    // Failed latch setup leaves the last displayed image and the outstanding
+    // acquire/wait intact. The caller can retry this release without reacquiring.
+    sc.last_released = sc.acquired;
+    sc.acquired = -1;
+    sc.waited = false;
     return XR_SUCCESS;
 }
 
@@ -2522,6 +2558,18 @@ constexpr uint32_t SigSamples = 64;
 constexpr uint32_t SigOffset = AssocOffset + AssocSamples * 4;
 constexpr uint32_t StampBufferBytes = SigOffset + SigSamples * 4;
 
+// Only submit a diagnostic read if we can also track its completion.
+bool PrepareReadFence(VkDevice dev, VkFence& fence) {
+    if (fence)
+        return vkResetFences(dev, 1, &fence) == VK_SUCCESS;
+    VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence created{};
+    if (vkCreateFence(dev, &info, nullptr, &created) != VK_SUCCESS)
+        return false;
+    fence = created;
+    return true;
+}
+
 struct StampSlot {
     VkBuffer buffer{};
     VkDeviceMemory memory{};
@@ -2530,6 +2578,7 @@ struct StampSlot {
     VkFence fence{};
     bool busy{false};
     uint64_t frame{};
+    XrSwapchain sources[2]{};
     int image[2]{};
     bool assoc[AssocSamples]{}; // the sample landed inside the submitted image
 };
@@ -2579,7 +2628,8 @@ void FinishStamp(Session& s, StampSlot& slot, bool wait) {
         return;
     }
     if (wait) {
-        vkWaitForFences(s.vk_device, 1, &slot.fence, VK_TRUE, UINT64_MAX);
+        if (vkWaitForFences(s.vk_device, 1, &slot.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+            return;
     } else if (vkGetFenceStatus(s.vk_device, slot.fence) != VK_SUCCESS) {
         return;
     }
@@ -2680,8 +2730,6 @@ void QueueStampRead(Session& s, const XrCompositionLayerProjection& p, int64_t d
             cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
             cai.commandBufferCount = 1;
             vkAllocateCommandBuffers(dev, &cai, &slot.cmd);
-            VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-            vkCreateFence(dev, &fi, nullptr, &slot.fence);
         }
         r.ready = true;
     }
@@ -2696,7 +2744,9 @@ void QueueStampRead(Session& s, const XrCompositionLayerProjection& p, int64_t d
     auto& slot = r.slots[r.next];
     r.next = (r.next + 1) % r.slots.size();
     FinishStamp(s, slot, true);
-    vkResetFences(dev, 1, &slot.fence);
+    if (slot.busy || !PrepareReadFence(dev, slot.fence))
+        return;
+    slot.sources[0] = slot.sources[1] = XR_NULL_HANDLE;
     vkResetCommandBuffer(slot.cmd, 0);
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     vkBeginCommandBuffer(slot.cmd, &begin);
@@ -2706,6 +2756,9 @@ void QueueStampRead(Session& s, const XrCompositionLayerProjection& p, int64_t d
             std::lock_guard lk{g_mutex};
             sc = g_swapchains[p.views[v].subImage.swapchain];
         }
+        const uint32_t layer = p.views[v].subImage.imageArrayIndex;
+        if (layer >= sc.layers) continue;
+        slot.sources[v] = p.views[v].subImage.swapchain;
         slot.image[v] = sc.last_released;
         const XrRect2Di rect = ClampRect(sc, p.views[v].subImage.imageRect);
         if (v == 0) {
@@ -2722,13 +2775,13 @@ void QueueStampRead(Session& s, const XrCompositionLayerProjection& p, int64_t d
         b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         b.image = sc.images[sc.last_released];
-        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, layer, 1};
         vkCmdPipelineBarrier(slot.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
         std::vector<VkBufferImageCopy> regions;
         VkBufferImageCopy region{};
         region.bufferOffset = v * StampViewBytes;
-        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, layer, 1};
         region.imageOffset = {rect.offset.x, rect.offset.y + rect.extent.height - 16, 0};
         region.imageExtent = {64, 16, 1};
         regions.push_back(region);
@@ -2736,7 +2789,7 @@ void QueueStampRead(Session& s, const XrCompositionLayerProjection& p, int64_t d
             for (uint32_t i = 0; i < SigSamples; ++i) {
                 VkBufferImageCopy sample{};
                 sample.bufferOffset = SigOffset + i * 4;
-                sample.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                sample.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, layer, 1};
                 sample.imageOffset = {
                     rect.offset.x + static_cast<int32_t>(rect.extent.width *
                                                          (0.2f + 0.6f * ((i % 8) + 0.5f) / 8.0f)),
@@ -2759,7 +2812,7 @@ void QueueStampRead(Session& s, const XrCompositionLayerProjection& p, int64_t d
                 slot.assoc[i] = true;
                 VkBufferImageCopy sample{};
                 sample.bufferOffset = AssocOffset + i * 4;
-                sample.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                sample.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, layer, 1};
                 sample.imageOffset = {x, y, 0};
                 sample.imageExtent = {1, 1, 1};
                 regions.push_back(sample);
@@ -2780,8 +2833,7 @@ void QueueStampRead(Session& s, const XrCompositionLayerProjection& p, int64_t d
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &slot.cmd;
-    vkQueueSubmit(queue, 1, &si, slot.fence);
-    slot.busy = true;
+    slot.busy = vkQueueSubmit(queue, 1, &si, slot.fence) == VK_SUCCESS;
     slot.frame = s.projection_frames;
 }
 
@@ -2852,7 +2904,8 @@ void FinishTrack(Session& s, TrackSlot& slot, bool wait) {
         return;
     }
     if (wait) {
-        vkWaitForFences(s.vk_device, 1, &slot.fence, VK_TRUE, UINT64_MAX);
+        if (vkWaitForFences(s.vk_device, 1, &slot.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+            return;
     } else if (vkGetFenceStatus(s.vk_device, slot.fence) != VK_SUCCESS) {
         return;
     }
@@ -2953,8 +3006,6 @@ void QueueTrackRead(Session& s, const XrCompositionLayerProjection& p, int64_t d
             cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
             cai.commandBufferCount = 1;
             vkAllocateCommandBuffers(dev, &cai, &slot.cmd);
-            VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-            vkCreateFence(dev, &fi, nullptr, &slot.fence);
         }
         r.ready = true;
     }
@@ -2968,6 +3019,8 @@ void QueueTrackRead(Session& s, const XrCompositionLayerProjection& p, int64_t d
     auto& slot = r.slots[r.next];
     r.next = (r.next + 1) % r.slots.size();
     FinishTrack(s, slot, true);
+    if (slot.busy || !PrepareReadFence(dev, slot.fence))
+        return;
     Swapchain sc;
     {
         std::lock_guard lk{g_mutex};
@@ -3014,7 +3067,6 @@ void QueueTrackRead(Session& s, const XrCompositionLayerProjection& p, int64_t d
         region.imageExtent = {static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0), 1};
         regions.push_back(region);
     }
-    vkResetFences(dev, 1, &slot.fence);
     vkResetCommandBuffer(slot.cmd, 0);
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     vkBeginCommandBuffer(slot.cmd, &begin);
@@ -3044,8 +3096,60 @@ void QueueTrackRead(Session& s, const XrCompositionLayerProjection& p, int64_t d
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &slot.cmd;
-    vkQueueSubmit(queue, 1, &si, slot.fence);
-    slot.busy = true;
+    slot.busy = vkQueueSubmit(queue, 1, &si, slot.fence) == VK_SUCCESS;
+}
+
+XrResult XRAPI_CALL DestroySwapchain(XrSwapchain h) {
+    std::lock_guard frame_lock{g_frame_mutex};
+    std::lock_guard lk{g_mutex};
+    const auto it = g_swapchains.find(h);
+    if (it == g_swapchains.end())
+        return XR_ERROR_HANDLE_INVALID;
+    const auto& sc = it->second;
+    const auto dev = g_session->vk_device;
+    // Application fences precede the mock compositor's reads. Wait only for
+    // diagnostics that reference these images, never for the entire device.
+    const auto retired = [dev](VkFence fence) {
+        const auto result = vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX);
+        return result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST;
+    };
+    if (DumpAsync()) {
+        std::lock_guard reads{g_readback_mutex};
+        for (const auto& r : g_readbacks) {
+            if (std::find(sc.images.begin(), sc.images.end(), r.source) != sc.images.end() &&
+                !retired(r.fence))
+                return XR_ERROR_RUNTIME_FAILURE;
+        }
+    }
+    PollReadbacks();
+    // Keep the diagnostics in their rings for normal in-order decoding.
+    for (const auto& slot : Stamps().slots) {
+        if (slot.busy && (slot.sources[0] == h || slot.sources[1] == h) && !retired(slot.fence))
+            return XR_ERROR_RUNTIME_FAILURE;
+    }
+    for (const auto& slot : Tracks().slots) {
+        if (slot.busy && slot.view.subImage.swapchain == h && !retired(slot.fence))
+            return XR_ERROR_RUNTIME_FAILURE;
+    }
+    if (!sc.release_fence.empty()) {
+        std::lock_guard fl{g_fence_mutex};
+        for (VkFence fence : sc.release_fence) {
+            if (fence && !retired(fence))
+                return XR_ERROR_RUNTIME_FAILURE;
+        }
+        // Invalidate queued latch checks under the same lock as their status query.
+        for (VkFence fence : sc.release_fence) {
+            if (!fence) continue;
+            g_fence_serial.erase(fence);
+            vkDestroyFence(dev, fence, nullptr);
+        }
+    }
+    for (size_t i = 0; i < sc.images.size(); ++i) {
+        vkDestroyImage(dev, sc.images[i], nullptr);
+        vkFreeMemory(dev, sc.memory[i], nullptr);
+    }
+    g_swapchains.erase(it);
+    return XR_SUCCESS;
 }
 
 // The colour scale chained to a layer (1,1,1,1 without one).
@@ -3198,7 +3302,7 @@ void DumpLayers(const XrFrameEndInfo* info, const char* dump_dir, const std::str
                 if (sc.last_released >= 0) {
                     DumpImage(sc, sc.last_released, p->views[v].subImage.imageRect,
                               prefix + (overlay ? "_ovl" : "") + (v == 0 ? "_L.png" : "_R.png"),
-                              {}, overlay);
+                              {}, overlay, p->views[v].subImage.imageArrayIndex);
                 }
                 if (const auto* d = overlay ? nullptr : ViewDepth(p->views[v])) {
                     DumpDepth(*d, prefix + (v == 0 ? "_depth_L.png" : "_depth_R.png"),
@@ -4366,7 +4470,7 @@ void DumpOverlay(const XrCompositionLayerProjection& p, int64_t display_time,
         Log("%s eye %u%s", label.c_str(), v, ViewText(p.views[v], v, display_time).c_str());
         if (sc.last_released >= 0) {
             DumpImage(sc, sc.last_released, rect, path_prefix + (v == 0 ? "_L.png" : "_R.png"),
-                      marks, true);
+                      marks, true, p.views[v].subImage.imageArrayIndex);
         }
     }
 }
@@ -4530,6 +4634,7 @@ bool BenchmarkStartupEnabled() {
 }
 
 XrResult XRAPI_CALL EndFrame(XrSession, const XrFrameEndInfo* info) {
+    std::lock_guard frame_lock{g_frame_mutex};
     if (StopFrameRefused("xrEndFrame")) {
         return XR_ERROR_SESSION_NOT_RUNNING;
     }
@@ -4879,7 +4984,9 @@ XrResult EndFrameInWorld(const XrFrameEndInfo* info) {
                         }
                         const size_t i = static_cast<size_t>(it->second.last_released);
                         check.fence[v] = it->second.release_fence[i];
-                        check.serial[v] = g_fence_serial[check.fence[v]];
+                        const auto serial = g_fence_serial.find(check.fence[v]);
+                        if (serial != g_fence_serial.end())
+                            check.serial[v] = serial->second;
                     }
                 }
                 std::lock_guard lk{g_latch_mutex};
@@ -4928,7 +5035,7 @@ XrResult EndFrameInWorld(const XrFrameEndInfo* info) {
                             DumpImage(sc, sc.last_released, p->views[v].subImage.imageRect,
                                       std::string(dump_dir) + "/" + seg_name +
                                           (v == 0 ? "_L.png" : "_R.png"),
-                                      marks);
+                                      marks, false, p->views[v].subImage.imageArrayIndex);
                         }
                         if (overlay != nullptr) {
                             DumpOverlay(*overlay, info->displayTime,
@@ -4986,7 +5093,7 @@ XrResult EndFrameInWorld(const XrFrameEndInfo* info) {
                     DumpImage(sc, sc.last_released, rect,
                               std::string(dump_dir) + "/eye" + std::to_string(s.dumps) + "_" +
                                   (v == 0 ? "L" : "R") + ".png",
-                              marks);
+                              marks, false, p->views[v].subImage.imageArrayIndex);
                     if (const auto* d = ViewDepth(p->views[v])) {
                         DumpDepth(*d,
                                   std::string(dump_dir) + "/eye" + std::to_string(s.dumps) +
