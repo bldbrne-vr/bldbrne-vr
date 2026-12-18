@@ -2494,9 +2494,11 @@ void Scheduler::SubmitLocked(SubmitInfo info, u64 signal_value) {
     const vk::Semaphore timeline = master_semaphore.Handle();
     info.AddSignal(timeline, signal_value);
 
+    // Every wait at every stage (upstream #5231): colour output alone left fragment shaders that
+    // read the waited image as a texture uncovered.
     std::array<vk::PipelineStageFlags, 4> wait_stage_masks = {
         vk::PipelineStageFlagBits::eAllCommands,
-        vk::PipelineStageFlagBits::eColorAttachmentOutput,
+        vk::PipelineStageFlagBits::eAllCommands,
         vk::PipelineStageFlagBits::eAllCommands,
         vk::PipelineStageFlagBits::eAllCommands,
     };

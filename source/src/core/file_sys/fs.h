@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
+// SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -83,6 +83,7 @@ public:
     /// Returns true if the guest path resolves to a directory in any
     /// backend of the mount stack.
     bool IsDirectory(std::string_view guest_path);
+    bool Stat(std::string_view guest_path, FileStat& out);
 
     /// Opens the guest path through the mount's backend stack. Returns
     /// nullptr when the path does not exist or the caller requested
@@ -101,17 +102,32 @@ public:
     // Bounded read from the mounted patch/base, bypassing the mod overlay.
     std::optional<std::vector<u8>> ReadGameAsset(std::string_view relative, u64 max_size);
 
+    /// Normalizes and validates a guest path (resolves dot and dot-dot components).
+    static std::optional<std::string> SanitizeGuestPath(std::string_view path);
+
+    /// Invalidates path and case caches for the given guest path or all caches if empty.
+    void InvalidateCache(std::string_view guest_path = "");
     // The mount found is shared with the caller: it stays whole while the caller reads it, also
     // when another thread mounts or unmounts meanwhile (a save's folder goes as the save closes).
     std::shared_ptr<const MntPair> GetMountFromHostPath(const std::string& host_path) {
+        // Whole path components only (upstream #5568).
+        const auto host_norm = std::filesystem::path(host_path).generic_string();
         std::scoped_lock lock{m_mutex};
         const auto it = std::ranges::find_if(m_mnt_pairs, [&](const auto& mount) {
-            return host_path.starts_with(std::string{fmt::UTF(mount->host_path.u8string()).data});
+            const auto mnt_host = mount->host_path.generic_string();
+            return host_norm == mnt_host || host_norm.starts_with(mnt_host + "/");
         });
         return it == m_mnt_pairs.end() ? nullptr : *it;
     }
 
-    std::shared_ptr<const MntPair> GetMount(const std::string& guest_path) {
+    std::shared_ptr<const MntPair> GetMount(std::string_view guest_path) {
+        // Dot-dot and double slashes resolved first (upstream #5207).
+        std::string normalized;
+        if (guest_path.find("..") != std::string_view::npos ||
+            guest_path.find("//") != std::string_view::npos) {
+            normalized = std::filesystem::path(guest_path).lexically_normal().generic_string();
+            guest_path = normalized;
+        }
         std::scoped_lock lock{m_mutex};
         const auto it = std::ranges::find_if(m_mnt_pairs, [&](const auto& mount) {
             // When doing starts-with check, add a trailing slash to make sure we don't match
@@ -125,6 +141,7 @@ public:
     }
 
 private:
+    std::vector<std::string> CollectChildMountSegments(std::string_view dir);
     std::vector<std::shared_ptr<const MntPair>> m_mnt_pairs;
     std::vector<std::filesystem::path> path_parts;
     tsl::robin_map<std::filesystem::path, std::filesystem::path> path_cache;
@@ -182,6 +199,10 @@ struct File {
         return handle ? handle->Flush() : false;
     }
 
+    bool IsReadOnly() const {
+        return handle ? handle->IsReadOnly() : false;
+    }
+
     bool IsWriteOnly() const {
         return handle ? handle->IsWriteOnly() : false;
     }
@@ -200,6 +221,7 @@ public:
     void DeleteHandle(int d);
     File* GetFile(int d);
     File* GetSocket(int d);
+    std::vector<int> GetSocketHandles();
     File* GetEpoll(int d);
     File* GetResolver(int d);
     File* GetFile(const std::filesystem::path& host_name);
@@ -209,6 +231,7 @@ public:
     int CountOpen(std::string_view guest_prefix);
 
     void CreateStdHandles();
+    void FlushAll();
 
 private:
     std::vector<File*> m_files;

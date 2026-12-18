@@ -387,6 +387,20 @@ void NpHandler::FailPendingRequests(s32 user_id, s32 error_code) {
             }
         }
     }
+    {
+        std::lock_guard lock(m_mutex_pending_lookup);
+        for (auto it = m_pending_lookup.begin(); it != m_pending_lookup.end();) {
+            if (it->second.user_id == user_id) {
+                if (it->second.on_result) {
+                    it->second.on_result(error_code, 0, {});
+                }
+                it = m_pending_lookup.erase(it);
+                ++failed;
+            } else {
+                ++it;
+            }
+        }
+    }
     if (failed > 0) {
         LOG_WARNING(NpHandler, "user_id={} failed {} pending request(s) with {:#x}", user_id,
                     failed, static_cast<u32>(error_code));
@@ -654,9 +668,11 @@ bool NpHandler::SendSessionInvitation(s32 user_id, const std::string& session_id
     return true;
 }
 
-void NpHandler::PostSessionInvitationEvent(const std::string& session_id,
+void NpHandler::PostSessionInvitationEvent(s32 user_id, const std::string& session_id,
                                            const std::string& invitation_id,
-                                           const std::string& accepter_online_id) {
+                                           const std::string& accepter_online_id,
+                                           const std::string& inviter_online_id,
+                                           OrbisNpAccountId inviter_account_id) {
     using Libraries::InvitationDialog::ORBIS_NP_SESSION_INVITATION_EVENT_FLAG_INVITATION;
     using Libraries::InvitationDialog::OrbisNpSessionInvitationEventParam;
 
@@ -673,12 +689,19 @@ void NpHandler::PostSessionInvitationEvent(const std::string& session_id,
     } else {
         param->flag = 0; // join from session info (no invitation id in the push)
     }
-    std::strncpy(param->onlineId.data, accepter_online_id.c_str(),
-                 sizeof(param->onlineId.data) - 1);
+    // data[16] is followed by its own 'term' byte, so a full 16-char online id must not be cut.
+    std::strncpy(param->onlineId.data, accepter_online_id.c_str(), sizeof(param->onlineId.data));
+    param->userId = user_id;
+    std::strncpy(param->referralOnlineId.data, inviter_online_id.c_str(),
+                 sizeof(param->referralOnlineId.data));
+    param->referralAccountId = inviter_account_id;
 
     Libraries::SystemService::PushSystemServiceEvent(event);
-    LOG_INFO(NpHandler, "Posted SESSION_INVITATION session='{}' flag={} onlineId='{}'", session_id,
-             param->flag, accepter_online_id);
+    LOG_INFO(NpHandler,
+             "Posted SESSION_INVITATION user_id={} session='{}' invitation='{}' flag={} "
+             "onlineId='{}' referral='{}'({})",
+             user_id, session_id, invitation_id, param->flag, accepter_online_id, inviter_online_id,
+             inviter_account_id);
 }
 
 std::vector<NpHandler::PendingInvitation> NpHandler::GetPendingInvitations(s32 user_id) const {
@@ -728,7 +751,8 @@ bool NpHandler::AcceptSessionInvitation(s32 user_id, const std::string& invitati
     }
     // Raise the join event now that the user has explicitly accepted (via the RECV dialog or the
     // emulator's system-UI equivalent).
-    PostSessionInvitationEvent(inv.session_id, invitation_id, inv.to_npid);
+    PostSessionInvitationEvent(user_id, inv.session_id, invitation_id, inv.to_npid, inv.from_npid,
+                               inv.from_account_id);
     // Consume it server-side (PUT usedFlag=true).
     const std::string base_url = EmulatorSettings.GetShadNetWebApiServer();
     const std::string token = GetBearerToken(user_id);
@@ -888,6 +912,27 @@ void NpHandler::OnWebApiPushEvent(s32 user_id, const ShadNet::NotifyWebApiPushEv
         SetNpOnlineId(ev.toOnlineId, n.toNpid);
     }
     ev.extdData = n.extdData; // extended-data (key,value) pairs -> dispatched as pExtdData
+    // Account ids for pFrom/pTo.
+    ev.toAccountId = n.toAccountId != 0 ? n.toAccountId : GetAccountId(user_id);
+    ev.fromAccountId = n.fromAccountId;
+    if (ev.fromAccountId == 0) {
+        for (const auto& kv : n.extdData) {
+            if (kv.first == "fromAccountId") {
+                ev.fromAccountId = std::strtoull(kv.second.c_str(), nullptr, 10);
+                break;
+            }
+        }
+    }
+    if (ev.toAccountId != 0) {
+        ev.hasTo = true;
+        if (n.toNpid.empty()) {
+            // e.g. friendlist events carry no toNpid; the recipient is still us.
+            std::lock_guard lock(m_mutex_clients);
+            if (const auto it = m_np_ids.find(user_id); it != m_np_ids.end()) {
+                std::memcpy(ev.toOnlineId.data, it->second.handle.data, sizeof(ev.toOnlineId.data));
+            }
+        }
+    }
     NpWebApi::EnqueuePushEvent(ev);
 
     // Also surface a SESSION_INVITATION system-service event for titles that watch it instead of
@@ -913,7 +958,9 @@ void NpHandler::OnWebApiPushEvent(s32 user_id, const ShadNet::NotifyWebApiPushEv
                                            return p.invitation_id == invitation_id;
                                        }),
                         v.end());
-                v.push_back({session_id, invitation_id, n.fromNpid, n.toNpid, valid_until});
+                PendingInvitation inv{session_id, invitation_id, n.fromNpid, n.toNpid, valid_until};
+                inv.from_account_id = ev.fromAccountId;
+                v.push_back(std::move(inv));
             }
             // ORBIS_SYSTEM_SERVICE_EVENT_SESSION_INVITATION is a *join* event: it
             // fires only after the user explicitly accepts, via the game-opened invitation dialog
@@ -2180,6 +2227,54 @@ s32 NpHandler::TusSetMultiSlotVariable(s32 user_id, s32 service_label, const std
     return ORBIS_OK;
 }
 
+s32 NpHandler::TssGetData(s32 user_id, s32 service_label, s32 slotId, bool hasOffset, u64 offset,
+                          bool hasLastByte, u64 lastByte, bool hasIfParam, s32 ifType,
+                          u64 ifLastModified, NpTus::OrbisNpTssDataStatus* statusOut, void* dataOut,
+                          u64 dataCap, std::shared_ptr<NpTus::TusRequestCtx> ctx,
+                          u64* contentLengthOut) {
+    std::shared_ptr<ShadNet::ShadNetClient> client;
+    {
+        std::lock_guard lock(m_mutex_clients);
+        auto it = m_clients.find(user_id);
+        if (it == m_clients.end()) {
+            return ORBIS_NP_ERROR_SIGNED_OUT;
+        }
+        client = it->second;
+    }
+    shadnet::TssGetDataRequest proto;
+    proto.set_slotid(slotId);
+    if (hasOffset) {
+        proto.set_hasoffset(true);
+        proto.set_offset(offset);
+    }
+    if (hasLastByte) {
+        proto.set_haslastbyte(true);
+        proto.set_lastbyte(lastByte);
+    }
+    if (hasIfParam) {
+        proto.set_hasifparam(true);
+        proto.set_iftype(ifType);
+        proto.set_iflastmodified(ifLastModified);
+    }
+    const std::string com_id = GetNpCommId(service_label);
+    if (!IsValidNpCommId(com_id)) {
+        return ORBIS_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
+    }
+    const u64 pkt_id = client->SubmitRequest(ShadNet::CommandType::TssGetData,
+                                             BuildTusPayload(com_id, proto.SerializeAsString()));
+    std::lock_guard lock(m_mutex_pending_tus);
+    PendingTusRequest p;
+    p.req = std::move(ctx);
+    p.cmd = ShadNet::CommandType::TssGetData;
+    p.user_id = user_id;
+    p.tssStatusOut = statusOut;
+    p.tssContentLengthOut = contentLengthOut;
+    p.dataOut = dataOut;
+    p.dataCap = dataCap;
+    m_pending_tus.emplace(pkt_id, std::move(p));
+    return ORBIS_OK;
+}
+
 s32 NpHandler::TusGetData(s32 user_id, s32 service_label, const std::string& ownerNpId,
                           const std::string& virtualUser, s64 ownerAccountId, s32 slotId,
                           NpTus::OrbisNpTusDataStatusA* statusAOut, u64 statusCap, void* dataOut,
@@ -2729,9 +2824,254 @@ void NpHandler::OnAsyncReply(ShadNet::ShadNetClient* source, s32 user_id, ShadNe
         NpMatching2::OnMatchingReply(source, cmd, pkt_id, error, body);
     } else if (cmd_val >= 201 && cmd_val <= 300) {
         OnTusReply(user_id, cmd, pkt_id, error, body);
+    } else if (cmd_val >= 301 && cmd_val <= 400) {
+        OnTrophyReply(user_id, cmd, pkt_id, error, body);
+    } else if (cmd == ShadNet::CommandType::LookupOnlineId) {
+        OnLookupReply(user_id, cmd, pkt_id, error, body);
     } else {
         OnScoreReply(user_id, cmd, pkt_id, error, body);
     }
+}
+
+void NpHandler::ReportTrophyUnlock(s32 user_id, s32 service_label, s32 trophy_id, u64 timestamp) {
+    std::shared_ptr<ShadNet::ShadNetClient> client;
+    {
+        std::lock_guard lock(m_mutex_clients);
+        auto it = m_clients.find(user_id);
+        if (it == m_clients.end()) {
+            LOG_DEBUG(NpHandler, "ReportTrophyUnlock: no shadNet session for user_id={}; skipping",
+                      user_id);
+            return;
+        }
+        client = it->second;
+    }
+    if (!client) {
+        LOG_DEBUG(NpHandler, "ReportTrophyUnlock: null client for user_id={}; skipping", user_id);
+        return;
+    }
+    if (!client->IsAuthenticated()) {
+        LOG_WARNING(NpHandler, "ReportTrophyUnlock: not authenticated; trophy {} not mirrored",
+                    trophy_id);
+        return;
+    }
+    if (!client->IsTrophiesEnabled()) {
+        LOG_WARNING(NpHandler,
+                    "ReportTrophyUnlock: server has not advertised trophy support; trophy {} "
+                    "not mirrored",
+                    trophy_id);
+        return;
+    }
+
+    const std::string com_id = GetNpCommId(service_label);
+    if (!IsValidNpCommId(com_id)) {
+        LOG_WARNING(NpHandler,
+                    "ReportTrophyUnlock: no valid NP Communication ID for service_label={}; "
+                    "skipping trophy {}",
+                    service_label, trophy_id);
+        return;
+    }
+
+    const u64 pkt_id = client->UnlockTrophy(com_id, trophy_id, timestamp);
+    LOG_INFO(NpHandler, "ReportTrophyUnlock: user_id={} trophy={} com_id='{}' pkt_id={}", user_id,
+             trophy_id, com_id, pkt_id);
+}
+
+void NpHandler::SyncTrophies(
+    s32 user_id, s32 service_label, const std::vector<std::pair<s32, u64>>& local_trophies,
+    std::function<void(const std::vector<std::pair<s32, u64>>&)> on_merged) {
+    std::shared_ptr<ShadNet::ShadNetClient> client;
+    {
+        std::lock_guard lock(m_mutex_clients);
+        auto it = m_clients.find(user_id);
+        if (it == m_clients.end()) {
+            LOG_DEBUG(NpHandler, "SyncTrophies: no shadNet session for user_id={}; skipping",
+                      user_id);
+            return;
+        }
+        client = it->second;
+    }
+    if (!client) {
+        LOG_DEBUG(NpHandler, "SyncTrophies: null client for user_id={}; skipping", user_id);
+        return;
+    }
+    if (!client->IsAuthenticated()) {
+        LOG_WARNING(NpHandler, "SyncTrophies: not authenticated; skipping sync");
+        return;
+    }
+    if (!client->IsTrophiesEnabled()) {
+        LOG_WARNING(NpHandler, "SyncTrophies: server has not advertised trophy support; "
+                               "skipping sync");
+        return;
+    }
+
+    const std::string com_id = GetNpCommId(service_label);
+    if (!IsValidNpCommId(com_id)) {
+        LOG_WARNING(NpHandler,
+                    "SyncTrophies: no valid NP Communication ID for service_label={}; skipping",
+                    service_label);
+        return;
+    }
+
+    const u64 pkt_id = client->SyncTrophies(com_id, local_trophies);
+    if (on_merged) {
+        std::lock_guard lock(m_mutex_pending_trophy);
+        m_pending_trophy.emplace(pkt_id, std::move(on_merged));
+    }
+    LOG_INFO(NpHandler, "SyncTrophies: user_id={} uploading {} com_id='{}' pkt_id={}", user_id,
+             local_trophies.size(), com_id, pkt_id);
+}
+
+void NpHandler::OnTrophyReply(s32 user_id, ShadNet::CommandType cmd, u64 pkt_id,
+                              ShadNet::ErrorType error, const std::vector<u8>& body) {
+    if (cmd == ShadNet::CommandType::UnlockTrophy) {
+        if (error != ShadNet::ErrorType::NoError) {
+            LOG_WARNING(NpHandler, "UnlockTrophy rejected by server: error={}",
+                        static_cast<int>(error));
+        }
+        return;
+    }
+    if (cmd != ShadNet::CommandType::SyncTrophies)
+        return;
+
+    std::function<void(const std::vector<std::pair<s32, u64>>&)> on_merged;
+    {
+        std::lock_guard lock(m_mutex_pending_trophy);
+        auto it = m_pending_trophy.find(pkt_id);
+        if (it == m_pending_trophy.end())
+            return;
+        on_merged = std::move(it->second);
+        m_pending_trophy.erase(it);
+    }
+
+    if (error != ShadNet::ErrorType::NoError) {
+        LOG_WARNING(NpHandler, "SyncTrophies failed: error={}", static_cast<int>(error));
+        return; // leave local trophies exactly as they were
+    }
+
+    // Reply body is u32 LE blob size followed by the proto.
+    if (body.size() < 4) {
+        LOG_WARNING(NpHandler, "SyncTrophies: truncated reply");
+        return;
+    }
+    const u32 blob_sz = static_cast<u32>(body[0]) | (static_cast<u32>(body[1]) << 8) |
+                        (static_cast<u32>(body[2]) << 16) | (static_cast<u32>(body[3]) << 24);
+    if (body.size() < 4 + blob_sz) {
+        LOG_WARNING(NpHandler, "SyncTrophies: reply shorter than declared blob");
+        return;
+    }
+
+    shadnet::SyncTrophiesReply pb;
+    if (!pb.ParseFromArray(body.data() + 4, static_cast<int>(blob_sz))) {
+        LOG_WARNING(NpHandler, "could not parse reply");
+        return;
+    }
+
+    std::vector<std::pair<s32, u64>> merged;
+    merged.reserve(pb.trophies_size());
+    for (const auto& t : pb.trophies())
+        merged.emplace_back(t.trophyid(), t.timestamp());
+
+    LOG_INFO(NpHandler, "server holds {} trophies for user_id={}", merged.size(), user_id);
+    on_merged(merged);
+}
+
+void NpHandler::ResolveOnlineId(
+    s32 user_id, const std::string& online_id,
+    std::function<void(s32 result, u64 account_id, const std::string& canonical_online_id)>
+        on_result) {
+    std::shared_ptr<ShadNet::ShadNetClient> client;
+    {
+        std::lock_guard lock(m_mutex_clients);
+        auto it = m_clients.find(user_id);
+        if (it == m_clients.end()) {
+            LOG_WARNING(NpHandler, "No shadNet session for user_id={}", user_id);
+            if (on_result) {
+                on_result(ORBIS_NP_ERROR_SIGNED_OUT, 0, {});
+            }
+            return;
+        }
+        client = it->second;
+    }
+    if (!client || !client->IsAuthenticated()) {
+        LOG_WARNING(NpHandler, "user_id={} not authenticated", user_id);
+        if (on_result) {
+            on_result(ORBIS_NP_COMMUNITY_ERROR_NO_LOGIN, 0, {});
+        }
+        return;
+    }
+    if (online_id.empty()) {
+        if (on_result) {
+            on_result(ORBIS_NP_COMMUNITY_SERVER_ERROR_NO_SUCH_USER_NPID, 0, {});
+        }
+        return;
+    }
+
+    const u64 pkt_id = client->LookupOnlineId(online_id);
+    if (on_result) {
+        std::lock_guard lock(m_mutex_pending_lookup);
+        PendingLookupRequest pending;
+        pending.user_id = user_id;
+        pending.on_result = std::move(on_result);
+        m_pending_lookup.emplace(pkt_id, std::move(pending));
+    }
+    LOG_INFO(NpHandler, "user_id={} onlineId='{}' pkt_id={}", user_id, online_id, pkt_id);
+}
+
+void NpHandler::OnLookupReply(s32 user_id, ShadNet::CommandType /*cmd*/, u64 pkt_id,
+                              ShadNet::ErrorType error, const std::vector<u8>& body) {
+    std::function<void(s32, u64, const std::string&)> on_result;
+    {
+        std::lock_guard lock(m_mutex_pending_lookup);
+        auto it = m_pending_lookup.find(pkt_id);
+        if (it == m_pending_lookup.end()) {
+            return; // no waiter (already flushed by a disconnect, or a stray reply)
+        }
+        on_result = std::move(it->second.on_result);
+        m_pending_lookup.erase(it);
+    }
+    if (!on_result) {
+        return;
+    }
+
+    if (error == ShadNet::ErrorType::NotFound) {
+        LOG_INFO(NpHandler, "LookupOnlineId: user_id={} pkt_id={} -> not found", user_id, pkt_id);
+        on_result(ORBIS_NP_COMMUNITY_SERVER_ERROR_NO_SUCH_USER_NPID, 0, {});
+        return;
+    }
+    if (error == ShadNet::ErrorType::InvalidInput) {
+        on_result(ORBIS_NP_COMMUNITY_ERROR_INVALID_ARGUMENT, 0, {});
+        return;
+    }
+    if (error != ShadNet::ErrorType::NoError) {
+        LOG_WARNING(NpHandler, "LookupOnlineId failed: error={}", static_cast<int>(error));
+        on_result(ORBIS_NP_COMMUNITY_ERROR_BAD_RESPONSE, 0, {});
+        return;
+    }
+
+    // Reply body is u32 LE blob size followed by the proto.
+    if (body.size() < 4) {
+        LOG_WARNING(NpHandler, "LookupOnlineId: truncated reply");
+        on_result(ORBIS_NP_COMMUNITY_ERROR_BAD_RESPONSE, 0, {});
+        return;
+    }
+    const u32 blob_sz = static_cast<u32>(body[0]) | (static_cast<u32>(body[1]) << 8) |
+                        (static_cast<u32>(body[2]) << 16) | (static_cast<u32>(body[3]) << 24);
+    if (body.size() < 4 + blob_sz) {
+        LOG_WARNING(NpHandler, "LookupOnlineId: reply shorter than declared blob");
+        on_result(ORBIS_NP_COMMUNITY_ERROR_BAD_RESPONSE, 0, {});
+        return;
+    }
+
+    shadnet::LookupOnlineIdReply pb;
+    if (!pb.ParseFromArray(body.data() + 4, static_cast<int>(blob_sz))) {
+        LOG_WARNING(NpHandler, "LookupOnlineId: could not parse reply");
+        on_result(ORBIS_NP_COMMUNITY_ERROR_BAD_RESPONSE, 0, {});
+        return;
+    }
+
+    LOG_INFO(NpHandler, "LookupOnlineId: user_id={} pkt_id={} -> accountId={} npid='{}'", user_id,
+             pkt_id, pb.account_id(), pb.npid());
+    on_result(ORBIS_OK, pb.account_id(), pb.npid());
 }
 
 void NpHandler::OnScoreReply(s32 user_id, ShadNet::CommandType cmd, u64 pkt_id,
@@ -3209,6 +3549,30 @@ void NpHandler::OnTusReply(s32 user_id, ShadNet::CommandType cmd, u64 pkt_id,
             req->SetResult(static_cast<s32>(filled));
         }
         break;
+    }
+    case ShadNet::CommandType::TssGetData: {
+        shadnet::TssGetDataResponse resp;
+        if (!parseTusBody(resp)) {
+            req->SetResult(ORBIS_NP_COMMUNITY_ERROR_BAD_RESPONSE);
+            return;
+        }
+        u64 recv = 0;
+        if (pending.dataOut && !resp.data().empty()) {
+            recv = std::min<u64>(pending.dataCap, resp.data().size());
+            std::memcpy(pending.dataOut, resp.data().data(), recv);
+        }
+        if (pending.tssContentLengthOut) {
+            *pending.tssContentLengthOut = resp.contentlength();
+        }
+        if (pending.tssStatusOut) {
+            *pending.tssStatusOut = NpTus::OrbisNpTssDataStatus{};
+            pending.tssStatusOut->modified.tick = resp.lastmodified();
+            pending.tssStatusOut->status =
+                static_cast<NpTus::OrbisNpTssStatus>(resp.statuscodetype());
+            pending.tssStatusOut->contentLength = resp.contentlength();
+        }
+        req->SetResult(ORBIS_OK);
+        return;
     }
     case ShadNet::CommandType::TusGetData: {
         shadnet::TusGetDataResponse resp;

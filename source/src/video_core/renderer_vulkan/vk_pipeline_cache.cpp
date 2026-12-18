@@ -5,6 +5,7 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include "video_core/native_stereo/native_stereo.h"
 #include "video_core/native_stereo/lighting_reconstruction.h"
 #include "core/vr/honed_steel.h"
@@ -37,11 +38,13 @@
 #include "shader_recompiler/ir/passes/specular_aa.h"
 #include "shader_recompiler/ir/passes/wet_blood.h"
 #include "video_core/amdgpu/liverpool.h"
+#include "video_core/amdgpu/pixel_format.h"
 #include "video_core/cache_storage.h"
 #include "video_core/startup_compile.h"
 #include "video_core/fast_render.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_compile_trace.h"
+#include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -71,9 +74,9 @@ void ProjectSpecializationInputs(const Info& info, const Attribs* attribs, PerfM
 }
 
 
-using Shader::LogicalStage;
+using Shader::HwStage;
 using Shader::Output;
-using Shader::Stage;
+using Shader::SwStage;
 
 constexpr static auto SpirvVersion1_6 = 0x00010600U;
 
@@ -410,38 +413,39 @@ static u32 MapOutputs(std::span<Shader::OutputMap, 3> outputs, const AmdGpu::VsO
     return num_outputs;
 }
 
-const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& selection, Stage stage, LogicalStage l_stage,
+const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& selection, HwStage stage, SwStage sw_stage,
                                                            u32 view_mask) {
     ScratchProfile::Cpu scratch_runtime(32,"PipelineCache::BuildRuntimeInfo");
-    auto& info = selection.runtime_infos[u32(l_stage)];
+    auto& info = selection.runtime_infos[u32(sw_stage)];
     const auto& regs = *selection.regs;
     const auto BuildCommon = [&](const auto& program) {
-        info.num_user_data = program.settings.num_user_regs;
-        info.num_input_vgprs = program.settings.vgpr_comp_cnt;
-        info.num_allocated_vgprs = program.NumVgprs();
-        info.fp_denorm_mode32 = program.settings.fp_denorm_mode32;
-        info.fp_denorm_mode16_64 = program.settings.fp_denorm_mode64;
-        info.fp_round_mode32 = program.settings.fp_round_mode32;
-        info.fp_round_mode16_64 = program.settings.fp_round_mode64;
+        info.props.fp_denorm_mode32 = program.settings.fp_denorm_mode32;
+        info.props.fp_denorm_mode16_64 = program.settings.fp_denorm_mode64;
+        info.props.fp_round_mode32 = program.settings.fp_round_mode32;
+        info.props.fp_round_mode16_64 = program.settings.fp_round_mode64;
+        info.props.num_allocated_vgprs = program.NumVgprs();
+        info.props.num_user_data = program.settings.num_user_regs;
+        info.props.num_input_vgprs = program.settings.vgpr_comp_cnt;
+        info.props.dx10_clamp = program.settings.dx10_clamp;
     };
-    info.Initialize(stage);
+    info.Initialize(stage, sw_stage);
     info.native_stereo = NativeStereo::Enabled();
     // This override is startup-only. getenv scans/locks the process environment;
     // do not repeat it for every shader selection on the draw workers.
     static const char* const billboard_override = std::getenv("VR_BILLBOARD_FACE_EYE");
     info.billboard_face_eye = Shader::Optimization::BillboardFaceEye::Enabled(
         info.native_stereo, VR::GraphicsOn(), billboard_override);
-    if (stage == Stage::Vertex || stage == Stage::Fragment) info.vr_motion = selection.vr_motion;
-    info.native_multiview = info.native_stereo && stage != Stage::Compute && view_mask == 3;
+    if (stage == HwStage::Vertex || stage == HwStage::Fragment) info.vr_motion = selection.vr_motion;
+    info.native_multiview = info.native_stereo && stage != HwStage::Compute && view_mask == 3;
     // VrPushData: each draw pushes its projection, light tiles and cut radii
     // (Rasterizer::VrNativeDrawValues); the runtime info only says that a permutation reads them,
     // so no camera is read here and one permutation serves every camera, tile and radius.
     const bool vr_push =
-        info.native_stereo && stage != Stage::Compute && profile.SupportsVrPushData();
+        info.native_stereo && stage != HwStage::Compute && profile.SupportsVrPushData();
     // The geometry stage emits final positions too (ApplyStereoShift before each EmitVertex):
     // particles expanded there from their own camera block need the same per-eye remap.
     if (NativeStereo::AsymmetricProjection() && info.native_multiview &&
-        (stage == Stage::Vertex || stage == Stage::Geometry)) {
+        (stage == HwStage::Vertex || stage == HwStage::Geometry)) {
         if (vr_push) {
             info.native_asymmetric = true;
         } else {
@@ -453,13 +457,13 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
     // A light rectangle with a tile of its own. With VrPushData the tile's registers decide (the
     // bounds are pushed; a draw whose camera has no projection pushes a test every pixel passes).
     const bool light_tile =
-        stage == Stage::Fragment && info.native_multiview &&
+        stage == HwStage::Fragment && info.native_multiview &&
         (vr_push ? NativeStereo::LightTile(regs)
                  : NativeStereo::LightScissors(
                        regs, selection.camera ? *selection.camera : VR::DrawFrameRecord(),
                        info.native_light_bounds));
     if (light_tile) {
-        const auto* vs=regs.ProgramForStage(u32(Stage::Vertex));
+        const auto* vs=regs.ProgramForStage(u32(HwStage::Vertex));
         info.native_light_scissor=vs && vs->Address<u32*>() &&
             NativeProjection::LightRectangleShader(selection.prepared_vertex_hash
                 ? *selection.prepared_vertex_hash : AmdGpu::GetParams(*vs).hash);
@@ -472,8 +476,8 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
         // shadows/ao/bounce/fog etc work in flat properly (without perf hit anywhere else)"; their
         // lamps are chosen by the flat flip's VrEndFrame, vk_presenter.cpp). The headset never
         // reaches this: its light rectangles are multiview, the rule above.
-        if (stage == Stage::Fragment && !info.native_multiview && VR::GraphicsOn() && !VR::IsEnabled()) {
-            const auto* vs = regs.ProgramForStage(u32(Stage::Vertex));
+        if (stage == HwStage::Fragment && !info.native_multiview && VR::GraphicsOn() && !VR::IsEnabled()) {
+            const auto* vs = regs.ProgramForStage(u32(HwStage::Vertex));
             if (vs && vs->Address<u32*>() &&
                 NativeProjection::LightRectangleShader(selection.prepared_vertex_hash
                     ? *selection.prepared_vertex_hash : AmdGpu::GetParams(*vs).hash)) {
@@ -482,64 +486,42 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
         }
     }
     switch (stage) {
-    case Stage::Local: {
+    case HwStage::Local: {
         BuildCommon(regs.ls_program);
         Shader::TessellationDataConstantBuffer tess_constants{};
-        const auto* hull_info = selection.infos[u32(Shader::LogicalStage::TessellationControl)];
+        const auto* hull_info = selection.infos[u32(Shader::SwStage::TessellationControl)];
         hull_info->ReadTessConstantBuffer(tess_constants);
-        info.ls_info.ls_stride = tess_constants.ls_stride;
+        info.hw.ls.ls_stride = tess_constants.ls_stride;
         break;
     }
-    case Stage::Hull: {
+    case HwStage::Hull:
         BuildCommon(regs.hs_program);
-        info.hs_info.num_input_control_points = regs.ls_hs_config.hs_input_control_points;
-        info.hs_info.num_threads = regs.ls_hs_config.hs_output_control_points;
-        info.hs_info.tess_type = regs.tess_config.type;
-        info.hs_info.offchip_lds_enable = regs.hs_program.settings.oc_lds_en;
-
-        // We need to initialize most hs_info fields after finding the V# with tess constants
         break;
-    }
-    case Stage::Export: {
+    case HwStage::Export: {
         BuildCommon(regs.es_program);
-        info.es_info.vertex_data_size = regs.vgt_esgs_ring_itemsize;
-        if (l_stage == LogicalStage::TessellationEval) {
-            info.es_vs_info.tess_type = regs.tess_config.type;
-            info.es_vs_info.tess_topology = regs.tess_config.topology;
-            info.es_vs_info.tess_partitioning = regs.tess_config.partitioning;
-        }
+        info.hw.es.vertex_data_size = regs.vgt_esgs_ring_itemsize;
         break;
     }
-    case Stage::Vertex: {
+    case HwStage::Vertex: {
         BuildCommon(regs.vs_program);
-        info.vs_info.user_clip_plane_mask = selection.vr_fs_cut == Shader::VrCut::BladeMouth
-                                               ? Shader::VertexRuntimeInfo::BladeMouthMask
+        info.hw.vs.user_clip_plane_mask = selection.vr_fs_cut == Shader::VrCut::BladeMouth
+                                               ? Shader::HwVertexRuntimeInfo::BladeMouthMask
                                                : regs.clipper_control.user_clip_plane_enable;
         if (Shader::VrCut::IsHone(selection.vr_fs_cut))
-            info.vs_info.user_clip_plane_mask = Shader::VertexRuntimeInfo::HoneMask |
+            info.hw.vs.user_clip_plane_mask = Shader::HwVertexRuntimeInfo::HoneMask |
                                                 (VR::HonedSteel::ShaderRevision << 8) |
                                                 (selection.vr_fs_cut & 3u);
-        info.vs_info.step_rate_0 = regs.vgt_instance_step_rate_0;
-        info.vs_info.step_rate_1 = regs.vgt_instance_step_rate_1;
-        info.vs_info.num_outputs = MapOutputs(info.vs_info.outputs, regs.vs_output_control);
-        info.vs_info.emulate_depth_negative_one_to_one =
+        info.hw.vs.num_outputs = MapOutputs(info.hw.vs.outputs, regs.vs_output_control);
+        info.hw.vs.emulate_depth_negative_one_to_one =
             !instance.IsDepthClipControlSupported() &&
             regs.clipper_control.clip_space == AmdGpu::ClipSpace::MinusWToW;
-        info.vs_info.tess_emulated_primitive =
-            regs.primitive_type == AmdGpu::PrimitiveType::RectList ||
-            regs.primitive_type == AmdGpu::PrimitiveType::QuadList;
-        info.vs_info.clip_disable = regs.IsClipDisabled();
-        info.vs_info.foreground_probe = selection.vr_probe_mode;
-        if (l_stage == LogicalStage::TessellationEval) {
-            info.es_vs_info.tess_type = regs.tess_config.type;
-            info.es_vs_info.tess_topology = regs.tess_config.topology;
-            info.es_vs_info.tess_partitioning = regs.tess_config.partitioning;
-        }
+        info.hw.vs.clip_disable = regs.IsClipDisabled();
+        info.hw.vs.foreground_probe = selection.vr_probe_mode;
         break;
     }
-    case Stage::Geometry: {
+    case HwStage::Geometry: {
         BuildCommon(regs.gs_program);
-        auto& gs_info = info.gs_info;
+        auto& gs_info = info.hw.gs;
         gs_info.num_outputs = MapOutputs(gs_info.outputs, regs.vs_output_control);
         gs_info.output_vertices = regs.vgt_gs_max_vert_out;
         gs_info.num_invocations =
@@ -571,60 +553,122 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
         const auto params_vc = AmdGpu::GetParams(regs.vs_program);
         gs_info.vs_copy = params_vc.code;
         gs_info.vs_copy_hash = params_vc.hash;
-        DumpShader(gs_info.vs_copy, gs_info.vs_copy_hash, Shader::Stage::Vertex, 0, "copy.bin");
+        DumpShader(gs_info.vs_copy, gs_info.vs_copy_hash, Shader::HwStage::Vertex, 0, "copy.bin");
         break;
     }
-    case Stage::Fragment: {
+    case HwStage::Fragment: {
         BuildCommon(regs.ps_program);
         // The new graphics' programs (VrFragmentBits; 2026-11-11: this runs twice a draw, so every
         // other program is told apart by its hash alone, before any setting is read).
-        const auto* const ps = regs.ProgramForStage(u32(Stage::Fragment));
+        const auto* const ps = regs.ProgramForStage(u32(HwStage::Fragment));
         const u64 lighting_hash = ps && ps->Address<u32*>() ? AmdGpu::GetParams(*ps).hash : 0;
         VrFragmentBits(info, lighting_hash, &regs);
-        info.fs_info.en_flags = regs.ps_input_ena;
-        info.fs_info.addr_flags = regs.ps_input_addr;
-        info.fs_info.num_inputs = regs.num_interp;
-        info.fs_info.z_export_format = regs.z_export_format;
+        info.hw.fs.en_flags = regs.ps_input_ena;
+        info.hw.fs.addr_flags = regs.ps_input_addr;
+        info.hw.fs.num_inputs = regs.num_interp;
+        info.hw.fs.front_face_all_bits = regs.barycentric_control.front_face_all_bits;
+        info.hw.fs.depth_before_shader = regs.depth_shader_control.depth_before_shader;
+        info.hw.fs.num_samples =
+            regs.ps_input_addr.sample_coverage_ena && regs.ps_input_ena.sample_coverage_ena
+                ? regs.aa_config.NumSamples()
+                : 1;
+        info.hw.fs.z_export_format = regs.z_export_format;
         u8 stencil_ref_export_enable = regs.depth_shader_control.stencil_op_val_export_enable |
                                        regs.depth_shader_control.stencil_test_val_export_enable;
-        info.fs_info.mrtz_mask = regs.depth_shader_control.z_export_enable |
-                                 (stencil_ref_export_enable << 1) |
-                                 (regs.depth_shader_control.mask_export_enable << 2) |
-                                 (regs.depth_shader_control.coverage_to_mask_enable << 3);
+        info.hw.fs.mrtz_mask = regs.depth_shader_control.z_export_enable |
+                               (stencil_ref_export_enable << 1) |
+                               (regs.depth_shader_control.mask_export_enable << 2) |
+                               (regs.depth_shader_control.coverage_to_mask_enable << 3);
+        const u32 sample_bits = (1u << (1u << regs.aa_config.msaa_num_samples)) - 1u;
+        std::array<u16, 4> aa_mask;
+        for (u32 pixel = 0; pixel < 4; ++pixel) {
+            aa_mask[pixel] = regs.aa_mask.pixel[pixel] & sample_bits;
+        }
+        info.hw.fs.aa_mask_per_pixel =
+            !std::ranges::all_of(aa_mask, [&](u16 mask) { return mask == aa_mask[0]; });
+        if (info.hw.fs.aa_mask_per_pixel) {
+            info.hw.fs.aa_mask = aa_mask;
+        }
+        const auto mrt0_export_format = regs.color_export_format.GetFormat(0);
+        const bool mrt0_alpha = mrt0_export_format >= AmdGpu::ShaderExportFormat::AR_32 &&
+                                mrt0_export_format <= AmdGpu::ShaderExportFormat::ABGR_32;
+        info.hw.fs.alpha_to_mask_enable =
+            regs.alpha_to_mask.enable && !regs.depth_shader_control.alpha_to_mask_disable &&
+            mrt0_alpha &&
+            (regs.color_shader_mask.GetMask(0) & AmdGpu::ColorBufferMask::ComponentA) != 0;
+        info.hw.fs.coverage_to_mask_enable = regs.depth_shader_control.coverage_to_mask_enable;
+        if (info.hw.fs.alpha_to_mask_enable || info.hw.fs.coverage_to_mask_enable ||
+            regs.depth_shader_control.mask_export_enable) {
+            info.hw.fs.msaa_num_samples = regs.aa_config.msaa_num_samples;
+        }
+        if (regs.depth_shader_control.mask_export_enable) {
+            info.hw.fs.mask_export_num_samples = regs.depth_eqaa.mask_export_num_samples;
+        }
+        if (info.hw.fs.alpha_to_mask_enable || info.hw.fs.coverage_to_mask_enable) {
+            info.hw.fs.alpha_to_mask_num_samples =
+                std::min<u32>(regs.depth_eqaa.alpha_to_mask_num_samples, 4);
+            info.hw.fs.alpha_to_mask_eqaa_disable = regs.depth_eqaa.alpha_to_mask_eqaa_disable;
+            u32 offsets = 0;
+            for (u32 pixel = 0; pixel < 4; ++pixel) {
+                offsets |= regs.alpha_to_mask.Offset(pixel) << (3 * pixel);
+            }
+            info.hw.fs.alpha_to_mask_offsets = offsets;
+            info.hw.fs.mrt0_export_format = mrt0_export_format;
+        }
         const auto& cb0_blend = regs.blend_control[0];
         if (cb0_blend.enable) {
-            info.fs_info.dual_source_blending =
+            info.hw.fs.dual_source_blending =
                 LiverpoolToVK::IsDualSourceBlendFactor(cb0_blend.color_dst_factor) ||
                 LiverpoolToVK::IsDualSourceBlendFactor(cb0_blend.color_src_factor);
             if (cb0_blend.separate_alpha_blend) {
-                info.fs_info.dual_source_blending |=
+                info.hw.fs.dual_source_blending |=
                     LiverpoolToVK::IsDualSourceBlendFactor(cb0_blend.alpha_dst_factor) ||
                     LiverpoolToVK::IsDualSourceBlendFactor(cb0_blend.alpha_src_factor);
             }
         } else {
-            info.fs_info.dual_source_blending = false;
+            info.hw.fs.dual_source_blending = false;
         }
         const auto& ps_inputs = regs.ps_inputs;
         for (u32 i = 0; i < regs.num_interp; i++) {
-            info.fs_info.inputs[i] = {
-                .param_index = u8(ps_inputs[i].input_offset),
-                .is_default = bool(ps_inputs[i].use_default),
-                .is_flat = bool(ps_inputs[i].flat_shade),
-                .default_value = u8(ps_inputs[i].default_value),
+            info.hw.fs.inputs[i] = {
+                .param_index = u16(ps_inputs[i].input_offset),
+                .is_default = u16(ps_inputs[i].use_default),
+                .is_flat = u16(ps_inputs[i].flat_shade),
+                .default_value = u16(ps_inputs[i].default_value),
             };
         }
         for (u32 i = 0; i < Shader::MaxColorBuffers; i++) {
-            info.fs_info.color_buffers[i] = selection.graphics_key.color_buffers[i];
+            const auto& col_buf = regs.color_buffers[i];
+            const auto data_format = col_buf.GetDataFmt();
+            const auto num_format = col_buf.GetNumberFmt();
+            // Metal seems to have an issue where 8-bit unorm/snorm/sRGB outputs to render target
+            // need a bias applied to round correctly; detect and set the flag for that here.
+            const auto needs_unorm_fixup = profile.needs_unorm_fixup &&
+                                           (num_format == AmdGpu::NumberFormat::Unorm ||
+                                            num_format == AmdGpu::NumberFormat::Snorm ||
+                                            num_format == AmdGpu::NumberFormat::Srgb) &&
+                                           (data_format == AmdGpu::DataFormat::Format8 ||
+                                            data_format == AmdGpu::DataFormat::Format8_8 ||
+                                            data_format == AmdGpu::DataFormat::Format8_8_8_8);
+            info.hw.fs.color_buffers[i] = Shader::PsColorBuffer{
+                .swizzle = col_buf.Swizzle().raw,
+                .num_class = u16(AmdGpu::GetNumberClass(num_format)),
+                .num_conversion = u16(col_buf.GetNumberConversion()),
+                .export_format = u16(regs.color_export_format.GetFormat(i)),
+                .blend_self_scale =
+                    !col_buf.info.blend_bypass && regs.blend_control[i].NeedsSelfScale(),
+                .needs_unorm_fixup = needs_unorm_fixup,
+            };
         }
         // Lowered user clip planes ride the same emulation path as guest-exported distances, so
         // the fragment side arms whenever the hardware vertex stage lowers them, keeping its input
         // locations in sync with the shifted vertex outputs.
         const bool lowers_user_clip_planes =
             regs.clipper_control.user_clip_plane_enable &&
-            !regs.stage_enable.IsStageEnabled(static_cast<u32>(Stage::Geometry));
-        info.fs_info.clip_distance_emulation =
+            !regs.stage_enable.IsStageEnabled(static_cast<u32>(HwStage::Geometry));
+        info.hw.fs.clip_distance_emulation =
             ((regs.vs_output_control.clip_distance_enable &&
-              !regs.stage_enable.IsStageEnabled(static_cast<u32>(Stage::Local))) ||
+              !regs.stage_enable.IsStageEnabled(static_cast<u32>(HwStage::Local))) ||
              lowers_user_clip_planes) &&
             profile.needs_clip_distance_emulation;
         // 0 except while GetVrCutPipeline builds a permutation; VrPushData: only its flag (the
@@ -632,29 +676,60 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
         if (Shader::VrCut::IsHone(selection.vr_fs_cut)) {
             // The revision gives a changed material a new disk-cache key; the low bits still
             // identify this one fragment permutation for all four blades.
-            info.fs_info.vr_cut = Shader::VrCut::Hone | (VR::HonedSteel::ShaderRevision << 16);
+            info.hw.fs.vr_cut = Shader::VrCut::Hone | (VR::HonedSteel::ShaderRevision << 16);
             break;
         }
         if (selection.vr_fs_cut == Shader::VrCut::BladeMouth) {
-            info.fs_info.vr_cut = 0; // the blade is clipped entirely in the vertex stage
+            info.hw.fs.vr_cut = 0; // the blade is clipped entirely in the vertex stage
             break;
         }
-        info.fs_info.vr_cut = vr_push && selection.vr_fs_cut != 0 &&
+        info.hw.fs.vr_cut = vr_push && selection.vr_fs_cut != 0 &&
                                       Shader::VrCut::MonocularEye(selection.vr_fs_cut) < 0
                                   ? 1u : selection.vr_fs_cut;
         break;
     }
-    case Stage::Compute: {
+    case HwStage::Compute: {
         const auto& cs_pgm = *selection.compute;
-        info.num_user_data = cs_pgm.settings.num_user_regs;
-        info.num_allocated_vgprs = cs_pgm.settings.num_vgprs * 4;
-        info.cs_info.workgroup_size = {cs_pgm.num_thread_x.full, cs_pgm.num_thread_y.full,
+        info.props.num_user_data = cs_pgm.settings.num_user_regs;
+        info.props.num_allocated_vgprs = cs_pgm.settings.num_vgprs * 4;
+        info.props.fp_denorm_mode32 = cs_pgm.settings.fp_denorm_mode32;
+        info.props.fp_denorm_mode16_64 = cs_pgm.settings.fp_denorm_mode64;
+        info.props.fp_round_mode32 = cs_pgm.settings.fp_round_mode32;
+        info.props.fp_round_mode16_64 = cs_pgm.settings.fp_round_mode64;
+        info.props.dx10_clamp = cs_pgm.settings.dx10_clamp;
+        info.hw.cs.workgroup_size = {cs_pgm.num_thread_x.full, cs_pgm.num_thread_y.full,
                                        cs_pgm.num_thread_z.full};
-        info.cs_info.tgid_enable = {cs_pgm.IsTgidEnabled(0), cs_pgm.IsTgidEnabled(1),
-                                    cs_pgm.IsTgidEnabled(2)};
-        info.cs_info.shared_memory_size = cs_pgm.SharedMemSize();
+        info.hw.cs.tgid_enable = {cs_pgm.IsTgidEnabled(0), cs_pgm.IsTgidEnabled(1),
+                                  cs_pgm.IsTgidEnabled(2)};
+        info.hw.cs.tg_size_en = cs_pgm.settings.tg_size_enable;
+        info.hw.cs.shared_memory_size = cs_pgm.SharedMemSize();
         break;
     }
+    default:
+        break;
+    }
+    switch (sw_stage) {
+    case SwStage::Vertex:
+        info.sw.vs.step_rate_0 = regs.vgt_instance_step_rate_0;
+        info.sw.vs.step_rate_1 = regs.vgt_instance_step_rate_1;
+        info.sw.vs.vertex_sgpr_offset = selection.draw_indirect.vertex_sgpr_offset;
+        info.sw.vs.instance_sgpr_offset = selection.draw_indirect.instance_sgpr_offset;
+        info.sw.vs.is_indirect = selection.draw_indirect.is_indirect;
+        info.sw.vs.tess_emulated_primitive =
+            regs.primitive_type == AmdGpu::PrimitiveType::RectList ||
+            regs.primitive_type == AmdGpu::PrimitiveType::QuadList;
+        break;
+    case SwStage::TessellationControl:
+        info.sw.tcs.num_input_control_points = regs.ls_hs_config.hs_input_control_points;
+        info.sw.tcs.num_threads = regs.ls_hs_config.hs_output_control_points;
+        info.sw.tcs.tess_type = regs.tess_config.type;
+        info.sw.tcs.offchip_lds_enable = regs.hs_program.settings.oc_lds_en;
+        break;
+    case SwStage::TessellationEval:
+        info.sw.tes.tess_type = regs.tess_config.type;
+        info.sw.tes.tess_topology = regs.tess_config.topology;
+        info.sw.tes.tess_partitioning = regs.tess_config.partitioning;
+        break;
     default:
         break;
     }
@@ -708,6 +783,8 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .supports_buffer_fp32_atomic_min_max =
             instance_.IsShaderAtomicFloatBuffer32MinMaxSupported(),
         .supports_image_fp32_atomic_min_max = instance_.IsShaderAtomicFloatImage32MinMaxSupported(),
+        .supports_shared_fp32_atomic_min_max =
+            instance_.IsShaderAtomicFloatShared32MinMaxSupported(),
         .supports_buffer_int64_atomics = instance_.IsBufferInt64AtomicsSupported(),
         .supports_shared_int64_atomics = instance_.IsSharedInt64AtomicsSupported(),
         .supports_workgroup_explicit_memory_layout =
@@ -716,6 +793,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
             instance_.IsAmdShaderExplicitVertexParameterSupported(),
         .supports_fragment_shader_barycentric = instance_.IsFragmentShaderBarycentricSupported(),
         .supports_fragment_shading_rate = instance_.IsFoveationEnabled(),
+        .supports_shader_subgroup_clock = instance_.IsShaderSubgroupClockSupported(),
         .needs_manual_interpolation = instance.IsFragmentShaderBarycentricSupported() &&
                                       instance.GetDriverID() == vk::DriverId::eNvidiaProprietary,
         .needs_lds_barriers = instance.GetDriverID() == vk::DriverId::eNvidiaProprietary ||
@@ -890,13 +968,14 @@ const GraphicsPipeline* PipelineCache::GetVrCutPipeline(const GraphicsPipeline* 
     }
     const Shader::Info* fs = nullptr;
     for (const auto* stage : base->GetStages()) {
-        if (stage != nullptr && stage->l_stage == Shader::LogicalStage::Fragment) {
+        if (stage != nullptr && stage->sw_stage == Shader::SwStage::Fragment) {
             fs = stage;
         }
     }
     const GraphicsPipeline* variant = nullptr;
-    if (cut == Shader::VrCut::BladeMouth || (fs && (Shader::VrCut::IsHone(cut) ||
-        !fs->stores.Get(Shader::IR::Attribute::SampleMask)))) {
+    // A fragment program that writes the sample mask itself (alpha to mask, upstream #5655) is
+    // cut too: the cutaway's coverage is ANDed with its own (EmitVrCutaway).
+    if (cut == Shader::VrCut::BladeMouth || fs != nullptr) {
         // The same registers as `base` (this draw's), with the cutaway in the fragment program's
         // runtime info: a permutation of that program, so a pipeline of its own.
         selection.vr_fs_cut = cut;
@@ -955,8 +1034,8 @@ const GraphicsPipeline* PipelineCache::GetVrMotionPipeline(const GraphicsPipelin
     const Shader::Info* fs{};
     for (const auto* stage : base->GetStages()) {
         if (!stage) continue;
-        if (stage->stage == Stage::Vertex && stage->l_stage == LogicalStage::Vertex) vs = stage;
-        else if (stage->stage == Stage::Fragment && stage->l_stage == LogicalStage::Fragment) fs = stage;
+        if (stage->hw_stage == HwStage::Vertex && stage->sw_stage == SwStage::Vertex) vs = stage;
+        else if (stage->hw_stage == HwStage::Fragment && stage->sw_stage == SwStage::Fragment) fs = stage;
         else return nullptr;
     }
     if (!vs || !fs || vs->uses_reserved_motion_varyings || (fs->mrt_mask & (1u << 7)))
@@ -981,7 +1060,7 @@ const GraphicsPipeline* PipelineCache::GetVrMotionPipeline(const GraphicsPipelin
     // is true for every NVIDIA pipeline and must not reject ordinary Gbuffer draws.
     // Validate fragment interpolation/blend requirements before entering the shader emitter.
     const auto& fragment =
-        BuildRuntimeInfo(selection, Stage::Fragment, LogicalStage::Fragment, key.probe_view_mask).fs_info;
+        BuildRuntimeInfo(selection, HwStage::Fragment, SwStage::Fragment, key.probe_view_mask).hw.fs;
     if (fragment.dual_source_blending) return nullptr;
     const u32 clip_shift = fragment.clip_distance_emulation ? 1 : 0;
     for (u32 i = 0; i < fragment.num_inputs - clip_shift; ++i)
@@ -1040,9 +1119,9 @@ const GraphicsPipeline* PipelineCache::GetVrCapturePipeline(const GraphicsPipeli
     }
     for (const auto* stage : base->GetStages()) {
         if (!stage) continue;
-        const bool vertex = stage->stage == Stage::Vertex && stage->l_stage == LogicalStage::Vertex;
+        const bool vertex = stage->hw_stage == HwStage::Vertex && stage->sw_stage == SwStage::Vertex;
         const bool fragment =
-            stage->stage == Stage::Fragment && stage->l_stage == LogicalStage::Fragment;
+            stage->hw_stage == HwStage::Fragment && stage->sw_stage == SwStage::Fragment;
         if (!vertex && !fragment) {
             return remember_none();
         }
@@ -1112,7 +1191,7 @@ void PipelineCache::BuildMergedEyes(const ComputePipeline& pipeline) {
         return;
     }
     const auto owner_start = std::chrono::steady_clock::now();
-    const auto& base = pipeline.GetStage(LogicalStage::Compute);
+    const auto& base = pipeline.GetStage(SwStage::Compute);
     const auto fail = [&](const char* why) {
         LOG_INFO(Render_Vulkan, "VR merged eyes: cs {:08x} stays two launches: {}",
                  base.pgm_hash, why);
@@ -1128,7 +1207,7 @@ void PipelineCache::BuildMergedEyes(const ComputePipeline& pipeline) {
         return fail("another program");
     }
     const auto& runtime_info =
-        BuildRuntimeInfo(selection, Stage::Compute, LogicalStage::Compute, 0);
+        BuildRuntimeInfo(selection, HwStage::Compute, SwStage::Compute, 0);
     if (!runtime_info.native_stereo) {
         return fail("not native stereo");
     }
@@ -1174,7 +1253,7 @@ void PipelineCache::BuildMergedEyes(const ComputePipeline& pipeline) {
                                               Shader::Pools& pools,
                                               std::vector<u32>& spv) mutable -> const char* {
         const Shader::ShaderParams params{.user_data = in.user, .code = in.code, .hash = in.hash};
-        Shader::Info info(Stage::Compute, LogicalStage::Compute, params);
+        Shader::Info info(HwStage::Compute, SwStage::Compute, params);
         info.pgm_base = in.program_base;
         Shader::SrtSnapshot srt{.flat = in.flat, .walker = in.walker};
         const auto program = Shader::TranslateProgram(params.code, pools, info, in.runtime_info,
@@ -1234,6 +1313,10 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& selection, u32 view_ma
     key.logic_op = regs.color_control.rop3;
     key.depth_samples = db_enabled ? regs.depth_buffer.NumSamples() : 1;
     key.num_samples = key.depth_samples;
+    key.sample_mask = 0;
+    for (const u16 pixel_mask : regs.aa_mask.pixel) {
+        key.sample_mask |= pixel_mask;
+    }
     key.cb_shader_mask = regs.color_shader_mask;
 
     const bool skip_cb_binding =
@@ -1242,18 +1325,20 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& selection, u32 view_ma
     // First pass to fill render target information needed by shader recompiler
     for (s32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS && !skip_cb_binding; ++cb) {
         const auto& col_buf = regs.color_buffers[cb];
-        if (!col_buf || !regs.color_target_mask.GetMask(cb)) {
+        if (!col_buf ||
+            !(regs.color_target_mask.GetMask(cb) & regs.color_shader_mask.GetMask(cb))) {
             // No attachment bound or writing to it is disabled.
             continue;
         }
 
         // Fill color target information
-        auto& color_buffer = key.color_buffers[cb];
-        color_buffer.data_format = col_buf.GetDataFmt();
-        color_buffer.num_format = col_buf.GetNumberFmt();
-        color_buffer.num_conversion = col_buf.GetNumberConversion();
-        color_buffer.export_format = regs.color_export_format.GetFormat(cb);
-        color_buffer.swizzle = col_buf.Swizzle();
+        key.color_buffers[cb] = ColorBuffer{
+            .data_format = u16(col_buf.GetDataFmt()),
+            .num_format = u16(col_buf.GetNumberFmt()),
+            .blend_self_scale =
+                !col_buf.info.blend_bypass && regs.blend_control[cb].NeedsSelfScale(),
+            .swizzle = col_buf.Swizzle(),
+        };
     }
 
     // Compile and bind shader stages
@@ -1266,12 +1351,13 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& selection, u32 view_ma
     bool all_color_samples_same = true;
     for (s32 cb = 0; cb < key.num_color_attachments && !skip_cb_binding; ++cb) {
         const auto& col_buf = regs.color_buffers[cb];
-        const u32 target_mask = regs.color_target_mask.GetMask(cb);
+        const u32 target_mask =
+            regs.color_target_mask.GetMask(cb) & regs.color_shader_mask.GetMask(cb);
         if (!col_buf || !target_mask) {
             continue;
         }
         if ((key.mrt_mask & (1u << cb)) == 0) {
-            std::memset(&key.color_buffers[cb], 0, sizeof(Shader::PsColorBuffer));
+            std::memset(&key.color_buffers[cb], 0, sizeof(key.color_buffers[cb]));
             continue;
         }
 
@@ -1281,8 +1367,7 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& selection, u32 view_ma
         }
 
         // Apply swizzle to target mask
-        key.write_masks[cb] =
-            vk::ColorComponentFlags{key.color_buffers[cb].swizzle.ApplyMask(target_mask)};
+        key.write_masks[cb] = vk::ColorComponentFlags{col_buf.Swizzle().ApplyMask(target_mask)};
 
         // Fill color samples
         const u8 prev_color_samples = std::exchange(color_samples, col_buf.NumSamples());
@@ -1294,9 +1379,9 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& selection, u32 view_ma
     // (GraphicsPipeline reads color_buffers below num_color_attachments only): cleared too, so
     // draws that differ only there share one pipeline. Only with a fragment program: every cached
     // key with one is stale with its fragment metas (VrFragmentRevision), the others stay valid.
-    if (selection.infos[u32(LogicalStage::Fragment)]) {
+    if (selection.infos[u32(SwStage::Fragment)]) {
         for (u32 cb = key.num_color_attachments; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
-            std::memset(&key.color_buffers[cb], 0, sizeof(Shader::PsColorBuffer));
+            std::memset(&key.color_buffers[cb], 0, sizeof(key.color_buffers[cb]));
         }
     }
 
@@ -1315,8 +1400,8 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& selection, u32 view_ma
         constexpr auto slot = Shader::VrMotion::Output;
         key.num_color_attachments = slot + 1;
         key.color_buffers[slot] = {};
-        key.color_buffers[slot].data_format = AmdGpu::DataFormat::Format32_32_32_32;
-        key.color_buffers[slot].num_format = AmdGpu::NumberFormat::Float;
+        key.color_buffers[slot].data_format = u16(AmdGpu::DataFormat::Format32_32_32_32);
+        key.color_buffers[slot].num_format = u16(AmdGpu::NumberFormat::Float);
         key.blend_controls[slot] = {};
         key.write_masks[slot] = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
                                 vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA;
@@ -1355,7 +1440,7 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& selection, u32 view
     selection.fetch_shader = std::nullopt;
 
     Shader::Backend::Bindings binding{};
-    const auto bind_stage = [&](Shader::Stage stage_in, Shader::LogicalStage stage_out) -> bool {
+    const auto bind_stage = [&](HwStage stage_in, SwStage stage_out) -> bool {
         const auto stage_in_idx = static_cast<u32>(stage_in);
         const auto stage_out_idx = static_cast<u32>(stage_out);
         if (!regs.stage_enable.IsStageEnabled(stage_in_idx)) {
@@ -1400,9 +1485,9 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& selection, u32 view
     selection.infos.fill(nullptr);
     selection.modules.fill(nullptr);
 
-    bind_stage(Stage::Fragment, LogicalStage::Fragment);
+    bind_stage(HwStage::Fragment, SwStage::Fragment);
 
-    const auto* fs_info = selection.infos[static_cast<u32>(LogicalStage::Fragment)];
+    const auto* fs_info = selection.infos[static_cast<u32>(SwStage::Fragment)];
     key.mrt_mask = fs_info ? fs_info->mrt_mask : 0u;
     key.num_color_attachments = std::bit_width(key.mrt_mask);
 
@@ -1416,10 +1501,10 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& selection, u32 view
             LOG_WARNING(Render_Vulkan, "Geometry shader features unsupported, skipping");
             return false;
         }
-        if (!bind_stage(Stage::Export, LogicalStage::Vertex)) {
+        if (!bind_stage(HwStage::Export, SwStage::Vertex)) {
             return false;
         }
-        if (!bind_stage(Stage::Geometry, LogicalStage::Geometry)) {
+        if (!bind_stage(HwStage::Geometry, SwStage::Geometry)) {
             return false;
         }
         break;
@@ -1427,13 +1512,13 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& selection, u32 view
         if (!instance.IsTessellationSupported()) {
             return false;
         }
-        if (!bind_stage(Stage::Hull, LogicalStage::TessellationControl)) {
+        if (!bind_stage(HwStage::Hull, SwStage::TessellationControl)) {
             return false;
         }
-        if (!bind_stage(Stage::Vertex, LogicalStage::TessellationEval)) {
+        if (!bind_stage(HwStage::Vertex, SwStage::TessellationEval)) {
             return false;
         }
-        if (!bind_stage(Stage::Local, LogicalStage::Vertex)) {
+        if (!bind_stage(HwStage::Local, SwStage::Vertex)) {
             return false;
         }
         break;
@@ -1449,33 +1534,34 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& selection, u32 view
             LOG_WARNING(Render_Vulkan, "Geometry shader features unsupported, skipping");
             return false;
         }
-        if (!bind_stage(Stage::Hull, LogicalStage::TessellationControl)) {
+        if (!bind_stage(HwStage::Hull, SwStage::TessellationControl)) {
             return false;
         }
-        if (!bind_stage(Stage::Export, LogicalStage::TessellationEval)) {
+        if (!bind_stage(HwStage::Export, SwStage::TessellationEval)) {
             return false;
         }
-        if (!bind_stage(Stage::Local, LogicalStage::Vertex)) {
+        if (!bind_stage(HwStage::Local, SwStage::Vertex)) {
             return false;
         }
-        if (!bind_stage(Stage::Geometry, LogicalStage::Geometry)) {
+        if (!bind_stage(HwStage::Geometry, SwStage::Geometry)) {
             return false;
         }
         break;
     case AmdGpu::ShaderStageEnable::VgtStages::Vs:
-        bind_stage(Stage::Vertex, LogicalStage::Vertex);
+        bind_stage(HwStage::Vertex, SwStage::Vertex);
         break;
     default:
-        UNREACHABLE_MSG("unhandled stage_en: {}", (u32)regs.stage_enable.raw);
+        LOG_WARNING(Render_Vulkan, "unimplemented shader stage {}", (u32)regs.stage_enable.raw);
+        return false;
     }
 
     if (prep && prep->failed) return false;
-    const auto* vs_info = selection.infos[static_cast<u32>(Shader::LogicalStage::Vertex)];
+    const auto* vs_info = selection.infos[static_cast<u32>(Shader::SwStage::Vertex)];
     std::optional<ScratchDraw::Inputs> vertex_input;
     std::optional<ScratchDraw::Scope> vertex_scope;
     if (prep && vs_info) {
         // The worker's private copy: user/flat words and V#s it read under its fault guard.
-        const auto* owned = prep->inputs[u32(LogicalStage::Vertex)];
+        const auto* owned = prep->inputs[u32(SwStage::Vertex)];
         if (!owned) return false;
         vertex_input = ScratchDraw::Inputs{vs_info, owned->user, owned->info.flattened_ud_buf,
                                            owned->info.pgm_base, owned->register_reads};
@@ -1528,7 +1614,7 @@ bool PipelineCache::RefreshComputeKey(PipelineSelection& selection) {
     const auto& cs_pgm = *selection.compute;
     const auto cs_params = AmdGpu::GetParams(cs_pgm);
     std::tie(selection.infos[0], selection.modules[0], selection.fetch_shader, compute_key.value) =
-        GetProgram(selection, Shader::Stage::Compute, LogicalStage::Compute, cs_params, binding);
+        GetProgram(selection, Shader::HwStage::Compute, SwStage::Compute, cs_params, binding);
     return true;
 }
 
@@ -1544,10 +1630,10 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
     CompileTrace::Scope compile_trace("module", info.pgm_hash);
     if (VR::GameplaySeconds() >= 20.0)
         FastRender::g_counters.gameplay_compiles.fetch_add(1, std::memory_order_relaxed);
-    LOG_INFO(Render_Vulkan, "Compiling {} shader {:#x} {}why: {}", info.stage, info.pgm_hash,
+    LOG_INFO(Render_Vulkan, "Compiling {} shader {:#x} {}why: {}", info.hw_stage, info.pgm_hash,
              perm_idx != 0 ? "(permutation) " : "",
              compile_reasons.Module(existing, wanted, reason_hash));
-    DumpShader(code, info.pgm_hash, info.stage, perm_idx, "bin");
+    DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
 
     // VR_SHADER_RECORD (vk_shader_record.h): the inputs before the translation changes them.
     std::optional<ShaderRecord::Entry> record_entry;
@@ -1563,12 +1649,12 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
         Shader::Gcn::g_fetch_capture = &record_entry->fetch;
     }
     const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
-    info.uses_reserved_motion_varyings = info.l_stage == LogicalStage::Vertex &&
+    info.uses_reserved_motion_varyings = info.sw_stage == SwStage::Vertex &&
         (info.stores.GetAny(Shader::IR::Attribute::Param0 + (Shader::VrMotion::CurrentLocation - 1)) ||
          info.stores.GetAny(Shader::IR::Attribute::Param0 + Shader::VrMotion::CurrentLocation) ||
          info.stores.GetAny(Shader::IR::Attribute::Param0 + Shader::VrMotion::PreviousLocation));
     auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
-    DumpShader(spv, info.pgm_hash, info.stage, perm_idx, "spv");
+    DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
     if (record_entry) [[unlikely]] {
         Shader::g_translation_capture = nullptr;
         Shader::Gcn::g_fetch_capture = nullptr;
@@ -1577,19 +1663,19 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
 
     vk::ShaderModule module;
 
-    auto patch = GetShaderPatch(info.pgm_hash, info.stage, perm_idx, "spv");
+    auto patch = GetShaderPatch(info.pgm_hash, info.hw_stage, perm_idx, "spv");
     const bool is_patched = patch && EmulatorSettings.IsPatchShaders();
     if (is_patched) {
-        LOG_INFO(Loader, "Loaded patch for {} shader {:#x}", info.stage, info.pgm_hash);
+        LOG_INFO(Loader, "Loaded patch for {} shader {:#x}", info.hw_stage, info.pgm_hash);
         module = CompileSPV(*patch, instance.GetDevice());
     } else {
         module = CompileSPV(spv, instance.GetDevice());
     }
 
-    const auto name = GetShaderName(info.stage, info.pgm_hash, perm_idx);
+    const auto name = GetShaderName(info.hw_stage, info.pgm_hash, perm_idx);
     Vulkan::SetObjectName(instance.GetDevice(), module, name);
     if (EmulatorSettings.IsShaderCollect()) {
-        DebugState.CollectShader(name, info.l_stage, module, spv, code,
+        DebugState.CollectShader(name, info.sw_stage, module, spv, code,
                                  patch ? *patch : std::span<const u32>{}, is_patched);
     }
     // The caller writes it (a new program's id needs the specialization, built from the
@@ -1623,17 +1709,19 @@ bool SameResources(const Shader::Info& a, const Shader::Info& b) {
     for (size_t i = 0; i < a.buffers.size(); ++i) {
         const auto& x = a.buffers[i];
         const auto& y = b.buffers[i];
-        if (x.sharp_idx != y.sharp_idx || x.used_types != y.used_types ||
-            x.buffer_type != y.buffer_type || x.instance_attrib != y.instance_attrib ||
-            x.is_written != y.is_written || x.is_formatted != y.is_formatted ||
-            std::memcmp(&x.inline_cbuf, &y.inline_cbuf, sizeof(x.inline_cbuf)) != 0) {
+        if (!(x.sharp_fetch == y.sharp_fetch) || x.used_types != y.used_types ||
+            x.buffer_type != y.buffer_type || x.is_written != y.is_written ||
+            x.is_formatted != y.is_formatted || x.post_op != y.post_op ||
+            x.post_op_dw1_mask != y.post_op_dw1_mask ||
+            x.post_op_dw2_shift != y.post_op_dw2_shift || x.vr_host != y.vr_host) {
             return false;
         }
     }
     for (size_t i = 0; i < a.images.size(); ++i) {
         const auto& x = a.images[i];
         const auto& y = b.images[i];
-        if (x.sharp_idx != y.sharp_idx || x.is_depth != y.is_depth || x.is_atomic != y.is_atomic ||
+        if (!(x.sharp_fetch == y.sharp_fetch) || x.post_op != y.post_op || x.vr_host != y.vr_host ||
+            x.post_op_dw1_mask != y.post_op_dw1_mask || x.is_depth != y.is_depth || x.is_atomic != y.is_atomic ||
             x.is_array != y.is_array || x.is_written != y.is_written || x.is_r128 != y.is_r128 ||
             x.mip_fallback_mode != y.mip_fallback_mode ||
             x.constant_mip_index != y.constant_mip_index) {
@@ -1643,9 +1731,8 @@ bool SameResources(const Shader::Info& a, const Shader::Info& b) {
     for (size_t i = 0; i < a.samplers.size(); ++i) {
         const auto& x = a.samplers[i];
         const auto& y = b.samplers[i];
-        if (x.sharp_idx != y.sharp_idx || x.is_inline_sampler != y.is_inline_sampler ||
-            x.associated_image != y.associated_image || x.disable_aniso != y.disable_aniso ||
-            std::memcmp(&x.inline_sampler, &y.inline_sampler, sizeof(x.inline_sampler)) != 0) {
+        if (!(x.sharp_fetch == y.sharp_fetch) || x.post_op != y.post_op ||
+            x.post_op_tsharp_dw3_off != y.post_op_tsharp_dw3_off || x.is_depth != y.is_depth) {
             return false;
         }
     }
@@ -1717,24 +1804,24 @@ std::shared_ptr<Shader::Info> PipelineCache::OwnResources(Shader::Info&& transla
     LOG_INFO(Render_Vulkan,
              "Shader {} {:#x} permutation {}: resources of its own ({} buffers, {} images, {} "
              "samplers; the program's first: {}, {}, {}): its pipelines take its own layout",
-             translated.stage, translated.pgm_hash, perm_idx, translated.buffers.size(),
+             translated.hw_stage, translated.pgm_hash, perm_idx, translated.buffers.size(),
              translated.images.size(), translated.samplers.size(), program_info.buffers.size(),
              program_info.images.size(), program_info.samplers.size());
     return std::make_shared<Shader::Info>(std::move(translated));
 }
 
 PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& selection,
-    Stage stage, LogicalStage l_stage, const Shader::ShaderParams& params,
+    HwStage stage, SwStage sw_stage, const Shader::ShaderParams& params,
     Shader::Backend::Bindings& binding, std::optional<Shader::Gcn::FetchShaderData>* spare_fetch,
     u32 view_mask) {
     ScratchProfile::Cpu scratch_cpu(21,"PipelineCache::GetProgram");
-    auto runtime_info = BuildRuntimeInfo(selection, stage, l_stage, view_mask);
+    auto runtime_info = BuildRuntimeInfo(selection, stage, sw_stage, view_mask);
     const auto selection_start = binding;
     const auto finish = [&](Program& program, size_t index) -> Result {
         if (PrepVerifyInterval() || FastRender::On(GraphicsPrepBit))
             OnProgramSelected(program, index, runtime_info, selection_start);
         const auto& module = program.modules[index];
-        selection.SetOutputs(stage, l_stage, module.outputs);
+        selection.SetOutputs(stage, sw_stage, module.outputs);
         // A permutation with resources of its own (Program::Module::info): its Info, with this
         // draw's user data as the program's got (a recording packet's own copy aside).
         Shader::Info* stage_info = &program.info;
@@ -1753,16 +1840,16 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& selection,
     };
     auto it_pgm = program_cache.find(params.hash);
     if (it_pgm == program_cache.end()) {
-        auto program = std::make_unique<Program>(stage, l_stage, params);
+        auto program = std::make_unique<Program>(stage, sw_stage, params);
         std::vector<u32> spv;
         const auto module = CompileModule(program->info, runtime_info, params.code, 0,
                                           HashCombine(params.hash, u64{0}), binding, spv);
         // The translation found the colour targets the program writes: its first permutation
         // keeps only those, as every later selection of it does (the SPIR-V never read the rest).
-        if (stage == Stage::Fragment) {
+        if (stage == HwStage::Fragment) {
             const bool fixup = profile.needs_unorm_fixup;
-            runtime_info.fs_info.KeepWrittenColorBuffers(program->info.mrt_mask, fixup);
-            selection.runtime_infos[u32(l_stage)].fs_info.KeepWrittenColorBuffers(
+            runtime_info.hw.fs.KeepWrittenColorBuffers(program->info.mrt_mask, fixup);
+            selection.runtime_infos[u32(sw_stage)].hw.fs.KeepWrittenColorBuffers(
                 program->info.mrt_mask, fixup);
         }
         auto spec = Shader::StageSpecialization(program->info, runtime_info, profile, selection_start);
@@ -1792,10 +1879,10 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& selection,
     // Only the colour targets this program writes are part of its permutations (a draw that
     // binds other targets too, or other formats for them, selects the same one): the spec memo
     // and the comparison below see the masked bytes, a new permutation compiles from them.
-    if (stage == Stage::Fragment) {
+    if (stage == HwStage::Fragment) {
         const bool fixup = profile.needs_unorm_fixup;
-        runtime_info.fs_info.KeepWrittenColorBuffers(info.mrt_mask, fixup);
-        selection.runtime_infos[u32(l_stage)].fs_info.KeepWrittenColorBuffers(info.mrt_mask, fixup);
+        runtime_info.hw.fs.KeepWrittenColorBuffers(info.mrt_mask, fixup);
+        selection.runtime_infos[u32(sw_stage)].hw.fs.KeepWrittenColorBuffers(info.mrt_mask, fixup);
     }
     // A recording packet already owns this program's user data and flattened tables.
     // Rare view-mask/cutaway re-selection must not walk its guest pointers again.
@@ -1811,14 +1898,14 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& selection,
     // tessellation stages (their specialization also reads the tessellation constants in memory)
     // nor the geometry stage.
     const bool memo = PerfMemo::g_switches.Get().spec_memo &&
-                      l_stage != LogicalStage::TessellationControl &&
-                      l_stage != LogicalStage::TessellationEval && l_stage != LogicalStage::Geometry;
+                      sw_stage != SwStage::TessellationControl &&
+                      sw_stage != SwStage::TessellationEval && sw_stage != SwStage::Geometry;
     PerfMemo::Projection proj;
     bool proj_valid = false;
     int memo_idx = -1;
     const Shader::Backend::Bindings start = binding;
     if (memo) {
-        memo_idx = FindSpecMemo(selection, *program, stage, l_stage, start, proj, proj_valid);
+        memo_idx = FindSpecMemo(selection, *program, stage, sw_stage, start, proj, proj_valid);
         if (memo_idx >= 0) {
             ++spec_counters.hits;
             if (!PerfMemo::CheckMode()) {
@@ -1852,7 +1939,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& selection,
                         "VR perf check: spec memo mismatch #{}: program {:#x} stage {} (logical "
                         "{}) binding start {}/{}/{}: memo permutation {}, the full comparison {} "
                         "of {}",
-                        spec_counters.total_mismatches, params.hash, stage, u32(l_stage), start.unified,
+                        spec_counters.total_mismatches, params.hash, stage, u32(sw_stage), start.unified,
                         start.buffer, start.user_data, memo_idx, orig, program->modules.size());
         }
     }
@@ -1866,7 +1953,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& selection,
             PermutationIds()
                 ? UniquePermutationId(*program, PermutationId(params.hash, spec), cacheable)
                 : HashCombine(params.hash, u64(perm_idx));
-        auto new_info = Shader::Info(stage, l_stage, params);
+        auto new_info = Shader::Info(stage, sw_stage, params);
         std::vector<u32> spv;
         module = CompileModule(new_info, runtime_info, params.code, perm_idx, perm_id, binding,
                                spv, &program->modules, &spec);
@@ -1889,7 +1976,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& selection,
         // valid.
         perm_idx = std::distance(program->modules.begin(), it);
         const u64 perm_id = it->id;
-        auto new_info = Shader::Info(stage, l_stage, params);
+        auto new_info = Shader::Info(stage, sw_stage, params);
         std::vector<u32> spv;
         module = CompileModule(new_info, runtime_info, params.code, perm_idx, perm_id, binding,
                                spv, &program->modules, &spec);
@@ -1910,19 +1997,19 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& selection,
         program->InfoOf(perm_idx).AddBindings(binding);
     }
     if (memo) {
-        StoreSpecMemo(selection, *program, stage, l_stage, start, memo_fs, proj, proj_valid, u32(perm_idx));
+        StoreSpecMemo(selection, *program, stage, sw_stage, start, memo_fs, proj, proj_valid, u32(perm_idx));
     }
     return finish(*program, perm_idx);
 }
 
-int PipelineCache::FindSpecMemo(PipelineSelection& selection, Program& program, Stage stage, LogicalStage l_stage,
+int PipelineCache::FindSpecMemo(PipelineSelection& selection, Program& program, HwStage stage, SwStage sw_stage,
                                 const Shader::Backend::Bindings& start,
                                 PerfMemo::Projection& proj, bool& proj_valid) {
     ScratchProfile::Cpu scratch_memo(33,"PipelineCache::FindSpecMemo");
     proj_valid = false;
     const u32 now = PerfMemo::Epoch();
     const auto& info = program.info;
-    const Shader::RuntimeInfo& rt = selection.runtime_infos[u32(l_stage)];
+    const Shader::RuntimeInfo& rt = selection.runtime_infos[u32(sw_stage)];
     const u32* fs_code = info.has_fetch_shader
                              ? Shader::Gcn::GetFetchShaderCode(info, info.fetch_shader_sgpr_base)
                              : nullptr;
@@ -1931,7 +2018,7 @@ int PipelineCache::FindSpecMemo(PipelineSelection& selection, Program& program, 
     for (size_t probe = 0; probe < count; ++probe) {
         const size_t index = recent_first ? ((program.spec_memo_recent + probe) & (count - 1)) : probe;
         const auto& m = program.spec_memo[index];
-        if (m.epoch != now || m.stage != stage || m.l_stage != l_stage || m.start != start ||
+        if (m.epoch != now || m.stage != stage || m.sw_stage != sw_stage || m.start != start ||
             m.perm_idx >= program.modules.size() || m.fs_code != fs_code) {
             continue;
         }
@@ -1959,7 +2046,7 @@ int PipelineCache::FindSpecMemo(PipelineSelection& selection, Program& program, 
     return -1;
 }
 
-void PipelineCache::StoreSpecMemo(PipelineSelection& selection, Program& program, Stage stage, LogicalStage l_stage,
+void PipelineCache::StoreSpecMemo(PipelineSelection& selection, Program& program, HwStage stage, SwStage sw_stage,
                                   const Shader::Backend::Bindings& start,
                                   const std::optional<Shader::Gcn::FetchShaderData>& fs_data,
                                   PerfMemo::Projection& proj, bool proj_valid, u32 perm_idx) {
@@ -1976,7 +2063,7 @@ void PipelineCache::StoreSpecMemo(PipelineSelection& selection, Program& program
     if (!proj.Usable()) {
         return;
     }
-    const Shader::RuntimeInfo& rt = selection.runtime_infos[u32(l_stage)];
+    const Shader::RuntimeInfo& rt = selection.runtime_infos[u32(sw_stage)];
     const u32* fs_code = info.has_fetch_shader
                              ? Shader::Gcn::GetFetchShaderCode(info, info.fetch_shader_sgpr_base)
                              : nullptr;
@@ -1984,7 +2071,7 @@ void PipelineCache::StoreSpecMemo(PipelineSelection& selection, Program& program
     // otherwise the older entry is replaced.
     Program::SpecMemo* slot = nullptr;
     for (auto& m : program.spec_memo) {
-        if (m.epoch != 0 && m.stage == stage && m.l_stage == l_stage && m.start == start &&
+        if (m.epoch != 0 && m.stage == stage && m.sw_stage == sw_stage && m.start == start &&
             m.fs_code == fs_code && std::memcmp(m.runtime_info.data(), &rt, sizeof(rt)) == 0 &&
             (!Program::SpecVariantHistory() ||
              (proj.Equals(m.proj) &&
@@ -2005,7 +2092,7 @@ void PipelineCache::StoreSpecMemo(PipelineSelection& selection, Program& program
     m.epoch = PerfMemo::Epoch();
     m.perm_idx = perm_idx;
     m.stage = stage;
-    m.l_stage = l_stage;
+    m.sw_stage = sw_stage;
     m.start = start;
     std::memcpy(m.runtime_info.data(), &rt, sizeof(rt));
     m.fs_code = fs_code;
@@ -2062,7 +2149,7 @@ std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule mo
     return new_module;
 }
 
-std::string PipelineCache::GetShaderName(Shader::Stage stage, u64 hash,
+std::string PipelineCache::GetShaderName(Shader::HwStage stage, u64 hash,
                                          std::optional<size_t> perm) {
     if (perm) {
         return fmt::format("{}_{:#018x}_{}", stage, hash, *perm);
@@ -2070,7 +2157,7 @@ std::string PipelineCache::GetShaderName(Shader::Stage stage, u64 hash,
     return fmt::format("{}_{:#018x}", stage, hash);
 }
 
-void PipelineCache::DumpShader(std::span<const u32> code, u64 hash, Shader::Stage stage,
+void PipelineCache::DumpShader(std::span<const u32> code, u64 hash, Shader::HwStage stage,
                                size_t perm_idx, std::string_view ext) {
     if (!EmulatorSettings.IsDumpShaders()) {
         return;
@@ -2086,7 +2173,7 @@ void PipelineCache::DumpShader(std::span<const u32> code, u64 hash, Shader::Stag
     file.WriteSpan(code);
 }
 
-std::optional<std::vector<u32>> PipelineCache::GetShaderPatch(u64 hash, Shader::Stage stage,
+std::optional<std::vector<u32>> PipelineCache::GetShaderPatch(u64 hash, Shader::HwStage stage,
                                                               size_t perm_idx,
                                                               std::string_view ext) {
 

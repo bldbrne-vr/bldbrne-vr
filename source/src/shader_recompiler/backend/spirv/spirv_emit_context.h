@@ -51,6 +51,9 @@ public:
     void DefineAmdPerVertexAttribs();
     void DefineWorkgroupIndex();
 
+    void InitEmulatedWorkgroupIndex();
+    void InitEmulatedWorkgroupId();
+
     [[nodiscard]] Id DefineInput(Id type, std::optional<u32> location = std::nullopt,
                                  std::optional<spv::BuiltIn> builtin = std::nullopt) {
         const Id input_id{DefineVariable(type, builtin, spv::StorageClass::Input)};
@@ -65,7 +68,7 @@ public:
         const Id output_id{DefineVariable(type, builtin, spv::StorageClass::Output)};
         if (location) {
             Decorate(output_id, spv::Decoration::Location, *location);
-            if (l_stage == LogicalStage::Vertex && stage == Stage::Vertex) {
+            if (sw_stage == SwStage::Vertex && hw_stage == HwStage::Vertex) {
                 ASSERT(*location < 64);
                 info.vertex_output_locations |= u64{1} << *location;
             }
@@ -179,14 +182,6 @@ public:
         return final_result;
     }
 
-    Id EmitSharedMemoryAccess(const Id result_type, const Id shared_mem, const Id index) {
-        if (std::popcount(static_cast<u32>(info.shared_types)) > 1) {
-            return OpAccessChain(result_type, shared_mem, u32_zero_value, index);
-        }
-        // Workgroup layout struct omitted.
-        return OpAccessChain(result_type, shared_mem, index);
-    }
-
     Id EmitFlatbufferLoad(Id flatbuf_offset) {
         const auto& flatbuf_buffer{buffers[flatbuf_index]};
         ASSERT(flatbuf_buffer.binding >= 0 && flatbuf_buffer.buffer_type == BufferType::Flatbuf);
@@ -200,8 +195,8 @@ public:
     Info& info;
     const RuntimeInfo& runtime_info;
     const Profile& profile;
-    Stage stage;
-    LogicalStage l_stage{};
+    HwStage hw_stage;
+    SwStage sw_stage{};
 
     Id last_label{};
     // VR light shadows (emit_spirv_light_shadow.cpp): the shader's one-time setup, made at its
@@ -338,13 +333,10 @@ public:
     Id u16_zero_value{};
     Id u32_one_value{};
     Id u32_zero_value{};
+    Id f32_one_value{};
     Id f32_zero_value{};
     Id u64_one_value{};
     Id u64_zero_value{};
-
-    Id shared_u16{};
-    Id shared_u32{};
-    Id shared_u64{};
 
     Id input_u32{};
     Id input_f32{};
@@ -369,15 +361,15 @@ public:
     // renderer_vulkan/vr_dibr_upscale.h: baked addresses, no VrPushData).
     bool VertexMotion() const {
         // A body-map capture (VrMotion::Capture) is the moon's single-view shadow pass's.
-        return stage == Stage::Vertex && l_stage == LogicalStage::Vertex &&
+        return hw_stage == HwStage::Vertex && sw_stage == SwStage::Vertex &&
                (!runtime_info.native_stereo || runtime_info.native_multiview ||
                 runtime_info.vr_motion.Capture()) &&
-               !runtime_info.vs_info.clip_disable && runtime_info.vr_motion.enabled &&
+               !runtime_info.hw.vs.clip_disable && runtime_info.vr_motion.enabled &&
                (UsesVrPushData() ||
                 (runtime_info.vr_motion.params_address && runtime_info.vr_motion.positions_address));
     }
     bool FragmentMotion() const {
-        return l_stage == LogicalStage::Fragment &&
+        return sw_stage == SwStage::Fragment &&
                (!runtime_info.native_stereo || runtime_info.native_multiview) &&
                runtime_info.vr_motion.enabled && !runtime_info.vr_motion.Capture();
     }
@@ -403,7 +395,7 @@ public:
     // ...and the last vertex stage (the hardware VS stage: the vertex or evaluation program, or
     // the geometry program) writes gl_Layer, the eye's layer of the two-layer attachments.
     bool NativeLayerOutput() const {
-        return NativeLayerDraws() && (stage == Stage::Vertex || l_stage == LogicalStage::Geometry);
+        return NativeLayerDraws() && (hw_stage == HwStage::Vertex || sw_stage == SwStage::Geometry);
     }
     // vr_hud as a graphics stage reads its flags: without a layer draw's eye bit.
     Id NativeHud(Id hud);
@@ -420,7 +412,7 @@ public:
     // push block and reads the draw's projection, light tiles, cut and motion buffers from it at
     // run time.
     bool UsesVrPushData() const {
-        return runtime_info.native_stereo && l_stage != LogicalStage::Compute &&
+        return runtime_info.native_stereo && sw_stage != SwStage::Compute &&
                profile.SupportsVrPushData();
     }
     // A float of the push block: member `index`, or `component` of that vector member.
@@ -433,12 +425,15 @@ public:
     Id instance_id{};
     Id push_data_block{};
     Id base_vertex{};
+    Id base_instance{};
     Id frag_coord{};
     Id shading_rate{}; // ShadingRateKHR (the lamp shadows' AO pass, with attachment rates)
     Id front_facing{};
     Id frag_depth{};
     Id stencil_ref{};
     Id sample_mask{};
+    Id sample_mask_in{};
+    Id helper_invocation{};
     Id sample_index{};
     Id clip_distances{};
     Id blade_mouth_distance{};
@@ -457,23 +452,19 @@ public:
     Id num_workgroups_id{};
     Id workgroup_index_id{};
     Id local_invocation_id{};
+    Id local_invocation_index{};
     Id invocation_id{};
+    Id subgroup_id{};
     Id subgroup_local_invocation_id{};
+    Id subgroup_lt_mask{};
     Id image_u32{};
     Id image_f32{};
-
-    Id shared_memory_u16{};
-    Id shared_memory_u32{};
-    Id shared_memory_u64{};
-
-    Id shared_memory_u16_type{};
-    Id shared_memory_u32_type{};
-    Id shared_memory_u64_type{};
 
     Id bary_coord{};
     Id bary_coord_smooth{};
     Id bary_coord_smooth_centroid{};
     Id bary_coord_smooth_sample{};
+    Id bary_coord_pull_model{};
     Id bary_coord_nopersp{};
     Id bary_coord_nopersp_sample{};
 
@@ -506,6 +497,53 @@ public:
         NumClass,
     };
 
+    static inline PointerSize GetPointerSize(PointerType pointer_type) {
+        switch (pointer_type) {
+        case PointerType::U8:
+            return PointerSize::B8;
+        case PointerType::U16:
+            return PointerSize::B16;
+        case PointerType::U32:
+        case PointerType::F32:
+            return PointerSize::B32;
+        case PointerType::U64:
+        case PointerType::F64:
+            return PointerSize::B64;
+        default:
+            UNREACHABLE();
+        }
+    }
+
+    struct SharedSpv {
+        Id id;
+        Id element_type;
+    };
+
+    struct SharedDefinition {
+        std::array<SharedSpv, u32(PointerType::NumAlias)> aliases;
+
+        template <class Self>
+        auto& Alias(this Self& self, PointerType alias) {
+            return self.aliases[u32(alias)];
+        }
+    };
+
+    SharedDefinition shared_guest_def;
+    SharedDefinition shared_scratch_def;
+
+    Id EmitSharedMemoryAccess(const Id offset, PointerType pointer_type, bool is_scratch = false) {
+        const PointerSize pointer_size = GetPointerSize(pointer_type);
+        const Id shift_id{ConstU32(static_cast<u32>(pointer_size))};
+        const Id index{OpShiftRightLogical(U32[1], offset, shift_id)};
+        const SharedDefinition& def = is_scratch ? shared_scratch_def : shared_guest_def;
+        auto [shared_mem, result_type] = def.Alias(pointer_type);
+        if (info.uses_aliased_shared_memory) {
+            return OpAccessChain(result_type, shared_mem, u32_zero_value, index);
+        }
+        // Workgroup layout struct omitted.
+        return OpAccessChain(result_type, shared_mem, index);
+    }
+
     struct BufferSpv {
         Id id;
         Id pointer_type;
@@ -527,6 +565,17 @@ public:
             return self.offsets[u32(size)];
         }
     };
+
+    Id EmitBufferAccess(u32 handle, Id address, PointerType pointer_type) {
+        const auto& buffer = buffers[handle];
+        const PointerSize pointer_size = EmitContext::GetPointerSize(pointer_type);
+        if (const Id offset = buffer.Offset(pointer_size); Sirit::ValidId(offset)) {
+            address = OpIAdd(U32[1], address, offset);
+        }
+        const auto [id, spv_pointer_type] = buffer.Alias(pointer_type);
+        // VR: the native stereo buffer pointer (NativeBufferPointer), as every buffer access.
+        return NativeBufferPointer(spv_pointer_type, id, u32_zero_value, address);
+    }
 
     Bindings& binding;
     boost::container::small_vector<Id, 16> buf_type_ids;
@@ -591,22 +640,35 @@ public:
     Id read_const{};
     Id read_const_dynamic{};
 
+    // For ordered count
+    Id emulated_workgroup_id{};
+    Id current_counter_var{};
+    // used only when the shader contains any ds_ordered_count with release==0
+    Id holding_ordered_counter_flag{};
+    // generate permutations based on instruction flags: [add, swap] x release -> function id
+    std::map<std::pair<OrderedCount::Op, bool>, Id> ordered_count_functions;
+
+    u32 ordered_count_utility_buffer_binding{};
+    u32 gds_buffer_binding{};
+
 private:
     void DefineArithmeticTypes();
     void DefineInterfaces();
     void DefineInputs();
     void DefineVertexBlock();
     void DefineOutputs();
+    void DefinePrivateVars();
     void DefinePushDataBlock();
     void DefineBuffers();
     void DefineImagesAndSamplers();
     void DefineSharedMemory();
     void DefineFunctions();
 
-    SpirvAttribute GetAttributeInfo(AmdGpu::NumberFormat fmt, Id id, u32 num_components,
+    SpirvAttribute GetAttributeInfo(AmdGpu::NumberClass num_class, Id id, u32 num_components,
                                     bool output, bool loaded = false, bool array = false);
 
-    BufferSpv DefineBuffer(bool is_written, u32 elem_shift, BufferType buffer_type, Id data_type);
+    BufferSpv DefineBuffer(bool is_written, bool is_coherent, u32 elem_shift,
+                           BufferType buffer_type, Id data_type);
 
     Id DefineFloat32ToUfloatM5(u32 mantissa_bits, std::string_view name);
     Id DefineUfloatM5ToFloat32(u32 mantissa_bits, std::string_view name);
@@ -616,6 +678,8 @@ private:
     Id DefineReadConst(bool dynamic);
 
     Id GetBufferSize(u32 sharp_idx);
+
+    void DefineOrderedCountFunction(OrderedCount::Op op, bool acquire_only);
 };
 
 } // namespace Shader::Backend::SPIRV

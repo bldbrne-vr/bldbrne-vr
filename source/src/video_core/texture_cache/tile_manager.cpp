@@ -27,7 +27,7 @@ namespace VideoCore {
 
 struct TilingInfo {
     u32 bank_swizzle;
-    u32 num_slices;
+    u32 micro_tiled_mips;
     u32 num_mips;
     std::array<ImageInfo::MipInfo, 16> mips;
 };
@@ -234,7 +234,7 @@ TileManager::Result TileManager::DetileImage(vk::Buffer in_buffer, u32 in_offset
 
     TilingInfo params{};
     params.bank_swizzle = info.bank_swizzle;
-    params.num_slices = info.props.is_volume ? info.size.depth : info.resources.layers;
+    params.micro_tiled_mips = info.micro_tiled_mips;
     params.num_mips = info.resources.levels;
     for (u32 mip = 0; mip < params.num_mips; ++mip) {
         auto& mip_info = params.mips[mip];
@@ -339,7 +339,7 @@ void TileManager::TileImageViaBuffer(Image& in_image, std::span<vk::BufferImageC
     const auto& info = in_image.info;
     TilingInfo params{};
     params.bank_swizzle = info.bank_swizzle;
-    params.num_slices = info.props.is_volume ? info.size.depth : info.resources.layers;
+    params.micro_tiled_mips = info.micro_tiled_mips;
     params.num_mips = static_cast<u32>(buffer_copies.size());
     for (u32 mip = 0; mip < params.num_mips; ++mip) {
         auto& mip_info = params.mips[mip];
@@ -697,7 +697,7 @@ bool TileManager::RetileFromImage(Image& in_image, u32 width, u32 height, vk::Bu
     // As the download path's tiler (one mip, one slice).
     TilingInfo params{};
     params.bank_swizzle = info.bank_swizzle;
-    params.num_slices = 1;
+    params.micro_tiled_mips = info.micro_tiled_mips & 1u; // mip 0 only
     params.num_mips = 1;
     params.mips[0] = info.mips_layout[0];
     const vk::DescriptorBufferInfo params_buffer_info{
@@ -1265,7 +1265,7 @@ bool TileManager::RecordDetileIntoImage(Image& image, u32 width, u32 height, vk:
     // As DetileImage's (one mip, one slice; the eligibility check excludes block formats).
     TilingInfo params{};
     params.bank_swizzle = info.bank_swizzle;
-    params.num_slices = 1;
+    params.micro_tiled_mips = info.micro_tiled_mips & 1u; // mip 0 only
     params.num_mips = 1;
     params.mips[0] = info.mips_layout[0];
     const vk::DescriptorBufferInfo params_buffer_info{

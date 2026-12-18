@@ -7,11 +7,13 @@
 #include <cstdlib>
 #include <ranges>
 #include "video_core/native_stereo/native_stereo.h"
+#include "common/alignment.h"
 #include "common/assert.h"
 #include "common/rdtsc.h"
 #include "common/slow_scope.h"
 #include "video_core/fast_render.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+#include <vulkan/vulkan_format_traits.hpp>
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/vram_report.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -45,8 +47,10 @@ static vk::ImageUsageFlags ImageUsageFlags(const Vulkan::Instance* instance,
             }
             // Always create images with storage flag to avoid needing re-creation in case of e.g
             // compute clears This sacrifices a bit of performance but is less work. ExtendedUsage
-            // flag is also used.
-            usage |= vk::ImageUsageFlagBits::eStorage;
+            // flag is also used. The exception here is for multisample images when storage is not
+            // supported, where even with ExtendedUsage we may get only one supported sample back.
+            if (info.num_samples == 1 || instance->IsMultisampleStorageImageSupported())
+                usage |= vk::ImageUsageFlagBits::eStorage;
         }
     } else {
         // Similarly to above, we specify storage usage. This is typically not supported by
@@ -62,10 +66,10 @@ static vk::ImageType ConvertImageType(AmdGpu::ImageType type) noexcept {
     switch (type) {
     case AmdGpu::ImageType::Color1D:
     case AmdGpu::ImageType::Color1DArray:
-        return vk::ImageType::e1D;
     case AmdGpu::ImageType::Color2D:
     case AmdGpu::ImageType::Color2DMsaa:
     case AmdGpu::ImageType::Color2DArray:
+    case AmdGpu::ImageType::Cube:
         return vk::ImageType::e2D;
     case AmdGpu::ImageType::Color3D:
         return vk::ImageType::e3D;
@@ -1006,14 +1010,30 @@ void Image::CopyImageWithBuffer(Image& src_image, vk::Buffer buffer, u64 offset)
     SetBackingSamples(info.num_samples, false);
     src_image.SetBackingSamples(src_info.num_samples);
 
+    // Each mip at its own place in the buffer (upstream #5368): at one offset they overwrote each
+    // other, and every level but the last came back wrong.
+    const auto copy_bytes = [format = src_info.pixel_format](const vk::Extent3D& extent,
+                                                              u32 layers) -> u64 {
+        const auto block = vk::blockExtent(format);
+        const u64 block_size = vk::blockSize(format);
+        const u64 row = (extent.width + block[0] - 1) / block[0] * block_size;
+        const u64 rows = (extent.height + block[1] - 1) / block[1];
+        return row * rows * extent.depth * layers;
+    };
     boost::container::small_vector<vk::BufferImageCopy, 8> buffer_copies;
+    u64 mip_offset = offset;
     for (u32 mip = 0; mip < num_mips; ++mip) {
         const auto mip_w = std::max(src_info.size.width >> mip, 1u);
         const auto mip_h = std::max(src_info.size.height >> mip, 1u);
         const auto mip_d = std::max(src_info.size.depth >> mip, 1u);
+        if (mip > 0) {
+            mip_offset = Common::AlignUp(mip_offset, 16);
+        }
+        const u64 this_offset = mip_offset;
+        mip_offset += copy_bytes(vk::Extent3D{mip_w, mip_h, mip_d}, num_layers);
 
         buffer_copies.emplace_back(vk::BufferImageCopy{
-            .bufferOffset = offset,
+            .bufferOffset = this_offset,
             .bufferRowLength = 0,
             .bufferImageHeight = 0,
             .imageSubresource{
@@ -1279,9 +1299,12 @@ void Image::SetBackingSamples(u32 num_samples, bool copy_backing) {
         });
 
         // Copy between ms and non ms backing images
-        blit_helper->CopyBetweenMsImages(
-            info.size.width, info.size.height, new_backing->num_samples, info.pixel_format,
-            backing->num_samples > 1, backing->image, new_backing->image);
+        // The backings' actual sample counts: the host may have clamped them (upstream #5595).
+        const u32 actual_dst_samples = static_cast<u32>(new_backing->image.image_ci.samples);
+        const bool actual_src_msaa = backing->image.image_ci.samples != vk::SampleCountFlagBits::e1;
+        blit_helper->CopyBetweenMsImages(info.size.width, info.size.height, actual_dst_samples,
+                                         info.pixel_format, actual_src_msaa, backing->image,
+                                         new_backing->image);
 
         // Update current layout in tracker to new backings layout
         new_backing->state.layout = dst_layout;

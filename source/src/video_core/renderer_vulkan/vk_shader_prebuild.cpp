@@ -263,16 +263,16 @@ u64 Retarget(Shader::RuntimeInfo& ri, u64 hash, u32 stage, const Shader::Profile
     static const char* const billboard_override = std::getenv("VR_BILLBOARD_FACE_EYE");
     ri.billboard_face_eye = Shader::Optimization::BillboardFaceEye::Enabled(
         ri.native_stereo, VR::GraphicsOn(), billboard_override);
-    const auto hw = Shader::Stage(stage);
+    const auto hw = Shader::HwStage(stage);
     if (ri.native_multiview && profile.SupportsVrPushData() &&
-        (hw == Shader::Stage::Vertex || hw == Shader::Stage::Geometry) &&
+        (hw == Shader::HwStage::Vertex || hw == Shader::HwStage::Geometry) &&
         ri.native_projection == decltype(ri.native_projection){}) {
         ri.native_asymmetric = NativeStereo::AsymmetricProjection();
     }
     if (ri.native_light_scissor) {
         ri.vr_light_shadows = VrLightShadowLevel();
     }
-    if (hw == Shader::Stage::Fragment) {
+    if (hw == Shader::HwStage::Fragment) {
         VrFragmentBits(ri, hash, nullptr);
     }
     const u64 after = RetargetBits(ri);
@@ -501,7 +501,7 @@ void PipelineCache::PrebuildList(const std::filesystem::path& dir, bool dlc) {
     u32 unbuildable = 0, from_cache = 0;
     for (auto& r : records) {
         Startup::Update(static_cast<size_t>(&r - records.data()));
-        if (r.l_stage == u32(Shader::LogicalStage::Compute)) {
+        if (r.sw_stage == u32(Shader::SwStage::Compute)) {
             compute_listed.push_back(r.perm_id);
         }
         const auto to = renamed.find(r.perm_id);
@@ -512,7 +512,7 @@ void PipelineCache::PrebuildList(const std::filesystem::path& dir, bool dlc) {
         if (to != renamed.end() && find_module(to->second)) {
             continue;
         }
-        if (to != renamed.end() && LoadCachedPermutation(to->second.second, r.l_stage) &&
+        if (to != renamed.end() && LoadCachedPermutation(to->second.second, r.sw_stage) &&
             find_module(to->second)) {
             ++from_cache;
             continue;
@@ -591,7 +591,7 @@ void PipelineCache::PrebuildList(const std::filesystem::path& dir, bool dlc) {
                     spec.info = &program.info;
                     // The archive's copy shader goes with `programs` below; like a loaded meta's,
                     // this runtime info keeps only the copy shader's hash.
-                    spec.runtime_info.gs_info.vs_copy = {};
+                    spec.runtime_info.hw.gs.vs_copy = {};
                     if (const auto found =
                             std::ranges::find(program.modules, spec, &Program::Module::spec);
                         found != program.modules.end()) {
@@ -772,7 +772,7 @@ void PipelineCache::PrebuildList(const std::filesystem::path& dir, bool dlc) {
             stage_hash = module->id;
             job.infos[stage] = info_of(*module);
             job.runtime_infos[stage] = module->spec.runtime_info;
-            job.positions.Set(module->spec.runtime_info.stage, module->outputs.position);
+            job.positions.Set(module->spec.runtime_info.hw_stage, module->outputs.position);
             job.modules[stage] = module->module;
             if (module->spec.fetch_shader_data) {
                 job.fetch_shader = module->spec.fetch_shader_data;

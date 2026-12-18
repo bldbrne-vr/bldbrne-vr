@@ -63,7 +63,10 @@ struct ShaderProgram {
         FpRoundMode fp_round_mode64 : 2;
         FpDenormMode fp_denorm_mode32 : 2;
         FpDenormMode fp_denorm_mode64 : 2;
-        u32 : 4;
+        u32 : 1;
+        u32 dx10_clamp : 1;
+        u32 debug_mode : 1;
+        u32 ieee_mode : 1;
         u32 vgpr_comp_cnt : 2;
         u32 : 6;
         u32 scratch_en : 1;
@@ -123,6 +126,12 @@ struct PsInput {
     bool operator==(const PsInput&) const = default;
 };
 
+struct BarycentricControl {
+    u32 : 24;
+    u32 front_face_all_bits : 1;
+};
+static_assert(sizeof(BarycentricControl) == sizeof(u32));
+
 enum class ShaderExportComp : u32 {
     None = 0,
     OneComp = 1,
@@ -176,14 +185,26 @@ struct ComputeProgram {
     u64 address : 40;
     std::array<u32, 4> pad1;
     struct {
-        u64 num_vgprs : 6;
-        u64 num_sgprs : 4;
-        u64 : 23;
-        u64 num_user_regs : 5;
-        u64 : 1;
-        u64 tgid_enable : 3;
-        u64 : 5;
-        u64 lds_dwords : 9;
+        u32 num_vgprs : 6;
+        u32 num_sgprs : 4;
+        u32 : 2;
+        FpRoundMode fp_round_mode32 : 2;
+        FpRoundMode fp_round_mode64 : 2;
+        FpDenormMode fp_denorm_mode32 : 2;
+        FpDenormMode fp_denorm_mode64 : 2;
+        u32 : 1;
+        u32 dx10_clamp : 1;
+        u32 debug_mode : 1;
+        u32 ieee_mode : 1;
+        u32 : 8;
+        u32 scratch_en : 1;
+        u32 num_user_regs : 5;
+        u32 : 1;
+        u32 tgid_enable : 3;
+        u32 tg_size_enable : 1;
+        u32 tigid_comp_count : 2;
+        u32 : 2;
+        u32 lds_dwords : 9;
     } settings;
     u32 pad2;
     u32 resource_limits;
@@ -208,6 +229,25 @@ struct ComputeProgram {
         return (settings.tgid_enable >> i) & 1;
     }
 };
+
+// SearchBinaryInfo without the assertion: nullptr when `code` holds no shader header.
+static constexpr const BinaryInfo* TrySearchBinaryInfo(const u32* code) {
+    constexpr u32 token_mov_vcchi = 0xBEEB03FF;
+    if (code[0] == token_mov_vcchi) {
+        const auto* info = std::bit_cast<const BinaryInfo*>(code + (code[1] + 1) * 2);
+        if (info->Valid()) {
+            return info;
+        }
+    }
+    constexpr u32 search_limit = 0x4000;
+    const u32* end = code + search_limit;
+    for (const u32* it = code; it < end; ++it) {
+        if (const BinaryInfo* info = std::bit_cast<const BinaryInfo*>(it); info->Valid()) {
+            return info;
+        }
+    }
+    return nullptr;
+}
 
 static constexpr const BinaryInfo& SearchBinaryInfo(const u32* code) {
     constexpr u32 token_mov_vcchi = 0xBEEB03FF;

@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
+// SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
@@ -38,7 +38,7 @@ struct OrbisWrapperImpl<f> {
 
 #define ORBIS(func) (Libraries::Kernel::OrbisWrapperImpl<func>::wrap)
 
-#define CURRENT_FIRMWARE_VERSION 0x13520001
+#define CURRENT_FIRMWARE_VERSION 0x14050001
 
 s32* PS4_SYSV_ABI __Error();
 
@@ -49,6 +49,16 @@ struct SwVersionStruct {
 };
 
 s32 PS4_SYSV_ABI sceKernelGetSystemSwVersion(SwVersionStruct* ret);
+
+enum OrbisKernelProcessType : s32 {
+    ORBIS_KERNEL_PROCESS_TYPE_BIG_APP = 0,
+    ORBIS_KERNEL_PROCESS_TYPE_MINI_APP = 1,
+    ORBIS_KERNEL_PROCESS_TYPE_SYSTEM = 2,
+    ORBIS_KERNEL_PROCESS_TYPE_NONGAME_MINI_APP = 3,
+};
+
+s32 PS4_SYSV_ABI sceKernelGetProcessType(s32 pid);
+s32 PS4_SYSV_ABI sceKernelGetOpenPsId(void* psid);
 
 struct AuthInfoData {
     u64 paid;
@@ -143,6 +153,12 @@ struct OrbisKernelAppInfo {
 };
 
 void RegisterLib(Core::Loader::SymbolsResolver* sym);
+
+s32 PS4_SYSV_ABI posix_sysctl(const s32* name, u32 namelen, void* oldp, size_t* oldlenp,
+                              const void* newp, size_t newlen);
+s32 PS4_SYSV_ABI posix_sysctlbyname(const char* name, void* oldp, size_t* oldlenp, const void* newp,
+                                    size_t newlen);
+s32 PS4_SYSV_ABI posix_sysctlnametomib(const char* name, s32* mibp, size_t* sizep);
 
 constexpr u32 POSIX_SC_ARG_MAX = 1;
 constexpr u32 POSIX_SC_CHILD_MAX = 2;

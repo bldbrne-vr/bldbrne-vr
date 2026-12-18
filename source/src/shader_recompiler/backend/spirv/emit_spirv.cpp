@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+// SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -145,6 +145,18 @@ Id TypeId(const EmitContext& ctx, IR::Type type) {
         return ctx.U1[1];
     case IR::Type::U32:
         return ctx.U32[1];
+    case IR::Type::U32x2:
+        return ctx.U32[2];
+    case IR::Type::U32x3:
+        return ctx.U32[3];
+    case IR::Type::U32x4:
+        return ctx.U32[4];
+    case IR::Type::F32:
+        return ctx.F32[1];
+    case IR::Type::F32x2:
+        return ctx.F32[2];
+    case IR::Type::U64:
+        return ctx.U64;
     default:
         UNREACHABLE_MSG("Phi node type {}", type);
     }
@@ -289,7 +301,8 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
         ctx.AddCapability(spv::Capability::ImageQuery);
     }
     if ((info.uses_image_atomic_float_min_max && profile.supports_image_fp32_atomic_min_max) ||
-        (info.uses_buffer_atomic_float_min_max && profile.supports_buffer_fp32_atomic_min_max)) {
+        (info.uses_buffer_atomic_float_min_max && profile.supports_buffer_fp32_atomic_min_max) ||
+        (info.uses_shared_atomic_float_min_max && profile.supports_shared_fp32_atomic_min_max)) {
         ctx.AddExtension("SPV_EXT_shader_atomic_float_min_max");
         ctx.AddCapability(spv::Capability::AtomicFloat32MinMaxEXT);
     }
@@ -299,18 +312,34 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
     if (info.uses_group_quad) {
         ctx.AddCapability(spv::Capability::GroupNonUniformQuad);
     }
-    if (info.uses_group_ballot) {
+    if (info.uses_group_shuffle) {
+        ctx.AddCapability(spv::Capability::GroupNonUniformShuffle);
+    }
+    if (info.uses_group_ballot || info.loads.Get(IR::Attribute::SubgroupLtMask)) {
         ctx.AddCapability(spv::Capability::GroupNonUniformBallot);
     }
-    const auto stage = info.l_stage;
-    if (stage == LogicalStage::Vertex) {
+    if (info.uses_group_vote) {
+        ctx.AddCapability(spv::Capability::GroupNonUniformVote);
+    }
+    if (info.uses_shader_clock) {
+        if (ctx.profile.supports_shader_subgroup_clock) {
+            ctx.AddExtension("SPV_KHR_shader_clock");
+            ctx.AddCapability(spv::Capability::ShaderClockKHR);
+        } else {
+            LOG_WARNING(Render_Recompiler,
+                        "Shader requires support for ShaderClockKHR capability"
+                        " that your Vulkan instance does not advertise. Results may vary");
+        }
+    }
+    const auto stage = info.sw_stage;
+    if (stage == SwStage::Vertex) {
         ctx.AddExtension("SPV_KHR_shader_draw_parameters");
         ctx.AddCapability(spv::Capability::DrawParameters);
     }
-    if (stage == LogicalStage::Geometry) {
+    if (stage == SwStage::Geometry) {
         ctx.AddCapability(spv::Capability::Geometry);
     }
-    if (info.stage == Stage::Fragment) {
+    if (info.hw_stage == HwStage::Fragment) {
         if (profile.supports_amd_shader_explicit_vertex_parameter) {
             ctx.AddExtension("SPV_AMD_shader_explicit_vertex_parameter");
         } else if (profile.supports_fragment_shader_barycentric) {
@@ -319,8 +348,8 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
             ctx.AddCapability(spv::Capability::InterpolationFunction);
         }
         if (info.loads.Get(IR::Attribute::SampleIndex) ||
-            runtime_info.fs_info.addr_flags.linear_sample_ena ||
-            runtime_info.fs_info.addr_flags.persp_sample_ena ||
+            runtime_info.hw.fs.addr_flags.linear_sample_ena ||
+            runtime_info.hw.fs.addr_flags.persp_sample_ena ||
             (!profile.supports_amd_shader_explicit_vertex_parameter &&
              profile.supports_fragment_shader_barycentric &&
              info.loads.Get(IR::Attribute::BaryCoordSmoothSample))) {
@@ -334,27 +363,25 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
             ctx.AddCapability(spv::Capability::StencilExportEXT);
         }
     }
-    if (stage == LogicalStage::TessellationControl || stage == LogicalStage::TessellationEval) {
+    if (stage == SwStage::TessellationControl || stage == SwStage::TessellationEval) {
         ctx.AddCapability(spv::Capability::Tessellation);
     }
-    if (stage == LogicalStage::Vertex || stage == LogicalStage::TessellationControl ||
-        stage == LogicalStage::TessellationEval) {
+    if (stage == SwStage::Vertex || stage == SwStage::TessellationControl ||
+        stage == SwStage::TessellationEval) {
         if (info.stores.GetAny(IR::Attribute::RenderTargetIndex) || ctx.NativeLayerOutput()) {
             ctx.AddCapability(spv::Capability::ShaderLayer);
         }
         if (info.stores.GetAny(IR::Attribute::ViewportIndex)) {
             ctx.AddCapability(spv::Capability::ShaderViewportIndex);
         }
-    } else if (stage == LogicalStage::Geometry &&
-               info.stores.GetAny(IR::Attribute::ViewportIndex)) {
+    } else if (stage == SwStage::Geometry && info.stores.GetAny(IR::Attribute::ViewportIndex)) {
         ctx.AddCapability(spv::Capability::MultiViewport);
     }
     if (info.uses_dma || ctx.VertexMotion()) {
         ctx.AddCapability(spv::Capability::PhysicalStorageBufferAddresses);
         ctx.AddExtension("SPV_KHR_physical_storage_buffer");
     }
-    const auto shared_type_count = std::popcount(static_cast<u32>(info.shared_types));
-    if (shared_type_count > 1 && profile.supports_workgroup_explicit_memory_layout) {
+    if (info.uses_aliased_shared_memory && profile.supports_workgroup_explicit_memory_layout) {
         ctx.AddExtension("SPV_KHR_workgroup_memory_explicit_layout");
         ctx.AddCapability(spv::Capability::WorkgroupMemoryExplicitLayoutKHR);
         ctx.AddCapability(spv::Capability::WorkgroupMemoryExplicitLayout16BitAccessKHR);
@@ -374,69 +401,75 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
     }
 }
 
-void DefineEntryPoint(const Info& info, EmitContext& ctx, Id main) {
+void DefineEntryPoint(const Info& info, const RuntimeInfo& runtime_info, EmitContext& ctx,
+                      Id main) {
     const std::span interfaces(ctx.interfaces.data(), ctx.interfaces.size());
     spv::ExecutionModel execution_model{};
-    switch (info.l_stage) {
-    case LogicalStage::Compute: {
-        const std::array<u32, 3> workgroup_size{ctx.runtime_info.cs_info.workgroup_size};
+    switch (info.sw_stage) {
+    case SwStage::Compute: {
+        const std::array<u32, 3> workgroup_size{ctx.runtime_info.hw.cs.workgroup_size};
         execution_model = spv::ExecutionModel::GLCompute;
         ctx.AddExecutionMode(main, spv::ExecutionMode::LocalSize, workgroup_size[0],
                              workgroup_size[1], workgroup_size[2]);
         break;
     }
-    case LogicalStage::Vertex:
+    case SwStage::Vertex:
         execution_model = spv::ExecutionModel::Vertex;
         break;
-    case LogicalStage::TessellationControl:
+    case SwStage::TessellationControl:
         execution_model = spv::ExecutionModel::TessellationControl;
         ctx.AddCapability(spv::Capability::Tessellation);
         ctx.AddExecutionMode(main, spv::ExecutionMode::OutputVertices,
-                             ctx.runtime_info.hs_info.NumOutputControlPoints());
+                             ctx.runtime_info.sw.tcs.NumOutputControlPoints());
         break;
-    case LogicalStage::TessellationEval: {
+    case SwStage::TessellationEval: {
         execution_model = spv::ExecutionModel::TessellationEvaluation;
-        ctx.AddExecutionMode(main, ExecutionMode(ctx.runtime_info.es_vs_info.tess_type));
-        ctx.AddExecutionMode(main, ExecutionMode(ctx.runtime_info.es_vs_info.tess_partitioning));
-        ctx.AddExecutionMode(main, ctx.runtime_info.es_vs_info.tess_topology ==
+        ctx.AddExecutionMode(main, ExecutionMode(ctx.runtime_info.sw.tes.tess_type));
+        ctx.AddExecutionMode(main, ExecutionMode(ctx.runtime_info.sw.tes.tess_partitioning));
+        ctx.AddExecutionMode(main, ctx.runtime_info.sw.tes.tess_topology ==
                                            AmdGpu::TessellationTopology::TriangleCcw
                                        ? spv::ExecutionMode::VertexOrderCcw
                                        : spv::ExecutionMode::VertexOrderCw);
         break;
     }
-    case LogicalStage::Fragment:
+    case SwStage::Fragment: {
         execution_model = spv::ExecutionModel::Fragment;
         if (ctx.profile.lower_left_origin_mode) {
             ctx.AddExecutionMode(main, spv::ExecutionMode::OriginLowerLeft);
         } else {
             ctx.AddExecutionMode(main, spv::ExecutionMode::OriginUpperLeft);
         }
-        if (info.has_discard || ctx.runtime_info.fs_info.CutsFragments() || ctx.runtime_info.native_light_scissor) {
+        if (info.has_discard || ctx.runtime_info.hw.fs.CutsFragments() || ctx.runtime_info.native_light_scissor) {
             ctx.AddCapability(spv::Capability::DemoteToHelperInvocation);
         }
-        if (info.stores.GetAny(IR::Attribute::Depth)) {
+        const bool stores_depth = info.stores.Get(IR::Attribute::Depth);
+        if (stores_depth) {
             ctx.AddExecutionMode(main, spv::ExecutionMode::DepthReplacing);
         }
+        if (runtime_info.hw.fs.depth_before_shader) {
+            ctx.AddExecutionMode(main, spv::ExecutionMode::EarlyFragmentTests);
+            ASSERT_MSG(!stores_depth, "DEPTH_BEFORE_SHADER enabled with depth exporting shader");
+        }
         break;
-    case LogicalStage::Geometry:
+    }
+    case SwStage::Geometry:
         execution_model = spv::ExecutionModel::Geometry;
-        ctx.AddExecutionMode(main, GetInputPrimitiveType(ctx.runtime_info.gs_info.in_primitive));
-        ctx.AddExecutionMode(main,
-                             GetOutputPrimitiveType(ctx.runtime_info.gs_info.out_primitive[0]));
+        ctx.AddExecutionMode(main, GetInputPrimitiveType(ctx.runtime_info.hw.gs.in_primitive));
+        ctx.AddExecutionMode(main, GetOutputPrimitiveType(ctx.runtime_info.hw.gs.out_primitive[0]));
         ctx.AddExecutionMode(main, spv::ExecutionMode::OutputVertices,
-                             ctx.runtime_info.gs_info.output_vertices);
+                             ctx.runtime_info.hw.gs.output_vertices);
         ctx.AddExecutionMode(main, spv::ExecutionMode::Invocations,
-                             ctx.runtime_info.gs_info.num_invocations);
+                             ctx.runtime_info.hw.gs.num_invocations);
         break;
     default:
-        UNREACHABLE_MSG("Stage {}", u32(info.stage));
+        UNREACHABLE_MSG("Stage {}", u32(info.hw_stage));
     }
     ctx.AddEntryPoint(execution_model, main, "main", interfaces);
 }
 
 void SetupDenormFlushMode(EmitContext& ctx, const Profile& profile, const RuntimeInfo& runtime_info,
                           Id main_func) {
-    const auto fp32_denorm_mode = runtime_info.fp_denorm_mode32;
+    const auto fp32_denorm_mode = runtime_info.props.fp_denorm_mode32;
     if (fp32_denorm_mode == AmdGpu::FpDenormMode::InOutFlush) {
         if (profile.support_fp32_denorm_flush) {
             ctx.AddCapability(spv::Capability::DenormFlushToZero);
@@ -455,7 +488,7 @@ void SetupDenormFlushMode(EmitContext& ctx, const Profile& profile, const Runtim
         return;
     }
 
-    const auto fp16_64_denorm_mode = runtime_info.fp_denorm_mode16_64;
+    const auto fp16_64_denorm_mode = runtime_info.props.fp_denorm_mode16_64;
     const auto same_denorm_mode = fp16_64_denorm_mode == fp32_denorm_mode;
     if (!same_denorm_mode && !profile.supports_denorm_behavior_independence) {
         static std::once_flag logged;
@@ -511,7 +544,7 @@ void SetupDenormFlushMode(EmitContext& ctx, const Profile& profile, const Runtim
 
 void SetupRoundingMode(EmitContext& ctx, const Profile& profile, const RuntimeInfo& runtime_info,
                        Id main_func) {
-    const auto fp_round_mode = runtime_info.fp_round_mode32;
+    const auto fp_round_mode = runtime_info.props.fp_round_mode32;
     if (fp_round_mode == AmdGpu::FpRoundMode::ToZero) {
         if (profile.support_fp32_round_to_zero) {
             ctx.AddCapability(spv::Capability::RoundingModeRTZ);
@@ -523,11 +556,12 @@ void SetupRoundingMode(EmitContext& ctx, const Profile& profile, const RuntimeIn
             });
         }
     } else if (fp_round_mode != AmdGpu::FpRoundMode::NearestEven) {
-        LOG_WARNING(Render_Vulkan, "Unknown FP rounding mode {}", u32(fp_round_mode));
+        LOG_WARNING(Render_Vulkan, "Unimplemented FP rounding mode {}",
+                    magic_enum::enum_name(fp_round_mode));
     }
 
     if (ctx.info.uses_fp16 || ctx.info.uses_fp64) {
-        const auto fp16_64_round_mode = runtime_info.fp_round_mode16_64;
+        const auto fp16_64_round_mode = runtime_info.props.fp_round_mode16_64;
         const auto same_round_mode = fp16_64_round_mode == fp_round_mode;
         if (!same_round_mode && !profile.supports_rounding_mode_independence) {
             static std::once_flag logged;
@@ -627,14 +661,13 @@ void PatchPhiNodes(const IR::Program& program, EmitContext& ctx) {
     ctx.PatchDeferredPhi([&](u32 phi_arg, Id first_parent) {
         if (phi_arg == 0) {
             ++inst;
-            if (inst == program.blocks[block_index]->end() ||
-                inst->GetOpcode() != IR::Opcode::Phi) {
-                do {
-                    ++block_index;
-                    inst = program.blocks[block_index]->begin();
-                } while (inst->GetOpcode() != IR::Opcode::Phi);
+            while (inst == program.blocks[block_index]->end() ||
+                   inst->GetOpcode() != IR::Opcode::Phi) {
+                ++block_index;
+                inst = program.blocks[block_index]->begin();
             }
         }
+        ASSERT(inst != program.blocks[block_index]->end());
         const Id arg = ctx.Def(inst->Arg(phi_arg));
         const Id parent = ctx.first_to_last_label_map[first_parent.value];
         return std::make_pair(arg, parent);
@@ -777,7 +810,7 @@ void AuditEyeDependence(const IR::Program& program) {
         const char* v = std::getenv("VR_EYE_DEP_AUDIT");
         return v && v[0] == '1';
     }();
-    if (!on || program.info.stage != Stage::Vertex) {
+    if (!on || program.info.hw_stage != HwStage::Vertex) {
         return;
     }
     const auto camera_handle = [&](const IR::Inst* inst) {
@@ -798,7 +831,7 @@ void AuditEyeDependence(const IR::Program& program) {
         if (root.IsEmpty() || root.IsImmediate()) {
             return false;
         }
-        std::vector<const IR::Inst*> todo{root.InstRecursive()}, order;
+        std::vector<const IR::Inst*> todo{root.Inst()}, order;
         std::unordered_map<const IR::Inst*, u8> local;
         bool found = false;
         while (!todo.empty() && !found) {
@@ -819,7 +852,7 @@ void AuditEyeDependence(const IR::Program& program) {
             for (size_t i = 0; i < inst->NumArgs(); ++i) {
                 const auto arg = inst->Arg(i);
                 if (!arg.IsEmpty() && !arg.IsImmediate()) {
-                    todo.push_back(arg.InstRecursive());
+                    todo.push_back(arg.Inst());
                 }
             }
         }
@@ -885,7 +918,7 @@ std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_in
         std::vector<IR::Inst*> todo, seen;
         for (auto* block : program.blocks) for (auto& inst : *block) {
             if (inst.GetOpcode()==IR::Opcode::SetAttribute && inst.Arg(0).Attribute()==IR::Attribute::Position0 && !inst.Arg(1).IsImmediate())
-                todo.push_back(inst.Arg(1).InstRecursive());
+                todo.push_back(inst.Arg(1).Inst());
         }
         while (!todo.empty()) {
             auto* inst=todo.back();todo.pop_back();
@@ -904,14 +937,14 @@ std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_in
             }
             for (size_t i=0;i<inst->NumArgs();++i) {
                 const auto arg=inst->Arg(i);
-                if (!arg.IsEmpty() && !arg.IsImmediate()) todo.push_back(arg.InstRecursive());
+                if (!arg.IsEmpty() && !arg.IsImmediate()) todo.push_back(arg.Inst());
             }
         }
         AuditEyeDependence(program);
     }
     FindNativeScreenExports(ctx, program);
     const Id main{DefineMain(ctx, program)};
-    DefineEntryPoint(program.info, ctx, main);
+    DefineEntryPoint(program.info, runtime_info, ctx, main);
     SetupCapabilities(program.info, profile, runtime_info, ctx);
     SetupFloatMode(ctx, profile, runtime_info, main);
     PatchPhiNodes(program, ctx);
@@ -954,20 +987,16 @@ Id EmitPhi(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitVoid(EmitContext&) {}
 
-Id EmitIdentity(EmitContext& ctx, const IR::Value& value) {
-    UNREACHABLE_MSG("Forward identity declaration");
-}
-
 Id EmitConditionRef(EmitContext& ctx, const IR::Value& value) {
     const Id id{ctx.Def(value)};
     ASSERT_MSG(Sirit::ValidId(id), "Forward identity declaration");
     return id;
 }
 
-void EmitReference(EmitContext&) {}
-
-void EmitPhiMove(EmitContext&) {
-    UNREACHABLE_MSG("Unreachable instruction");
+Id EmitGetPcLo(EmitContext& ctx, const IR::Value& value) {
+    const Id id{ctx.Def(value)};
+    ASSERT_MSG(Sirit::ValidId(id), "Forward identity declaration");
+    return id;
 }
 
 void EmitGetScc(EmitContext& ctx) {
@@ -979,10 +1008,6 @@ void EmitGetExec(EmitContext& ctx) {
 }
 
 void EmitGetVcc(EmitContext& ctx) {
-    UNREACHABLE_MSG("Unreachable instruction");
-}
-
-void EmitGetSccLo(EmitContext& ctx) {
     UNREACHABLE_MSG("Unreachable instruction");
 }
 
@@ -1007,10 +1032,6 @@ void EmitSetExec(EmitContext& ctx) {
 }
 
 void EmitSetVcc(EmitContext& ctx) {
-    UNREACHABLE_MSG("Unreachable instruction");
-}
-
-void EmitSetSccLo(EmitContext& ctx) {
     UNREACHABLE_MSG("Unreachable instruction");
 }
 

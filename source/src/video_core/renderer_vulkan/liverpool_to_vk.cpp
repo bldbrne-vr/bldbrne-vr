@@ -1,9 +1,10 @@
-// SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+// SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "common/assert.h"
 #include "common/number_utils.h"
 #include "video_core/amdgpu/pixel_format.h"
+#include "video_core/amdgpu/swizzle.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 
 #include <magic_enum/magic_enum.hpp>
@@ -120,6 +121,9 @@ vk::PrimitiveTopology PrimitiveType(AmdGpu::PrimitiveType type) {
     case AmdGpu::PrimitiveType::Polygon:
         return vk::PrimitiveTopology::eTriangleFan;
     case AmdGpu::PrimitiveType::TriangleStrip:
+        return vk::PrimitiveTopology::eTriangleStrip;
+    case AmdGpu::PrimitiveType::QuadStrip:
+        LOG_WARNING(Render_Vulkan, "Unimplemented primitive type, using TriangleStrip.");
         return vk::PrimitiveTopology::eTriangleStrip;
     case AmdGpu::PrimitiveType::AdjLineList:
         return vk::PrimitiveTopology::eLineListWithAdjacency;
@@ -259,6 +263,26 @@ vk::BlendOp BlendOp(AmdGpu::BlendControl::BlendFunc func) {
     }
 }
 
+void NormalizeMinMaxBlend(vk::BlendOp& op, vk::BlendFactor& src, vk::BlendFactor& dst,
+                          AmdGpu::NumberFormat format) {
+    if (format != AmdGpu::NumberFormat::Unorm && format != AmdGpu::NumberFormat::Srgb) {
+        return;
+    }
+    if (op != vk::BlendOp::eMin && op != vk::BlendOp::eMax) {
+        return;
+    }
+    if ((src != vk::BlendFactor::eZero && src != vk::BlendFactor::eOne) ||
+        (dst != vk::BlendFactor::eZero && dst != vk::BlendFactor::eOne) ||
+        (src != vk::BlendFactor::eZero && dst != vk::BlendFactor::eZero)) {
+        return;
+    }
+    if (op == vk::BlendOp::eMin) {
+        src = vk::BlendFactor::eZero;
+        dst = vk::BlendFactor::eZero;
+    }
+    op = vk::BlendOp::eAdd;
+}
+
 vk::LogicOp LogicOp(AmdGpu::ColorControl::LogicOp logic_op) {
     using LogicOp = AmdGpu::ColorControl::LogicOp;
     switch (logic_op) {
@@ -274,6 +298,10 @@ vk::LogicOp LogicOp(AmdGpu::ColorControl::LogicOp logic_op) {
         return vk::LogicOp::eAndReverse;
     case LogicOp::Invert:
         return vk::LogicOp::eInvert;
+    case LogicOp::BrushXor:
+        LOG_WARNING(Render_Vulkan, "Unimplemented logic op {:#x}, using closest equivalent",
+                    u32(logic_op));
+        [[fallthrough]];
     case LogicOp::Xor:
         return vk::LogicOp::eXor;
     case LogicOp::Nand:
@@ -692,11 +720,15 @@ std::span<const SurfaceFormatInfo> SurfaceFormats() {
         // 1_5_5_5
         CreateSurfaceFormatInfo(AmdGpu::DataFormat::Format1_5_5_5, AmdGpu::NumberFormat::Unorm,
                                 vk::Format::eA1R5G5B5UnormPack16),
+        CreateSurfaceFormatInfo(AmdGpu::DataFormat::Format1_5_5_5, AmdGpu::NumberFormat::Uint,
+                                vk::Format::eA1R5G5B5UnormPack16),
         // 5_5_5_1
         CreateSurfaceFormatInfo(AmdGpu::DataFormat::Format5_5_5_1, AmdGpu::NumberFormat::Unorm,
                                 vk::Format::eR5G5B5A1UnormPack16),
         // 4_4_4_4
         CreateSurfaceFormatInfo(AmdGpu::DataFormat::Format4_4_4_4, AmdGpu::NumberFormat::Unorm,
+                                vk::Format::eB4G4R4A4UnormPack16),
+        CreateSurfaceFormatInfo(AmdGpu::DataFormat::Format4_4_4_4, AmdGpu::NumberFormat::Uint,
                                 vk::Format::eB4G4R4A4UnormPack16),
         // 8_24
         // 24_8
@@ -759,7 +791,8 @@ static size_t GetSurfaceFormatTableIndex(AmdGpu::DataFormat data_format,
 }
 
 static auto surface_format_table = []() constexpr {
-    std::array<vk::Format, 1 << amd_gpu_data_format_bit_size * 1 << amd_gpu_number_format_bit_size>
+    std::array<vk::Format,
+               (1 << amd_gpu_data_format_bit_size) * (1 << amd_gpu_number_format_bit_size)>
         result;
     for (auto& entry : result) {
         entry = vk::Format::eUndefined;
@@ -830,8 +863,9 @@ vk::Format DepthFormat(DepthBuffer::ZFormat z_format, DepthBuffer::StencilFormat
 }
 
 vk::ClearValue ColorBufferClearValue(const AmdGpu::ColorBuffer& color_buffer) {
-    const auto comp_swizzle = color_buffer.Swizzle();
     const auto format = AmdGpu::DataFormat(color_buffer.info.format);
+    // The clear words are in memory layout, so only the host channel order applies.
+    const auto comp_swizzle = AmdGpu::RemapStoreSwizzle(format, AmdGpu::IdentityMapping);
     const auto number_type = color_buffer.GetFixedNumberFormat();
 
     const auto& c0 = color_buffer.clear_word0;

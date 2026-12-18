@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+// SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "shader_recompiler/frontend/translate/translate.h"
@@ -28,6 +28,10 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return DS_OP(inst, AtomicOp::Umin, false);
     case Opcode::DS_MAX_U32:
         return DS_OP(inst, AtomicOp::Umax, false);
+    case Opcode::DS_MAX_F32:
+        return DS_OP_F32(inst, AtomicOp::Fmax);
+    case Opcode::DS_MIN_F32:
+        return DS_OP_F32(inst, AtomicOp::Fmin);
     case Opcode::DS_AND_B32:
         return DS_OP(inst, AtomicOp::And, false);
     case Opcode::DS_OR_B32:
@@ -54,6 +58,14 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return DS_OP(inst, AtomicOp::Or, true);
     case Opcode::DS_XOR_RTN_B32:
         return DS_OP(inst, AtomicOp::Xor, true);
+    case Opcode::DS_CMPST_B32:
+        return DS_CMPST(32, false, inst);
+    case Opcode::DS_CMPST_RTN_B32:
+        return DS_CMPST(32, true, inst);
+    case Opcode::DS_CMPST_B64:
+        return DS_CMPST(64, false, inst);
+    case Opcode::DS_CMPST_RTN_B64:
+        return DS_CMPST(64, true, inst);
     case Opcode::DS_SWIZZLE_B32:
         return DS_SWIZZLE_B32(inst);
     case Opcode::DS_READ_B32:
@@ -82,6 +94,8 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return DS_READ(64, false, true, false, inst);
     case Opcode::DS_READ2ST64_B64:
         return DS_READ(64, false, true, true, inst);
+    case Opcode::DS_ORDERED_COUNT:
+        return DS_ORDERED_COUNT(inst);
     default:
         LogMissingOpcode(inst);
     }
@@ -91,32 +105,14 @@ void Translator::EmitDataShare(const GcnInst& inst) {
 
 void Translator::V_READFIRSTLANE_B32(const GcnInst& inst) {
     const IR::U32 value{GetSrc(inst.src[0])};
-
-    if (info.l_stage == LogicalStage::Compute ||
-        info.l_stage == LogicalStage::TessellationControl) {
-        SetDst(inst.dst[0], ir.ReadFirstLane(value));
-    } else {
-        SetDst(inst.dst[0], value);
-    }
+    SetDst(inst.dst[0], ir.ReadFirstLane(value));
 }
 
 void Translator::V_READLANE_B32(const GcnInst& inst) {
+    ASSERT(inst.src[0].field == OperandField::VectorGPR);
     const IR::U32 value{GetSrc(inst.src[0])};
     const IR::U32 lane{GetSrc(inst.src[1])};
     SetDst(inst.dst[0], ir.ReadLane(value, lane));
-
-    // Restore a thread mask's per-lane bool spilled by V_WRITELANE_B32. Only the low (even) half
-    // of a 64-bit mask carries the view; SetDst1 routes it to the SGPR, VCC, or EXEC.
-    if (lane.IsImmediate()) {
-        ASSERT(lane.U32() < 64);
-        const auto& dst = inst.dst[0];
-        const bool is_mask_lo = (dst.field == OperandField::ScalarGPR && dst.code % 2 == 0) ||
-                                dst.field == OperandField::VccLo ||
-                                dst.field == OperandField::ExecLo;
-        if (is_mask_lo) {
-            SetDst1(dst, ir.GetMaskLaneVariable(IR::VectorReg(inst.src[0].code), lane.U32()));
-        }
-    }
 }
 
 void Translator::V_WRITELANE_B32(const GcnInst& inst) {
@@ -125,19 +121,6 @@ void Translator::V_WRITELANE_B32(const GcnInst& inst) {
     const IR::U32 lane{GetSrc(inst.src[1])};
     const IR::U32 old_value{GetSrc(inst.dst[0])};
     ir.SetVectorReg(dst, ir.WriteLane(old_value, value, lane));
-
-    // A thread mask may be spilled from a scalar to a vector lane. Shadow the low (even) half's
-    // per-lane bool so V_READLANE_B32 can restore it; the high half and plain data store nothing.
-    if (lane.IsImmediate()) {
-        ASSERT(lane.U32() < 64);
-        const auto& src = inst.src[0];
-        const bool is_mask_lo = (src.field == OperandField::ScalarGPR && src.code % 2 == 0) ||
-                                src.field == OperandField::VccLo ||
-                                src.field == OperandField::ExecLo;
-        if (is_mask_lo) {
-            ir.SetMaskLaneVariable(dst, lane.U32(), GetSrc1(src));
-        }
-    }
 }
 
 // DS
@@ -196,6 +179,52 @@ void Translator::DS_OP(const GcnInst& inst, AtomicOp op, bool rtn) {
     }
 }
 
+void Translator::DS_OP_F32(const GcnInst& inst, AtomicOp op) {
+    const bool is_gds = inst.control.ds.gds;
+    const IR::U32 addr{GetSrc(inst.src[0])};
+    const IR::F32 data{GetSrc<IR::F32>(inst.src[1])};
+
+    const IR::U32 offset =
+        ir.Imm32((u32(inst.control.ds.offset1) << 8u) + u32(inst.control.ds.offset0));
+    const IR::U32 addr_offset = ir.IAdd(addr, offset);
+    const IR::F32 original_val = [&] {
+        switch (op) {
+        case AtomicOp::Fmax:
+            return ir.SharedAtomicFMax(addr_offset, data, is_gds);
+        case AtomicOp::Fmin:
+            return ir.SharedAtomicFMin(addr_offset, data, is_gds);
+        default:
+            UNREACHABLE();
+        }
+    }();
+    SetDst(inst.dst[0], original_val);
+}
+
+void Translator::DS_CMPST(int bit_size, bool rtn, const GcnInst& inst) {
+    const bool is_gds = inst.control.ds.gds;
+    const IR::U32 addr{GetSrc(inst.src[0])};
+    const IR::U32 offset =
+        ir.Imm32((u32(inst.control.ds.offset1) << 8u) + u32(inst.control.ds.offset0));
+    const IR::U32 addr_offset = ir.IAdd(addr, offset);
+    if (bit_size == 64) {
+        const IR::U64 cmp_value{GetSrc64(inst.src[1])};
+        const IR::U64 write_value{GetSrc64(inst.src[2])};
+        const IR::U64 original_val =
+            ir.SharedAtomicCmpSwap(addr_offset, write_value, cmp_value, is_gds);
+        if (rtn) {
+            SetDst64(inst.dst[0], original_val);
+        }
+    } else {
+        const IR::U32 cmp_value{GetSrc(inst.src[1])};
+        const IR::U32 write_value{GetSrc(inst.src[2])};
+        const IR::U32 original_val =
+            ir.SharedAtomicCmpSwap(addr_offset, write_value, cmp_value, is_gds);
+        if (rtn) {
+            SetDst(inst.dst[0], original_val);
+        }
+    }
+}
+
 void Translator::DS_WRITE(int bit_size, bool is_signed, bool is_pair, bool stride64,
                           const GcnInst& inst) {
     const bool is_gds = inst.control.ds.gds;
@@ -203,7 +232,7 @@ void Translator::DS_WRITE(int bit_size, bool is_signed, bool is_pair, bool strid
     const IR::VectorReg data0{inst.src[1].code};
     const IR::VectorReg data1{inst.src[2].code};
     const u32 offset = (inst.control.ds.offset1 << 8u) + inst.control.ds.offset0;
-    if (info.stage == Stage::Fragment) {
+    if (info.hw_stage == HwStage::Fragment) {
         ASSERT_MSG(!is_pair && bit_size == 32 && offset % 256 == 0,
                    "Unexpected shared memory offset alignment: {}", offset);
         ir.SetVectorReg(GetScratchVgpr(offset), ir.GetVectorReg(data0));
@@ -253,7 +282,7 @@ void Translator::DS_READ(int bit_size, bool is_signed, bool is_pair, bool stride
     const IR::U32 addr{ir.GetVectorReg(IR::VectorReg(inst.src[0].code))};
     IR::VectorReg dst_reg{inst.dst[0].code};
     const u32 offset = (inst.control.ds.offset1 << 8u) + inst.control.ds.offset0;
-    if (info.stage == Stage::Fragment) {
+    if (info.hw_stage == HwStage::Fragment) {
         ASSERT_MSG(!is_pair && bit_size == 32 && offset % 256 == 0,
                    "Unexpected shared memory offset alignment: {}", offset);
         ir.SetVectorReg(dst_reg, ir.GetVectorReg(GetScratchVgpr(offset)));
@@ -303,20 +332,32 @@ void Translator::DS_SWIZZLE_B32(const GcnInst& inst) {
     const u8 offset0 = inst.control.ds.offset0;
     const u8 offset1 = inst.control.ds.offset1;
     const IR::U32 src{GetSrc(inst.src[0])};
-    const IR::U32 lane_id = ir.LaneId();
     if (offset1 & 0x80) {
-        const IR::U32 id_in_group = ir.BitwiseAnd(lane_id, ir.Imm32(0b11));
-        const IR::U32 base = ir.ShiftLeftLogical(id_in_group, ir.Imm32(1));
-        const IR::U32 index = ir.BitFieldExtract(ir.Imm32(offset0), base, ir.Imm32(2));
-        SetDst(inst.dst[0], ir.QuadShuffle(src, index));
+        if (offset0 == 0x0 || offset0 == 0x55 || offset0 == 0xAA || offset0 == 0xFF) {
+            SetDst(inst.dst[0], ir.QuadBroadcast(src, ir.Imm32(offset0 & 3)));
+        } else {
+            const IR::U32 lane_id = ir.LaneId();
+            const IR::U32 id_in_quad = ir.BitwiseAnd(lane_id, ir.Imm32(3));
+            const IR::U32 base = ir.ShiftLeftLogical(id_in_quad, ir.Imm32(1));
+            const IR::U32 sel = ir.BitFieldExtract(ir.Imm32(offset0), base, ir.Imm32(2));
+            const IR::U32 quad_base = ir.BitwiseAnd(lane_id, ir.Imm32(~3u));
+            SetDst(inst.dst[0], ir.Shuffle(src, ir.BitwiseOr(quad_base, sel)));
+        }
     } else {
         const u8 and_mask = (offset0 & 0x1f) | (~u8{0} << 5);
         const u8 or_mask = (offset0 >> 5) | ((offset1 & 0x3) << 3);
         const u8 xor_mask = offset1 >> 2;
-        const IR::U32 index = ir.BitwiseXor(
-            ir.BitwiseOr(ir.BitwiseAnd(lane_id, ir.Imm32(and_mask)), ir.Imm32(or_mask)),
-            ir.Imm32(xor_mask));
-        SetDst(inst.dst[0], ir.ReadLane(src, index));
+        if (or_mask == 0u && and_mask == 255u) {
+            SetDst(inst.dst[0], ir.ShuffleXor(src, ir.Imm32(xor_mask)));
+        } else {
+            const IR::U32 lane_id = ir.LaneId();
+            const IR::U32 local = ir.BitwiseAnd(lane_id, ir.Imm32(31u));
+            const IR::U32 half = ir.BitwiseAnd(lane_id, ir.Imm32(~31u));
+            const IR::U32 index = ir.BitwiseXor(
+                ir.BitwiseOr(ir.BitwiseAnd(local, ir.Imm32(and_mask)), ir.Imm32(or_mask)),
+                ir.Imm32(xor_mask));
+            SetDst(inst.dst[0], ir.Shuffle(src, ir.BitwiseOr(index, half)));
+        }
     }
 }
 
@@ -324,7 +365,7 @@ void Translator::DS_APPEND(const GcnInst& inst) {
     const u32 inst_offset = (u32(inst.control.ds.offset1) << 8u) + inst.control.ds.offset0;
     const IR::U32 base = ir.BitFieldExtract(ir.GetM0(), ir.Imm32(16), ir.Imm32(16));
     const IR::U32 gds_offset = ir.IAdd(base, ir.Imm32(inst_offset));
-    const IR::U32 prev = ir.DataAppend(gds_offset);
+    const IR::U32 prev = ir.DataAppend(ir.ShiftRightLogical(gds_offset, ir.Imm32(2u)));
     SetDst(inst.dst[0], prev);
 }
 
@@ -332,8 +373,31 @@ void Translator::DS_CONSUME(const GcnInst& inst) {
     const u32 inst_offset = (u32(inst.control.ds.offset1) << 8u) + inst.control.ds.offset0;
     const IR::U32 base = ir.BitFieldExtract(ir.GetM0(), ir.Imm32(16), ir.Imm32(16));
     const IR::U32 gds_offset = ir.IAdd(base, ir.Imm32(inst_offset));
-    const IR::U32 prev = ir.DataConsume(gds_offset);
+    const IR::U32 prev = ir.DataConsume(ir.ShiftRightLogical(gds_offset, ir.Imm32(2u)));
     SetDst(inst.dst[0], prev);
+}
+
+void Translator::DS_ORDERED_COUNT(const GcnInst& inst) {
+    ASSERT_MSG(info.sw_stage == SwStage::Compute, "Only supported in compute");
+    LOG_ERROR(Render_Recompiler, "Found DS_ORDERED_COUNT");
+    const IR::U32 value{GetSrc(inst.src[0])};
+    const u32 offset = (inst.control.ds.offset1 << 8) | inst.control.ds.offset0;
+    OrderedCount::Flags flags{.raw = offset};
+
+    ASSERT_MSG(flags.wave_release.Value(), "DS_ORDERED_COUNT has release==0");
+
+    const IR::U1 exec = ir.GetExec();
+    // we need to execute the op when no lanes are active to advance counter
+    // without performing atomic
+    const IR::U1 elected = ir.ElectOrLane0(exec);
+    const IR::U32 m0{ir.GetM0()};
+    const IR::U32 append_term{ir.BitFieldExtract(m0, ir.Imm32(0u), ir.Imm32(16u))};
+    const IR::U32 m0_hi{ir.BitFieldExtract(m0, ir.Imm32(16u), ir.Imm32(16u))};
+    const IR::U32 gds_offset{ir.IAdd(m0_hi, ir.Imm32(u32(inst.control.ds.offset0)))};
+    const IR::U32 ordered_count_result =
+        ir.OrderedCount(value, gds_offset, append_term, elected, exec, flags);
+    const IR::U32 broadcast = ir.OrderedCountEpilogue(ordered_count_result, elected);
+    SetDst(inst.dst[0], broadcast);
 }
 
 } // namespace Shader::Gcn

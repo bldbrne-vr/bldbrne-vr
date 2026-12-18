@@ -83,7 +83,7 @@ struct FrameDump {
 
 struct ShaderDump {
     std::string name;
-    Shader::LogicalStage l_stage;
+    Shader::SwStage sw_stage;
     vk::ShaderModule module;
 
     std::vector<u32> spv;
@@ -98,15 +98,15 @@ struct ShaderDump {
     std::string cache_isa_disasm{};
     std::string cache_patch_disasm{};
 
-    ShaderDump(std::string name, Shader::LogicalStage l_stage, vk::ShaderModule module,
+    ShaderDump(std::string name, Shader::SwStage sw_stage, vk::ShaderModule module,
                std::vector<u32> spv, std::vector<u32> isa, std::vector<u32> patch_spv,
                bool is_patched)
-        : name(std::move(name)), l_stage(l_stage), module(module), spv(std::move(spv)),
+        : name(std::move(name)), sw_stage(sw_stage), module(module), spv(std::move(spv)),
           isa(std::move(isa)), patch_spv(std::move(patch_spv)), is_patched(is_patched) {}
 
     ShaderDump(const ShaderDump& other) = delete;
     ShaderDump(ShaderDump&& other) noexcept
-        : name{std::move(other.name)}, l_stage(other.l_stage), module{std::move(other.module)},
+        : name{std::move(other.name)}, sw_stage(other.sw_stage), module{std::move(other.module)},
           spv{std::move(other.spv)}, isa{std::move(other.isa)},
           patch_spv{std::move(other.patch_spv)}, patch_source{std::move(other.patch_source)},
           cache_spv_disasm{std::move(other.cache_spv_disasm)},
@@ -117,7 +117,7 @@ struct ShaderDump {
         if (this == &other)
             return *this;
         name = std::move(other.name);
-        l_stage = other.l_stage;
+        sw_stage = other.sw_stage;
         module = std::move(other.module);
         spv = std::move(other.spv);
         isa = std::move(other.isa);
@@ -260,10 +260,9 @@ public:
     using CsState = AmdGpu::ComputeProgram;
     void PushRegsDumpCompute(uintptr_t base_addr, uintptr_t header_addr, const CsState& cs_state);
 
-    void CollectShader(const std::string& name, Shader::LogicalStage l_stage,
-                       vk::ShaderModule module, std::span<const u32> spv,
-                       std::span<const u32> raw_code, std::span<const u32> patch_spv,
-                       bool is_patched);
+    void CollectShader(const std::string& name, Shader::SwStage sw_stage, vk::ShaderModule module,
+                       std::span<const u32> spv, std::span<const u32> raw_code,
+                       std::span<const u32> patch_spv, bool is_patched);
 
 private:
     std::optional<RegDump*> GetRegDump(uintptr_t base_addr, uintptr_t header_addr);

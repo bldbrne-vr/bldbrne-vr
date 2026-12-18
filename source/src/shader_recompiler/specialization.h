@@ -11,13 +11,15 @@
 #include "shader_recompiler/frontend/fetch_shader.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/profile.h"
+#include "video_core/amdgpu/pixel_format.h"
 
 namespace Shader {
 
 struct VsAttribSpecialization {
     u32 divisor{};
     AmdGpu::NumberClass num_class{};
-    AmdGpu::CompMapping dst_select{};
+    AmdGpu::DataFormat data_format{};
+    AmdGpu::CompMapping dst_sel{};
 
     bool operator==(const VsAttribSpecialization&) const = default;
 };
@@ -30,7 +32,7 @@ struct BufferSpecialization {
     u32 num_format : 4;
     u32 index_stride : 2;
     u32 element_size : 2;
-    AmdGpu::CompMapping dst_select{};
+    AmdGpu::CompMapping dst_sel{};
     AmdGpu::NumberConversion num_conversion{};
 
     bool operator==(const BufferSpecialization& other) const {
@@ -38,7 +40,7 @@ struct BufferSpecialization {
                swizzle_enable == other.swizzle_enable &&
                (!is_formatted ||
                 (data_format == other.data_format && num_format == other.num_format &&
-                 dst_select == other.dst_select && num_conversion == other.num_conversion)) &&
+                 dst_sel == other.dst_sel && num_conversion == other.num_conversion)) &&
                (!swizzle_enable ||
                 (index_stride == other.index_stride && element_size == other.element_size));
     }
@@ -48,9 +50,9 @@ struct ImageSpecialization {
     AmdGpu::ImageType type = AmdGpu::ImageType::Color2D;
     bool is_integer = false;
     bool is_storage = false;
-    bool is_cube = false;
     bool is_srgb = false;
-    AmdGpu::CompMapping dst_select{};
+    AmdGpu::DataFormat data_format{};
+    AmdGpu::CompMapping dst_sel{};
     AmdGpu::NumberConversion num_conversion{};
     // FIXME any pipeline cache changes needed?
     u32 num_bindings = 0;
@@ -98,7 +100,7 @@ struct StageSpecialization {
                         const std::optional<Gcn::FetchShaderData>* prepared_fetch = nullptr)
         : info{&info_}, runtime_info{runtime_info_}, start{start_} {
         fetch_shader_data = prepared_fetch ? *prepared_fetch : Gcn::ParseFetchShader(info_);
-        if (info_.stage == Stage::Vertex && fetch_shader_data) {
+        if (info_.sw_stage == SwStage::Vertex && fetch_shader_data) {
             // Specialize shader on VS input number types to follow spec.
             ForEachSharp(vs_attribs, fetch_shader_data->attributes,
                          [this](auto& spec, const auto& desc, AmdGpu::Buffer sharp) {
@@ -106,13 +108,14 @@ struct StageSpecialization {
                              if (const auto step_rate = desc.GetStepRate();
                                  step_rate != InstanceIdType::None) {
                                  spec.divisor = step_rate == InstanceIdType::OverStepRate0
-                                                    ? runtime_info.vs_info.step_rate_0
+                                                    ? runtime_info.sw.vs.step_rate_0
                                                     : (step_rate == InstanceIdType::OverStepRate1
-                                                           ? runtime_info.vs_info.step_rate_1
+                                                           ? runtime_info.sw.vs.step_rate_1
                                                            : 1);
                              }
                              spec.num_class = AmdGpu::GetNumberClass(sharp.GetNumberFmt());
-                             spec.dst_select = sharp.DstSelect();
+                             spec.data_format = AmdGpu::DataFormat(sharp.data_format);
+                             spec.dst_sel = sharp.DstSelect();
                          });
         }
         u32 binding{};
@@ -122,9 +125,9 @@ struct StageSpecialization {
                          spec.is_formatted = desc.is_formatted;
                          spec.swizzle_enable = sharp.swizzle_enable;
                          if (spec.is_formatted) {
-                             spec.data_format = static_cast<u32>(sharp.GetDataFmt());
+                             spec.data_format = sharp.data_format;
                              spec.num_format = static_cast<u32>(sharp.GetNumberFmt());
-                             spec.dst_select = sharp.DstSelect();
+                             spec.dst_sel = sharp.DstSelect();
                              spec.num_conversion = sharp.GetNumberConversion();
                          }
                          if (spec.swizzle_enable) {
@@ -137,9 +140,9 @@ struct StageSpecialization {
                          spec.type = sharp.GetViewType(desc.is_array);
                          spec.is_integer = AmdGpu::IsInteger(sharp.GetNumberFmt());
                          spec.is_storage = desc.is_written;
-                         spec.is_cube = sharp.IsCube();
                          if (spec.is_storage) {
-                             spec.dst_select = sharp.DstSelect();
+                             spec.data_format = AmdGpu::DataFormat(sharp.data_format);
+                             spec.dst_sel = sharp.DstSelect();
                          } else {
                              spec.is_srgb = sharp.GetNumberFmt() == AmdGpu::NumberFormat::Srgb;
                          }
@@ -158,8 +161,8 @@ struct StageSpecialization {
                      });
 
         // Initialize runtime_info fields that rely on analysis in tessellation passes
-        if (info->l_stage == LogicalStage::TessellationControl ||
-            info->l_stage == LogicalStage::TessellationEval) {
+        if (info->sw_stage == SwStage::TessellationControl ||
+            info->sw_stage == SwStage::TessellationEval) {
             TessellationDataConstantBuffer tess_constants{};
             info->ReadTessConstantBuffer(tess_constants);
             runtime_info.InitFromTessConstants(tess_constants);

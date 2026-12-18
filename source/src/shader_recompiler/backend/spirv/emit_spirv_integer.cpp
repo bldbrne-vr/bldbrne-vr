@@ -60,10 +60,6 @@ Id EmitIAdd64(EmitContext& ctx, Id a, Id b) {
     return ctx.OpIAdd(ctx.U64, a, b);
 }
 
-Id EmitIAddCarry32(EmitContext& ctx, Id a, Id b) {
-    return ctx.OpIAddCarry(ctx.full_result_u32x2, a, b);
-}
-
 Id EmitISub32(EmitContext& ctx, Id a, Id b) {
     return ctx.OpISub(ctx.U32[1], a, b);
 }
@@ -180,8 +176,19 @@ Id EmitBitwiseXor32(EmitContext& ctx, IR::Inst* inst, Id a, Id b) {
     return result;
 }
 
-Id EmitBitFieldInsert(EmitContext& ctx, Id base, Id insert, Id offset, Id count) {
+Id EmitBitwiseXor64(EmitContext& ctx, IR::Inst* inst, Id a, Id b) {
+    const Id result{ctx.OpBitwiseXor(ctx.U64, a, b)};
+    SetZeroFlag(ctx, inst, result);
+    SetSignFlag(ctx, inst, result);
+    return result;
+}
+
+Id EmitBitFieldInsert32(EmitContext& ctx, Id base, Id insert, Id offset, Id count) {
     return ctx.OpBitFieldInsert(ctx.U32[1], base, insert, offset, count);
+}
+
+Id EmitBitFieldInsert64(EmitContext& ctx, Id base, Id insert, Id offset, Id count) {
+    return ctx.OpBitFieldInsert(ctx.U64, base, insert, offset, count);
 }
 
 Id EmitBitFieldSExtract(EmitContext& ctx, IR::Inst* inst, Id base, Id offset, Id count) {
@@ -221,6 +228,10 @@ Id EmitBitwiseNot32(EmitContext& ctx, Id value) {
     return ctx.OpNot(ctx.U32[1], value);
 }
 
+Id EmitBitwiseNot64(EmitContext& ctx, Id value) {
+    return ctx.OpNot(ctx.U64, value);
+}
+
 Id EmitFindSMsb32(EmitContext& ctx, Id value) {
     return ctx.OpFindSMsb(ctx.U32[1], value);
 }
@@ -256,7 +267,10 @@ Id EmitFindILsb64(EmitContext& ctx, Id value) {
     const Id lo_lsb{ctx.OpFindILsb(ctx.U32[1], lo)};
     const Id hi_lsb{ctx.OpFindILsb(ctx.U32[1], hi)};
     const Id found_lo{ctx.OpINotEqual(ctx.U1[1], lo_lsb, ctx.ConstU32(u32(-1)))};
-    return ctx.OpSelect(ctx.U32[1], found_lo, lo_lsb, hi_lsb);
+    const Id found_hi{ctx.OpINotEqual(ctx.U1[1], hi_lsb, ctx.ConstU32(u32(-1)))};
+    const Id shifted_hi{ctx.OpIAdd(ctx.U32[1], hi_lsb, ctx.ConstU32(32u))};
+    const Id high_result{ctx.OpSelect(ctx.U32[1], found_hi, shifted_hi, ctx.ConstU32(u32(-1)))};
+    return ctx.OpSelect(ctx.U32[1], found_lo, lo_lsb, high_result);
 }
 
 Id EmitSMin32(EmitContext& ctx, Id a, Id b) {
@@ -425,6 +439,10 @@ Id EmitUGreaterThanEqual32(EmitContext& ctx, Id lhs, Id rhs) {
 
 Id EmitUGreaterThanEqual64(EmitContext& ctx, Id lhs, Id rhs) {
     return ctx.OpUGreaterThanEqual(ctx.U1[1], lhs, rhs);
+}
+
+Id EmitMaskedBitCount32(EmitContext& ctx, Id value, Id addend, bool hi) {
+    UNREACHABLE_MSG("Unreachable instruction");
 }
 
 } // namespace Shader::Backend::SPIRV

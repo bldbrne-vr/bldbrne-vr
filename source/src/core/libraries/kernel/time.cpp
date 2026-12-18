@@ -11,9 +11,11 @@
 #include "common/native_clock.h"
 #include "common/thread.h"
 #include "common/uint128.h"
+#include "core/cpu_patches.h"
 #include "core/libraries/kernel/kernel.h"
 #include "core/libraries/kernel/orbis_error.h"
 #include "core/libraries/kernel/posix_error.h"
+#include "core/libraries/kernel/process.h"
 #include "core/libraries/kernel/time.h"
 #include "core/libraries/libs.h"
 #include "core/vr/session_pause.h"
@@ -35,15 +37,45 @@
 namespace Libraries::Kernel {
 
 static u64 initial_ptc;
+static std::chrono::system_clock::time_point network_boottime;
+static std::chrono::steady_clock::time_point initial_uptime;
 static std::unique_ptr<Common::NativeClock> clock;
 
+// Host TSC ticks in guest ticks (upstream #5715's fixed-point multiplier).
+static u64 ScaleToGuestTicks(u64 host_ticks) {
+#ifdef __SIZEOF_INT128__
+    const auto product = static_cast<unsigned __int128>(host_ticks) *
+                         static_cast<unsigned __int128>(Core::GetGuestTscMultiplier());
+    return static_cast<u64>(product >> Core::GuestTscMultiplierShift);
+#else
+    const u128 product = Common::Multiply64Into128(host_ticks, Core::GetGuestTscMultiplier());
+    return (product[1] << (64 - Core::GuestTscMultiplierShift)) |
+           (product[0] >> Core::GuestTscMultiplierShift);
+#endif
+}
+
 u64 PS4_SYSV_ABI sceKernelGetTscFrequency() {
-    return clock->GetTscFrequency();
+    u64 freq = 0;
+    size_t size = sizeof(freq);
+    if (posix_sysctlbyname("machdep.tsc_freq", &freq, &size, nullptr, 0) == 0 && freq != 0) {
+        return freq;
+    }
+    return sceKernelIsNeoMode() ? 2'133'000'000ULL : 1'594'000'000ULL;
+}
+
+u64 PS4_SYSV_ABI sceKernelGetCpuFrequency() {
+    s32 mhz = 0;
+    size_t size = sizeof(mhz);
+    if (posix_sysctlbyname("dev.cpu.0.freq", &mhz, &size, nullptr, 0) == 0 && mhz > 0) {
+        return static_cast<u64>(mhz) * 1'000'000ULL;
+    }
+    return sceKernelIsNeoMode() ? 2'133'000'000ULL : 1'594'000'000ULL;
 }
 
 u64 PS4_SYSV_ABI sceKernelGetProcessTime() {
+    // Pause-aware (the counter below) and in guest ticks since upstream #5715.
     return Common::MultiplyAndDivide64(sceKernelGetProcessTimeCounter(), 1'000'000,
-                                      clock->GetTscFrequency());
+                                      ScaleToGuestTicks(clock->GetTscFrequency()));
 }
 
 u64 PS4_SYSV_ABI sceKernelGetProcessTimeCounter() {
@@ -51,11 +83,12 @@ u64 PS4_SYSV_ABI sceKernelGetProcessTimeCounter() {
 }
 
 u64 PS4_SYSV_ABI sceKernelGetProcessTimeCounterFrequency() {
-    return clock->GetTscFrequency();
+    return sceKernelGetTscFrequency();
 }
 
 u64 PS4_SYSV_ABI sceKernelReadTsc() {
-    return VR::HeadsetPause().ReadClock([] { return clock->GetUptime(); });
+    // The VR headset pause's clock (session_pause.h), then scaled to the guest TSC rate.
+    return ScaleToGuestTicks(VR::HeadsetPause().ReadClock([] { return clock->GetUptime(); }));
 }
 
 static s32 posix_nanosleep_impl(const OrbisKernelTimespec* rqtp, OrbisKernelTimespec* rmtp,
@@ -136,8 +169,15 @@ s32 PS4_SYSV_ABI posix_clock_gettime(u32 clock_id, OrbisKernelTimespec* ts) {
     }
     if (clock_id == ORBIS_CLOCK_EXT_NETWORK || clock_id == ORBIS_CLOCK_EXT_DEBUG_NETWORK ||
         clock_id == ORBIS_CLOCK_EXT_AD_NETWORK || clock_id == ORBIS_CLOCK_EXT_RAW_NETWORK) {
-        LOG_ERROR(Lib_Kernel, "Unsupported clock type {}, using CLOCK_MONOTONIC", clock_id);
-        clock_id = ORBIS_CLOCK_MONOTONIC;
+        const auto current_time =
+            network_boottime + (std::chrono::steady_clock::now() - initial_uptime);
+        const auto epoch_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(current_time.time_since_epoch())
+                .count();
+
+        ts->tv_sec = epoch_ns / 1'000'000'000;
+        ts->tv_nsec = epoch_ns % 1'000'000'000;
+        return 0;
     }
 
 #ifdef _WIN32
@@ -307,8 +347,9 @@ s32 PS4_SYSV_ABI posix_clock_getres(u32 clock_id, OrbisKernelTimespec* res) {
 
     if (clock_id == ORBIS_CLOCK_EXT_NETWORK || clock_id == ORBIS_CLOCK_EXT_DEBUG_NETWORK ||
         clock_id == ORBIS_CLOCK_EXT_AD_NETWORK || clock_id == ORBIS_CLOCK_EXT_RAW_NETWORK) {
-        LOG_ERROR(Lib_Kernel, "Unsupported clock type {}, using CLOCK_MONOTONIC", clock_id);
-        clock_id = ORBIS_CLOCK_MONOTONIC;
+        res->tv_sec = 0;
+        res->tv_nsec = 1;
+        return 0;
     }
 
 #ifdef _WIN32
@@ -445,21 +486,30 @@ static s32 GetTimeOfDayImpl(OrbisKernelTimeval* tp, OrbisKernelTimezone* tz, con
             _tzset();
             tzflag++;
         }
-        tz->tz_minuteswest = _timezone / 60;
-        tz->tz_dsttime = _daylight;
+        time_t t = 0;
+        time(&t);
+        struct tm tm_val;
+        localtime_s(&tm_val, &t);
+        tz->tz_minuteswest = -static_cast<s32>(_timezone / 60);
+        tz->tz_dsttime = (tm_val.tm_isdst > 0) ? 60 : 0;
     }
     return 0;
 #else
-    struct timezone tzz;
     timeval tv;
-    const auto ret = gettimeofday(&tv, &tzz);
+    const auto ret = gettimeofday(&tv, nullptr);
     if (tp) {
         tp->tv_sec = tv.tv_sec;
         tp->tv_usec = tv.tv_usec;
     }
     if (tz) {
-        tz->tz_dsttime = tzz.tz_dsttime;
-        tz->tz_minuteswest = tzz.tz_minuteswest;
+        time_t t = tv.tv_sec;
+        struct tm tm_val;
+        localtime_r(&t, &tm_val);
+        s32 is_dst = (tm_val.tm_isdst > 0) ? 1 : 0;
+        s32 dst_sec_val = is_dst ? 3600 : 0;
+        s32 standard_offset_sec = static_cast<s32>(tm_val.tm_gmtoff) - dst_sec_val;
+        tz->tz_minuteswest = standard_offset_sec / 60;
+        tz->tz_dsttime = dst_sec_val / 60;
     }
     if (ret < 0) {
         SetPosixErrno(errno);
@@ -489,7 +539,6 @@ s32 PS4_SYSV_ABI sceKernelGettimezone(OrbisKernelTimezone* tz) {
 
 s32 PS4_SYSV_ABI sceKernelConvertLocaltimeToUtc(time_t param_1, int64_t param_2, time_t* seconds,
                                                 OrbisKernelTimezone* timezone, s32* dst_seconds) {
-    LOG_INFO(Kernel, "called");
     if (timezone) {
         sceKernelGettimezone(timezone);
         param_1 -= (timezone->tz_minuteswest + timezone->tz_dsttime) * 60;
@@ -520,38 +569,47 @@ s32 PS4_SYSV_ABI sceKernelConvertUtcToLocaltime(time_t time, time_t* local_time,
                                                 struct OrbisTimesec* st, u64* dst_sec) {
     LOG_TRACE(Kernel, "Called");
 #ifdef _WIN32
-    TIME_ZONE_INFORMATION tz{};
-    DWORD res = GetTimeZoneInformation(&tz);
-    *local_time = time - tz.Bias;
+    time_t t = time;
+    struct tm tm_val;
+    localtime_s(&tm_val, &t);
+    s32 is_dst = (tm_val.tm_isdst > 0) ? 1 : 0;
+    s32 dst_sec_val = is_dst ? 3600 : 0;
+    _tzset();
+    s32 west_sec_val = -static_cast<s32>(_timezone);
+
+    if (local_time != nullptr) {
+        *local_time = time + west_sec_val + dst_sec_val;
+    }
 
     if (st != nullptr) {
         st->t = time;
-        st->west_sec = -tz.Bias * 60;
-        st->dst_sec = res == TIME_ZONE_ID_DAYLIGHT ? -_dstbias : 0;
+        st->west_sec = west_sec_val;
+        st->dst_sec = dst_sec_val;
     }
 
     if (dst_sec != nullptr) {
-        *dst_sec = res == TIME_ZONE_ID_DAYLIGHT ? -_dstbias : 0;
+        *dst_sec = dst_sec_val;
     }
 #else
-#if defined(__APPLE__) || defined(__FreeBSD__)
-    // std::chrono::current_zone() not available yet.
-    const auto* time_zone = date::current_zone();
-#else
-    const auto* time_zone = std::chrono::current_zone();
-#endif // __APPLE__
-    auto info = time_zone->get_info(std::chrono::system_clock::now());
+    time_t t = time;
+    struct tm tm_val;
+    localtime_r(&t, &tm_val);
+    s32 is_dst = (tm_val.tm_isdst > 0) ? 1 : 0;
+    s32 dst_sec_val = is_dst ? 3600 : 0;
+    s32 west_sec_val = static_cast<s32>(tm_val.tm_gmtoff) - dst_sec_val;
 
-    *local_time = info.offset.count() + info.save.count() * 60 + time;
+    if (local_time != nullptr) {
+        *local_time = time + tm_val.tm_gmtoff;
+    }
 
     if (st != nullptr) {
         st->t = time;
-        st->west_sec = info.offset.count();
-        st->dst_sec = info.save.count() * 60;
+        st->west_sec = west_sec_val;
+        st->dst_sec = dst_sec_val;
     }
 
     if (dst_sec != nullptr) {
-        *dst_sec = info.save.count() * 60;
+        *dst_sec = dst_sec_val;
     }
 #endif // _WIN32
 
@@ -579,6 +637,8 @@ s32 PS4_SYSV_ABI sceKernelSettimeofday(OrbisKernelTimeval* _tv, OrbisKernelTimez
 void RegisterTime(Core::Loader::SymbolsResolver* sym) {
     clock = std::make_unique<Common::NativeClock>();
     initial_ptc = sceKernelReadTsc();
+    network_boottime = std::chrono::system_clock::now();
+    initial_uptime = std::chrono::steady_clock::now();
 
     // POSIX
     LIB_FUNCTION("NhpspxdjEKU", "libkernel", 1, "libkernel", posix_nanosleep);
@@ -606,6 +666,7 @@ void RegisterTime(Core::Loader::SymbolsResolver* sym) {
                  sceKernelGetProcessTimeCounterFrequency);
     LIB_FUNCTION("-2IRUCO--PM", "libkernel", 1, "libkernel", sceKernelReadTsc);
     LIB_FUNCTION("1j3S3n-tTW4", "libkernel", 1, "libkernel", sceKernelGetTscFrequency);
+    LIB_FUNCTION("iUohlUDiGac", "libkernel", 1, "libkernel", sceKernelGetCpuFrequency);
     LIB_FUNCTION("QvsZxomvUHs", "libkernel", 1, "libkernel", sceKernelNanosleep);
     LIB_FUNCTION("1jfXLRVzisc", "libkernel", 1, "libkernel", sceKernelUsleep);
     LIB_FUNCTION("-ZR+hG7aDHw", "libkernel", 1, "libkernel", sceKernelSleep);

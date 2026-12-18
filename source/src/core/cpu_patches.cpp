@@ -1,7 +1,8 @@
-// SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+// SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bitset>
@@ -15,14 +16,20 @@
 #include <unordered_set>
 #include <vector>
 #include <Zydis/Zydis.h>
+#include <cmrc/cmrc.hpp>
+#include <fmt/format.h>
 #include <xbyak/xbyak.h>
 #include <xbyak/xbyak_util.h>
+#include <zstd.h>
 #include "common/alignment.h"
 #include "common/arch.h"
 #include "common/assert.h"
 #include "common/decoder.h"
+#include "common/native_clock.h"
 #include "common/signal_context.h"
 #include "common/types.h"
+#include "common/uint128.h"
+#include "core/libraries/kernel/time.h"
 #include "core/signals.h"
 #include "core/tls.h"
 #include "core/sse4a_substitutes.h"
@@ -39,9 +46,51 @@
 #include <sys/ucontext.h>
 #endif
 
+CMRC_DECLARE(res);
+
 using namespace Xbyak::util;
 
 namespace Core {
+
+constexpr static u64 rcp_index_table_size = 1u << 21;
+static bool rcp_index_tables_initialized = false;
+// VGATHER used in our RCP packing reads 32-bit elements, as there's no 8-bit read alternative
+// To ensure that the page right after rcp_index_table is readable and won't fault, we add 3 bytes
+// to the array size
+static std::array<u8, rcp_index_table_size + 3> rcp_index_table{};
+static std::array<u8, rcp_index_table_size + 3> rsqrt_index_table{};
+constexpr static std::array rcp_xor_values = {
+    0x00000000, 0x00001000, 0x00000800, 0x00001800, 0x00003000, 0x00007000,
+    0x00003800, 0x00007800, 0x0000f800, 0x0000f000, 0x0007f800, 0x0003f800,
+    0x000ff000, 0x0001f000, 0x001ff800, 0x0001f800, 0x000ff800};
+constexpr static std::array rsqrt_xor_values = {
+    0x00000000, 0x00000800, 0x00001800, 0x00001000, 0x00007000, 0x00003000, 0x0000f000, 0x00003800,
+    0x00007800, 0x0003f800, 0x0000f800, 0x0001f800, 0x0001f000, 0x0007f000, 0x0003f000, 0x000ff000,
+    0x000ff800, 0x0007f800, 0x001ff800, 0x003ff800, 0x001ff000, 0x007ff800};
+
+static bool InitializeIndexTables() {
+    if (rcp_index_tables_initialized) {
+        return true;
+    }
+    const auto rcp_file =
+        cmrc::res::get_filesystem().open("src/resources/amd_rcp_index_table.bin.zstd");
+    const size_t rcp_size = ZSTD_decompress(rcp_index_table.data(), rcp_index_table_size,
+                                            rcp_file.begin(), rcp_file.size());
+    if (ZSTD_isError(rcp_size) || rcp_size != rcp_index_table_size) {
+        LOG_WARNING(Core, "Failed to decompress AMD RCP index table");
+        return false;
+    }
+    const auto rsqrt_file =
+        cmrc::res::get_filesystem().open("src/resources/amd_rsqrt_index_table.bin.zstd");
+    const size_t rsqrt_size = ZSTD_decompress(rsqrt_index_table.data(), rcp_index_table_size,
+                                              rsqrt_file.begin(), rsqrt_file.size());
+    if (ZSTD_isError(rsqrt_size) || rsqrt_size != rcp_index_table_size) {
+        LOG_WARNING(Core, "Failed to decompress AMD RSQRT index table");
+        return false;
+    }
+    rcp_index_tables_initialized = true;
+    return true;
+}
 
 static Xbyak::Reg ZydisToXbyakRegister(const ZydisRegister reg) {
     if (reg >= ZYDIS_REGISTER_EAX && reg <= ZYDIS_REGISTER_R15D) {
@@ -132,8 +181,8 @@ static void RetrieveTcbPointer(Xbyak::Reg dst, Xbyak::CodeGenerator& c, ZyanI64 
 }
 #endif
 
-static void GenerateTcbAccess(void* /* address */, const ZydisDecodedOperand* operands,
-                              Xbyak::CodeGenerator& c) {
+static void GenerateTcbAccess(void* /* address */, const ZydisDecodedInstruction&,
+                              const ZydisDecodedOperand* operands, Xbyak::CodeGenerator& c) {
     const auto dst = ZydisToXbyakRegisterOperand(operands[0]);
 
 #if defined(_WIN32)
@@ -147,8 +196,8 @@ static void GenerateTcbAccess(void* /* address */, const ZydisDecodedOperand* op
 #endif
 }
 
-static void GenerateTcbCompare(void* /* address */, const ZydisDecodedOperand* operands,
-                               Xbyak::CodeGenerator& c) {
+static void GenerateTcbCompare(void* /* address */, const ZydisDecodedInstruction&,
+                               const ZydisDecodedOperand* operands, Xbyak::CodeGenerator& c) {
     const auto dst = ZydisToXbyakRegisterOperand(operands[0]);
 
 #if defined(_WIN32)
@@ -157,7 +206,6 @@ static void GenerateTcbCompare(void* /* address */, const ZydisDecodedOperand* o
 
     // Set rsp to before red zone and save scratch register
     c.lea(rsp, ptr[rsp - 128]);
-    c.pushfq();
     c.push(scratch);
 
     // Retrieve value from TCB and store it in the scratch register
@@ -168,7 +216,6 @@ static void GenerateTcbCompare(void* /* address */, const ZydisDecodedOperand* o
 
     // Restore registers
     c.pop(scratch);
-    c.popfq();
     c.lea(rsp, ptr[rsp + 128]);
 #else
     const auto src = ZydisToXbyakMemoryOperand(operands[1]);
@@ -179,8 +226,8 @@ static void GenerateTcbCompare(void* /* address */, const ZydisDecodedOperand* o
 #endif
 }
 
-static void GenerateTcbExclusiveOr(void* /* address */, const ZydisDecodedOperand* operands,
-                                   Xbyak::CodeGenerator& c) {
+static void GenerateTcbExclusiveOr(void* /* address */, const ZydisDecodedInstruction&,
+                                   const ZydisDecodedOperand* operands, Xbyak::CodeGenerator& c) {
     const auto dst = ZydisToXbyakRegisterOperand(operands[0]);
 
 #if defined(_WIN32)
@@ -189,7 +236,6 @@ static void GenerateTcbExclusiveOr(void* /* address */, const ZydisDecodedOperan
 
     // Set rsp to before red zone and save scratch register
     c.lea(rsp, ptr[rsp - 128]);
-    c.pushfq();
     c.push(scratch);
 
     // Retrieve value from TCB and store it in the scratch register
@@ -200,7 +246,6 @@ static void GenerateTcbExclusiveOr(void* /* address */, const ZydisDecodedOperan
 
     // Restore registers
     c.pop(scratch);
-    c.popfq();
     c.lea(rsp, ptr[rsp + 128]);
 #else
     const auto src = ZydisToXbyakMemoryOperand(operands[1]);
@@ -235,8 +280,159 @@ static const bool g_sse4a_fast = [] {
     return !(value && value[0] == '0');
 }();
 
-static void GenerateEXTRQ(void* /* address */, const ZydisDecodedOperand* operands,
-                          Xbyak::CodeGenerator& c) {
+
+static bool FilterIntelCPU(const ZydisDecodedOperand*) {
+#if defined(__APPLE__)
+    // Rosetta seems to emulate the reciprocal instructions with exact Intel results
+    // so we enable our reciprocal translation there too
+    return true;
+#endif
+
+    Cpu cpu;
+    return cpu.has(Cpu::tINTEL);
+}
+
+static void GenerateReciprocalInstruction(void* address, const ZydisDecodedInstruction& instruction,
+                                          const ZydisDecodedOperand* operands,
+                                          Xbyak::CodeGenerator& c, bool rsqrt, bool vex) {
+    bool table_loaded = InitializeIndexTables();
+    ASSERT_MSG(table_loaded, "Failed to load RCP index table");
+
+    ASSERT_MSG(operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER, "operand 0 must be a register");
+
+    const auto dst = ZydisToXbyakRegisterOperand(operands[0]);
+
+    ASSERT_MSG(dst.isXMM() || dst.isYMM(), "operand 0 must be an XMM or YMM register");
+    bool is_src_mem = operands[1].type == ZYDIS_OPERAND_TYPE_MEMORY;
+
+    std::array<bool, 16> taken_vecs = {};
+    Xbyak::Xmm dst_reg;
+    Xbyak::Xmm src_reg;
+
+    if (!is_src_mem) {
+        const auto src = ZydisToXbyakRegisterOperand(operands[1]);
+        src_reg = Xbyak::Xmm(src.getKind(), src.getIdx());
+        taken_vecs[src_reg.getIdx()] = true;
+    }
+
+    dst_reg = Xbyak::Xmm(dst.getKind(), dst.getIdx());
+    taken_vecs[dst_reg.getIdx()] = true;
+
+    const Xbyak::Reg64 scratch1 = rax;
+    const Xbyak::Reg64 scratch2 = rcx;
+    auto it1 = std::find(taken_vecs.begin(), taken_vecs.end(), false);
+    auto it2 = std::find(std::next(it1), taken_vecs.end(), false);
+    auto it3 = std::find(std::next(it2), taken_vecs.end(), false);
+    auto it4 = std::find(std::next(it3), taken_vecs.end(), false);
+    auto it5 = std::find(std::next(it4), taken_vecs.end(), false);
+    const Xbyak::Xmm xmm_scratch1 = Xbyak::Xmm(dst.getKind(), it1 - taken_vecs.begin());
+    const Xbyak::Xmm xmm_scratch2 = Xbyak::Xmm(dst.getKind(), it2 - taken_vecs.begin());
+    const Xbyak::Xmm xmm_scratch3 = Xbyak::Xmm(dst.getKind(), it3 - taken_vecs.begin());
+    const Xbyak::Xmm src_storage = Xbyak::Xmm(dst.getKind(), it4 - taken_vecs.begin());
+    const Xbyak::Xmm nan_mask = Xbyak::Xmm(dst.getKind(), it5 - taken_vecs.begin());
+    const int ymm_storage = is_src_mem ? 32 * 5 : 32 * 4;
+
+    // Set rsp to before red zone and save scratch registers
+    const int rsp_disp = 128 + ymm_storage;
+    c.lea(rsp, ptr[rsp - rsp_disp]);
+    c.vmovups(ptr[rsp], xmm_scratch1.cvt256());
+    c.vmovups(ptr[rsp + 32], xmm_scratch2.cvt256());
+    c.vmovups(ptr[rsp + 64], xmm_scratch3.cvt256());
+    c.vmovups(ptr[rsp + 96], nan_mask.cvt256());
+    if (is_src_mem) {
+        c.vmovups(ptr[rsp + 128], src_storage.cvt256());
+    }
+    c.pushfq();
+    c.push(scratch1);
+    c.push(scratch2);
+
+    if (is_src_mem) {
+        if (operands[1].mem.base == ZYDIS_REGISTER_RIP) {
+            const u64 target = (u64)address + instruction.length + operands[1].mem.disp.value;
+            c.mov(rax, target);
+            c.vmovups(src_storage, ptr[rax]);
+        } else {
+            ZydisDecodedOperand operand = operands[1];
+            if (operands[1].mem.base == ZYDIS_REGISTER_RSP) { // rsp can't be index
+                operand.mem.disp.size = 32;
+                operand.mem.disp.value += rsp_disp + 8 * 3; // Account for what we pushed
+            }
+            Xbyak::Address mem = ZydisToXbyakMemoryOperand(operand);
+            c.vmovups(src_storage, mem);
+        }
+        src_reg = src_storage;
+    }
+    void* index_table = rsqrt ? rsqrt_index_table.data() : rcp_index_table.data();
+    const int* xor_table = rsqrt ? rsqrt_xor_values.data() : rcp_xor_values.data();
+    c.mov(scratch1, reinterpret_cast<u64>(index_table));
+    c.mov(scratch2, reinterpret_cast<u64>(xor_table));
+    // Find NaNs in source
+    // In non-VEX forms this will zero the top elements which will make the vblendvps
+    // pick from dst_reg, thus preserving the top bits
+    c.vcmpunordps(nan_mask, src_reg, src_reg);
+    // Set mask to all ones for the elements we'll load
+    c.vpcmpeqd(xmm_scratch2, xmm_scratch2, xmm_scratch2);
+    // Load indices for active elements from table
+    c.vpsrld(xmm_scratch3, src_reg, 11);
+    c.vgatherdps(xmm_scratch1, ptr[scratch1 + xmm_scratch3], xmm_scratch2);
+    c.vpslld(xmm_scratch1, xmm_scratch1, 24);
+    c.vpsrld(xmm_scratch1, xmm_scratch1, 24);
+    // Load XOR values using those indices
+    c.vpcmpeqd(xmm_scratch2, xmm_scratch2, xmm_scratch2); // vgather sets to zero
+    c.vgatherdps(xmm_scratch3, ptr[scratch2 + xmm_scratch1 * 4], xmm_scratch2);
+    if (dst_reg == src_reg) {
+        // The RCP would modify our source reg so we wouldn't be able to use it for NaN merging
+        c.vmovaps(xmm_scratch1, src_reg);
+        src_reg = xmm_scratch1;
+    }
+    if (vex) {
+        auto func = rsqrt ? &Xbyak::CodeGenerator::vrsqrtps : &Xbyak::CodeGenerator::vrcpps;
+        (c.*func)(dst_reg, src_reg);
+        c.vxorps(dst_reg, dst_reg, xmm_scratch3);
+    } else {
+        // Preserve top bits
+        auto func = rsqrt ? &Xbyak::CodeGenerator::rsqrtps : &Xbyak::CodeGenerator::rcpps;
+        (c.*func)(dst_reg, src_reg);
+        c.xorps(dst_reg, xmm_scratch3);
+    }
+    // Merge NaNs back into dst
+    c.vblendvps(dst_reg.cvt256(), dst_reg.cvt256(), src_reg.cvt256(), nan_mask);
+
+    c.pop(scratch2);
+    c.pop(scratch1);
+    c.popfq();
+    if (is_src_mem) {
+        c.vmovups(src_storage.cvt256(), ptr[rsp + 128]);
+    }
+    c.vmovups(nan_mask.cvt256(), ptr[rsp + 96]);
+    c.vmovups(xmm_scratch3.cvt256(), ptr[rsp + 64]);
+    c.vmovups(xmm_scratch2.cvt256(), ptr[rsp + 32]);
+    c.vmovups(xmm_scratch1.cvt256(), ptr[rsp]);
+    c.lea(rsp, ptr[rsp + rsp_disp]);
+}
+
+static void GenerateRSQRTPS(void* address, const ZydisDecodedInstruction& instruction,
+                            const ZydisDecodedOperand* operands, Xbyak::CodeGenerator& c) {
+    GenerateReciprocalInstruction(address, instruction, operands, c, true, false);
+}
+
+static void GenerateVRSQRTPS(void* address, const ZydisDecodedInstruction& instruction,
+                             const ZydisDecodedOperand* operands, Xbyak::CodeGenerator& c) {
+    GenerateReciprocalInstruction(address, instruction, operands, c, true, true);
+}
+
+static void GenerateRCPPS(void* address, const ZydisDecodedInstruction& instruction,
+                          const ZydisDecodedOperand* operands, Xbyak::CodeGenerator& c) {
+    GenerateReciprocalInstruction(address, instruction, operands, c, false, false);
+}
+
+static void GenerateVRCPPS(void* address, const ZydisDecodedInstruction& instruction,
+                           const ZydisDecodedOperand* operands, Xbyak::CodeGenerator& c) {
+    GenerateReciprocalInstruction(address, instruction, operands, c, false, true);
+}
+
+static void GenerateEXTRQ(void* /* address */, const ZydisDecodedInstruction&,
+                          const ZydisDecodedOperand* operands, Xbyak::CodeGenerator& c) {
     bool immediateForm = operands[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
                          operands[2].type == ZYDIS_OPERAND_TYPE_IMMEDIATE;
 
@@ -362,8 +558,8 @@ static void GenerateEXTRQ(void* /* address */, const ZydisDecodedOperand* operan
     }
 }
 
-static void GenerateINSERTQ(void* /* address */, const ZydisDecodedOperand* operands,
-                            Xbyak::CodeGenerator& c) {
+static void GenerateINSERTQ(void* /* address */, const ZydisDecodedInstruction&,
+                            const ZydisDecodedOperand* operands, Xbyak::CodeGenerator& c) {
     bool immediateForm = operands[2].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
                          operands[3].type == ZYDIS_OPERAND_TYPE_IMMEDIATE;
 
@@ -537,16 +733,19 @@ static void ReplaceMOVNT(void* address, u8 rep_prefix) {
     ptr[index] = 0x11;
 }
 
-static void ReplaceMOVNTSS(void* address, const ZydisDecodedOperand*, Xbyak::CodeGenerator&) {
+static void ReplaceMOVNTSS(void* address, const ZydisDecodedInstruction&,
+                           const ZydisDecodedOperand*, Xbyak::CodeGenerator&) {
     ReplaceMOVNT(address, 0xF3);
 }
 
-static void ReplaceMOVNTSD(void* address, const ZydisDecodedOperand*, Xbyak::CodeGenerator&) {
+static void ReplaceMOVNTSD(void* address, const ZydisDecodedInstruction&,
+                           const ZydisDecodedOperand*, Xbyak::CodeGenerator&) {
     ReplaceMOVNT(address, 0xF2);
 }
 
 using PatchFilter = bool (*)(const ZydisDecodedOperand*);
-using InstructionGenerator = void (*)(void*, const ZydisDecodedOperand*, Xbyak::CodeGenerator&);
+using InstructionGenerator = void (*)(void*, const ZydisDecodedInstruction&,
+                                      const ZydisDecodedOperand*, Xbyak::CodeGenerator&);
 struct PatchInfo {
     /// Filter for more granular patch conditions past just the instruction mnemonic.
     PatchFilter filter;
@@ -572,6 +771,10 @@ static const std::unordered_map<ZydisMnemonic, std::vector<PatchInfo>> Patches =
     {ZYDIS_MNEMONIC_INSERTQ, {{FilterNoSSE4a, GenerateINSERTQ, true}}},
     {ZYDIS_MNEMONIC_MOVNTSS, {{FilterNoSSE4a, ReplaceMOVNTSS, false}}},
     {ZYDIS_MNEMONIC_MOVNTSD, {{FilterNoSSE4a, ReplaceMOVNTSD, false}}},
+    {ZYDIS_MNEMONIC_RSQRTPS, {{FilterIntelCPU, GenerateRSQRTPS, true}}},
+    {ZYDIS_MNEMONIC_VRSQRTPS, {{FilterIntelCPU, GenerateVRSQRTPS, true}}},
+    {ZYDIS_MNEMONIC_RCPPS, {{FilterIntelCPU, GenerateRCPPS, true}}},
+    {ZYDIS_MNEMONIC_VRCPPS, {{FilterIntelCPU, GenerateVRCPPS, true}}},
 
 #if !defined(__APPLE__)
     // FS segment patches
@@ -746,7 +949,7 @@ static std::pair<bool, u64> TryPatch(u8* code, PatchModule* module) {
                     const size_t trampoline_offset = trampoline_gen.getSize();
                     const auto trampoline_ptr = trampoline_gen.getCurr();
                     try {
-                        patch_info.generator(code, operands, trampoline_gen);
+                        patch_info.generator(code, instruction, operands, trampoline_gen);
 
                         // Return to the following instruction at the end of the trampoline.
                         trampoline_gen.jmp(code + instruction.length);
@@ -766,7 +969,7 @@ static std::pair<bool, u64> TryPatch(u8* code, PatchModule* module) {
                               ZydisMnemonicGetString(instruction.mnemonic), fmt::ptr(code));
                     return std::make_pair(true, instruction.length);
                 } else {
-                    patch_info.generator(code, operands, patch_gen);
+                    patch_info.generator(code, instruction, operands, patch_gen);
                 }
 
                 const auto patch_size = patch_gen.getCurr() - code;
@@ -989,6 +1192,336 @@ static void TryPatchAot(void* code_address, u64 code_size) {
         code += TryPatch(code, module).second;
     }
 }
+
+static u64 s_guest_tsc_multiplier = u64{1} << GuestTscMultiplierShift;
+
+void UpdateGuestTscMultiplier() {
+    const u64 guest_freq = Libraries::Kernel::sceKernelGetTscFrequency();
+    const u64 host_freq = Common::NativeClock{}.GetTscFrequency();
+    if (host_freq != 0 && guest_freq != 0) {
+#ifdef __SIZEOF_INT128__
+        const auto scaled = static_cast<unsigned __int128>(guest_freq) << GuestTscMultiplierShift;
+        s_guest_tsc_multiplier = static_cast<u64>(scaled / host_freq);
+#else
+        s_guest_tsc_multiplier =
+            Common::MultiplyAndDivide64(guest_freq, u64{1} << GuestTscMultiplierShift, host_freq);
+#endif
+    } else {
+        s_guest_tsc_multiplier = u64{1} << GuestTscMultiplierShift;
+    }
+}
+
+const u64* GetGuestTscMultiplierPtr() {
+    static std::once_flag flag;
+    std::call_once(flag, [] { UpdateGuestTscMultiplier(); });
+    return &s_guest_tsc_multiplier;
+}
+
+u64 GetGuestTscMultiplier() {
+    return *GetGuestTscMultiplierPtr();
+}
+
+namespace {
+
+enum class TscInsnKind { Unsupported, Plain, Jcc, Jmp, Call, Ret };
+
+struct TscWindowInsn {
+    ZydisDecodedInstruction info;
+    TscInsnKind kind;
+    const u8* address;
+};
+
+static TscInsnKind ClassifyTscInsn(const ZydisDecodedInstruction& i) {
+    const bool relative = i.raw.imm[0].is_relative;
+    switch (i.meta.category) {
+    case ZYDIS_CATEGORY_COND_BR:
+        return (i.opcode_map == ZYDIS_OPCODE_MAP_DEFAULT && (i.opcode & 0xF0) == 0x70) ||
+                       (i.opcode_map == ZYDIS_OPCODE_MAP_0F && (i.opcode & 0xF0) == 0x80)
+                   ? TscInsnKind::Jcc
+                   : TscInsnKind::Unsupported;
+    case ZYDIS_CATEGORY_UNCOND_BR:
+        return relative ? TscInsnKind::Jmp : TscInsnKind::Unsupported;
+    case ZYDIS_CATEGORY_CALL:
+        return relative ? TscInsnKind::Call : TscInsnKind::Unsupported;
+    case ZYDIS_CATEGORY_RET:
+        return TscInsnKind::Ret;
+    case ZYDIS_CATEGORY_SYSCALL:
+        return TscInsnKind::Unsupported;
+    default:
+        if (i.meta.branch_type != ZYDIS_BRANCH_TYPE_NONE) {
+            return TscInsnKind::Unsupported;
+        }
+        return (i.attributes & ZYDIS_ATTRIB_IS_RELATIVE) && i.raw.disp.size != 32
+                   ? TscInsnKind::Unsupported
+                   : TscInsnKind::Plain;
+    }
+}
+
+static bool VetoRdtscWindowInstruction(const u8* code, u64 length) {
+    ZydisDecodedInstruction instruction;
+    ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT];
+    if (!ZYAN_SUCCESS(Common::Decoder::Instance()->decodeInstruction(
+            instruction, operands, const_cast<u8*>(code), length))) {
+        return true;
+    }
+    if (instruction.attributes & (ZYDIS_ATTRIB_HAS_SEGMENT_FS | ZYDIS_ATTRIB_HAS_SEGMENT_GS)) {
+        return true;
+    }
+    if (const auto it = Patches.find(instruction.mnemonic); it != Patches.end()) {
+        for (const auto& patch_info : it->second) {
+            if (patch_info.filter(operands)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static void GenerateScaledGuestRdtsc(Xbyak::CodeGenerator& gen, uintptr_t multiplier_addr) {
+    gen.lea(rsp, ptr[rsp - 128]);
+    gen.pushfq();
+    gen.rdtsc();
+    gen.shl(rdx, 32);
+    gen.or_(rax, rdx);
+    gen.mov(rdx, multiplier_addr);
+    gen.mul(qword[rdx]);
+    gen.shrd(rax, rdx, GuestTscMultiplierShift);
+    gen.mov(rdx, rax);
+    gen.shr(rdx, 32);
+    gen.mov(eax, eax);
+    gen.popfq();
+    gen.lea(rsp, ptr[rsp + 128]);
+}
+
+static bool EmitTscWindow(Xbyak::CodeGenerator& gen, const TscWindowInsn* w, int n, const u8* back,
+                          uintptr_t multiplier_addr) {
+    for (int k = 0; k < n; ++k) {
+        const auto& i = w[k];
+        const u8 length = i.info.length;
+        switch (i.kind) {
+        case TscInsnKind::Plain:
+            if (i.info.mnemonic == ZYDIS_MNEMONIC_RDTSC) {
+                GenerateScaledGuestRdtsc(gen, multiplier_addr);
+            } else if (i.info.attributes & ZYDIS_ATTRIB_IS_RELATIVE) {
+                const u8 disp_offset = i.info.raw.disp.offset;
+                const u8* target = i.address + length + i.info.raw.disp.value;
+                const s64 delta =
+                    static_cast<s64>(reinterpret_cast<intptr_t>(target) -
+                                     reinterpret_cast<intptr_t>(gen.getCurr() + length));
+                if (delta < INT32_MIN || delta > INT32_MAX) {
+                    return false;
+                }
+                gen.db(i.address, disp_offset);
+                gen.dd(static_cast<u32>(static_cast<s32>(delta)));
+                gen.db(i.address + disp_offset + 4, length - disp_offset - 4);
+            } else {
+                gen.db(i.address, length);
+            }
+            break;
+        case TscInsnKind::Jcc: {
+            const u8* target = i.address + length + i.info.raw.imm[0].value.s;
+            const s64 delta = static_cast<s64>(reinterpret_cast<intptr_t>(target) -
+                                               reinterpret_cast<intptr_t>(gen.getCurr() + 6));
+            if (delta < INT32_MIN || delta > INT32_MAX) {
+                return false;
+            }
+            gen.db(0x0F);
+            gen.db(static_cast<u8>(0x80 | (i.info.opcode & 0x0F)));
+            gen.dd(static_cast<u32>(static_cast<s32>(delta)));
+            break;
+        }
+        case TscInsnKind::Jmp: {
+            const u8* target = i.address + length + i.info.raw.imm[0].value.s;
+            gen.jmp(target);
+            return true;
+        }
+        case TscInsnKind::Call:
+        case TscInsnKind::Ret:
+        case TscInsnKind::Unsupported:
+            return false;
+        }
+    }
+    gen.jmp(back);
+    return true;
+}
+
+static void PatchGuestRdtsc(u8* code, u64 code_size) {
+    auto* module = GetModule(code);
+    if (module == nullptr) {
+        return;
+    }
+
+    std::unique_lock lock{module->mutex};
+
+    ZydisDecoder decoder;
+    ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+
+    const u8* begin = code;
+    const u8* end = code + code_size;
+
+    std::vector<u8> starts(code_size / 8 + 1), targets(code_size / 8 + 1);
+    std::vector<u64> rdtscs, invalid;
+
+    auto test_bit = [](const std::vector<u8>& bits, u64 i) {
+        return (bits[i >> 3] >> (i & 7)) & 1;
+    };
+    auto set_bit = [](std::vector<u8>& bits, u64 i) {
+        bits[i >> 3] |= static_cast<u8>(1u << (i & 7));
+    };
+
+    auto decode_insn = [&](const u8* p, TscWindowInsn* out, bool apply_veto) {
+        ZydisDecoderContext context;
+        const u64 avail = static_cast<u64>(end - p);
+        if (!ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&decoder, &context, p,
+                                                        avail < 15 ? avail : 15, &out->info))) {
+            return false;
+        }
+        out->kind = ClassifyTscInsn(out->info);
+        out->address = p;
+        if (apply_veto && (out->kind == TscInsnKind::Call || out->kind == TscInsnKind::Ret ||
+                           VetoRdtscWindowInstruction(p, out->info.length))) {
+            out->kind = TscInsnKind::Unsupported;
+        }
+        return true;
+    };
+
+    for (u64 at = 0; at < code_size;) {
+        TscWindowInsn i;
+        if (!decode_insn(begin + at, &i, false)) {
+            invalid.push_back(at++);
+            continue;
+        }
+        set_bit(starts, at);
+        if (i.info.mnemonic == ZYDIS_MNEMONIC_RDTSC) {
+            rdtscs.push_back(at);
+        }
+        if (i.kind == TscInsnKind::Jcc || i.kind == TscInsnKind::Jmp ||
+            i.kind == TscInsnKind::Call) {
+            const u8* t = i.address + i.info.length + i.info.raw.imm[0].value.s;
+            if (t >= begin && t < end) {
+                set_bit(targets, static_cast<u64>(t - begin));
+            }
+        }
+        at += i.info.length;
+    }
+
+    if (rdtscs.empty()) {
+        return;
+    }
+
+    constexpr int MaxInsns = 16;
+    constexpr u64 MaxWindow = 32;
+    constexpr u64 DataMargin = 32;
+
+    u32 patched_windows = 0;
+    u32 merged_rdtsc = 0;
+    u32 skipped_rdtsc = 0;
+    u64 next_free = 0;
+
+    const uintptr_t multiplier_addr = reinterpret_cast<uintptr_t>(GetGuestTscMultiplierPtr());
+
+    for (const u64 rdtsc : rdtscs) {
+        if (rdtsc < next_free) {
+            merged_rdtsc++;
+            continue;
+        }
+
+        TscWindowInsn w[MaxInsns];
+        int n = 1;
+        if (!decode_insn(begin + rdtsc, &w[0], false)) {
+            continue;
+        }
+
+        u64 lo = rdtsc;
+        u64 hi = rdtsc + w[0].info.length;
+
+        bool closed = false;
+        while (hi - lo < NearJumpSize && hi < code_size && n < MaxInsns && test_bit(starts, hi) &&
+               !test_bit(targets, hi)) {
+            TscWindowInsn next;
+            const auto is_padding = [](const TscWindowInsn& insn) {
+                return insn.info.mnemonic == ZYDIS_MNEMONIC_NOP ||
+                       insn.info.mnemonic == ZYDIS_MNEMONIC_INT3;
+            };
+            if (!decode_insn(begin + hi, &next, true) ||
+                (closed ? !is_padding(next) : next.kind == TscInsnKind::Unsupported)) {
+                break;
+            }
+            w[n++] = next;
+            hi += next.info.length;
+            if (next.kind == TscInsnKind::Call) {
+                break;
+            }
+            closed = closed || next.kind == TscInsnKind::Jmp || next.kind == TscInsnKind::Ret;
+        }
+
+        while (hi - lo < NearJumpSize && lo > next_free && n < MaxInsns && !test_bit(targets, lo) &&
+               !test_bit(targets, rdtsc)) {
+            u64 prev = lo - 1;
+            while (prev > next_free && lo - prev < 15 && !test_bit(starts, prev)) {
+                --prev;
+            }
+            TscWindowInsn insn;
+            if (!test_bit(starts, prev) || prev < next_free ||
+                !decode_insn(begin + prev, &insn, true) || prev + insn.info.length != lo ||
+                (insn.kind != TscInsnKind::Plain && insn.kind != TscInsnKind::Jcc)) {
+                break;
+            }
+            std::memmove(&w[1], &w[0], static_cast<size_t>(n) * sizeof(TscWindowInsn));
+            w[0] = insn;
+            ++n;
+            lo = prev;
+        }
+
+        size_t k = 0;
+        while (k < invalid.size() && invalid[k] + DataMargin < lo) {
+            ++k;
+        }
+        const bool near_data = k < invalid.size() && invalid[k] < hi + DataMargin;
+
+        if (hi - lo < NearJumpSize || hi - lo > MaxWindow || near_data ||
+            module->trampoline_exhausted) {
+            skipped_rdtsc++;
+            continue;
+        }
+
+        auto& trampoline_gen = module->trampoline_gen;
+        const size_t trampoline_offset = trampoline_gen.getSize();
+        const auto trampoline_ptr = trampoline_gen.getCurr();
+
+        bool success = false;
+        try {
+            success = EmitTscWindow(trampoline_gen, w, n, begin + hi, multiplier_addr);
+        } catch (const Xbyak::Error& error) {
+            trampoline_gen.setSize(trampoline_offset);
+            HandleTrampolineError(module, error);
+            skipped_rdtsc++;
+            continue;
+        }
+
+        if (!success) {
+            trampoline_gen.setSize(trampoline_offset);
+            skipped_rdtsc++;
+            continue;
+        }
+
+        auto& patch_gen = module->patch_gen;
+        const size_t patch_offset = static_cast<size_t>((begin + lo) - patch_gen.getCode());
+        patch_gen.reset();
+        patch_gen.setSize(patch_offset);
+        patch_gen.jmp(trampoline_ptr, Xbyak::CodeGenerator::LabelType::T_NEAR);
+        patch_gen.nop(hi - lo - NearJumpSize);
+
+        module->patched.insert(const_cast<u8*>(begin + lo));
+        patched_windows++;
+        next_free = hi;
+    }
+
+    LOG_INFO(Core, "Guest TSC: {} rdtsc at {}: {} patched, {} merged, {} skipped", rdtscs.size(),
+             fmt::ptr(code), patched_windows, merged_rdtsc, skipped_rdtsc);
+}
+
+} // namespace
 
 // ============================================================================
 // Windows static guest red-zone protection
@@ -1850,8 +2383,8 @@ RedZonePatchResult PatchRedZoneMemoryInstructions(u64 segment_addr, u64 segment_
                     } else if (rewrite != rewrite_sites.end() &&
                                rewrite->second.cpu_patch != nullptr) {
                         rewrite->second.cpu_patch->generator(
-                            reinterpret_cast<void*>(decoded->address), decoded->operands.data(),
-                            module->trampoline_gen);
+                            reinterpret_cast<void*>(decoded->address), decoded->instruction,
+                            decoded->operands.data(), module->trampoline_gen);
                     } else if (!EncodeRelocatedInstruction(*decoded, module->trampoline_gen)) {
                         module->trampoline_gen.setSize(trampoline_offset);
                         return std::nullopt;
@@ -2343,6 +2876,7 @@ void PrePatchInstructions(u64 segment_addr, u64 segment_size) {
         TryPatchAot(reinterpret_cast<void*>(segment_addr), segment_size);
     }
 #endif
+    PatchGuestRdtsc(reinterpret_cast<u8*>(segment_addr), segment_size);
 }
 
 } // namespace Core

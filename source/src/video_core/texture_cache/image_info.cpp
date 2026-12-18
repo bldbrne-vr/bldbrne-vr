@@ -10,8 +10,6 @@
 #include "video_core/texture_cache/image_info.h"
 #include "video_core/texture_cache/tile.h"
 
-#include <magic_enum/magic_enum.hpp>
-
 namespace VideoCore {
 
 using namespace Vulkan;
@@ -103,17 +101,33 @@ ImageInfo::ImageInfo(const AmdGpu::DepthBuffer& buffer, u32 num_slices, VAddr ht
     meta_info.htile_addr = buffer.z_info.tile_surface_enable ? htile_address : 0;
 
     stencil_addr = write_buffer ? buffer.StencilWriteAddress() : buffer.StencilAddress();
-    stencil_size = pitch * size.height * sizeof(u8);
+    if (props.has_stencil) {
+        if (props.is_tiled) {
+            stencil_size = buffer.GetStencilSliceSize() * resources.layers;
+        } else {
+            std::tie(std::ignore, std::ignore, stencil_size) =
+                ImageSizeLinearAligned(pitch, size.height, 8, num_samples);
+            stencil_size *= resources.layers;
+        }
+    }
 
-    guest_address = write_buffer ? buffer.DepthWriteAddress() : buffer.DepthAddress();
-    if (props.is_tiled) {
-        guest_size = buffer.GetDepthSliceSize() * resources.layers;
-        mips_layout[0] = MipInfo(guest_size, pitch, buffer.Height(), 0);
+    if (buffer.z_info.format != AmdGpu::DepthBuffer::ZFormat::Invalid) {
+        guest_address = write_buffer ? buffer.DepthWriteAddress() : buffer.DepthAddress();
+        if (props.is_tiled) {
+            guest_size = buffer.GetDepthSliceSize() * resources.layers;
+            mips_layout[0] = MipInfo(guest_size, pitch, buffer.Height(), 0);
+        } else {
+            std::tie(std::ignore, std::ignore, guest_size) =
+                ImageSizeLinearAligned(pitch, size.height, num_bits, num_samples);
+            guest_size *= resources.layers;
+            mips_layout[0] = MipInfo(guest_size, pitch, size.height, 0);
+        }
     } else {
-        std::tie(std::ignore, std::ignore, guest_size) =
-            ImageSizeLinearAligned(pitch, size.height, num_bits, num_samples);
-        guest_size *= resources.layers;
-        mips_layout[0] = MipInfo(guest_size, pitch, size.height, 0);
+        guest_address = stencil_addr;
+        guest_size = stencil_size;
+        mips_layout[0] =
+            MipInfo(guest_size, pitch, props.is_tiled ? buffer.Height() : size.height, 0);
+        num_bits = 8;
     }
 }
 
@@ -153,7 +167,10 @@ bool ImageInfo::IsCompatible(const ImageInfo& info) const {
 }
 
 void ImageInfo::UpdateSize() {
+    const u32 thickness = AmdGpu::GetMicroTileThickness(array_mode);
+    const bool macro = AmdGpu::IsMacroTiled(array_mode);
     guest_size = 0;
+    micro_tiled_mips = 0;
     for (s32 mip = 0; mip < resources.levels; ++mip) {
         u32 mip_w = pitch >> mip;
         u32 mip_h = size.height >> mip;
@@ -164,7 +181,6 @@ void ImageInfo::UpdateSize() {
         mip_w = std::max(mip_w, 1u);
         mip_h = std::max(mip_h, 1u);
         u32 mip_d = std::max(size.depth >> mip, 1u);
-        u32 thickness = 1;
 
         if (props.is_pow2) {
             mip_w = std::bit_ceil(mip_w);
@@ -173,40 +189,32 @@ void ImageInfo::UpdateSize() {
         }
 
         auto& mip_info = mips_layout[mip];
-        switch (array_mode) {
-        case AmdGpu::ArrayMode::ArrayLinearAligned: {
+        u32 mip_thickness = 1;
+        if (array_mode == AmdGpu::ArrayMode::ArrayLinearAligned) {
             std::tie(mip_info.pitch, mip_info.height, mip_info.size) =
                 ImageSizeLinearAligned(mip_w, mip_h, num_bits, num_samples);
-            break;
-        }
-        case AmdGpu::ArrayMode::Array1DTiledThick:
-            thickness = 4;
-            mip_d += (-mip_d) & (thickness - 1);
-            [[fallthrough]];
-        case AmdGpu::ArrayMode::Array1DTiledThin1: {
+        } else if (array_mode == AmdGpu::ArrayMode::ArrayLinearGeneral) {
+            UNREACHABLE_MSG("Unhandled array mode: ArrayLinearGeneral");
+        } else if (macro &&
+                   IsMacroTiledMip(mip_w, mip_h, num_bits, num_samples, tile_mode, mip, alt_tile)) {
+            mip_thickness = thickness;
             std::tie(mip_info.pitch, mip_info.height, mip_info.size) =
-                ImageSizeMicroTiled(mip_w, mip_h, thickness, num_bits, num_samples);
-            break;
-        }
-        case AmdGpu::ArrayMode::Array2DTiledThick:
-            thickness = 4;
-            mip_d += (-mip_d) & (thickness - 1);
-            [[fallthrough]];
-        case AmdGpu::ArrayMode::Array2DTiledThin1: {
-            ASSERT(!props.is_block);
-            std::tie(mip_info.pitch, mip_info.height, mip_info.size) = ImageSizeMacroTiled(
-                mip_w, mip_h, thickness, num_bits, num_samples, tile_mode, mip, alt_tile);
-            break;
-        }
-        default: {
-            UNREACHABLE_MSG("Unknown array mode {}", magic_enum::enum_name(array_mode));
-        }
+                ImageSizeMacroTiled(mip_w, mip_h, num_bits, num_samples, tile_mode, alt_tile);
+        } else {
+            mip_thickness = std::min(thickness, 4u);
+            std::tie(mip_info.pitch, mip_info.height, mip_info.size) =
+                ImageSizeMicroTiled(mip_w, mip_h, mip_thickness, num_bits, num_samples);
+            if (macro) {
+                micro_tiled_mips |= 1u << mip;
+            }
         }
         if (props.is_block) {
             mip_info.pitch = std::max(mip_info.pitch * 4, 32u);
             mip_info.height = std::max(mip_info.height * 4, 32u);
         }
-        mip_info.size *= mip_d * resources.layers;
+        u32 num_slices = mip_d * resources.layers;
+        num_slices += (-num_slices) & (mip_thickness - 1);
+        mip_info.size *= num_slices;
         mip_info.offset = guest_size;
         guest_size += mip_info.size;
     }

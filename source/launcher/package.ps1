@@ -213,7 +213,7 @@ if ($BenchmarkDirectory) {
     Copy-Item -LiteralPath (Join-Path $repo 'externals/zlib-ng/LICENSE.md') -Destination (Join-Path $licenses 'Benchmark-zlib-ng.txt')
     Copy-Item -LiteralPath (Join-Path $repo 'externals/openxr/LICENSE') -Destination (Join-Path $licenses 'Benchmark-OpenXR.txt')
 }
-Copy-Item -LiteralPath (Join-Path $repo 'externals/dear_imgui/LICENSE.txt') -Destination (Join-Path $licenses 'Dear-ImGui.txt')
+Copy-Item -LiteralPath (Join-Path $repo 'externals/imgui/LICENSE.txt') -Destination (Join-Path $licenses 'Dear-ImGui.txt')
 Copy-Item -LiteralPath (Join-Path $repo 'externals/json/LICENSE.MIT') -Destination (Join-Path $licenses 'nlohmann-json.txt')
 Copy-Item -LiteralPath (Join-Path $repo 'externals/pugixml/LICENSE.md') -Destination (Join-Path $licenses 'pugixml.txt')
 if (Test-Path -LiteralPath $dlssPayload) {

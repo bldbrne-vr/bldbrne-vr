@@ -66,10 +66,9 @@
 	path = source/externals/half
 	url = https://github.com/ROCm/half.git
 	shallow = true
-[submodule "source/externals/dear_imgui"]
-	path = source/externals/dear_imgui
-	url = https://github.com/shadps4-emu/ext-imgui.git
-	shallow = true
+[submodule "source/externals/imgui"]
+	path = source/externals/imgui
+	url = https://github.com/shadexternals/imgui.git
 	branch = docking
 [submodule "source/externals/pugixml"]
 	path = source/externals/pugixml

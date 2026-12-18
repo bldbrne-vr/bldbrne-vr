@@ -547,9 +547,6 @@ public:
     /// the emulator reverts to global settings.
     void ClearGameSpecificOverrides();
 
-    /// Reset a single field's game-specific override by its JSON ke
-    void ResetGameSpecificValue(const std::string& key);
-
     // general accessors
     bool AddGameInstallDir(const std::filesystem::path& dir, bool enabled = true);
     std::vector<std::filesystem::path> GetGameInstallDirs() const;
@@ -590,8 +587,6 @@ private:
     mutable std::mutex m_webapi_session_mutex;
     std::string m_webapi_session_override;
 
-    bool m_loaded{false};
-
     static std::shared_ptr<EmulatorSettingsImpl> s_instance;
     static std::mutex s_mutex;
     static inline std::atomic<EmulatorSettingsImpl*> s_current{nullptr};
@@ -624,6 +619,22 @@ private:
     static void PrintChangedSummary(const std::vector<std::string>& changed);
 
 public:
+    // Used by the launcher to back up / restore settings (e.g. per-game settings dialog)
+    EmulatorSettingsImpl& operator=(const EmulatorSettingsImpl& other) {
+        if (this != &other) {
+            m_shadnet_session_disabled.store(other.m_shadnet_session_disabled.load());
+            m_general = other.m_general;
+            m_log = other.m_log;
+            m_debug = other.m_debug;
+            m_input = other.m_input;
+            m_audio = other.m_audio;
+            m_gpu = other.m_gpu;
+            m_vulkan = other.m_vulkan;
+            m_configMode = other.m_configMode;
+        }
+        return *this;
+    }
+
     // Add these getters to access overrideable fields
     std::vector<OverrideItem> GetGeneralOverrideableFields() const {
         return m_general.GetOverrideableFields();
@@ -720,7 +731,12 @@ public:
                 return m_webapi_session_override; // (friends co-op: the emulator's own service)
             }
         }
-        return m_general.shadnet_webapi_server.get(m_configMode);
+        // Without trailing slashes (upstream #5554).
+        std::string url = m_general.shadnet_webapi_server.get(m_configMode);
+        while (!url.empty() && url.back() == '/') {
+            url.pop_back();
+        }
+        return url;
     }
     void SetShadNetWebApiServer(const std::string& v, bool specific = false) {
         m_general.shadnet_webapi_server.set(v, specific);
@@ -799,7 +815,7 @@ public:
         if (m_gpu.vblank_frequency.value < 30) {
             return 30;
         }
-        return m_gpu.vblank_frequency.get();
+        return m_gpu.vblank_frequency.get(m_configMode);
     }
     void SetVblankFrequency(const u32& v, bool is_specific = false) {
         u32 val = v < 30 ? 30 : v;

@@ -236,6 +236,16 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
 
     memory_tracker = std::make_unique<MemoryTracker>(tracker);
 
+    {
+        // Always made: the fork's command recorder and frame matching never see a null handle.
+        constexpr u64 NullIndexBufferSize = 16;
+        null_index_buffer.emplace(instance, scheduler, MemoryUsage::Stream, 0, AllFlags,
+                                  NullIndexBufferSize);
+        Vulkan::SetObjectName(instance.GetDevice(), null_index_buffer->Handle(),
+                              "Null Index Buffer");
+        std::memset(null_index_buffer->mapped_data.data(), 0, NullIndexBufferSize);
+    }
+
     // Bit 33 (ObtainSmallDirect): read-back linear images reach guest memory through the backing
     // (TextureCache::DownloadImageMemory), unseen by the tracker, so a cached buffer could keep
     // older bytes than the stream copy would take.
@@ -1050,9 +1060,12 @@ void BufferCache::EncodeVertexBinds(const Vulkan::VertexBinds& binds,
 
 void BufferCache::BindIndexBuffer(
     u32 index_offset, boost::container::small_vector<vk::BufferMemoryBarrier2, 16>& barriers,
-    Vulkan::VertexBinds* binds) {
-    // FAST_CPU_STAGEB_SPLIT: the bind as values for EncodeVertexBinds, else encoded here.
-    const auto bind = [&](vk::Buffer buffer, vk::DeviceSize offset, vk::IndexType type) {
+    Vulkan::VertexBinds* binds, bool is_indirect) {
+    // FAST_CPU_STAGEB_SPLIT: the bind as values for EncodeVertexBinds, else encoded here. (Plain
+    // binds, as before the port: the fork's command recorder has no sized index bind packet; the
+    // size rules below still decide the guest range obtained.)
+    const auto bind = [&](vk::Buffer buffer, vk::DeviceSize offset, vk::DeviceSize /*size*/,
+                          vk::IndexType type) {
         if (binds) {
             binds->index = true;
             binds->index_buffer = buffer;
@@ -1070,16 +1083,28 @@ void BufferCache::BindIndexBuffer(
     const bool is_index16 = regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16;
     const vk::IndexType index_type = is_index16 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
     const u32 index_size = is_index16 ? sizeof(u16) : sizeof(u32);
-    const VAddr index_address =
-        regs.index_base_address.Address<VAddr>() + index_offset * index_size;
+    const VAddr base_address = regs.index_base_address.Address<VAddr>();
+    const VAddr index_address = base_address + u64(index_offset) * index_size;
 
-    // Bind index buffer.
-    const u32 index_buffer_size = regs.num_indices * index_size;
+    // The indices the draw may read (upstream #5278, #5358): an indexed indirect draw its
+    // INDEX_BUFFER_SIZE capacity, a direct one its count within VGT_DMA_MAX_SIZE; never past
+    // mapped guest memory, and nothing without a base address.
+    const u32 num_indices =
+        is_indirect ? regs.max_index_size : std::min(regs.num_indices, regs.max_index_size);
+    const u64 requested_size = u64(num_indices) * index_size;
+    const u64 mapped_size =
+        base_address != 0 ? memory->ClampRangeSize(index_address, requested_size) : 0;
+    const u32 index_buffer_size = static_cast<u32>(Common::AlignDown(mapped_size, index_size));
+    if (index_buffer_size == 0) {
+        // Nothing to read: the small zero buffer (upstream #5327's fallback, used always here).
+        bind(null_index_buffer->Handle(), 0, null_index_buffer->SizeBytes(), index_type);
+        return;
+    }
     // Bit 34: the bind itself is always recorded (other code binds index buffers into the same
     // command stream, e.g. VrInFrame::Record); only obtaining the buffer is shortened.
     if (FastRender::On(IndexBind)) {
         if (const auto bound = ObtainIndexBuffer(index_address, index_buffer_size, barriers)) {
-            bind(bound->first->Handle(), bound->second, index_type);
+            bind(bound->first->Handle(), bound->second, index_buffer_size, index_type);
             return;
         }
     }
@@ -1094,7 +1119,7 @@ void BufferCache::BindIndexBuffer(
             barriers.emplace_back(*barrier);
         }
     }
-    bind(vk_buffer->Handle(), offset, index_type);
+    bind(vk_buffer->Handle(), offset, index_buffer_size, index_type);
 }
 
 std::optional<std::pair<Buffer*, u32>> BufferCache::ObtainIndexBuffer(
@@ -2936,17 +2961,51 @@ std::optional<UploadStagingPool::Allocation> BufferCache::UploadCopies(
     return staging;
 }
 
+// The value of a fully expanded CMask for the colour target's sample count (upstream #5046).
+static constexpr std::optional<u32> CmaskColorExpandedValue(u32 num_samples) {
+    switch (num_samples) {
+    case 1:
+        return 0xFFFFFFFF;
+    case 2:
+        return 0xDDDDDDDD;
+    case 4:
+        return 0xEEEEEEEE;
+    case 8:
+        return 0xFFFFFFFF;
+    default:
+        return 0; // as upstream: read as cleared
+    }
+}
+
 bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, VAddr device_addr, u32 size) {
     ScratchProfile::Cpu scratch_cpu(4,"BufferCache::SynchronizeBufferFromImage");
-    if (auto type = texture_cache.IsMeta(device_addr)) {
-        if (*type == TextureCache::MetaType::HTile) {
-            static constexpr u32 ZmaskUncompressed = 0xf;
+    if (const auto meta = texture_cache.GetMetaInfo(device_addr)) {
+        const auto fill = [&](u32 value) {
             buffer.image_data = true; // bit 33: no longer guest bytes there
-            buffer.Fill(buffer.Offset(device_addr), size, ZmaskUncompressed);
+            buffer.Fill(buffer.Offset(device_addr), size, value);
             NoteMotionWrite(device_addr, size);
             return true;
+        };
+        if (meta->type == TextureCache::MetaType::HTile) {
+            static constexpr u32 ZmaskUncompressed = 0xf;
+            return fill(ZmaskUncompressed);
+        } else if (meta->type == TextureCache::MetaType::CMask) {
+            // Upstream #5046 / #5778: cleared reads as cleared, otherwise fully expanded.
+            if (meta->clear_mask == -1) {
+                return fill(0);
+            }
+            const auto expanded_value = CmaskColorExpandedValue(meta->num_samples);
+            if (!expanded_value) {
+                LOG_WARNING(Render_Vulkan,
+                            "Unsupported CMask sample count: address={:#x}, size={:#x}, "
+                            "samples={}",
+                            device_addr, size, meta->num_samples);
+                return false;
+            }
+            return fill(*expanded_value);
         } else {
-            LOG_WARNING(Render_Vulkan, "Unhandled metadata type {}", magic_enum::enum_name(*type));
+            LOG_WARNING(Render_Vulkan, "Unhandled metadata type {}",
+                        magic_enum::enum_name(meta->type));
         }
     }
     const ImageId image_id = texture_cache.FindImageFromRange(device_addr, size);

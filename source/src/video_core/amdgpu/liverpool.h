@@ -21,6 +21,7 @@
 #include "common/types.h"
 #include "common/unique_function.h"
 #include "video_core/amdgpu/cb_db_extent.h"
+#include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/amdgpu/regs.h"
 #include "video_core/fast_render.h"
 
@@ -82,6 +83,8 @@ struct Liverpool {
             sizeof(u32);
         register_deltas.Mark(first, (sizeof(T) + sizeof(u32) - 1) / sizeof(u32));
     }
+    // INDEX_BUFFER_SIZE: the indexed indirect draws' capacity (upstream #5278).
+    u32 index_buffer_num_indices{};
     std::array<CbDbExtent, NUM_COLOR_BUFFERS> last_cb_extent{};
     CbDbExtent last_db_extent{};
 
@@ -193,7 +196,7 @@ public:
         std::array<u32, Pm4BufferSize> tmp_packet;
         u32 tmp_dwords;
     };
-    Common::SlotVector<AscQueueInfo> asc_queues{};
+    Common::SlotVector<AscQueueInfo> asc_queues{64};
 
 private:
     struct Task {
@@ -250,6 +253,7 @@ private:
 
     void ProcessCommands();
     void Process(std::stop_token stoken);
+    void HandleGetLodStats(const PM4CmdGetLodStats* get_lod);
 
     struct GpuQueue {
         std::mutex m_access{};
@@ -266,6 +270,7 @@ private:
     VAddr indirect_args_addr{};
     u32 num_counter_pairs{};
     u64 pixel_counter{};
+    u32 vgt_strmout_buffer_filled_size[4]{};
 
     struct ConstantEngine {
         void Reset() {
@@ -287,6 +292,7 @@ private:
 
     Vulkan::Rasterizer* rasterizer{};
     Libraries::VideoOut::VideoOutPort* vo_port{};
+    const bool guest_markers_enabled;
     std::jthread process_thread{};
     std::unique_ptr<ScratchDraw::SpeculativePool> scan_pool;
     u64 scan_ready{}, scan_pending{}, scan_unavailable{}, scan_stale{};

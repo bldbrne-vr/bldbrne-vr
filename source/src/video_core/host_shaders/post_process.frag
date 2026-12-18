@@ -18,7 +18,8 @@ layout (push_constant) uniform settings {
     float riposte; // native VR: a visceral's burst (vr_riposte.glsl), 0 .. 1
     uint roar_palette;
     vec4 ritual;      // native VR: the Kos ritual's vision (vr_kos_ritual.glsl)
-    vec4 ritual_view; // eye size in pixels; z: the head-centred rings' shift (tangent units)
+    vec4 ritual_view; // eye size in pixels; z: the head-centred rings' shift (tangent units);
+                      // w: 1 when the source is sRGB-encoded behind a UNORM view (A2R10G10B10Srgb)
     vec4 ritual_fov; // tangent left, right, up, down
     vec4 edge;       // native VR: the low-HP edges (dark opacity, clear, full, rally rim opacity)
     vec4 edge_field; // ... the displayed field, degrees left, right, up, down
@@ -71,11 +72,25 @@ vec3 KosRitualFetch(vec2 c) {
 }
 #endif
 
+// Exact inverse of gamma() at unit gamma, for buffers that are sRGB encoded but must be sampled
+// through a UNORM view because Vulkan has no sRGB variant of the 10-bit format.
+vec3 degamma(vec3 rgb) {
+    return mix(
+        pow(max(rgb + b, 0.0) / a, vec3(2.4)),
+        rgb / d,
+        lessThan(rgb, vec3(d * cutoff))
+    );
+}
+
 void main() {
 #ifdef VR_NATIVE_COLOR
     vec4 color_linear = texelFetch(texSampler, ivec2(gl_FragCoord.xy) + pp.source_offset, 0);
 #else
     vec4 color_linear = texture(texSampler, uv);
+    if (pp.ritual_view.w > 0.5) {
+        // A2R10G10B10Srgb: sRGB encoded behind a UNORM view; decoded before any grading.
+        color_linear.rgb = degamma(color_linear.rgb);
+    }
 #endif
 #ifdef VR_RIPOSTE
     const float riposte_l4 = RiposteLuma(color_linear.rgb); // the texel, as the taps read theirs

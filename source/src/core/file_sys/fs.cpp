@@ -8,6 +8,7 @@
 #include <unordered_set>
 #include "common/assert.h"
 #include "common/render_diagnostic.h"
+#include "common/logging/log.h"
 #include "common/string_util.h"
 #include "core/file_sys/backends/host_fs.h"
 #include "core/file_sys/backends/zarchive_fs.h"
@@ -102,6 +103,20 @@ void MntPoints::Mount(const std::filesystem::path& host_folder, const std::strin
                       bool read_only) {
     std::scoped_lock lock{m_mutex};
     const auto guest_folder_sanitized = RemoveTrailingSlashes(guest_folder);
+    auto it = std::find_if(m_mnt_pairs.begin(), m_mnt_pairs.end(), [&](const auto& pair) {
+        return pair->mount == guest_folder_sanitized;
+    });
+    if (it != m_mnt_pairs.end()) {
+        if ((*it)->host_path == host_folder && (*it)->read_only == read_only) {
+            LOG_DEBUG(Kernel_Fs, "Mount point {} already mounted to {}, skipping",
+                      guest_folder_sanitized, host_folder.string());
+            return;
+        }
+        LOG_INFO(Kernel_Fs, "Replacing mount point {} (old: {}, new: {})", guest_folder_sanitized,
+                 (*it)->host_path.string(), host_folder.string());
+        m_mnt_pairs.erase(it);
+    }
+
     // Build the backend stack for this mount.
     std::vector<std::shared_ptr<IBackend>> stack;
     const bool eligible_for_overlays =
@@ -167,6 +182,12 @@ void MntPoints::Mount(const std::filesystem::path& host_folder, const std::strin
 
     m_mnt_pairs.push_back(std::make_shared<const MntPair>(MntPair{
         host_folder, guest_folder_sanitized, read_only, std::move(stack), first_game_backend}));
+    // Keep mounts sorted by prefix length in descending order for longest-prefix matching
+    // (upstream #5568).
+    std::stable_sort(m_mnt_pairs.begin(), m_mnt_pairs.end(), [](const auto& a, const auto& b) {
+        return a->mount.size() > b->mount.size();
+    });
+    LOG_INFO(Kernel_Fs, "Mounted '{}' -> '{}'", guest_folder_sanitized, host_folder.string());
 }
 
 void MntPoints::Unmount(const std::filesystem::path& host_folder, const std::string& guest_folder) {
@@ -183,18 +204,43 @@ void MntPoints::UnmountAll() {
     m_mnt_pairs.clear();
 }
 
+// Normalize a guest path. Resolves redundant slashes (e.g. Turok2 double slashes like
+// /app0//game.kpf) and directory traversal (e.g. /app0/../savedata0/) per POSIX pathname resolution
+// standards.
+std::optional<std::string> MntPoints::SanitizeGuestPath(std::string_view path) {
+    if (path.empty() || path.length() >= 1024) {
+        return std::nullopt;
+    }
+    std::filesystem::path p(path);
+    std::string normalized = p.lexically_normal().generic_string();
+    if (normalized.length() >= 1024) {
+        return std::nullopt;
+    }
+    return normalized;
+}
+
+// Strip the mount prefix from a corrected guest path
+std::string_view RelativeToMount(const std::string& corrected, const MntPoints::MntPair& mount) {
+    if (corrected.size() <= mount.mount.size() + 1) {
+        return {};
+    }
+    return std::string_view{corrected}.substr(mount.mount.size() + 1);
+}
+
 std::filesystem::path MntPoints::GetHostPath(std::string_view path, bool* is_read_only,
                                              HostPathType path_type) {
-    // Evil games like Turok2 pass double slashes e.g /app0//game.kpf
-    std::string corrected_path(path);
-    size_t pos = corrected_path.find("//");
-    while (pos != std::string::npos) {
-        corrected_path.replace(pos, 2, "/");
-        pos = corrected_path.find("//", pos + 1);
-    }
-
-    if (path.length() > 255)
+    const auto sanitized = SanitizeGuestPath(path);
+    if (!sanitized) {
         return "";
+    }
+    const std::string& corrected_path = *sanitized;
+
+    if (corrected_path == "/") {
+        if (is_read_only) {
+            *is_read_only = true;
+        }
+        return "/";
+    }
 
     const auto mount = GetMount(corrected_path);
     if (!mount) {
@@ -232,8 +278,9 @@ std::filesystem::path MntPoints::GetHostPath(std::string_view path, bool* is_rea
     }
 
     // Remove device (e.g /app0) from path to retrieve relative path.
-    const auto rel_path = std::string_view{corrected_path}.substr(mount->mount.size() + 1);
-    if (path_type == HostPathType::Default) {
+    // Upstream #5207: empty for the mount's own root (the substr went past the end).
+    const auto rel_path = RelativeToMount(corrected_path, *mount);
+    if (path_type == HostPathType::Default && !rel_path.empty()) {
         for (size_t i = 0; i < mount->first_game_backend; ++i) {
             const auto& layer = mount->backends[i];
             if (auto root = layer->RootHostPath(); root && *root != mods_path) {
@@ -245,9 +292,11 @@ std::filesystem::path MntPoints::GetHostPath(std::string_view path, bool* is_rea
             }
         }
     }
-    host_path /= rel_path;
-    patch_path /= rel_path;
-    mods_path /= rel_path;
+    if (!rel_path.empty()) {
+        host_path /= rel_path;
+        patch_path /= rel_path;
+        mods_path /= rel_path;
+    }
 
     if (path_type == HostPathType::Mod) {
         return mods_path;
@@ -276,7 +325,13 @@ std::filesystem::path MntPoints::GetHostPath(std::string_view path, bool* is_rea
         std::scoped_lock lk{m_mutex};
         path_parts.clear();
         auto current_path = host_path;
-        while (!current_path.empty() && !std::filesystem::exists(current_path)) {
+        std::error_code ec;
+        while (!current_path.empty() && !std::filesystem::exists(current_path, ec)) {
+            if (ec) {
+                LOG_ERROR(Kernel_Fs, "fs::exists returned {}", ec.message());
+                current_path = "";
+                break;
+            }
             // We have probably cached this if it's a folder.
             if (auto it = path_cache.find(current_path); it != path_cache.end()) {
                 current_path = it->second;
@@ -298,13 +353,16 @@ std::filesystem::path MntPoints::GetHostPath(std::string_view path, bool* is_rea
                     path_parts.pop_back();
                 };
                 // Can happen when the mismatch is in upper folder.
-                if (std::filesystem::exists(current_path / part)) {
+                std::error_code ec;
+                if (std::filesystem::exists(current_path / part, ec)) {
                     add_match(part);
                     continue;
+                } else if (ec) {
+                    LOG_ERROR(Kernel_Fs, "fs::exists returned {}", ec.message());
                 }
                 const auto part_low = Common::ToLower(part.string());
                 bool found_match = false;
-                for (const auto& path : std::filesystem::directory_iterator(current_path)) {
+                for (const auto& path : std::filesystem::directory_iterator(current_path, ec)) {
                     const auto candidate = path.path().filename();
                     const auto filename = Common::ToLower(candidate.string());
                     // Check if a filename matches in case insensitive manner.
@@ -345,26 +403,26 @@ std::filesystem::path MntPoints::GetHostPath(std::string_view path, bool* is_rea
     return host_path;
 }
 
-// Normalize a guest path
-std::optional<std::string> SanitizeGuestPath(std::string_view path) {
-    if (path.length() > 255) {
-        return std::nullopt;
+std::vector<std::string> MntPoints::CollectChildMountSegments(std::string_view dir) {
+    while (dir.size() > 1 && dir.ends_with('/')) {
+        dir.remove_suffix(1);
     }
-    std::string corrected(path);
-    size_t pos = corrected.find("//");
-    while (pos != std::string::npos) {
-        corrected.replace(pos, 2, "/");
-        pos = corrected.find("//", pos + 1);
+    const std::string prefix = (dir == "/") ? "/" : std::string(dir) + "/";
+    std::scoped_lock lock{m_mutex};
+    std::vector<std::string> result;
+    std::unordered_set<std::string> seen;
+    for (const auto& mount : m_mnt_pairs) {
+        if (!mount->mount.starts_with(prefix) || mount->mount.size() <= prefix.size()) {
+            continue;
+        }
+        const std::string_view rest = std::string_view{mount->mount}.substr(prefix.size());
+        const size_t slash = rest.find('/');
+        std::string seg{slash == std::string_view::npos ? rest : rest.substr(0, slash)};
+        if (!seg.empty() && seen.insert(seg).second) {
+            result.push_back(std::move(seg));
+        }
     }
-    return corrected;
-}
-
-// Strip the mount prefix from a corrected guest path
-std::string_view RelativeToMount(const std::string& corrected, const MntPoints::MntPair& mount) {
-    if (corrected.size() <= mount.mount.size() + 1) {
-        return {};
-    }
-    return std::string_view{corrected}.substr(mount.mount.size() + 1);
+    return result;
 }
 
 void MntPoints::IterateDirectory(std::string_view guest_directory,
@@ -374,8 +432,17 @@ void MntPoints::IterateDirectory(std::string_view guest_directory,
         return;
     }
     const auto& corrected = *corrected_opt;
-    const auto mount = GetMount(corrected);
+    const auto child_mounts = CollectChildMountSegments(corrected);
+    const auto mount = (corrected == "/") ? nullptr : GetMount(corrected);
     if (!mount || mount->backends.empty()) {
+        if (corrected == "/" || !child_mounts.empty()) {
+            const std::filesystem::path base{corrected};
+            callback(base / ".", false);
+            callback(base / "..", false);
+            for (const auto& name : child_mounts) {
+                callback(base / name, /*is_file=*/false);
+            }
+        }
         return;
     }
     const auto rel = std::string{RelativeToMount(corrected, *mount)};
@@ -432,15 +499,25 @@ void MntPoints::IterateDirectory(std::string_view guest_directory,
         if (!dir) {
             continue;
         }
+        std::unordered_set<std::string> layer_emitted;
         DirEntry entry;
         while (dir->Next(entry)) {
-            if (emitted.contains(emit_key(entry.name))) {
+            const auto key = emit_key(entry.name);
+            if (emitted.contains(key)) {
                 continue;
             }
             if (auto hit = resolve(entry.name)) {
-                emitted.insert(emit_key(entry.name));
+                layer_emitted.insert(key);
                 callback(hit->first, /*is_file=*/!hit->second);
             }
+        }
+        emitted.merge(layer_emitted);
+    }
+
+    for (const auto& child : child_mounts) {
+        const auto key = emit_key(child);
+        if (emitted.insert(key).second) {
+            callback(base_host / child, /*is_file=*/false);
         }
     }
 }
@@ -449,6 +526,9 @@ bool MntPoints::Exists(std::string_view guest_path) {
     const auto corrected = SanitizeGuestPath(guest_path);
     if (!corrected) {
         return false;
+    }
+    if (*corrected == "/") {
+        return true;
     }
     const auto mount = GetMount(*corrected);
     if (!mount || mount->backends.empty()) {
@@ -468,6 +548,9 @@ bool MntPoints::IsDirectory(std::string_view guest_path) {
     if (!corrected) {
         return false;
     }
+    if (*corrected == "/") {
+        return true;
+    }
     const auto mount = GetMount(*corrected);
     if (!mount || mount->backends.empty()) {
         return false;
@@ -481,6 +564,65 @@ bool MntPoints::IsDirectory(std::string_view guest_path) {
     return false;
 }
 
+void MntPoints::InvalidateCache(std::string_view guest_path) {
+    if (guest_path.empty()) {
+        // The mounts are copied under the lock (shared: an unmount meanwhile keeps them whole).
+        std::vector<std::shared_ptr<const MntPair>> mounts;
+        {
+            std::scoped_lock lock{m_mutex};
+            path_cache.clear();
+            mounts = m_mnt_pairs;
+        }
+        for (const auto& mount : mounts) {
+            for (const auto& backend : mount->backends) {
+                backend->InvalidateCache();
+            }
+        }
+        return;
+    }
+    const auto corrected = SanitizeGuestPath(guest_path);
+    if (!corrected) {
+        return;
+    }
+    const std::string& path_str = *corrected;
+    const std::string path_slash = path_str + "/";
+    {
+        std::scoped_lock lock{m_mutex};
+        for (auto it = path_cache.begin(); it != path_cache.end();) {
+            const std::string cached = it->first.generic_string();
+            if (cached == path_str || cached.starts_with(path_slash)) {
+                it = path_cache.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    if (const auto mount = GetMount(path_str)) {
+        const auto rel = RelativeToMount(path_str, *mount);
+        for (const auto& backend : mount->backends) {
+            backend->InvalidateCache(rel);
+        }
+    }
+}
+
+bool MntPoints::Stat(std::string_view guest_path, FileStat& out) {
+    const auto corrected = SanitizeGuestPath(guest_path);
+    if (!corrected) {
+        return false;
+    }
+    const auto mount = GetMount(*corrected);
+    if (!mount || mount->backends.empty()) {
+        return false;
+    }
+    const auto rel = RelativeToMount(*corrected, *mount);
+    for (const auto& backend : mount->backends) {
+        if (backend->Exists(rel)) {
+            return backend->Stat(rel, out);
+        }
+    }
+    return false;
+}
+
 std::unique_ptr<IFile> MntPoints::Open(std::string_view guest_path, bool writable) {
     return Open(guest_path, writable ? Common::FS::FileAccessMode::ReadWrite
                                      : Common::FS::FileAccessMode::Read);
@@ -489,7 +631,7 @@ std::unique_ptr<IFile> MntPoints::Open(std::string_view guest_path, bool writabl
 std::unique_ptr<IFile> MntPoints::Open(std::string_view guest_path,
                                        Common::FS::FileAccessMode mode) {
     const auto corrected = SanitizeGuestPath(guest_path);
-    if (!corrected) {
+    if (!corrected || *corrected == "/") {
         return nullptr;
     }
     const auto mount = GetMount(*corrected);
@@ -528,33 +670,55 @@ std::unique_ptr<IDirectory> MntPoints::OpenDir(std::string_view guest_path) {
     if (!corrected) {
         return nullptr;
     }
-    const auto mount = GetMount(*corrected);
-    if (!mount || mount->backends.empty()) {
-        return nullptr;
-    }
-    const auto rel = RelativeToMount(*corrected, *mount);
-    const std::string rel_copy{rel};
+    const auto child_mounts = CollectChildMountSegments(*corrected);
+    const auto mount = (*corrected == "/") ? nullptr : GetMount(*corrected);
     std::vector<DirEntry> entries;
-    std::unordered_set<std::string> seen;
-    bool found = false;
-    for (const auto& backend : mount->backends) {
-        if (!backend->Exists(rel) || !backend->IsDirectory(rel)) {
-            continue;
-        }
-        found = true;
-        auto dir = backend->OpenDir(rel_copy);
-        if (!dir) {
-            continue;
-        }
-        DirEntry entry;
-        while (dir->Next(entry)) {
-            const auto key = NeedsCaseInsensitiveSearch ? Common::ToLower(entry.name) : entry.name;
-            if (!seen.insert(key).second) {
+    bool found = (*corrected == "/") || !child_mounts.empty();
+
+    if (mount && !mount->backends.empty()) {
+        const auto rel = RelativeToMount(*corrected, *mount);
+        const std::string rel_copy{rel};
+        std::unordered_set<std::string> seen;
+        for (const auto& backend : mount->backends) {
+            if (!backend->Exists(rel) || !backend->IsDirectory(rel)) {
                 continue;
             }
-            entries.push_back(entry);
+            found = true;
+            auto dir = backend->OpenDir(rel_copy);
+            if (!dir) {
+                continue;
+            }
+            std::unordered_set<std::string> layer_seen;
+            DirEntry entry;
+            while (dir->Next(entry)) {
+                const auto key =
+                    NeedsCaseInsensitiveSearch ? Common::ToLower(entry.name) : entry.name;
+                if (seen.contains(key)) {
+                    continue;
+                }
+                layer_seen.insert(key);
+                entries.push_back(entry);
+            }
+            seen.merge(layer_seen);
         }
     }
+
+    if (!child_mounts.empty()) {
+        std::unordered_set<std::string_view> exact_names;
+        exact_names.reserve(entries.size());
+        for (const auto& entry : entries) {
+            exact_names.insert(entry.name);
+        }
+        for (const auto& child : child_mounts) {
+            if (!exact_names.contains(child)) {
+                entries.push_back(DirEntry{
+                    .name = child,
+                    .is_directory = true,
+                });
+            }
+        }
+    }
+
     if (!found) {
         return nullptr;
     }
@@ -660,6 +824,18 @@ File* HandleTable::GetSocket(int d) {
     return file;
 }
 
+std::vector<int> HandleTable::GetSocketHandles() {
+    std::scoped_lock lock{m_mutex};
+    std::vector<int> handles;
+    for (int index = 0; index < m_files.size(); index++) {
+        const auto* file = m_files.at(index);
+        if (file && file->type == Core::FileSys::FileType::Socket) {
+            handles.push_back(index);
+        }
+    }
+    return handles;
+}
+
 File* HandleTable::GetEpoll(int d) {
     std::scoped_lock lock{m_mutex};
     if (d < 0 || d >= m_files.size()) {
@@ -731,6 +907,20 @@ int HandleTable::GetFileDescriptor(File* file) {
         return std::distance(m_files.begin(), it);
     }
     return 0;
+}
+
+void HandleTable::FlushAll() {
+    std::scoped_lock lock{m_mutex};
+    for (auto* file : m_files) {
+        if (file != nullptr && file->is_opened) {
+            std::scoped_lock lk{file->m_mutex};
+            if (file->type == FileType::Device && file->device) {
+                file->device->fsync();
+            } else if (file->type == FileType::Regular) {
+                file->Flush();
+            }
+        }
+    }
 }
 
 } // namespace Core::FileSys

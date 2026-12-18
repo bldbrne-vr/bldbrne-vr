@@ -105,8 +105,8 @@ struct Program {
     struct SpecMemo {
         u32 epoch{0};
         u32 perm_idx{0};
-        Shader::Stage stage{};
-        Shader::LogicalStage l_stage{};
+        Shader::HwStage stage{};
+        Shader::SwStage sw_stage{};
         Shader::Backend::Bindings start{};
         std::array<unsigned char, sizeof(Shader::RuntimeInfo)> runtime_info{};
         const u32* fs_code{};
@@ -133,8 +133,8 @@ struct Program {
     u32 spec_memo_recent{0};
 
     Program() = default;
-    Program(Shader::Stage stage, Shader::LogicalStage l_stage, Shader::ShaderParams params)
-        : info{stage, l_stage, params} {}
+    Program(Shader::HwStage stage, Shader::SwStage sw_stage, Shader::ShaderParams params)
+        : info{stage, sw_stage, params} {}
 
     void AddPermut(vk::ShaderModule module, Shader::StageSpecialization&& spec, u64 id,
                    ShaderOutputs outputs, std::shared_ptr<Shader::Info> own = {}) {
@@ -167,6 +167,12 @@ struct Program {
     }
 };
 
+struct DrawIndirectParams {
+    u16 vertex_sgpr_offset;
+    u32 instance_sgpr_offset;
+    bool is_indirect;
+};
+
 // Whether two translations of a program declare the same resources, in the same order, with
 // what their descriptors and bindings depend on (the descriptor layout, the user data pushed, the
 // flattened user data's size). A permutation that does not gets its own Info (Program::Module).
@@ -195,14 +201,16 @@ struct PipelineSelection {
     u32 vr_probe_mode{};
     Shader::VrMotion vr_motion{};
     u32 vr_fs_cut{};
+    // An indirect draw's base vertex/instance user registers (upstream #5028); {} otherwise.
+    DrawIndirectParams draw_indirect{};
     // Worker discovery owns this hash; runtime construction must not rediscover
     // the light-rectangle vertex shader through unguarded guest memory.
     std::optional<u64> prepared_vertex_hash;
     // Preparation workers only: their camera (null: VR::DrawFrameRecord, as before).
     const VR::CameraRecord* camera{};
 
-    void SetOutputs(Shader::Stage stage, Shader::LogicalStage logical, const ShaderOutputs& outputs) {
-        if (logical == Shader::LogicalStage::Vertex) {
+    void SetOutputs(Shader::HwStage stage, Shader::SwStage logical, const ShaderOutputs& outputs) {
+        if (logical == Shader::SwStage::Vertex) {
             vertex_output_locations = outputs.locations;
         }
         positions.Set(stage, outputs.position);
@@ -213,8 +221,8 @@ struct PipelineSelection {
 // VR projection/cut/motion state; workers never consult the renderer's mutable state.
 struct PrepStageRequest {
     u64 hash{}, program_base{};
-    Shader::Stage stage{};
-    Shader::LogicalStage logical_stage{};
+    Shader::HwStage stage{};
+    Shader::SwStage logical_stage{};
     Shader::RuntimeInfo runtime{};
     Shader::Backend::Bindings start{};
     std::vector<u32> user;
@@ -418,6 +426,11 @@ public:
     std::unique_lock<std::recursive_mutex> LockSelection() {
         return std::unique_lock{selection_mutex};
     }
+    // Under the selection lock, before selecting a draw's pipeline: the user registers its vertex
+    // program reads the base vertex/instance from (an indirect draw's packet; {} otherwise).
+    void SetDrawIndirect(const DrawIndirectParams& params) {
+        selection.draw_indirect = params;
+    }
     // `may_skip` (bit 40 with skip-the-draw on: native stereo, or FAST_ASYNC_PIPELINE_SKIP=1):
     // the caller, Stage A's direct draw, accepts null for a pass drawn every frame whose pipeline
     // is still compiling.
@@ -521,8 +534,9 @@ public:
 
     // VR body cutaway: the permutation of the current draw's pipeline (`base`, just returned by
     // GetGraphicsPipeline for the same registers) whose fragment shader cuts the fragments
-    // nearer than `cut` (FragmentRuntimeInfo::vr_cut). Remembered per (base, cut); nullptr when
-    // the draw has no fragment shader or it writes SampleMask itself. VrPushData: one variant
+    // nearer than `cut` (HwFragmentRuntimeInfo::vr_cut). Remembered per (base, cut); nullptr when
+    // the draw has no fragment shader (a program writing SampleMask itself is cut too, the two
+    // masks ANDed: EmitVrCutaway). VrPushData: one variant
     // per base for every cut (the draw pushes its radii, VrCutVariant). `wait` false (bit 40):
     // also nullptr while its pipeline compiles in the background (not remembered: later draws
     // ask its job's state alone, vr_cut_pending, then install it), so the draw goes uncut
@@ -556,7 +570,7 @@ public:
     // A new permutation's own Info when its resources differ from the program's (Program::Module).
     std::shared_ptr<Shader::Info> OwnResources(Shader::Info&& translated,
                                                const Shader::Info& program_info, size_t perm_idx);
-    Result GetProgram(PipelineSelection& selection, Shader::Stage stage, Shader::LogicalStage l_stage,
+    Result GetProgram(PipelineSelection& selection, Shader::HwStage stage, Shader::SwStage sw_stage,
                       const Shader::ShaderParams& params, Shader::Backend::Bindings& binding,
                       std::optional<Shader::Gcn::FetchShaderData>* spare_fetch = nullptr,
                       u32 view_mask = 0);
@@ -564,7 +578,7 @@ public:
     std::optional<vk::ShaderModule> ReplaceShader(vk::ShaderModule module,
                                                   std::span<const u32> spv_code);
 
-    static std::string GetShaderName(Shader::Stage stage, u64 hash,
+    static std::string GetShaderName(Shader::HwStage stage, u64 hash,
                                      std::optional<size_t> perm = {});
 
     auto& GetProfile() const {
@@ -576,9 +590,9 @@ private:
     bool RefreshGraphicsStages(PipelineSelection& selection, u32 view_mask, PrepGraphicsContext* prep = nullptr);
     bool RefreshComputeKey(PipelineSelection& selection);
 
-    void DumpShader(std::span<const u32> code, u64 hash, Shader::Stage stage, size_t perm_idx,
+    void DumpShader(std::span<const u32> code, u64 hash, Shader::HwStage stage, size_t perm_idx,
                     std::string_view ext);
-    std::optional<std::vector<u32>> GetShaderPatch(u64 hash, Shader::Stage stage, size_t perm_idx,
+    std::optional<std::vector<u32>> GetShaderPatch(u64 hash, Shader::HwStage stage, size_t perm_idx,
                                                    std::string_view ext);
     // `existing` and `wanted` (a new permutation: the program's permutations so far and the one
     // wanted) and `reason_hash` (its permutation id; for a new program, whose id needs the
@@ -592,7 +606,7 @@ private:
                                    std::vector<u32>& spv,
                                    const Program::ModuleList* existing = nullptr,
                                    const Shader::StageSpecialization* wanted = nullptr);
-    const Shader::RuntimeInfo& BuildRuntimeInfo(PipelineSelection& selection, Shader::Stage stage, Shader::LogicalStage l_stage,
+    const Shader::RuntimeInfo& BuildRuntimeInfo(PipelineSelection& selection, Shader::HwStage stage, Shader::SwStage sw_stage,
                                                 u32 view_mask);
     // VR_MERGED_EYES: `pipeline` (just selected for this dispatch) has its variant wanted.
     void BuildMergedEyes(const ComputePipeline& pipeline);
@@ -600,10 +614,10 @@ private:
     // perf_spec_memo: the permutation of `program` remembered for these inputs, or -1. `proj`
     // receives the projection of the bound sharps (with the remembered fetch shader's attributes
     // when its words are unchanged; `proj_valid` says whether it can be stored as is).
-    int FindSpecMemo(PipelineSelection& selection, Program& program, Shader::Stage stage, Shader::LogicalStage l_stage,
+    int FindSpecMemo(PipelineSelection& selection, Program& program, Shader::HwStage stage, Shader::SwStage sw_stage,
                      const Shader::Backend::Bindings& start, PerfMemo::Projection& proj,
                      bool& proj_valid);
-    void StoreSpecMemo(PipelineSelection& selection, Program& program, Shader::Stage stage, Shader::LogicalStage l_stage,
+    void StoreSpecMemo(PipelineSelection& selection, Program& program, Shader::HwStage stage, Shader::SwStage sw_stage,
                        const Shader::Backend::Bindings& start,
                        const std::optional<Shader::Gcn::FetchShaderData>& fs_data,
                        PerfMemo::Projection& proj, bool proj_valid, u32 perm_idx);
@@ -644,7 +658,7 @@ private:
     std::optional<PrepProgramResult> PrepareProgramLocked(const PrepStageRequest& request,
                                                          PrepWorker& worker,
                                                          PipelineSelection* selected);
-    bool PrepareGraphicsStage(PipelineSelection& selection, Shader::Stage stage, Shader::LogicalStage logical,
+    bool PrepareGraphicsStage(PipelineSelection& selection, Shader::HwStage stage, Shader::SwStage logical,
                               Shader::Backend::Bindings& binding, u32 view_mask, PrepGraphicsContext& prep);
 
     // Bit 40 (vk_pipeline_async.cpp). The owner is whoever holds selection_mutex.

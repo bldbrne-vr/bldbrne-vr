@@ -1,10 +1,11 @@
 #include "video_core/native_stereo/draw_memory.h"
-// SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+// SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
 
 #include <cstring>
+#include <set>
 #include <span>
 #include <vector>
 #include <boost/container/static_vector.hpp>
@@ -19,6 +20,7 @@
 #include "shader_recompiler/ir/passes/srt.h"
 #include "shader_recompiler/ir/reg.h"
 #include "shader_recompiler/ir/type.h"
+#include "shader_recompiler/ordered_count.h"
 #include "shader_recompiler/params.h"
 #include "shader_recompiler/resource.h"
 #include "shader_recompiler/runtime_info.h"
@@ -78,8 +80,8 @@ struct InfoPersistent {
 
     s32 tess_consts_dword_offset = -1;
     IR::ScalarReg tess_consts_ptr_base = IR::ScalarReg::Max;
-    Stage stage;
-    LogicalStage l_stage;
+    HwStage hw_stage;
+    SwStage sw_stage;
 
     u64 vertex_output_locations{};
     u8 mrt_mask{};
@@ -109,8 +111,8 @@ struct InfoPersistent {
     u8 vr_bump_image = 0xFF;
 
     InfoPersistent() = default;
-    InfoPersistent(Stage stage_, LogicalStage l_stage_, u64 pgm_hash_)
-        : stage{stage_}, l_stage{l_stage_}, pgm_hash{pgm_hash_} {}
+    InfoPersistent(HwStage hw_stage_, SwStage sw_stage_, u64 pgm_hash_)
+        : hw_stage{hw_stage_}, sw_stage{sw_stage_}, pgm_hash{pgm_hash_} {}
 };
 
 struct Info : InfoPersistent {
@@ -160,6 +162,27 @@ struct Info : InfoPersistent {
     CopyShaderData gs_copy_data;
     u32 uses_patches{};
 
+    struct SharedMemorySegment {
+        IR::Type used_types;
+        u32 size;
+        u32 alignment;
+
+        inline void UseType(IR::Type type) {
+            used_types |= type;
+        }
+        inline void SetMinAlignment(u32 min_align) {
+            alignment = std::max(alignment, min_align);
+        }
+        inline void SetMinSize(u32 min_size) {
+            size = std::max(size, min_size);
+        }
+    };
+
+    SharedMemorySegment shared_guest_segment{};
+    SharedMemorySegment shared_scratch_segment{};
+
+    bool uses_aliased_shared_memory{};
+
     VAddr pgm_base;
     bool has_storage_images{};
     bool has_discard{};
@@ -182,12 +205,17 @@ struct Info : InfoPersistent {
     } vr_light_shadow{};
     bool has_image_gather{};
     bool has_image_query{};
+    bool has_readconst{};
     bool uses_buffer_atomic_float_min_max{};
     bool uses_image_atomic_float_min_max{};
+    bool uses_shared_atomic_float_min_max{};
+    bool uses_subgroup_id{};
     bool uses_lane_id{};
+    bool uses_shader_clock{};
     bool uses_group_quad{};
+    bool uses_group_shuffle{};
     bool uses_group_ballot{};
-    IR::Type shared_types{};
+    bool uses_group_vote{};
     bool uses_fp16{};
     bool uses_fp64{};
     bool uses_pack_10_11_11{};
@@ -196,6 +224,9 @@ struct Info : InfoPersistent {
     bool uses_shared_int64_atomics{};
     bool stores_tess_level_outer{};
     bool stores_tess_level_inner{};
+    bool uses_ordered_count{};
+    std::set<std::pair<OrderedCount::Op, bool>> ordered_count_permutations;
+    bool uses_ordered_count_acquire_only{};
     bool translation_failed{};
     // VR moon shadows (MoonShadowPass, ir/passes/moon_shadow.h): the shadow-mask pass's cascades
     // buffer and distance-fade buffer (0xFFFFFFFF: none), its eye depth (an image sample handle:
@@ -232,11 +263,12 @@ struct Info : InfoPersistent {
         u32 depth_image{};
         u32 colour_image{};
     } vr_reflection_upsample{};
+    bool has_movrel{};
 
     std::array<Interpolation, IR::NumParams> fs_interpolation{};
 
     Info() = default;
-    Info(Stage stage_, LogicalStage l_stage_, ShaderParams params)
+    Info(HwStage stage_, SwStage l_stage_, ShaderParams params)
         : InfoPersistent(stage_, l_stage_, params.hash), pgm_base{params.Base()},
           user_data{params.user_data} {}
 

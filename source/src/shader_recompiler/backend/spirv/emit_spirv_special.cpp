@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+// SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -12,6 +12,7 @@
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 #include "shader_recompiler/ir/debug_print.h"
 #include "shader_recompiler/vr_push_data.h"
+#include "shader_recompiler/ir/microinstruction.h"
 
 namespace Shader::Backend::SPIRV {
 
@@ -57,7 +58,7 @@ static Id CutawayCut(EmitContext& ctx, bool pushed, const VrCut& baked) {
     return cut;
 }
 
-// VR body cutaway (FragmentRuntimeInfo::vr_cut): a fragment of the hunter's own body nearer to the
+// VR body cutaway (HwFragmentRuntimeInfo::vr_cut): a fragment of the hunter's own body nearer to the
 // first-person camera than `near` is discarded; between `near` and `far` it is kept with the
 // probability smoothstep(near, far, depth) against interleaved gradient noise on the pixel grid
 // (a stable dither, no hard edge). The view depth is 1 / gl_FragCoord.w (w_clip of a perspective
@@ -67,13 +68,22 @@ static Id CutawayCut(EmitContext& ctx, bool pushed, const VrCut& baked) {
 // fragments are cut too, at any depth (the inside of the body never shows through the opening).
 // VrPushData: near and the fade's scale are the draw's (vr_cut is only this permutation's flag),
 // a negative scale cuts the back faces; the same arithmetic as with the code's baked constants.
+// The cut's coverage: stored, or ANDed into the program's own when it writes one (the prologue
+// set it to all samples first; alpha to mask and the like AND theirs in after).
+static void StoreCutMask(EmitContext& ctx, Id mask) {
+    const Id pointer{ctx.OpAccessChain(ctx.output_u32, ctx.sample_mask, ctx.u32_zero_value)};
+    if (ctx.info.stores.Get(IR::Attribute::SampleMask)) {
+        mask = ctx.OpBitwiseAnd(ctx.U32[1], ctx.OpLoad(ctx.U32[1], pointer), mask);
+    }
+    ctx.OpStore(pointer, mask);
+}
+
 void EmitVrCutaway(EmitContext& ctx) {
-    if (const s32 eye = VrCut::MonocularEye(ctx.runtime_info.fs_info.vr_cut); eye >= 0) {
+    if (const s32 eye = VrCut::MonocularEye(ctx.runtime_info.hw.fs.vr_cut); eye >= 0) {
         if (!ctx.runtime_info.native_stereo) {
             // DIBR reconstructs both eyes from this one source. Clear the foreground for
             // either optical eye; NativeEyeIndex() is always zero in this path.
-            ctx.OpStore(ctx.OpAccessChain(ctx.output_u32, ctx.sample_mask, ctx.u32_zero_value),
-                        ctx.u32_zero_value);
+            StoreCutMask(ctx, ctx.u32_zero_value);
             return;
         }
         // A magnified eye must see through the hunter's hand and held tube. Keep the same
@@ -87,18 +97,24 @@ void EmitVrCutaway(EmitContext& ctx) {
         }
         const Id mask{ctx.OpSelect(ctx.U32[1], cut, ctx.u32_zero_value,
                                    ctx.ConstU32(0xFFFFFFFFu))};
-        ctx.OpStore(ctx.OpAccessChain(ctx.output_u32, ctx.sample_mask, ctx.u32_zero_value), mask);
+        StoreCutMask(ctx, mask);
         return;
     }
     const bool pushed = ctx.UsesVrPushData();
-    const Id cut{CutawayCut(ctx, pushed, VrCut::Decode(ctx.runtime_info.fs_info.vr_cut))};
+    const Id cut{CutawayCut(ctx, pushed, VrCut::Decode(ctx.runtime_info.hw.fs.vr_cut))};
     const Id mask{ctx.OpSelect(ctx.U32[1], cut, ctx.u32_zero_value, ctx.ConstU32(0xFFFFFFFFu))};
-    ctx.OpStore(ctx.OpAccessChain(ctx.output_u32, ctx.sample_mask, ctx.u32_zero_value), mask);
+    StoreCutMask(ctx, mask);
 }
 
 void EmitPrologue(EmitContext& ctx) {
-    if (ctx.stage == Stage::Fragment) {
+    if (ctx.hw_stage == HwStage::Fragment) {
         ctx.DefineAmdPerVertexAttribs();
+        // All samples first: the body cutaway and the program's own mask writes (alpha to mask,
+        // the AA mask, its mask export) each AND theirs in (EmitSetAttribute SampleMask).
+        if (ctx.info.stores.Get(IR::Attribute::SampleMask)) {
+            ctx.OpStore(ctx.OpAccessChain(ctx.output_u32, ctx.sample_mask, ctx.u32_zero_value),
+                        ctx.ConstU32(0xFFFFFFFFu));
+        }
         if (Sirit::ValidId(ctx.hone_span)) {
             const Id t = ctx.F32[1];
             const auto F = [&](float x) { return ctx.Constant(t, x); };
@@ -129,12 +145,17 @@ void EmitPrologue(EmitContext& ctx) {
             }
             EmitDiscardCond(ctx,outside);
         }
-        if (ctx.runtime_info.fs_info.CutsFragments() && Sirit::ValidId(ctx.frag_coord) &&
-            Sirit::ValidId(ctx.sample_mask) && !ctx.info.stores.Get(IR::Attribute::SampleMask)) {
+        if (ctx.runtime_info.hw.fs.CutsFragments() && Sirit::ValidId(ctx.frag_coord) &&
+            Sirit::ValidId(ctx.sample_mask)) {
             EmitVrCutaway(ctx);
         }
     }
-    if (ctx.info.loads.Get(IR::Attribute::WorkgroupIndex)) {
+    if (ctx.info.uses_ordered_count) {
+        ctx.InitEmulatedWorkgroupIndex();
+        if (ctx.info.loads.Get(IR::Attribute::WorkgroupId)) {
+            ctx.InitEmulatedWorkgroupId();
+        }
+    } else if (ctx.info.loads.Get(IR::Attribute::WorkgroupIndex)) {
         ctx.DefineWorkgroupIndex();
     }
     ctx.DefineBufferProperties();
@@ -335,9 +356,9 @@ void ApplyStereoShift(EmitContext& ctx) {
         }
         return;
     }
-    if (ctx.runtime_info.vs_info.foreground_probe != 0) {
+    if (ctx.runtime_info.hw.vs.foreground_probe != 0) {
         Id offset = shift;
-        if (ctx.runtime_info.vs_info.foreground_probe == 2) {
+        if (ctx.runtime_info.hw.vs.foreground_probe == 2) {
             const Id eye = ctx.OpLoad(ctx.U32[1], ctx.probe_view_index);
             offset = ctx.OpSelect(type, ctx.OpIEqual(bool_type, eye, ctx.ConstU32(0u)),
                                   shift, ctx.OpFNegate(type, shift));
@@ -386,8 +407,8 @@ static_assert(((PushData::NativeWorld | PushData::NativeCameraPaired |
 #include "shader_recompiler/backend/spirv/emit_spirv_vr_motion.inc"
 
 void EmitEpilogue(EmitContext& ctx) {
-    if (ctx.stage == Stage::Vertex && Sirit::ValidId(ctx.hone_span)) {
-        const u32 part = ctx.runtime_info.vs_info.user_clip_plane_mask & 3u;
+    if (ctx.hw_stage == HwStage::Vertex && Sirit::ValidId(ctx.hone_span)) {
+        const u32 part = ctx.runtime_info.hw.vs.user_clip_plane_mask & 3u;
         const float guard = VR::HonedSteel::Guard(part);
         const float inv = 1.f / (VR::HonedSteel::Tip(part) - guard);
         const Id y = EmitGetAttribute(ctx, IR::Attribute::Param0, 1, 0);
@@ -407,19 +428,19 @@ void EmitEpilogue(EmitContext& ctx) {
         }
         ctx.OpStore(ctx.OpAccessChain(ctx.output_f32, ctx.blade_mouth_distance, ctx.ConstU32(0u)), distance);
     }
-    if (ctx.stage == Stage::Vertex && ctx.runtime_info.vs_info.emulate_depth_negative_one_to_one) {
+    if (ctx.hw_stage == HwStage::Vertex && ctx.runtime_info.hw.vs.emulate_depth_negative_one_to_one) {
         ConvertDepthMode(ctx);
     }
-    if (ctx.stage == Stage::Vertex && ctx.runtime_info.vs_info.clip_disable) {
+    if (ctx.hw_stage == HwStage::Vertex && ctx.runtime_info.hw.vs.clip_disable) {
         ConvertPositionToClipSpace(ctx);
     }
     // Screen-space (clip_disable) shaders use a virtual viewport, so they are left alone.
-    if (ctx.stage == Stage::Vertex && !ctx.runtime_info.vs_info.clip_disable) {
+    if (ctx.hw_stage == HwStage::Vertex && !ctx.runtime_info.hw.vs.clip_disable) {
         ApplyStereoShift(ctx);
     }
     // Layer draws: every both-eye vertex stage that ends before the rasterizer, screen-space ones
     // too, sends its primitives to its eye's layer.
-    if (ctx.stage == Stage::Vertex && ctx.NativeLayerOutput()) {
+    if (ctx.hw_stage == HwStage::Vertex && ctx.NativeLayerOutput()) {
         ctx.OpStore(ctx.output_layer, ctx.NativeEyeIndex());
     }
     // Store the final per-eye position, after the native stereo/asymmetric remap.
@@ -486,6 +507,14 @@ void EmitDebugPrint(EmitContext& ctx, IR::Inst* inst, Id fmt, Id arg0, Id arg1, 
     std::array<Id, IR::DEBUGPRINT_NUM_FORMAT_ARGS> fmt_args = {arg0, arg1, arg2, arg3};
     auto fmt_args_span = std::span<Id>(fmt_args.begin(), fmt_args.begin() + flags.num_args);
     ctx.OpDebugPrintf(fmt, fmt_args_span);
+}
+
+Id EmitMemtime(EmitContext& ctx) {
+    if (ctx.profile.supports_shader_subgroup_clock) {
+        return ctx.OpReadClockKHR(ctx.U64, ctx.ConstU32(std::to_underlying(spv::Scope::Subgroup)));
+    } else {
+        return ctx.Constant(ctx.U64, 1U);
+    }
 }
 
 } // namespace Shader::Backend::SPIRV

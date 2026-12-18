@@ -127,7 +127,7 @@ inline bool ReplayGraphicsPacket(AmdGpu::Regs& regs, std::span<const u32> packet
     case PM4ItOpcode::DispatchDirect: case PM4ItOpcode::DispatchIndirect:
     case PM4ItOpcode::DrawIndirect: case PM4ItOpcode::DrawIndirectMulti:
     case PM4ItOpcode::DrawIndexIndirect: case PM4ItOpcode::DrawIndexIndirectMulti:
-    case PM4ItOpcode::DrawIndexIndirectCountMulti:
+    case PM4ItOpcode::DrawIndexIndirectCountMulti: case PM4ItOpcode::DrawIndirectCountMulti:
         break; // No graphics register assignments in the normal decoder.
     default:
         // Nested buffers, conditional execution, rewinds and unknown commands need

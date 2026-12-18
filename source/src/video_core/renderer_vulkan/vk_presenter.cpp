@@ -932,6 +932,12 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     const u32 mirror_index = VR::DesktopMirror::EyeOf(mirror_view);
     const bool mirror_eye = vr_warp && openxr_presenter && !frame->is_hdr &&
                             !VR::LagTestEnabled() && mirror_view != VR::DesktopMirror::View::Game;
+    // Vulkan has no sRGB variant of the 10-bit format, so an A2R10G10B10Srgb buffer reaches the
+    // post-process pass still sRGB encoded and is decoded there (upstream #4957; the flag rides in
+    // ritual_view's spare w, as the settings block is full at 128 bytes).
+    pp_settings.ritual_view[3] =
+        attribute.attrib.pixel_format == Libraries::VideoOut::PixelFormat::A2R10G10B10Srgb ? 1.0f
+                                                                                            : 0.0f;
     auto frame_settings = pp_settings;
     if (vr_tag.immersive && !frame->is_hdr) {
         frame_settings.color_adjust = VR::Color::Get().Push();
@@ -1205,7 +1211,7 @@ Frame* Presenter::PrepareBlankFrame(bool present_thread) {
     return frame;
 }
 
-void Presenter::Present(Frame* frame, bool is_reusing_frame) {
+void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame) {
     // Free the frame for reuse
     const auto free_frame = [&] {
         if (!is_reusing_frame) {
@@ -1344,7 +1350,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
             },
             vk::ImageMemoryBarrier{
                 .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
-                .dstAccessMask = vk::AccessFlagBits::eColorAttachmentRead,
+                .dstAccessMask = vk::AccessFlagBits::eShaderRead,
                 .oldLayout = vk::ImageLayout::eGeneral,
                 .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -1363,8 +1369,9 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
         bool swapchain_copied_for_screenshot = false;
 
         cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
-                               vk::PipelineStageFlagBits::eColorAttachmentOutput,
-                               vk::DependencyFlagBits::eByRegion, {}, {}, pre_barriers);
+                               vk::PipelineStageFlagBits::eColorAttachmentOutput |
+                                   vk::PipelineStageFlagBits::eFragmentShader,
+                               {}, {}, {}, pre_barriers);
 
         // vr.ini desktop_mirror_view right / left: the window is that eye (the frame image holds
         // nothing); ImGui's frame ends without being drawn (the eye covers the whole window).
@@ -1638,7 +1645,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
     }
 
     free_frame();
-    if (!is_reusing_frame) {
+    if (!is_reusing_frame && is_game_frame) {
         DebugState.IncFlipFrameNum();
     }
 }

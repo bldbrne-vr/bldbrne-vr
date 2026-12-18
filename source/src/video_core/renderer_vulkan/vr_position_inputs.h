@@ -18,16 +18,16 @@ struct GraphicsPositionInputs {
     PositionInputs producer{};
     PositionInputs geometry{};
 
-    constexpr void Set(Shader::Stage stage, PositionInputs inputs) {
-        if (stage == Shader::Stage::Vertex || stage == Shader::Stage::Export) {
+    constexpr void Set(Shader::HwStage stage, PositionInputs inputs) {
+        if (stage == Shader::HwStage::Vertex || stage == Shader::HwStage::Export) {
             producer = inputs;
-        } else if (stage == Shader::Stage::Geometry) {
+        } else if (stage == Shader::HwStage::Geometry) {
             geometry = inputs;
         }
     }
 
-    constexpr const PositionInputs& For(Shader::Stage stage) const {
-        return stage == Shader::Stage::Geometry ? geometry : producer;
+    constexpr const PositionInputs& For(Shader::HwStage stage) const {
+        return stage == Shader::HwStage::Geometry ? geometry : producer;
     }
 };
 

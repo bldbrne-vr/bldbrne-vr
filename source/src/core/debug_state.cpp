@@ -202,18 +202,18 @@ void DebugStateImpl::PushRegsDumpCompute(uintptr_t base_addr, uintptr_t header_a
 
     const auto params = AmdGpu::GetParams(cs);
     (*dump)->cs_data = PipelineComputerProgramDump{
-        .name = Vulkan::PipelineCache::GetShaderName(Shader::Stage::Compute, params.hash),
+        .name = Vulkan::PipelineCache::GetShaderName(Shader::HwStage::Compute, params.hash),
         .hash = params.hash,
         .cs_program = cs,
         .code = std::vector<u32>{params.code.begin(), params.code.end()},
     };
 }
 
-void DebugStateImpl::CollectShader(const std::string& name, Shader::LogicalStage l_stage,
+void DebugStateImpl::CollectShader(const std::string& name, Shader::SwStage sw_stage,
                                    vk::ShaderModule module, std::span<const u32> spv,
                                    std::span<const u32> raw_code, std::span<const u32> patch_spv,
                                    bool is_patched) {
-    shader_dump_list.emplace_back(name, l_stage, module, std::vector<u32>{spv.begin(), spv.end()},
+    shader_dump_list.emplace_back(name, sw_stage, module, std::vector<u32>{spv.begin(), spv.end()},
                                   std::vector<u32>{raw_code.begin(), raw_code.end()},
                                   std::vector<u32>{patch_spv.begin(), patch_spv.end()}, is_patched);
 }

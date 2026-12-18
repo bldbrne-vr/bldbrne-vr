@@ -181,18 +181,12 @@ int main(int argc, char* argv[]) {
 
     IPC::Instance().Init();
 
-    auto emu_state = std::make_shared<EmulatorState>();
-    EmulatorState::SetInstance(emu_state);
-    UserSettings.Load();
-
     // Initialize key manager
-    auto key_manager = KeyManager::GetInstance();
-    key_manager->LoadFromFile();
+    KeyManager::GetInstance()->LoadFromFile();
 
     // Load configurations
-    std::shared_ptr<EmulatorSettingsImpl> emu_settings = std::make_shared<EmulatorSettingsImpl>();
-    EmulatorSettingsImpl::SetInstance(emu_settings);
-    emu_settings->Load();
+    EmulatorSettings.Load();
+    UserSettings.Load();
 
     // Configure logger appropriately
     Common::Log::g_should_append |= EmulatorSettings.IsLogAppend();
@@ -293,12 +287,20 @@ int main(int argc, char* argv[]) {
     };
     if (!std::filesystem::exists(ebootPath) && !archive_component_exists(ebootPath)) {
         bool found = false;
-        constexpr int maxDepth = 5;
         for (const auto& installDir : EmulatorSettings.GetGameInstallDirs()) {
-            if (auto foundPath = Common::FS::FindGameByID(installDir, *gamePath, maxDepth)) {
+            if (auto foundPath = Common::FS::FindGameByID(installDir, *gamePath, 0)) {
                 ebootPath = *foundPath;
                 found = true;
                 break;
+            }
+        }
+        if (!found) {
+            for (const auto& installDir : EmulatorSettings.GetGameInstallDirs()) {
+                if (auto foundPath = Common::FS::FindGameByID(installDir, *gamePath, 5)) {
+                    ebootPath = *foundPath;
+                    found = true;
+                    break;
+                }
             }
         }
         if (!found) {

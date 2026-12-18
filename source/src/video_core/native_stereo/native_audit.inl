@@ -75,7 +75,7 @@ void Rasterizer::VrNativeAudit(const Pipeline* pipeline, const RenderState* stat
     op["stages"] = nlohmann::json::array();
     for (const auto* stage : pipeline->GetStages()) {
         if (!stage) continue;
-        nlohmann::json st={{"hash",stage->pgm_hash},{"stage",u32(stage->l_stage)},{"dma",stage->uses_dma}};
+        nlohmann::json st={{"hash",stage->pgm_hash},{"stage",u32(stage->sw_stage)},{"dma",stage->uses_dma}};
         st["buffers"]=nlohmann::json::array();
         st["images"]=nlohmann::json::array();
         for (const auto& desc : stage->buffers) {

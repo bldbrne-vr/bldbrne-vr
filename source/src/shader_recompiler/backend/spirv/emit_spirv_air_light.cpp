@@ -80,7 +80,7 @@ Found Find(EmitContext& ctx) {
     const auto params = std::ranges::find(info.buffers, BufferType::VrAir, &BufferResource::buffer_type);
     const auto cells = std::ranges::find(info.buffers, BufferType::VrAirCells, &BufferResource::buffer_type);
     const auto depth = std::ranges::find_if(info.images, [](const ImageResource& desc) {
-        return desc.sharp_idx == VrHostImageBase + static_cast<u32>(VrHostImage::AirDepth);
+        return desc.vr_host == static_cast<u32>(VrHostImage::AirDepth);
     });
     if (params == info.buffers.end() || cells == info.buffers.end() || depth == info.images.end()) {
         return f;

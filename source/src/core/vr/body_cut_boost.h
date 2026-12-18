@@ -39,7 +39,7 @@
 // climbing rungs and returning from the screen cannot restart it.
 // Each hit/head-position level is held 0.4 s after its cause ends (a flinch or head bob does not
 // flicker it), and never makes the fade weaker than the normal one. Each cut is a pipeline variant
-// of the body's draws (FragmentRuntimeInfo::vr_cut), so only these three exist and the renderer
+// of the body's draws (HwFragmentRuntimeInfo::vr_cut), so only these three exist and the renderer
 // builds them together when a body pipeline first shows (no compile on the first hit of a fight). With
 // Shader::VrPushData (native stereo) the radii are pushed per draw: one variant for all levels.
 // Pure logic (no renderer or game types) for tests/test_body_cut_boost.cpp.

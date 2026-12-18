@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+// SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -168,6 +168,14 @@ public:
         return vk12_features.shaderInt8;
     }
 
+    bool IsMaintenance5Supported() const {
+        return maintenance_5;
+    }
+
+    bool IsMaintenance6Supported() const {
+        return maintenance_6;
+    }
+
     /// Returns true if VK_KHR_maintenance8 is supported
     bool IsMaintenance8Supported() const {
         return maintenance_8;
@@ -272,6 +280,11 @@ public:
         return shader_atomic_float2 && shader_atomic_float2_features.shaderImageFloat32AtomicMinMax;
     }
 
+    bool IsShaderAtomicFloatShared32MinMaxSupported() const {
+        return shader_atomic_float2 &&
+               shader_atomic_float2_features.shaderSharedFloat32AtomicMinMax;
+    }
+
     /// Returns true if 64-bit integer atomic operations can be used on buffers
     bool IsBufferInt64AtomicsSupported() const {
         return vk12_features.shaderBufferInt64Atomics;
@@ -312,6 +325,12 @@ public:
     /// Returns true when tessellation is supported by the device
     bool IsTessellationSupported() const {
         return features.tessellationShader;
+    }
+
+    /// Returns true when the shaderSubgroupClock feature of
+    /// VK_KHR_shader_clock is supported.
+    bool IsShaderSubgroupClockSupported() const {
+        return shader_clock && shader_clock_features.shaderSubgroupClock;
     }
 
     /// Returns the vendor ID of the physical device
@@ -537,6 +556,11 @@ public:
         return dynamic_rendering_unused_attachments;
     }
 
+    /// Returns whether shaderStorageImageMultisample is supported.
+    bool IsMultisampleStorageImageSupported() const {
+        return features.shaderStorageImageMultisample;
+    }
+
     /// Returns whether the device can report memory usage.
     bool CanReportMemoryUsage() const {
         return supports_memory_budget;
@@ -611,6 +635,7 @@ private:
         workgroup_memory_explicit_layout_features;
     vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT image_2d_view_of_3d_features;
     vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT list_restart_features;
+    vk::PhysicalDeviceShaderClockFeaturesKHR shader_clock_features;
     vk::DriverIdKHR driver_id;
     vk::UniqueDebugUtilsMessengerEXT debug_callback{};
     vk::UniqueDebugUtilsMessengerEXT address_callback{}; // GpuCrash::AddressMessenger
@@ -651,6 +676,8 @@ private:
     bool shader_atomic_float{};
     bool shader_atomic_float2{};
     bool workgroup_memory_explicit_layout{};
+    bool maintenance_5{};
+    bool maintenance_6{};
     bool maintenance_8{};
     bool attachment_feedback_loop{};
     bool image_2d_view_of_3d{};
@@ -665,6 +692,7 @@ private:
     bool reflection_2x1{};
     bool foveation_shader_depth{};
     bool foveation_shader_mask{};
+    bool shader_clock{};
     bool supports_memory_budget{};
     bool gpu_checkpoints{}; // VK_NV_device_diagnostic_checkpoints (vk_gpu_crash.h)
     std::unique_ptr<Residency::Reader> residency;

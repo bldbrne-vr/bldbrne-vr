@@ -40,8 +40,8 @@ void Rasterizer::VrProbePrepare(const GraphicsPipeline* pipeline) {
     if (!mode || !probe_selected) { probe_selected = false; return; }
     const auto& key = pipeline->GetGraphicsKey();
     if (key.num_samples != 1 || key.prim_type != AmdGpu::PrimitiveType::TriangleList ||
-        key.stage_hashes[u32(Shader::LogicalStage::Geometry)] ||
-        key.stage_hashes[u32(Shader::LogicalStage::TessellationEval)] ||
+        key.stage_hashes[u32(Shader::SwStage::Geometry)] ||
+        key.stage_hashes[u32(Shader::SwStage::TessellationEval)] ||
         Cape().body_split || Cape().split) {
         probe_selected = false;
         return;

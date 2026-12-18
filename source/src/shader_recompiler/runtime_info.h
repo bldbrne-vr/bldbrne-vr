@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+// SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -6,18 +6,17 @@
 
 #include <algorithm>
 #include <cstring>
-#include <ranges>
 #include <span>
 #include "common/types.h"
-#include "shader_recompiler/frontend/tessellation.h"
 #include "shader_recompiler/vr_motion.h"
+#include "shader_recompiler/frontend/tessellation.h"
 #include "video_core/amdgpu/pixel_format.h"
 #include "video_core/amdgpu/regs_shader.h"
 #include "video_core/amdgpu/regs_vertex.h"
 
 namespace Shader {
 
-enum class Stage : u32 {
+enum class HwStage : u32 {
     Fragment,
     Vertex,
     Geometry,
@@ -28,7 +27,7 @@ enum class Stage : u32 {
 };
 
 // Vertex intentionally comes after TCS/TES due to order of compilation
-enum class LogicalStage : u32 {
+enum class SwStage : u32 {
     Fragment,
     TessellationControl,
     TessellationEval,
@@ -38,38 +37,12 @@ enum class LogicalStage : u32 {
     NumLogicalStages
 };
 
-constexpr u32 MaxStageTypes = static_cast<u32>(LogicalStage::NumLogicalStages);
+constexpr u32 MaxStageTypes = static_cast<u32>(SwStage::NumLogicalStages);
 constexpr auto MaxEmulatedClipDistances = 4u;
 
-constexpr Stage StageFromIndex(size_t index) noexcept {
-    return static_cast<Stage>(index);
+constexpr HwStage StageFromIndex(size_t index) noexcept {
+    return static_cast<HwStage>(index);
 }
-
-struct CommonHsEsVsRuntimeInfo {
-    u32 hs_output_cp_stride;
-
-    bool operator<=>(const CommonHsEsVsRuntimeInfo&) const noexcept = default;
-};
-
-struct CommonEsVsRuntimeInfo : protected CommonHsEsVsRuntimeInfo {
-    AmdGpu::TessellationType tess_type;
-    AmdGpu::TessellationTopology tess_topology;
-    AmdGpu::TessellationPartitioning tess_partitioning;
-
-    bool operator<=>(const CommonEsVsRuntimeInfo&) const noexcept = default;
-};
-
-struct LocalRuntimeInfo {
-    u32 ls_stride;
-
-    auto operator<=>(const LocalRuntimeInfo&) const noexcept = default;
-};
-
-struct ExportRuntimeInfo : protected CommonEsVsRuntimeInfo {
-    u32 vertex_data_size;
-
-    bool operator<=>(const ExportRuntimeInfo&) const noexcept = default;
-};
 
 enum class Output : u8 {
     None,
@@ -98,16 +71,35 @@ enum class Output : u8 {
 };
 using OutputMap = std::array<Output, 4>;
 
-struct VertexRuntimeInfo : protected CommonEsVsRuntimeInfo {
+struct SwVertexRuntimeInfo {
+    u32 step_rate_0;
+    u32 step_rate_1;
+    u16 vertex_sgpr_offset{};
+    u16 instance_sgpr_offset{};
+    bool is_indirect{};
+    bool tess_emulated_primitive{};
+
+    bool operator==(const SwVertexRuntimeInfo& other) const noexcept = default;
+};
+
+struct HwLocalRuntimeInfo {
+    u32 ls_stride;
+
+    bool operator==(const HwLocalRuntimeInfo& other) const noexcept = default;
+};
+
+struct HwExportRuntimeInfo {
+    u32 vertex_data_size;
+
+    bool operator==(const HwExportRuntimeInfo& other) const noexcept = default;
+};
+
+struct HwVertexRuntimeInfo {
     u32 num_outputs;
     std::array<OutputMap, 3> outputs;
     u32 foreground_probe{}; // 1 explicit eye, 2 multiview
-    bool tess_emulated_primitive{};
     bool emulate_depth_negative_one_to_one{};
     bool clip_disable{};
-    u32 step_rate_0;
-    u32 step_rate_1;
-    /// UCP_ENA bits from PA_CL_CLIP_CNTL, lowered to clip distances in the shader.
     u32 user_clip_plane_mask{};
     // Outside the six guest plane bits. Keeps the same on-disk runtime-info layout.
     static constexpr u32 BladeMouthMask = 1u << 31;
@@ -116,10 +108,11 @@ struct VertexRuntimeInfo : protected CommonEsVsRuntimeInfo {
     bool HonesBlade() const { return (user_clip_plane_mask >> 30) == 1u; }
     bool ClipsBlade() const { return user_clip_plane_mask == BladeMouthMask; }
 
-    bool operator<=>(const VertexRuntimeInfo& other) const noexcept = default;
+    bool operator==(const HwVertexRuntimeInfo& other) const noexcept = default;
 };
 
-struct HullRuntimeInfo : protected CommonHsEsVsRuntimeInfo {
+struct SwTessControlRuntimeInfo {
+    u32 hs_output_cp_stride;
     u32 num_input_control_points;
     u32 num_threads;
     AmdGpu::TessellationType tess_type;
@@ -127,7 +120,7 @@ struct HullRuntimeInfo : protected CommonHsEsVsRuntimeInfo {
     u32 ls_stride;
     u32 hs_output_base;
 
-    bool operator==(const HullRuntimeInfo&) const = default;
+    bool operator==(const SwTessControlRuntimeInfo&) const = default;
 
     // It might be possible for a non-passthrough TCS to have these conditions, in some dumb
     // situation. In that case, it should be fine to assume passthrough and declare some extra
@@ -145,9 +138,18 @@ struct HullRuntimeInfo : protected CommonHsEsVsRuntimeInfo {
     }
 };
 
+struct SwTessEvalRuntimeInfo {
+    u32 hs_output_cp_stride;
+    AmdGpu::TessellationType tess_type;
+    AmdGpu::TessellationTopology tess_topology;
+    AmdGpu::TessellationPartitioning tess_partitioning;
+
+    bool operator==(const SwTessEvalRuntimeInfo&) const noexcept = default;
+};
+
 static constexpr auto GsMaxOutputStreams = 4u;
 using GsOutputPrimTypes = std::array<AmdGpu::GsOutputPrimitiveType, GsMaxOutputStreams>;
-struct GeometryRuntimeInfo {
+struct HwGeometryRuntimeInfo {
     u32 num_outputs;
     std::array<OutputMap, 3> outputs;
     u32 num_invocations{};
@@ -160,10 +162,10 @@ struct GeometryRuntimeInfo {
     std::span<const u32> vs_copy;
     u64 vs_copy_hash;
 
-    bool operator==(const GeometryRuntimeInfo& other) const {
-        return num_outputs == other.num_outputs && outputs == other.outputs && num_invocations &&
-               other.num_invocations && output_vertices == other.output_vertices &&
-               in_primitive == other.in_primitive &&
+    bool operator==(const HwGeometryRuntimeInfo& other) const {
+        return num_outputs == other.num_outputs && outputs == other.outputs &&
+               num_invocations == other.num_invocations &&
+               output_vertices == other.output_vertices && in_primitive == other.in_primitive &&
                std::ranges::equal(out_primitive, other.out_primitive) &&
                vs_copy_hash == other.vs_copy_hash;
     }
@@ -178,24 +180,30 @@ enum class MrtSwizzle : u8 {
 static constexpr u32 MaxColorBuffers = 8;
 
 struct PsColorBuffer {
-    AmdGpu::DataFormat data_format : 6;
-    AmdGpu::NumberFormat num_format : 4;
-    AmdGpu::NumberConversion num_conversion : 3;
-    AmdGpu::ShaderExportFormat export_format : 4;
-    AmdGpu::CompMapping swizzle;
+    u16 swizzle;
+    u16 num_class : 2;
+    u16 num_conversion : 4;
+    u16 export_format : 4;
+    u16 blend_self_scale : 1;
+    u16 needs_unorm_fixup : 1;
 
     bool operator==(const PsColorBuffer& other) const = default;
 };
 
-struct FragmentRuntimeInfo {
+struct HwFragmentRuntimeInfo {
     struct PsInput {
-        u8 param_index;
-        bool is_default;
-        bool is_flat;
-        u8 default_value;
+        u16 param_index : 5;
+        u16 is_default : 1;
+        u16 is_flat : 1;
+        u16 default_value : 2;
+        u16 : 7;
 
         bool IsDefault() const {
             return is_default && !is_flat;
+        }
+
+        bool IsPassthrough() const {
+            return is_default && is_flat;
         }
 
         bool operator==(const PsInput&) const noexcept = default;
@@ -205,10 +213,25 @@ struct FragmentRuntimeInfo {
     u32 num_inputs;
     std::array<PsInput, 32> inputs;
     std::array<PsColorBuffer, MaxColorBuffers> color_buffers;
-    AmdGpu::ShaderExportFormat z_export_format;
-    u8 mrtz_mask{};
-    bool dual_source_blending{false};
-    bool clip_distance_emulation{false};
+    AmdGpu::ShaderExportFormat z_export_format : 4;
+    u32 num_samples : 8;
+    u32 mrtz_mask : 4;
+    u32 front_face_all_bits : 1;
+    u32 dual_source_blending : 1;
+    u32 clip_distance_emulation : 1;
+    u32 depth_before_shader : 1;
+    u32 : 12;
+    u32 alpha_to_mask_enable : 1;
+    u32 coverage_to_mask_enable : 1;
+    u32 alpha_to_mask_eqaa_disable : 1;
+    u32 alpha_to_mask_num_samples : 3;
+    u32 msaa_num_samples : 3;
+    u32 alpha_to_mask_offsets : 12;
+    AmdGpu::ShaderExportFormat mrt0_export_format : 4;
+    u32 aa_mask_per_pixel : 1;
+    u32 mask_export_num_samples : 3;
+    u32 : 3;
+    std::array<u16, 4> aa_mask;
     // VR body cutaway (Bloodborne VR, vk_rasterizer_vr_draws.cpp): 0 = off; otherwise the
     // fragments nearer to the camera than near_mm (low 16 bits) are discarded and those between
     // near_mm and far_mm (bits 16..30) fade out with a screen-space dither (view depth =
@@ -222,55 +245,54 @@ struct FragmentRuntimeInfo {
 
     // The recompiler reads color_buffers[i] only for the targets the program exports
     // (Info::mrt_mask, fixed by its code; with dual source blending MRT1's export converts with
-    // target 0's entry): the others are cleared. Of a written target it reads the export format,
-    // the number conversion, the swizzle through CompMapping::Map (Zero and One keep their own
-    // component) and the number format's class (the output's type); the data format and the exact
-    // number format only for the unorm fix-up (`unorm_fixup`: Profile::needs_unorm_fixup). So two
-    // permutations never differ in what their SPIR-V does not read (PipelineCache::GetProgram),
-    // e.g. a written target going from Format10_11_11 to Format16_16_16_16 (float, alpha Zero
-    // then Alpha).
-    void KeepWrittenColorBuffers(u32 mrt_mask, bool unorm_fixup) noexcept {
+    // target 0's entry): the others are cleared, so two permutations never differ in what their
+    // SPIR-V does not read (PipelineCache::GetProgram). Since upstream #5763 a written target
+    // holds only what the shader reads (number class, conversion, export format, swizzle, the
+    // unorm fix-up bit), so it is kept as is; `unorm_fixup` is no longer needed.
+    void KeepWrittenColorBuffers(u32 mrt_mask, [[maybe_unused]] bool unorm_fixup) noexcept {
         if (dual_source_blending && (mrt_mask & 2u) != 0) {
             mrt_mask |= 1u;
         }
         for (u32 i = 0; i < MaxColorBuffers; ++i) {
-            auto& cb = color_buffers[i];
             if ((mrt_mask & (1u << i)) == 0) {
-                std::memset(&cb, 0, sizeof(PsColorBuffer));
-                continue;
-            }
-            for (u32 c = 0; c < 4; ++c) {
-                cb.swizzle.array[c] =
-                    AmdGpu::CompSwizzle(u32(AmdGpu::CompSwizzle::Red) + cb.swizzle.Map(c));
-            }
-            if (!unorm_fixup) {
-                cb.data_format = AmdGpu::DataFormat::FormatInvalid;
-                if (AmdGpu::GetNumberClass(cb.num_format) == AmdGpu::NumberClass::Float) {
-                    cb.num_format = AmdGpu::NumberFormat::Float;
-                }
+                std::memset(&color_buffers[i], 0, sizeof(PsColorBuffer));
             }
         }
     }
 
-    bool operator==(const FragmentRuntimeInfo& other) const noexcept {
+    bool operator==(const HwFragmentRuntimeInfo& other) const noexcept {
         return std::ranges::equal(color_buffers, other.color_buffers) &&
                en_flags == other.en_flags && addr_flags == other.addr_flags &&
                num_inputs == other.num_inputs && z_export_format == other.z_export_format &&
-               mrtz_mask == other.mrtz_mask && dual_source_blending == other.dual_source_blending &&
+               num_samples == other.num_samples && mrtz_mask == other.mrtz_mask &&
+               front_face_all_bits == other.front_face_all_bits &&
+               dual_source_blending == other.dual_source_blending &&
                clip_distance_emulation == other.clip_distance_emulation &&
+               depth_before_shader == other.depth_before_shader &&
+               alpha_to_mask_enable == other.alpha_to_mask_enable &&
+               coverage_to_mask_enable == other.coverage_to_mask_enable &&
+               alpha_to_mask_eqaa_disable == other.alpha_to_mask_eqaa_disable &&
+               alpha_to_mask_num_samples == other.alpha_to_mask_num_samples &&
+               msaa_num_samples == other.msaa_num_samples &&
+               alpha_to_mask_offsets == other.alpha_to_mask_offsets &&
+               mrt0_export_format == other.mrt0_export_format &&
+               aa_mask_per_pixel == other.aa_mask_per_pixel && aa_mask == other.aa_mask &&
+               mask_export_num_samples == other.mask_export_num_samples &&
                vr_cut == other.vr_cut &&
                std::ranges::equal(inputs.begin(), inputs.begin() + num_inputs, other.inputs.begin(),
                                   other.inputs.begin() + num_inputs);
     }
 };
 
-struct ComputeRuntimeInfo {
+struct HwComputeRuntimeInfo {
     u32 shared_memory_size;
     std::array<u32, 3> workgroup_size;
     std::array<bool, 3> tgid_enable;
+    bool tg_size_en;
 
-    bool operator==(const ComputeRuntimeInfo& other) const noexcept {
-        return workgroup_size == other.workgroup_size && tgid_enable == other.tgid_enable;
+    bool operator==(const HwComputeRuntimeInfo& other) const noexcept {
+        return workgroup_size == other.workgroup_size && tgid_enable == other.tgid_enable &&
+               tg_size_en == other.tg_size_en;
     }
 };
 
@@ -367,31 +389,41 @@ struct RuntimeInfo {
     static constexpr u8 VrFogGrid = 64;
     u8 vr_composite_light{};
     std::array<std::array<float,4>,2> native_light_bounds{};
-    Stage stage;
-    u32 num_user_data;
-    u32 num_input_vgprs;
-    u32 num_allocated_vgprs;
-    AmdGpu::FpDenormMode fp_denorm_mode32;
-    AmdGpu::FpDenormMode fp_denorm_mode16_64;
-    AmdGpu::FpRoundMode fp_round_mode32;
-    AmdGpu::FpRoundMode fp_round_mode16_64;
-    union {
-        LocalRuntimeInfo ls_info;
-        ExportRuntimeInfo es_info;
-        VertexRuntimeInfo vs_info;
-        HullRuntimeInfo hs_info;
-        GeometryRuntimeInfo gs_info;
-        FragmentRuntimeInfo fs_info;
-        ComputeRuntimeInfo cs_info;
-        // Hs/Es/VsRuntimeInfo inherit from these so we can
-        // access common info with correct offsets
-        CommonHsEsVsRuntimeInfo hs_es_vs_info;
-        CommonEsVsRuntimeInfo es_vs_info;
-    };
+    SwStage sw_stage;
+    HwStage hw_stage;
+    struct Properties {
+        AmdGpu::FpDenormMode fp_denorm_mode32 : 2;
+        AmdGpu::FpDenormMode fp_denorm_mode16_64 : 2;
+        AmdGpu::FpRoundMode fp_round_mode32 : 2;
+        AmdGpu::FpRoundMode fp_round_mode16_64 : 2;
+        u32 num_allocated_vgprs : 8;
+        u32 num_user_data : 5;
+        u32 num_input_vgprs : 2;
+        u32 dx10_clamp : 1;
+        u32 reserved : 8;
+        bool operator==(const Properties&) const noexcept = default;
+    } props;
+    union SwInfo {
+        SwVertexRuntimeInfo vs;
+        SwTessControlRuntimeInfo tcs;
+        SwTessEvalRuntimeInfo tes;
+    } sw;
+    union HwInfo {
+        HwLocalRuntimeInfo ls;
+        HwExportRuntimeInfo es;
+        HwGeometryRuntimeInfo gs;
+        HwVertexRuntimeInfo vs;
+        HwFragmentRuntimeInfo fs;
+        HwComputeRuntimeInfo cs;
+    } hw;
 
-    void Initialize(Stage stage_) {
+    void Initialize(HwStage stage, SwStage sw_stage) {
         memset(this, 0, sizeof(*this));
-        stage = stage_;
+        this->hw_stage = stage;
+        this->sw_stage = sw_stage;
+        if (stage == HwStage::Fragment) {
+            hw.fs.num_samples = 1;
+        }
     }
 
     bool operator==(const RuntimeInfo& other) const noexcept {
@@ -404,31 +436,49 @@ struct RuntimeInfo {
         if (vr_light_shadows != other.vr_light_shadows) return false;
         if (vr_ambient_occlusion != other.vr_ambient_occlusion) return false;
         if (vr_composite_light != other.vr_composite_light) return false;
-        switch (stage) {
-        case Stage::Fragment:
-            return fs_info == other.fs_info;
-        case Stage::Vertex:
-            return vs_info == other.vs_info;
-        case Stage::Compute:
-            return cs_info == other.cs_info;
-        case Stage::Export:
-            return es_info == other.es_info;
-        case Stage::Geometry:
-            return gs_info == other.gs_info;
-        case Stage::Hull:
-            return hs_info == other.hs_info;
-        case Stage::Local:
-            return ls_info == other.ls_info;
+        return hw_stage == other.hw_stage && sw_stage == other.sw_stage && props == other.props &&
+               HasSameSwInfo(other.sw) && HasSameHwInfo(other.hw);
+    }
+
+    bool HasSameSwInfo(const SwInfo& other) const noexcept {
+        switch (sw_stage) {
+        case SwStage::Vertex:
+            return sw.vs == other.vs;
+        case SwStage::TessellationControl:
+            return sw.tcs == other.tcs;
+        case SwStage::TessellationEval:
+            return sw.tes == other.tes;
+        default:
+            return true;
+        }
+    }
+
+    bool HasSameHwInfo(const HwInfo& other) const noexcept {
+        switch (hw_stage) {
+        case HwStage::Local:
+            return hw.ls == other.ls;
+        case HwStage::Export:
+            return hw.es == other.es;
+        case HwStage::Geometry:
+            return hw.gs == other.gs;
+        case HwStage::Vertex:
+            return hw.vs == other.vs;
+        case HwStage::Fragment:
+            return hw.fs == other.fs;
+        case HwStage::Compute:
+            return hw.cs == other.cs;
         default:
             return true;
         }
     }
 
     void InitFromTessConstants(Shader::TessellationDataConstantBuffer& tess_constants) {
-        hs_es_vs_info.hs_output_cp_stride = tess_constants.hs_cp_stride;
-        if (stage == Stage::Hull) {
-            hs_info.ls_stride = tess_constants.ls_stride;
-            hs_info.hs_output_base = tess_constants.hs_output_base;
+        if (sw_stage == SwStage::TessellationControl) {
+            sw.tcs.hs_output_cp_stride = tess_constants.hs_cp_stride;
+            sw.tcs.ls_stride = tess_constants.ls_stride;
+            sw.tcs.hs_output_base = tess_constants.hs_output_base;
+        } else if (sw_stage == SwStage::TessellationEval) {
+            sw.tes.hs_output_cp_stride = tess_constants.hs_cp_stride;
         }
     }
 };
@@ -436,11 +486,11 @@ struct RuntimeInfo {
 } // namespace Shader
 
 template <>
-struct fmt::formatter<Shader::Stage> {
+struct fmt::formatter<Shader::HwStage> {
     constexpr auto parse(format_parse_context& ctx) {
         return ctx.begin();
     }
-    auto format(const Shader::Stage stage, format_context& ctx) const {
+    auto format(const Shader::HwStage stage, format_context& ctx) const {
         constexpr static std::array names = {"fs", "vs", "gs", "es", "hs", "ls", "cs"};
         return fmt::format_to(ctx.out(), "{}", names[static_cast<size_t>(stage)]);
     }

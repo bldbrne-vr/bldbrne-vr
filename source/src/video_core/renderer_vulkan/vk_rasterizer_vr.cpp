@@ -86,7 +86,7 @@ namespace Vulkan {
 namespace {
 
 u64 VertexHash(const GraphicsPipeline* pipeline) {
-    return pipeline->GuestShaderKey(Shader::LogicalStage::Vertex);
+    return pipeline->GuestShaderKey(Shader::SwStage::Vertex);
 }
 
 // The lock-on marker's atlas by its content: FNV-1a 64 of 64 samples of 64 bytes spread evenly
@@ -278,8 +278,8 @@ void Rasterizer::VrLogDraw(const GraphicsPipeline* pipeline, const RenderState& 
              vr_hud, vr_shift, regs.IsClipDisabled(), state.depth_stencil_attachment.has_depth,
              regs.num_indices, static_cast<u32>(regs.primitive_type), blend.enable != 0,
              state.width, state.height, push_data.xscale, push_data.xoffset, push_data.yscale,
-             push_data.yoffset, key.stage_hashes[u32(Shader::LogicalStage::Vertex)],
-             key.stage_hashes[u32(Shader::LogicalStage::Fragment)], cb0, db, zmin, zmax,
+             push_data.yoffset, key.stage_hashes[u32(Shader::SwStage::Vertex)],
+             key.stage_hashes[u32(Shader::SwStage::Fragment)], cb0, db, zmin, zmax,
              zero_to_w ? "0..W" : "-W..W", static_cast<u32>(blend.color_src_factor),
              static_cast<u32>(blend.color_dst_factor), static_cast<u32>(blend.color_func),
              blend.separate_alpha_blend, static_cast<u32>(blend.alpha_src_factor),
@@ -681,7 +681,7 @@ void Rasterizer::VrMatchCamera(const GraphicsPipeline* pipeline, const RenderSta
     // rows and a column).
     const Shader::Info* vs = nullptr;
     for (const auto* stage : pipeline->GetStages()) {
-        if (stage && stage->l_stage == Shader::LogicalStage::Vertex) {
+        if (stage && stage->sw_stage == Shader::SwStage::Vertex) {
             vs = stage;
             break;
         }
@@ -1744,8 +1744,8 @@ bool Rasterizer::VrUiPrepare(const GraphicsPipeline* pipeline, const RenderState
         VR::GetSettings().ui_death_distance_m > 0.0f &&
         VR::DrawnFrameUiClass() == VR::UiClass::None &&
         std::as_const(ScratchDraw::Registers(liverpool)).num_indices == 30) {
-        const u64 vs = pipeline->GuestShaderKey(Shader::LogicalStage::Vertex);
-        const u64 fs = pipeline->GuestShaderKey(Shader::LogicalStage::Fragment);
+        const u64 vs = pipeline->GuestShaderKey(Shader::SwStage::Vertex);
+        const u64 fs = pipeline->GuestShaderKey(Shader::SwStage::Fragment);
         const bool rectangle = (vs == 0x81d5812bbeb && fs == 0xb7e26dc85df) ||
                                (vs == 0x240c72546f9 && fs == 0xbac3ea580a0);
         if (rectangle) {
@@ -1901,8 +1901,8 @@ u64 Rasterizer::VrUiDrawSignature(const GraphicsPipeline* pipeline) {
         h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
         h *= 0x100000001B3ull;
     };
-    mix(key.stage_hashes[u32(Shader::LogicalStage::Vertex)]);
-    mix(key.stage_hashes[u32(Shader::LogicalStage::Fragment)]);
+    mix(key.stage_hashes[u32(Shader::SwStage::Vertex)]);
+    mix(key.stage_hashes[u32(Shader::SwStage::Fragment)]);
     mix(RawWord(key.blend_controls[0]));
     mix(static_cast<u32>(key.write_masks[0]));
     const auto& dc = regs.depth_control;
@@ -2078,7 +2078,7 @@ bool Rasterizer::VrUiShadowAfter(const GraphicsPipeline* pipeline, const RenderS
                           "{:#x}); the draw keeps the old order",
                           m.mismatches, depth_stencil ? 1 : 0, sampled ? 1 : 0,
                           VertexHash(pipeline),
-                          pipeline->GuestShaderKey(Shader::LogicalStage::Fragment));
+                          pipeline->GuestShaderKey(Shader::SwStage::Fragment));
             }
             verdict = PassMerge::Disagree;
         }

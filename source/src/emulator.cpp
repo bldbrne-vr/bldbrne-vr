@@ -46,6 +46,7 @@
 #include "core/file_sys/fs.h"
 #include "core/libraries/kernel/kernel.h"
 #include "core/libraries/libs.h"
+#include "core/libraries/np/np_handler.h"
 #include "core/libraries/np/np_trophy.h"
 #include "core/libraries/save_data/save_backup.h"
 #include "core/libraries/save_data/savedata.h"
@@ -249,6 +250,11 @@ Emulator::~Emulator() {}
 
 void Emulator::Shutdown() {
     static bool exit_done = false;
+    static thread_local bool in_shutdown = false;
+    if (in_shutdown) {
+        return;
+    }
+    in_shutdown = true;
     std::scoped_lock l{exit_mutex};
     if (exit_done) {
         return;
@@ -497,15 +503,6 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
         }
     };
 
-    std::filesystem::path eboot_name;
-
-    if (from_archive) {
-        game_folder = archive_path;
-        file = archive_path / archive_inner;
-        eboot_name = archive_inner;
-        rebase_to_base_game(game_folder);
-    }
-
     const auto resolve_relative_path = [](const std::filesystem::path& path,
                                           const std::filesystem::path& base) {
         // WinFSP-backed mounts can reject canonical path queries while normal reads still work.
@@ -523,10 +520,27 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
         return relative_path;
     };
 
-    if (!from_archive) {
+    std::filesystem::path eboot_name;
+    if (from_archive) {
+        game_folder = archive_path;
+        file = archive_path / archive_inner;
+        eboot_name = archive_inner;
+        rebase_to_base_game(game_folder);
+    } else {
         if (p_game_folder.has_value()) {
             game_folder = p_game_folder.value();
-            eboot_name = resolve_relative_path(file, game_folder);
+            // For executables launched from an update, we need to use the update path as the root
+            std::filesystem::path relative_root = game_folder;
+            for (auto dir = file.parent_path(); dir.has_relative_path(); dir = dir.parent_path()) {
+                const auto overlay_base = FileSys::BaseGameFromOverlay(dir);
+                if (overlay_base &&
+                    overlay_base->lexically_normal() == game_folder.lexically_normal()) {
+                    // Found the update/mod root dir
+                    relative_root = dir;
+                    break;
+                }
+            }
+            eboot_name = resolve_relative_path(file, relative_root);
         } else {
             game_folder = file.parent_path();
             eboot_name = resolve_relative_path(file, game_folder);
@@ -806,12 +820,7 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
 
     // Mounting temp folders
     const auto& mount_temp_dir = Common::FS::GetUserPath(Common::FS::PathType::TempDataDir) / id;
-    if (std::filesystem::exists(mount_temp_dir)) {
-        // Temp folder should be cleared on each boot.
-        std::filesystem::remove_all(mount_temp_dir);
-    }
     std::filesystem::create_directory(mount_temp_dir);
-    mnt->Mount(mount_temp_dir, "/temp0");
     mnt->Mount(mount_temp_dir, "/temp");
 
     const auto& mount_download_dir =
@@ -900,7 +909,6 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
         play_time_thread = std::jthread([this, id](std::stop_token stop) {
             while (Common::StoppableTimedWait(stop, std::chrono::seconds(60))) {
                 UpdatePlayTime(id);
-                start_time = std::chrono::steady_clock::now();
             }
         });
     }
@@ -966,6 +974,11 @@ void Emulator::EndAfterClose(const std::string& serial) {
                  static_cast<double>(VR::Exit::NowNs() - quit_ns) * 1e-6);
     } else {
         LOG_INFO(Loader, "VR exit: the window was closed");
+    }
+    // The minute timer first, so the two never update the play time at once (upstream #5142).
+    play_time_thread.request_stop();
+    if (play_time_thread.joinable()) {
+        play_time_thread.join();
     }
     UpdatePlayTime(serial);
     Storage::DataBase::Instance().Close();
@@ -1092,6 +1105,7 @@ void Emulator::Restart(std::filesystem::path eboot_path,
     args.insert(guest_args, {"--wait-for-pid", std::to_string(Debugger::GetCurrentPid())});
 
     LOG_INFO(Common, "Relaunching the emulator with args: {}", fmt::join(args, " "));
+    Libraries::Np::NpHandler::GetInstance().Shutdown();
     Common::Log::Shutdown();
 
     auto& ipc = IPC::Instance();
@@ -1162,6 +1176,10 @@ void Emulator::Restart(std::filesystem::path eboot_path,
 }
 
 void Emulator::UpdatePlayTime(const std::string& serial) {
+    if (serial.empty() || start_time == std::chrono::steady_clock::time_point{}) {
+        return;
+    }
+
     const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
     const auto filePath = (user_dir / "play_time.txt").string();
 
@@ -1171,9 +1189,10 @@ void Emulator::UpdatePlayTime(const std::string& serial) {
         return;
     }
 
-    auto end_time = std::chrono::steady_clock::now();
-    auto duration = std::chrono::duration_cast<std::chrono::seconds>(end_time - start_time);
-    int total_seconds = static_cast<int>(duration.count());
+    const auto end_time = std::chrono::steady_clock::now();
+    const auto duration = std::chrono::duration_cast<std::chrono::seconds>(end_time - start_time);
+    start_time = end_time;
+    const int total_seconds = static_cast<int>(duration.count());
 
     std::vector<std::string> lines;
     std::string line;

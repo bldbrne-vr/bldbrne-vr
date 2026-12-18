@@ -596,7 +596,7 @@ struct PipelineCache::AsyncPipelines {
         if (!cache.vr_skip_veto) {
             return Veto::Frame; // no rasterizer to tell the frame
         }
-        const auto* vs = selection.infos[static_cast<u32>(Shader::LogicalStage::Vertex)];
+        const auto* vs = selection.infos[static_cast<u32>(Shader::SwStage::Vertex)];
         if (const Veto veto = cache.vr_skip_veto(vs); veto != Veto::None) {
             return veto;
         }
@@ -993,14 +993,30 @@ const GraphicsPipeline* PipelineCache::GetDrawPipeline(u32 view_mask, bool may_s
     const auto& regs = ScratchDraw::Registers(liverpool);
     u32 mrt_mask = 0;
     bool mrt_known = true;
-    const auto fs = static_cast<u32>(Shader::Stage::Fragment);
+    const auto fs = static_cast<u32>(Shader::HwStage::Fragment);
     if (regs.stage_enable.IsStageEnabled(fs)) {
         const auto* pgm = regs.ProgramForStage(fs);
         if (pgm && pgm->Address<u32*>()) {
-            const auto it =
-                program_cache.find(AmdGpu::SearchBinaryInfo(pgm->Address<u32*>()).shader_hash);
-            mrt_known = it != program_cache.end();
-            mrt_mask = mrt_known ? it->second->info.mrt_mask : 0u;
+            // A guess only: a fragment program address holding no shader header is left to the
+            // selection below (which decides whether the stage is bound) instead of asserting.
+            const auto* bininfo = AmdGpu::TrySearchBinaryInfo(pgm->Address<u32*>());
+            if (bininfo == nullptr) {
+                static std::atomic<u32> logged{0};
+                if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+                    const u32* w = pgm->Address<u32*>();
+                    LOG_WARNING(Render_Vulkan,
+                                "View predict: fragment program {} has no shader header "
+                                "(words {:#x} {:#x} {:#x} {:#x}, stage_enable {:#x}, "
+                                "color_control {:#x}, mrt mask {:#x})",
+                                fmt::ptr(w), w[0], w[1], w[2], w[3], u32(regs.stage_enable.raw),
+                                std::bit_cast<u32>(regs.color_control), regs.color_target_mask.raw);
+                }
+                mrt_known = false;
+            } else {
+                const auto it = program_cache.find(bininfo->shader_hash);
+                mrt_known = it != program_cache.end();
+                mrt_mask = mrt_known ? it->second->info.mrt_mask : 0u;
+            }
         }
     }
     if (PredictViewMask(regs, mrt_mask, mrt_known) != 0) {
@@ -1212,14 +1228,14 @@ void PipelineCache::PrebuildVrCutPipeline(const GraphicsPipeline* base, u32 cut,
     if (!vr_cut_prebuilt.try_emplace(key, true).second) {
         return; // once per base pipeline and level; GetVrCutPipeline selects it when needed
     }
-    // GetVrCutPipeline's conditions: a fragment program that does not write the sample mask.
+    // GetVrCutPipeline's condition: a fragment program (one writing the sample mask too).
     const Shader::Info* fs = nullptr;
     for (const auto* stage : base->GetStages()) {
-        if (stage != nullptr && stage->l_stage == Shader::LogicalStage::Fragment) {
+        if (stage != nullptr && stage->sw_stage == Shader::SwStage::Fragment) {
             fs = stage;
         }
     }
-    if (fs == nullptr || fs->stores.Get(Shader::IR::Attribute::SampleMask)) {
+    if (fs == nullptr) {
         return;
     }
     auto& async = *async_pipelines;
@@ -1253,7 +1269,7 @@ void PipelineCache::KickPreparedPipeline(const PrepGraphicsContext& context, u64
     const auto& selected = context.selection;
     // Without a fragment program the constructor also reads the fragment runtime info left by
     // the selection before (the clip-distance discard shader): only the owner builds those.
-    if (!selected.graphics_key.stage_hashes[static_cast<u32>(Shader::LogicalStage::Fragment)]) {
+    if (!selected.graphics_key.stage_hashes[static_cast<u32>(Shader::SwStage::Fragment)]) {
         return;
     }
     auto job = std::make_unique<AsyncDetail::Job>();
@@ -1271,7 +1287,7 @@ void PipelineCache::KickPreparedPipeline(const PrepGraphicsContext& context, u64
         job->inputs[stage].Capture(identity, input->user, input->info.flattened_ud_buf,
                                    input->info.pgm_base);
     }
-    if (job->infos[static_cast<u32>(Shader::LogicalStage::Fragment)] == nullptr) {
+    if (job->infos[static_cast<u32>(Shader::SwStage::Fragment)] == nullptr) {
         return;
     }
     job->key = selected.graphics_key;

@@ -46,12 +46,12 @@ std::optional<Read> ReadOf(const IR::Value& v) {
     if (v.IsImmediate()) {
         return std::nullopt;
     }
-    const IR::Inst* i = v.InstRecursive();
+    const IR::Inst* i = v.Inst();
     if (i->GetOpcode() == IR::Opcode::BitCastF32U32) {
         if (i->Arg(0).IsImmediate()) {
             return std::nullopt;
         }
-        i = i->Arg(0).InstRecursive();
+        i = i->Arg(0).Inst();
     }
     if (i->GetOpcode() != IR::Opcode::ReadConstBuffer || !i->Arg(0).IsImmediate() ||
         !i->Arg(1).IsImmediate()) {
@@ -81,7 +81,7 @@ std::optional<IR::Value> Factor(IR::Block* block, u32 handle, u32 dword) {
 
 void LightShadowPass(IR::Program& program, const RuntimeInfo& runtime_info) {
     auto& info = program.info;
-    if (info.stage != Stage::Fragment || program.blocks.empty()) {
+    if (info.hw_stage != HwStage::Fragment || program.blocks.empty()) {
         return;
     }
     // A light the game shadows itself (its own shadow map, compared: the cube-shadowed point
@@ -133,13 +133,13 @@ void LightShadowPass(IR::Program& program, const RuntimeInfo& runtime_info) {
             continue;
         }
         // The depth: an image sample's x; its coordinates are the pixel's.
-        IR::Inst* const extract = depth->InstRecursive();
+        IR::Inst* const extract = depth->Inst();
         if (extract->GetOpcode() != IR::Opcode::CompositeExtractF32x4 ||
             !extract->Arg(1).IsImmediate() || extract->Arg(1).U32() != 0 ||
             extract->Arg(0).IsImmediate()) {
             continue;
         }
-        IR::Inst* const sample = extract->Arg(0).InstRecursive();
+        IR::Inst* const sample = extract->Arg(0).Inst();
         if ((sample->GetOpcode() != IR::Opcode::ImageSampleImplicitLod &&
              sample->GetOpcode() != IR::Opcode::ImageSampleExplicitLod) ||
             !sample->Arg(0).IsImmediate()) {
@@ -236,7 +236,7 @@ void LightShadowPass(IR::Program& program, const RuntimeInfo& runtime_info) {
             std::vector<const IR::Inst*> inputs{extract, sample};
             for (const IR::Value* v : {&*ndc_x, &*ndc_y, &uv}) {
                 if (!v->IsImmediate()) {
-                    inputs.push_back(v->InstRecursive());
+                    inputs.push_back(v->Inst());
                 }
             }
             if (std::ranges::any_of(inputs,
@@ -252,8 +252,8 @@ void LightShadowPass(IR::Program& program, const RuntimeInfo& runtime_info) {
             if (std::ranges::find(info.buffers, BufferType::VrBodyCapsules,
                                   &BufferResource::buffer_type) == info.buffers.end()) {
                 info.buffers.push_back({
+                    .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(BodyShadow::BufferDwords * sizeof(u32))),
                     .used_types = IR::Type::U32,
-                    .inline_cbuf = AmdGpu::Buffer::Placeholder(BodyShadow::BufferDwords * sizeof(u32)),
                     .buffer_type = BufferType::VrBodyCapsules,
                 });
             }
@@ -264,10 +264,10 @@ void LightShadowPass(IR::Program& program, const RuntimeInfo& runtime_info) {
             if (std::ranges::find(info.buffers, BufferType::VrBodyMaps,
                                   &BufferResource::buffer_type) == info.buffers.end()) {
                 info.buffers.push_back({
-                    .used_types = IR::Type::U32,
-                    .inline_cbuf = AmdGpu::Buffer::Placeholder(
+                    .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(
                         BodyShadow::MaxMaps * BodyShadow::MapTexels * BodyShadow::MapTexels *
-                        sizeof(u32)),
+                        sizeof(u32))),
+                    .used_types = IR::Type::U32,
                     .buffer_type = BufferType::VrBodyMaps,
                 });
             }
@@ -277,9 +277,8 @@ void LightShadowPass(IR::Program& program, const RuntimeInfo& runtime_info) {
                 std::ranges::find(info.buffers, BufferType::VrShadowGrid,
                                   &BufferResource::buffer_type) == info.buffers.end()) {
                 info.buffers.push_back({
+                    .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(LightShadow::Grid::BufferWords * sizeof(u32))),
                     .used_types = IR::Type::U32,
-                    .inline_cbuf =
-                        AmdGpu::Buffer::Placeholder(LightShadow::Grid::BufferWords * sizeof(u32)),
                     .buffer_type = BufferType::VrShadowGrid,
                     .is_written = !LightShadow::SceneMaps::Mask(),
                 });
@@ -289,9 +288,9 @@ void LightShadowPass(IR::Program& program, const RuntimeInfo& runtime_info) {
                 std::ranges::find(info.buffers, BufferType::VrSceneMaps,
                                   &BufferResource::buffer_type) == info.buffers.end()) {
                 info.buffers.push_back({
+                    .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(LightShadow::SceneMaps::Texels *
+                                                               sizeof(u32))),
                     .used_types = IR::Type::U32,
-                    .inline_cbuf = AmdGpu::Buffer::Placeholder(LightShadow::SceneMaps::Texels *
-                                                               sizeof(u32)),
                     .buffer_type = BufferType::VrSceneMaps,
                 });
             }
@@ -299,8 +298,8 @@ void LightShadowPass(IR::Program& program, const RuntimeInfo& runtime_info) {
                 std::ranges::find(info.buffers, BufferType::VrShadowMask,
                                   &BufferResource::buffer_type) == info.buffers.end()) {
                 info.buffers.push_back({
+                    .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(1024 * sizeof(u32))),
                     .used_types = IR::Type::U32,
-                    .inline_cbuf = AmdGpu::Buffer::Placeholder(1024 * sizeof(u32)),
                     .buffer_type = BufferType::VrShadowMask,
                 });
             }
@@ -312,8 +311,8 @@ void LightShadowPass(IR::Program& program, const RuntimeInfo& runtime_info) {
                 std::ranges::find(info.buffers, BufferType::VrShadowEdges,
                                   &BufferResource::buffer_type) == info.buffers.end()) {
                 info.buffers.push_back({
+                    .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(1024 * sizeof(u32))),
                     .used_types = IR::Type::U32,
-                    .inline_cbuf = AmdGpu::Buffer::Placeholder(1024 * sizeof(u32)),
                     .buffer_type = BufferType::VrShadowEdges,
                 });
             }
@@ -349,7 +348,7 @@ void LightShadowPass(IR::Program& program, const RuntimeInfo& runtime_info) {
                     tinted.push_back(v);
                 }
             }
-            IR::Inst* const last_added = tint ? tinted.back()[2].InstRecursive() : visibility.back().InstRecursive();
+            IR::Inst* const last_added = tint ? tinted.back()[2].Inst() : visibility.back().Inst();
             // Each colour read's float uses get light k's visibility.
             u32 scaled = 0;
             for (u32 k = 0; k < count; ++k) {
@@ -386,7 +385,7 @@ void LightShadowPass(IR::Program& program, const RuntimeInfo& runtime_info) {
                             IR::IREmitter at_cast{*block, pos};
                             const IR::F32 lit = at_cast.FPMul(IR::F32{IR::Value{cast}},
                                                               tint ? tinted[k][(c - 4) % 4] : visibility[k]);
-                            IR::Inst* const mul = lit.InstRecursive();
+                            IR::Inst* const mul = lit.Inst();
                             std::vector<std::pair<IR::Inst*, u32>> users;
                             for (const auto& use : cast->Uses()) {
                                 if (use.user != mul) {
@@ -452,7 +451,7 @@ namespace Shader::Optimization {
 // x in the entry block) and a red channel beside a packed-depth green (a fraction).
 void AmbientOcclusionPass(IR::Program& program, const RuntimeInfo& runtime_info) {
     auto& info = program.info;
-    if (info.stage != Stage::Fragment ||
+    if (info.hw_stage != HwStage::Fragment ||
         (runtime_info.vr_ambient_occlusion & RuntimeInfo::VrAmbientOcclusionBit) == 0 ||
         program.blocks.empty()) {
         return;
@@ -481,7 +480,7 @@ void AmbientOcclusionPass(IR::Program& program, const RuntimeInfo& runtime_info)
         }
     }
     if (!red || !green || green->Arg(1).IsImmediate() ||
-        green->Arg(1).InstRecursive()->GetOpcode() != IR::Opcode::FPFract32) {
+        green->Arg(1).Inst()->GetOpcode() != IR::Opcode::FPFract32) {
         LOG_INFO(Render_Recompiler, "VR ambient occlusion: shader {:#x} left as it is (outputs)",
                  info.pgm_hash);
         return;
@@ -511,13 +510,13 @@ void AmbientOcclusionPass(IR::Program& program, const RuntimeInfo& runtime_info)
             ndc_y->IsImmediate()) {
             continue;
         }
-        IR::Inst* const extract = depth->InstRecursive();
+        IR::Inst* const extract = depth->Inst();
         if (extract->GetOpcode() != IR::Opcode::CompositeExtractF32x4 ||
             !extract->Arg(1).IsImmediate() || extract->Arg(1).U32() != 0 ||
             extract->Arg(0).IsImmediate()) {
             continue;
         }
-        IR::Inst* const sample = extract->Arg(0).InstRecursive();
+        IR::Inst* const sample = extract->Arg(0).Inst();
         if ((sample->GetOpcode() != IR::Opcode::ImageSampleImplicitLod &&
              sample->GetOpcode() != IR::Opcode::ImageSampleExplicitLod) ||
             !sample->Arg(0).IsImmediate()) {
@@ -527,7 +526,7 @@ void AmbientOcclusionPass(IR::Program& program, const RuntimeInfo& runtime_info)
         std::vector<const IR::Inst*> inputs{extract, sample};
         for (const IR::Value* v : {&*ndc_x, &*ndc_y, &uv}) {
             if (!v->IsImmediate()) {
-                inputs.push_back(v->InstRecursive());
+                inputs.push_back(v->Inst());
             }
         }
         if (std::ranges::any_of(inputs,
@@ -549,17 +548,17 @@ void AmbientOcclusionPass(IR::Program& program, const RuntimeInfo& runtime_info)
             if (std::ranges::find(info.buffers, BufferType::VrBodyCapsules,
                                   &BufferResource::buffer_type) == info.buffers.end()) {
                 info.buffers.push_back({
+                    .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(BodyShadow::BufferDwords * sizeof(u32))),
                     .used_types = IR::Type::U32,
-                    .inline_cbuf = AmdGpu::Buffer::Placeholder(BodyShadow::BufferDwords * sizeof(u32)),
                     .buffer_type = BufferType::VrBodyCapsules,
                 });
             }
             if (std::ranges::find(info.buffers, BufferType::VrSceneMaps,
                                   &BufferResource::buffer_type) == info.buffers.end()) {
                 info.buffers.push_back({
+                    .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(LightShadow::SceneMaps::Texels *
+                                                               sizeof(u32))),
                     .used_types = IR::Type::U32,
-                    .inline_cbuf = AmdGpu::Buffer::Placeholder(LightShadow::SceneMaps::Texels *
-                                                               sizeof(u32)),
                     .buffer_type = BufferType::VrSceneMaps,
                     .is_written = true,
                 });
@@ -570,9 +569,8 @@ void AmbientOcclusionPass(IR::Program& program, const RuntimeInfo& runtime_info)
                 std::ranges::find(info.buffers, BufferType::VrShadowGrid,
                                   &BufferResource::buffer_type) == info.buffers.end()) {
                 info.buffers.push_back({
+                    .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(LightShadow::Grid::BufferWords * sizeof(u32))),
                     .used_types = IR::Type::U32,
-                    .inline_cbuf =
-                        AmdGpu::Buffer::Placeholder(LightShadow::Grid::BufferWords * sizeof(u32)),
                     .buffer_type = BufferType::VrShadowGrid,
                     .is_written = LightShadow::SceneMaps::Mask(),
                 });
@@ -583,17 +581,17 @@ void AmbientOcclusionPass(IR::Program& program, const RuntimeInfo& runtime_info)
                 if (std::ranges::find(info.buffers, BufferType::VrShadowCasters,
                                       &BufferResource::buffer_type) == info.buffers.end()) {
                     info.buffers.push_back({
+                        .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(LightShadow::SceneMaps::CasterDwords *
+                                                                   sizeof(u32))),
                         .used_types = IR::Type::U32,
-                        .inline_cbuf = AmdGpu::Buffer::Placeholder(LightShadow::SceneMaps::CasterDwords *
-                                                                   sizeof(u32)),
                         .buffer_type = BufferType::VrShadowCasters,
                     });
                 }
                 if (std::ranges::find(info.buffers, BufferType::VrShadowMask,
                                       &BufferResource::buffer_type) == info.buffers.end()) {
                     info.buffers.push_back({
+                        .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(1024 * sizeof(u32))),
                         .used_types = IR::Type::U32,
-                        .inline_cbuf = AmdGpu::Buffer::Placeholder(1024 * sizeof(u32)),
                         .buffer_type = BufferType::VrShadowMask,
                         .is_written = true,
                     });
@@ -602,10 +600,10 @@ void AmbientOcclusionPass(IR::Program& program, const RuntimeInfo& runtime_info)
                     std::ranges::find(info.buffers, BufferType::VrBodyMaps,
                                       &BufferResource::buffer_type) == info.buffers.end()) {
                     info.buffers.push_back({
-                        .used_types = IR::Type::U32,
-                        .inline_cbuf = AmdGpu::Buffer::Placeholder(
+                        .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(
                             BodyShadow::MaxMaps * BodyShadow::MapTexels * BodyShadow::MapTexels *
-                            sizeof(u32)),
+                            sizeof(u32))),
+                        .used_types = IR::Type::U32,
                         .buffer_type = BufferType::VrBodyMaps,
                     });
                 }
@@ -614,9 +612,9 @@ void AmbientOcclusionPass(IR::Program& program, const RuntimeInfo& runtime_info)
                     std::ranges::find(info.buffers, BufferType::VrDepthPyramid,
                                       &BufferResource::buffer_type) == info.buffers.end()) {
                     info.buffers.push_back({
+                        .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(
+                            LightShadow::SceneMaps::PyramidHeaderWords * sizeof(u32))),
                         .used_types = IR::Type::U32,
-                        .inline_cbuf = AmdGpu::Buffer::Placeholder(
-                            LightShadow::SceneMaps::PyramidHeaderWords * sizeof(u32)),
                         .buffer_type = BufferType::VrDepthPyramid,
                     });
                 }
@@ -650,7 +648,7 @@ void AmbientOcclusionPass(IR::Program& program, const RuntimeInfo& runtime_info)
                         !inst.Arg(1).IsImmediate()) {
                         continue;
                     }
-                    const IR::Inst* const from = inst.Arg(0).InstRecursive();
+                    const IR::Inst* const from = inst.Arg(0).Inst();
                     if ((from->GetOpcode() == IR::Opcode::ImageSampleImplicitLod ||
                          from->GetOpcode() == IR::Opcode::ImageSampleExplicitLod) &&
                         from->Arg(0).IsImmediate()) {
@@ -690,15 +688,15 @@ namespace Shader::Optimization {
 
 static void CinematicPass(IR::Program& program) {
     auto& info = program.info;
-    if (info.stage != Stage::Fragment || program.blocks.empty() ||
+    if (info.hw_stage != HwStage::Fragment || program.blocks.empty() ||
         !CinematicLook::IsGradingProgram(info.pgm_hash)) {
         return;
     }
     if (std::ranges::find(info.buffers, BufferType::VrGrade, &BufferResource::buffer_type) ==
         info.buffers.end()) {
         info.buffers.push_back({
+            .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(CinematicLook::BufferDwords * sizeof(u32))),
             .used_types = IR::Type::U32,
-            .inline_cbuf = AmdGpu::Buffer::Placeholder(CinematicLook::BufferDwords * sizeof(u32)),
             .buffer_type = BufferType::VrGrade,
         });
     }
@@ -737,7 +735,7 @@ static IR::Inst* ToneMapFloorOf(const IR::Value& v, int depth) {
     if (v.IsImmediate() || depth < 0) {
         return nullptr;
     }
-    IR::Inst* const inst = v.InstRecursive();
+    IR::Inst* const inst = v.Inst();
     if (inst->GetOpcode() == IR::Opcode::FPMax32) {
         for (size_t a = 0; a < 2; ++a) {
             const IR::Value arg = inst->Arg(a);
@@ -762,7 +760,7 @@ static IR::Inst* ToneMapFloorOf(const IR::Value& v, int depth) {
 // of the floored channels x, each one's uses moved to VrFilmic's.
 static void FilmicPass(IR::Program& program, const RuntimeInfo& runtime_info) {
     auto& info = program.info;
-    if (info.stage != Stage::Fragment || program.blocks.empty() ||
+    if (info.hw_stage != HwStage::Fragment || program.blocks.empty() ||
         !CinematicLook::IsToneMapProgram(info.pgm_hash)) {
         return;
     }
@@ -806,8 +804,8 @@ static void FilmicPass(IR::Program& program, const RuntimeInfo& runtime_info) {
     if (std::ranges::find(info.buffers, BufferType::VrGrade, &BufferResource::buffer_type) ==
         info.buffers.end()) {
         info.buffers.push_back({
+            .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(CinematicLook::BufferDwords * sizeof(u32))),
             .used_types = IR::Type::U32,
-            .inline_cbuf = AmdGpu::Buffer::Placeholder(CinematicLook::BufferDwords * sizeof(u32)),
             .buffer_type = BufferType::VrGrade,
         });
     }
@@ -820,7 +818,7 @@ static void FilmicPass(IR::Program& program, const RuntimeInfo& runtime_info) {
         if (v.IsImmediate()) {
             return nullptr;
         }
-        const IR::Inst* const inst = v.InstRecursive();
+        const IR::Inst* const inst = v.Inst();
         return inst->GetParent() == block ? inst : nullptr;
     };
     std::vector<const IR::Inst*> inputs{floors.begin(), floors.end()};
@@ -830,7 +828,7 @@ static void FilmicPass(IR::Program& program, const RuntimeInfo& runtime_info) {
         }
     }
     const auto is_exp = [&](const IR::Value& v) {
-        return !v.IsImmediate() && std::ranges::find(exps, v.InstRecursive()) != exps.end();
+        return !v.IsImmediate() && std::ranges::find(exps, v.Inst()) != exps.end();
     };
     auto at = block->Instructions().begin();
     bool have_inputs = false;
@@ -860,8 +858,8 @@ static void FilmicPass(IR::Program& program, const RuntimeInfo& runtime_info) {
     if (std::ranges::find(info.buffers, BufferType::VrAdaptation, &BufferResource::buffer_type) ==
         info.buffers.end()) {
         info.buffers.push_back({
+            .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(CinematicLook::AdaptDwords * sizeof(u32))),
             .used_types = IR::Type::U32,
-            .inline_cbuf = AmdGpu::Buffer::Placeholder(CinematicLook::AdaptDwords * sizeof(u32)),
             .buffer_type = BufferType::VrAdaptation,
             .is_written = true,
         });
@@ -892,7 +890,7 @@ void BouncePass(IR::Program& program, const RuntimeInfo& runtime_info) {
     CinematicPass(program);
     FilmicPass(program, runtime_info);
     auto& info = program.info;
-    if (info.stage != Stage::Fragment || program.blocks.empty()) {
+    if (info.hw_stage != HwStage::Fragment || program.blocks.empty()) {
         return;
     }
     // The lights in the air's buffer (fog_light.h): declared for every permutation of the
@@ -902,8 +900,8 @@ void BouncePass(IR::Program& program, const RuntimeInfo& runtime_info) {
         std::ranges::find(info.buffers, BufferType::VrFogLights, &BufferResource::buffer_type) ==
             info.buffers.end()) {
         info.buffers.push_back({
+            .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(FogLight::BufferDwords * sizeof(u32))),
             .used_types = IR::Type::U32,
-            .inline_cbuf = AmdGpu::Buffer::Placeholder(FogLight::BufferDwords * sizeof(u32)),
             .buffer_type = BufferType::VrFogLights,
         });
     }
@@ -913,16 +911,16 @@ void BouncePass(IR::Program& program, const RuntimeInfo& runtime_info) {
         if (std::ranges::find(info.buffers, BufferType::VrMoonShafts,
                               &BufferResource::buffer_type) == info.buffers.end()) {
             info.buffers.push_back({
+                .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(MoonShafts::BufferDwords * sizeof(u32))),
                 .used_types = IR::Type::U32,
-                .inline_cbuf = AmdGpu::Buffer::Placeholder(MoonShafts::BufferDwords * sizeof(u32)),
                 .buffer_type = BufferType::VrMoonShafts,
             });
         }
-        const u32 atlas = VrHostImageBase + static_cast<u32>(VrHostImage::MoonAtlas);
-        if (std::ranges::find(info.images, atlas, &ImageResource::sharp_idx) == info.images.end()) {
+        const u32 atlas = static_cast<u32>(VrHostImage::MoonAtlas);
+        if (std::ranges::find(info.images, atlas, &ImageResource::vr_host) == info.images.end()) {
             info.images.push_back({
-                .sharp_idx = atlas,
                 .is_depth = true,
+                .vr_host = atlas,
             });
         }
         // And the directional light's light-set table (a host buffer: that pass's own guest
@@ -931,21 +929,21 @@ void BouncePass(IR::Program& program, const RuntimeInfo& runtime_info) {
         if (std::ranges::find(info.buffers, BufferType::VrAirProbe,
                               &BufferResource::buffer_type) == info.buffers.end()) {
             info.buffers.push_back({
+                .sharp_fetch = ImmediateSharpFetch<AmdGpu::Buffer>(AmdGpu::Buffer::Placeholder(AirLight::ProbeSlots * AirLight::ProbeSlotDwords *
+                                                           sizeof(u32))),
                 .used_types = IR::Type::U32,
-                .inline_cbuf = AmdGpu::Buffer::Placeholder(AirLight::ProbeSlots * AirLight::ProbeSlotDwords *
-                                                           sizeof(u32)),
                 .buffer_type = BufferType::VrAirProbe,
                 .is_written = true,
             });
         }
-        const u32 sets = VrHostBufferBase + static_cast<u32>(VrHostBuffer::MoonSets);
+        const u32 sets = static_cast<u32>(VrHostBuffer::MoonSets);
         if (std::ranges::none_of(info.buffers, [&](const BufferResource& buffer) {
-                return buffer.IsVrHost() && buffer.sharp_idx == sets;
+                return buffer.IsVrHost() && buffer.vr_host == sets;
             })) {
             info.buffers.push_back({
-                .sharp_idx = sets,
                 .used_types = IR::Type::U32,
                 .buffer_type = BufferType::Guest,
+                .vr_host = sets,
             });
         }
     }
@@ -995,12 +993,12 @@ void BouncePass(IR::Program& program, const RuntimeInfo& runtime_info) {
             ndc_y->IsImmediate()) {
             continue;
         }
-        IR::Inst* const extract = depth->InstRecursive();
+        IR::Inst* const extract = depth->Inst();
         if (extract->GetOpcode() != IR::Opcode::CompositeExtractF32x4 ||
             extract->Arg(0).IsImmediate()) {
             continue;
         }
-        IR::Inst* const sample = extract->Arg(0).InstRecursive();
+        IR::Inst* const sample = extract->Arg(0).Inst();
         if ((sample->GetOpcode() != IR::Opcode::ImageSampleImplicitLod &&
              sample->GetOpcode() != IR::Opcode::ImageSampleExplicitLod) ||
             !sample->Arg(0).IsImmediate() ||
@@ -1023,13 +1021,13 @@ void BouncePass(IR::Program& program, const RuntimeInfo& runtime_info) {
                     if (!a.IsImmediate() || a.F32() != 255.0f || b.IsImmediate()) {
                         continue;
                     }
-                    IR::Inst* const w = b.InstRecursive();
+                    IR::Inst* const w = b.Inst();
                     if (w->GetOpcode() != IR::Opcode::CompositeExtractF32x4 ||
                         !w->Arg(1).IsImmediate() || w->Arg(1).U32() != 3 ||
                         w->Arg(0).IsImmediate()) {
                         continue;
                     }
-                    const IR::Inst* const s = w->Arg(0).InstRecursive();
+                    const IR::Inst* const s = w->Arg(0).Inst();
                     if ((s->GetOpcode() == IR::Opcode::ImageSampleImplicitLod ||
                          s->GetOpcode() == IR::Opcode::ImageSampleExplicitLod) &&
                         s->Arg(0).IsImmediate()) {
@@ -1041,7 +1039,7 @@ void BouncePass(IR::Program& program, const RuntimeInfo& runtime_info) {
         }
         for (const IR::Value* v : {&*ndc_x, &*ndc_y, &uv}) {
             if (!v->IsImmediate()) {
-                inputs.push_back(v->InstRecursive());
+                inputs.push_back(v->Inst());
             }
         }
         if (std::ranges::any_of(inputs,

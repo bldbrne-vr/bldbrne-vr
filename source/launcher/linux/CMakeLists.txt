@@ -45,7 +45,7 @@ install(FILES desktop_shortcut.py DESTINATION .)
 # Draw the shared Windows layouts on the native Linux OpenGL surface.
 find_package(OpenGL REQUIRED)
 find_package(X11 REQUIRED COMPONENTS Xext)
-set(imgui "${repo}/externals/dear_imgui")
+set(imgui "${repo}/externals/imgui")
 add_library(bbvr-ui SHARED native_ui.cpp
     "${imgui}/imgui.cpp" "${imgui}/imgui_draw.cpp" "${imgui}/imgui_tables.cpp"
     "${imgui}/imgui_widgets.cpp" "${imgui}/backends/imgui_impl_opengl3.cpp"

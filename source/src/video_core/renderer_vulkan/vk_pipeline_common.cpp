@@ -113,7 +113,7 @@ const char g_compact_sets = [] {
 }();
 } // namespace
 
-u64 Pipeline::GuestShaderKey(Shader::LogicalStage stage) const noexcept {
+u64 Pipeline::GuestShaderKey(Shader::SwStage stage) const noexcept {
     const auto* info = stages[u32(stage)];
     return info ? HashCombine(info->pgm_hash, u64{0}) : 0;
 }
@@ -162,7 +162,7 @@ u32 Pipeline::VrFsBuffers() const {
     if (!vr_fs_buffers_ready) {
         u32 bits = 0;
         const Shader::Info* const fs =
-            is_compute ? nullptr : stages[u32(Shader::LogicalStage::Fragment)];
+            is_compute ? nullptr : stages[u32(Shader::SwStage::Fragment)];
         bool mask_seen = false;
         for (u32 i = 0; fs != nullptr && i < fs->buffers.size(); ++i) {
             const auto& buffer = fs->buffers[i];
@@ -903,7 +903,7 @@ std::string Pipeline::GetDebugString() const {
     std::string stage_desc;
     for (const auto& stage : stages) {
         if (stage) {
-            const auto shader_name = PipelineCache::GetShaderName(stage->stage, stage->pgm_hash);
+            const auto shader_name = PipelineCache::GetShaderName(stage->hw_stage, stage->pgm_hash);
             if (stage_desc.empty()) {
                 stage_desc = shader_name;
             } else {

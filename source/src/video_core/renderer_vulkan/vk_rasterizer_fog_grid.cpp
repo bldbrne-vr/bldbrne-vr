@@ -1262,7 +1262,7 @@ void Rasterizer::VrFogGridBeforeDraw(const GraphicsPipeline* pipeline) {
     if (!Grid::Enabled() || !vr_fog_grid || !VR::GraphicsOn() || VrInMirrorPass()) {
         return;
     }
-    const auto* fs = pipeline->GetStages()[u32(Shader::LogicalStage::Fragment)];
+    const auto* fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
     // (The game's own moon rays drawing: core/vr/moon_screen.h.)
     if (fs != nullptr && VR::MoonScreen::IsGameRaysProgram(fs->pgm_hash)) {
         VR::MoonScreen::GameRaysDrawn();
@@ -1302,7 +1302,7 @@ void Rasterizer::VrFogGridBeforeDraw(const GraphicsPipeline* pipeline) {
     scheduler.EndRendering();
     if (shadows) {
         Shader::ImageResource res{};
-        res.sharp_idx = Shader::VrHostImageBase + static_cast<u32>(Shader::VrHostImage::MoonAtlas);
+        res.vr_host = static_cast<u32>(Shader::VrHostImage::MoonAtlas);
         res.is_depth = true;
         VideoCore::TextureCache::ImageDesc desc = TextureDescFor(tsharp, res);
         VideoCore::ImageId image_id = texture_cache.FindImage(desc);

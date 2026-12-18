@@ -29,7 +29,9 @@ public:
         // burst, clock, seed), pixel dimensions and the submitted eye's asymmetric FOV.
         std::array<float, 4> ritual{};
         // (z: the head-centred rings' shift for this eye, tangent units: -+ IPD / 2 / their depth.)
-        std::array<float, 4> ritual_view{}; // width, height, ring shift, unused
+        // w: 1 when the source is sRGB encoded behind a UNORM view (A2R10G10B10Srgb has no sRGB
+        // Vulkan format; upstream's srgb_input, here as the block is full at 128 bytes).
+        std::array<float, 4> ritual_view{}; // width, height, ring shift, sRGB-encoded source
         std::array<float, 4> ritual_fov{}; // tangents: left, right, up, down
         // Native VR: the low-HP edges (core/vr/vitals.h EdgeDraw): the dark's opacity, its clear
         // and full radii (fractions of the displayed field), the rally rim's opacity; and that
