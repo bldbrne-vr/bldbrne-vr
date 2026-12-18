@@ -251,6 +251,16 @@ Thanks to **[ID-Gamer](https://github.com/ID-Gamer)** for the third-person gamep
 
 ## Changelog
 
+### 0.9.88
+
+[Release notes and downloads](https://github.com/bldbrne-vr/bldbrne-vr/releases/tag/v0.9.88)
+
+- **Co-op connects for more people**: more ways through home routers, and a quiet encrypted backup connection when a direct link is not possible.
+- **No fog walls between areas with friends**, a downed partner stays where they fell, and you can see what they hold.
+- **Dodging reads your body better**: natural leans and ducks are picked up more easily.
+- **Throws go where your hand pointed**, and spamming weak hits pays less.
+- **Smooth stick turning (experimental)**, a Clear shader cache button in the launcher, and fixes.
+
 ### 0.9.86
 
 [Release notes and downloads](https://github.com/bldbrne-vr/bldbrne-vr/releases/tag/v0.9.86)
