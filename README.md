@@ -251,6 +251,16 @@ Thanks to **[ID-Gamer](https://github.com/ID-Gamer)** for the third-person gamep
 
 ## Changelog
 
+### 0.9.9
+
+[Release notes and downloads](https://github.com/bldbrne-vr/bldbrne-vr/releases/tag/v0.9.9)
+
+- **Arcade mode**: untick *Soulslike Experience* in the launcher for an easier hunt made for VR. In co-op, the host decides.
+- **New moves**: dash with the Burial Blade, leap with the Beast Claw, impale with the Saw Spear and spin the Threaded Cane overhead.
+- **Dodges follow you**: quicksteps bend toward your stick, and leaning back is easier.
+- **More limbs come off**, viscerals reach further, and a raised torch thins the fog around you.
+- **Safer saves**, steadier co-op, a likely cause of cutscene crashes fixed, and more fixes.
+
 ### 0.9.88
 
 [Release notes and downloads](https://github.com/bldbrne-vr/bldbrne-vr/releases/tag/v0.9.88)
