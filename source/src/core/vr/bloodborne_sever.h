@@ -45,6 +45,8 @@ inline std::uint32_t SeverAwake() {
 // The melee update, as the right weapon changes: a dismembering weapon (either form), or not (the
 // worker thread starts with it; put away with nothing cut left, the thread ends).
 void SeverWeaponEquipped(bool on);
+// Keep only the worker warm for firearms, independently of melee eligibility.
+void SeverGunEquipped(bool on);
 
 void SeverPoseHidden(u8* chr);
 void SeverAfterUpdateHidden(u8* chr);
@@ -84,7 +86,8 @@ bool SeverCutsCharacter(const u8* target);
 // The final-damage detour, any hit of a dismembering weapon's: its enemy's model read ahead of its
 // kill on the worker, once (asked once per enemy type lately; at most MaxPrefetch waiting, more
 // dropped). One guest read and a few relaxed loads for a type already asked for.
-void SeverPrefetch(const u8* target);
+// Surviving firearm hits only use spare capacity on an existing worker.
+void SeverPrefetch(const u8* target, bool opportunistic = false);
 // bloodborne_body.cpp: its class is one of the two NPC tables, both hooks installed.
 bool SeverHookedCharacter(const u8* chr);
 
@@ -94,8 +97,9 @@ float SeverRoll();
 
 // The final-damage detour, a lethal hit Decide said severs: the enemy's pose copied and
 // queued. `heavy`: too heavy to cut in half (sever_policy.h MaxHalfKg): a torso blow takes the
-// head or the nearest limb instead. False (logged) when it cannot be read or the queue is full.
+// head or the nearest limb instead. A projectile keeps the wound and splash with no melee
+// hit-stop or hand feedback. False (logged) when it cannot be read or the queue is full.
 bool SeverKill(const u8* target, const VR::Sever::Site& site, const std::array<float, 3>& contact,
-               const MeleeHitInfo& info, bool heavy);
+               const MeleeHitInfo& info, bool heavy, bool projectile = false);
 
 } // namespace VR::Bloodborne

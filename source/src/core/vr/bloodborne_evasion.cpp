@@ -20,6 +20,7 @@
 
 #include "common/logging/log.h"
 #include "core/vr/bloodborne_evasion.h"
+#include "core/vr/amygdalan_hunger.h"
 #include "core/vr/body_channel.h"
 #include "core/vr/combat_channel.h"
 #include "core/vr/evasion.h"
@@ -27,6 +28,7 @@
 #include "core/vr/fog_impulse.h"
 #include "core/vr/game_area.h"
 #include "core/vr/head_room.h"
+#include "core/vr/live_tune.h"
 #include "core/vr/visceral_clearance.h"
 #include "core/vr/hook_util.h"
 #include "core/vr/player_body.h"
@@ -59,6 +61,9 @@ constexpr std::array<u8, 14> TargetSiteSig = {
 };
 constexpr s32 FrameRagdoll = -0x88;
 constexpr s32 FrameTarget = -0x40;
+// The keyframe's world rotation (hkQuaternion x, y, z, w), the call's 4th argument (rcx = r15 =
+// rbp-0x80, written by 0x449900 from the body's world matrix just before the site).
+constexpr s32 FrameRotation = -0x80;
 constexpr s32 FrameWorldFromModel = -0x98;
 
 constexpr u64 WorldChrManRva = 0x553E878;
@@ -154,6 +159,18 @@ struct Published {
     // The same for the trunk lean (body_posture=lean): the eye's move and each bone's share of it.
     std::array<float, 3> lean{};
     std::array<float, E::BodyCount> lean_k{};
+    // The same for the bent knees (evasion.h KneesVector, from the moves below and the reaches):
+    // each bone's factor on it (1 less an arm's IK; 0 not cancelled).
+    std::array<float, 3> hips{};
+    std::array<std::array<float, 3>, 2> knee{};
+    std::array<float, 3> knees_shift{}; // the slide without the knees (raw, game units)
+    std::array<float, 3> lift{};        // the slide the knees took back
+    std::array<float, E::BodyCount> knees_k{}; // 1 - the arm's IK (0: not cancelled)
+    // The thighs and calves turn back to the animation's angle (the hook, on the keyframe's own
+    // rotation): which of the four turns each bone takes (-1 none) and how much of it.
+    std::array<s8, E::BodyCount> turn_of{};
+    std::array<float, E::BodyCount> turn_k{};
+    float hips_reach{1.0f}, knee_reach{1.0f}, shift_reach{0.5f}; // the reaches in use
 };
 SeqLock<Published> g_published;
 
@@ -285,11 +302,21 @@ AppliedFrame g_building{}; // the keyframe hook's thread only (one main-player k
 // from this frame's pose copy) and the arms' IK weights, read once per keyframe (bone 0).
 std::array<float, 3> g_pose_shift{};
 std::array<float, 3> g_pose_lean{};
+std::array<float, 3> g_pose_hips{};
+std::array<std::array<float, 3>, 2> g_pose_knee{};
+std::array<float, 3> g_pose_lift{};
+std::array<std::array<float, 4>, 4> g_pose_turn{}; // the bent legs' turns back (world, x y z w)
 std::array<float, 2> g_pose_ik{};
 float g_shift_reach = E::Config{}.shift_reach; // VR_EVADE_SHIFT_REACH (tests)
 float g_lean_reach = E::Config{}.lean_reach;   // VR_EVADE_LEAN_REACH (tests)
+float g_hips_reach = E::Config{}.hips_reach;   // VR_EVADE_HIPS_REACH (tests)
+float g_knee_reach = E::Config{}.knee_reach;   // VR_EVADE_KNEE_REACH (tests)
 std::array<float, 3> g_building_shift{};
 std::array<float, 3> g_building_lean{};
+std::array<float, 3> g_building_hips{};
+std::array<std::array<float, 3>, 2> g_building_knee{};
+std::array<float, 3> g_building_raw_shift{};
+std::array<float, 3> g_building_lift{};
 std::array<float, 2> g_building_ik{};
 
 // The hook's own record (logs, the stub's bone order 0..15).
@@ -302,6 +329,10 @@ void RecordApplied(u64 bone, const std::array<float, 3>& applied, const Publishe
         g_building_shift = g_pose_shift;
         g_building_shift[1] = E::FollowedShiftY(g_building_shift[1], p.unit);
         g_building_lean = g_pose_lean;
+        g_building_hips = g_pose_hips;
+        g_building_knee = g_pose_knee;
+        g_building_raw_shift = g_pose_shift;
+        g_building_lift = g_pose_lift;
         g_building_ik = g_pose_ik;
     }
     const s8 body = have ? p.body_of_bone[bone] : static_cast<s8>(-1);
@@ -316,6 +347,15 @@ void RecordApplied(u64 bone, const std::array<float, 3>& applied, const Publishe
             total = {total.x + k * g_building_shift[0] + kl * g_building_lean[0],
                      total.y + k * g_building_shift[1] + kl * g_building_lean[1],
                      total.z + k * g_building_shift[2] + kl * g_building_lean[2]};
+        }
+        // The bent knees' moves the hook subtracted (evasion.h KneesVector), back in.
+        if (p.knees_k[bone] > 0.0f) {
+            const auto v3 = [](const std::array<float, 3>& a) { return E::Vec3{a[0], a[1], a[2]}; };
+            const E::Vec3 m = E::KneesVector(
+                b, v3(g_building_hips), {v3(g_building_knee[0]), v3(g_building_knee[1])},
+                v3(g_building_raw_shift), v3(g_building_lift), p.hips_reach, p.knee_reach,
+                p.shift_reach, p.unit);
+            total = {total.x + m.x, total.y + m.y, total.z + m.z};
         }
         g_building.baseline[bone] = total;
         g_building.excluded[bone] = (E::IsLeftArm(b) && g_building_ik[0] > 0.01f) ||
@@ -334,12 +374,20 @@ void RecordApplied(u64 bone, const std::array<float, 3>& applied, const Publishe
 void ReadPoseShift() {
     g_pose_shift = {};
     g_pose_lean = {};
+    g_pose_hips = {};
+    g_pose_knee = {};
+    g_pose_lift = {};
+    g_pose_turn = {};
     g_pose_ik = {};
     VR::Body::BodyStatus status{};
     if (VR::Body::LatestBodyStatus(status) &&
         VR::Body::SteadyNowNs() - status.steady_ns <= StatusMaxAgeNs && status.driven) {
         g_pose_shift = status.upper_shift;
         g_pose_lean = status.upper_lean;
+        g_pose_hips = status.hips_move;
+        g_pose_knee = status.knee_move;
+        g_pose_lift = status.knee_lift;
+        g_pose_turn = status.knee_turn;
         g_pose_ik = status.drawn_weight; // the arm as drawn
     }
 }
@@ -368,12 +416,42 @@ void PS4_SYSV_ABI OnBodyTarget(u8* frame, u64 bone) {
         const float kl = p.lean_k[bone];
         std::array<float, 3> shift = g_pose_shift;
         shift[1] = E::FollowedShiftY(shift[1], p.unit);
+        const float kk = p.knees_k[bone];
+        std::array<float, 3> knees_now{}, knees_then{};
+        if (kk > 0.0f && p.body_of_bone[bone] >= 0) {
+            const auto b = static_cast<size_t>(p.body_of_bone[bone]);
+            const auto v3 = [](const std::array<float, 3>& a) { return E::Vec3{a[0], a[1], a[2]}; };
+            const E::Vec3 now = E::KneesVector(
+                b, v3(g_pose_hips), {v3(g_pose_knee[0]), v3(g_pose_knee[1])}, v3(g_pose_shift),
+                v3(g_pose_lift), p.hips_reach, p.knee_reach, p.shift_reach, p.unit);
+            const E::Vec3 then = E::KneesVector(
+                b, v3(p.hips), {v3(p.knee[0]), v3(p.knee[1])}, v3(p.knees_shift), v3(p.lift),
+                p.hips_reach, p.knee_reach, p.shift_reach, p.unit);
+            knees_now = {now.x, now.y, now.z};
+            knees_then = {then.x, then.y, then.z};
+        }
         for (int i = 0; i < 3; ++i) {
-            applied[i] -= k * (shift[i] - p.shift[i]) + kl * (g_pose_lean[i] - p.lean[i]);
+            applied[i] -= k * (shift[i] - p.shift[i]) + kl * (g_pose_lean[i] - p.lean[i]) +
+                          kk * (knees_now[i] - knees_then[i]);
         }
         target[0] += applied[0];
         target[1] += applied[1];
         target[2] += applied[2];
+        // The bent legs: the thigh and calf hurtboxes turn back to the animation's angle (the
+        // offset above put their origins, the hip and the knee, back), so the knees never change
+        // a hurtbox's shape.
+        if (const s8 turn = p.turn_of[bone]; turn >= 0 && p.turn_k[bone] > 0.0f) {
+            const auto& d = g_pose_turn[static_cast<size_t>(turn)];
+            if (d[3] > -2.0f && (d[0] != 0.0f || d[1] != 0.0f || d[2] != 0.0f)) {
+                auto* const rot = reinterpret_cast<float*>(frame + FrameRotation);
+                const E::Quat by = E::Partial({d[0], d[1], d[2], d[3]}, p.turn_k[bone]);
+                const E::Quat q = E::Mul(by, {rot[0], rot[1], rot[2], rot[3]});
+                rot[0] = q.x;
+                rot[1] = q.y;
+                rot[2] = q.z;
+                rot[3] = q.w;
+            }
+        }
         if (g_log > 0) {
             for (int k = 0; k < 3; ++k) {
                 g_applied.target[bone][k].store(target[k], std::memory_order_relaxed);
@@ -618,6 +696,9 @@ E::Config ConfigFromSettings(const VR::Settings& s) {
     cfg.pelvis = s.evasion_pelvis;
     cfg.shift_reach = g_shift_reach;
     cfg.lean_reach = g_lean_reach;
+    // (VR_TUNE_FILE evade.hips_reach / evade.knee_reach: live A/B of the bent knees' share, tests.)
+    cfg.hips_reach = VR::Tune::Get("evade.hips_reach", g_hips_reach);
+    cfg.knee_reach = VR::Tune::Get("evade.knee_reach", g_knee_reach);
     return cfg;
 }
 
@@ -874,6 +955,38 @@ void Log(const E::Output& out, const E::Input& in, const char* reason, float sca
                                                100.0f * std::hypot(now_pos[0] - tx, now_pos[1] - ty,
                                                                    now_pos[2] - tz))
                                  : std::string{"-"});
+        }
+    }
+    // VR_EVADE_LOG=4 (tests): every hurtbox capsule where it is (world, both ends and the radius),
+    // the hunter's model-to-world frame and the bent knees' moves, for the hurtbox pictures.
+    if (g_log >= 4 && g_ragdoll != nullptr && g_map_ok) {
+        bodies += " | caps";
+        for (size_t b = 0; b < E::BodyCount; ++b) {
+            Capsule c;
+            if (!ReadCapsule(g_ragdoll, static_cast<size_t>(g_bone_of_body[b]), c)) {
+                bodies += fmt::format(" {} -", E::BodyNames[b]);
+                continue;
+            }
+            bodies += fmt::format(" {} {:.4f},{:.4f},{:.4f},{:.4f},{:.4f},{:.4f},{:.4f}",
+                                  E::BodyNames[b], c.a[0], c.a[1], c.a[2], c.b[0], c.b[1], c.b[2],
+                                  c.r);
+        }
+        VR::Body::BodyStatus st{};
+        if (VR::Body::LatestBodyStatus(st)) {
+            const auto& f = st.chr_frame;
+            bodies += fmt::format(
+                " | frame {:.5f},{:.5f},{:.5f},{:.5f},{:.5f},{:.5f},{:.5f},{:.5f},{:.5f},{:.4f},{:.4f},"
+                "{:.4f} hips {:.4f},{:.4f},{:.4f} kneeL {:.4f},{:.4f},{:.4f} kneeR {:.4f},{:.4f},{:.4f}"
+                " reach {:.2f},{:.2f}",
+                f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11],
+                st.hips_move[0], st.hips_move[1], st.hips_move[2], st.knee_move[0][0],
+                st.knee_move[0][1], st.knee_move[0][2], st.knee_move[1][0], st.knee_move[1][1],
+                st.knee_move[1][2], VR::Tune::Get("evade.hips_reach", g_hips_reach),
+                VR::Tune::Get("evade.knee_reach", g_knee_reach));
+            bodies += " | joints";
+            for (const float v : st.test_joints) {
+                bodies += fmt::format(" {:.4f}", v);
+            }
         }
     }
     const float gain = std::max(VR::GetSettings().evasion_gain, 0.0f);
@@ -1290,6 +1403,23 @@ void PS4_SYSV_ABI OnAttackCast(u8* frame, u8* owner_ragdoll, u8* wrapper) {
     }
     c.s_hit = c.s_clear < 0.0f;
     c.v_hit = have_base && c.v_clear < 0.0f;
+    // Reuse the near-miss test. The game thread will re-resolve and validate
+    // the opponent, reach and line of sight. Never carry a dereferenceable pointer.
+    if (ArmHunger::listening.load(std::memory_order_relaxed) &&
+        (c.s_clear < .6f || c.v_hit) && Plausible(owner_ragdoll) &&
+        Read<u8*>(owner_ragdoll) == g_base + RagdollVtableRva) {
+        auto* actor = Read<u8*>(owner_ragdoll + OffsetRagdollOwner);
+        if (Plausible(actor) && Read<u8*>(actor) == g_base + 0x538EBC0) {
+            static u64 previous{};
+            static s64 published{};
+            if (previous != c.owner || now - published >= 500'000'000) {
+                previous = c.owner;
+                published = now;
+                ArmHunger::incoming.Store({now, p.player, reinterpret_cast<u64>(actor),
+                                           Read<u32>(actor + 8)});
+            }
+        }
+    }
     const s64 spent = VR::Body::SteadyNowNs() - now;
     g_hits.test_ns += spent;
     g_hits.test_max_ns = std::max(g_hits.test_max_ns, spent);
@@ -1667,7 +1797,7 @@ GrabCamera::SurfaceRay CastVisceralSurface(const u8* victim, Body::Vec3 eye,
                                         std::span{shapes.data(), used});
 }
 
-void EvasionEbootLoaded(VAddr base, u64 size) {
+void InitMapCast(VAddr base, u64 size) {
     if (g_map_cast == nullptr) {
         // The map cast alone (CastMapSphere), whatever physical_evasion says.
         auto* const module = reinterpret_cast<u8*>(base);
@@ -1679,6 +1809,10 @@ void EvasionEbootLoaded(VAddr base, u64 size) {
             LOG_WARNING(Core, "VR map cast: the sphere cast does not match (no weapon_wall)");
         }
     }
+}
+
+void EvasionEbootLoaded(VAddr base, u64 size) {
+    InitMapCast(base, size);
     if (g_code || !VR::GetSettings().physical_evasion) {
         if (!VR::GetSettings().physical_evasion) {
             LOG_INFO(Core, "VR evade: physical_evasion=0 (not installed)");
@@ -1691,7 +1825,7 @@ void EvasionEbootLoaded(VAddr base, u64 size) {
         return;
     }
     if (const char* level = std::getenv("VR_EVADE_LOG")) {
-        g_log = std::clamp(std::atoi(level), 1, 3);
+        g_log = std::clamp(std::atoi(level), 1, 4);
     }
     if (const char* level = std::getenv("VR_EVADE_HITLOG")) {
         g_hitlog = std::clamp(std::atoi(level), 0, 2);
@@ -1703,6 +1837,14 @@ void EvasionEbootLoaded(VAddr base, u64 size) {
     if (const char* reach = std::getenv("VR_EVADE_LEAN_REACH")) {
         g_lean_reach = std::clamp(static_cast<float>(std::atof(reach)), 0.0f, 2.0f);
         LOG_INFO(Core, "VR evade: VR_EVADE_LEAN_REACH={:.2f}", g_lean_reach);
+    }
+    if (const char* reach = std::getenv("VR_EVADE_HIPS_REACH")) {
+        g_hips_reach = std::clamp(static_cast<float>(std::atof(reach)), 0.0f, 2.0f);
+        LOG_INFO(Core, "VR evade: VR_EVADE_HIPS_REACH={:.2f}", g_hips_reach);
+    }
+    if (const char* reach = std::getenv("VR_EVADE_KNEE_REACH")) {
+        g_knee_reach = std::clamp(static_cast<float>(std::atof(reach)), 0.0f, 2.0f);
+        LOG_INFO(Core, "VR evade: VR_EVADE_KNEE_REACH={:.2f}", g_knee_reach);
     }
     auto* const module = reinterpret_cast<u8*>(base);
     if (size <= WorldChrManRva + 8) {
@@ -1818,9 +1960,23 @@ void EvasionRenderTick(const VR::CameraOverride* result, bool fp_follow) {
                          status.upper_shift[2] * inv};
         in.pose_lean = {status.upper_lean[0] * inv, status.upper_lean[1] * inv,
                         status.upper_lean[2] * inv};
+        in.look_only = status.look_only;
+    }
+    // The bent knees are cancelled whenever the body is driven (evasion.h: also with the lean off).
+    if (g_map_ok && status_ok) {
+        const float inv = scale > 1e-4f ? 1.0f / scale : 1.0f;
+        in.pose_hips = {status.hips_move[0] * inv, status.hips_move[1] * inv,
+                        status.hips_move[2] * inv};
+        in.pose_lift = {status.knee_lift[0] * inv, status.knee_lift[1] * inv,
+                        status.knee_lift[2] * inv};
+        in.pose_shift = {status.upper_shift[0] * inv, status.upper_shift[1] * inv,
+                         status.upper_shift[2] * inv};
+        for (size_t k = 0; k < 2; ++k) {
+            in.pose_knee[k] = {status.knee_move[k][0] * inv, status.knee_move[k][1] * inv,
+                               status.knee_move[k][2] * inv};
+        }
         in.ik_left = status.drawn_weight[0];
         in.ik_right = status.drawn_weight[1];
-        in.look_only = status.look_only;
     }
     const E::Config cfg = ConfigFromSettings(settings);
     if (in.enabled && settings.evasion_wall && g_wall_method != WallMethod::Off) {
@@ -1883,6 +2039,15 @@ void EvasionRenderTick(const VR::CameraOverride* result, bool fp_follow) {
         p.body_of_bone[bone] = g_map_ok ? static_cast<s8>(g_body_of_bone[bone]) : s8{-1};
     }
     p.unit = scale > 1e-4f ? scale : 1.0f;
+    p.hips_reach = cfg.hips_reach;
+    p.knee_reach = cfg.knee_reach;
+    p.shift_reach = cfg.shift_reach;
+    if (g_map_ok && status_ok) {
+        p.hips = status.hips_move;
+        p.knee = status.knee_move;
+        p.knees_shift = status.upper_shift;
+        p.lift = status.knee_lift;
+    }
     if (in.enabled) {
         p.shift = status.upper_shift;
         p.shift[1] = E::FollowedShiftY(p.shift[1], p.unit);
@@ -1904,6 +2069,18 @@ void EvasionRenderTick(const VR::CameraOverride* result, bool fp_follow) {
             p.lean_k[bone] = in.enabled && E::UnderUpperPos(b)
                                  ? cfg.lean_reach * E::LeanReach(b) * out.comp_weight * (1.0f - ik)
                                  : 0.0f;
+            // The bent knees (evasion.h KneesMove): the calves by their knee's move, the feet not
+            // at all, every other body by the hips'.
+            const bool calf = b == E::L_Calf01 || b == E::R_Calf01;
+            const bool foot = b == E::L_Foot01 || b == E::R_Foot01;
+            const bool knees_on = g_map_ok && status_ok;
+            p.knees_k[bone] = knees_on && !foot ? 1.0f - ik : 0.0f;
+            const bool thigh = b == E::L_Thigh01 || b == E::R_Thigh01;
+            const bool left = b == E::L_Thigh01 || b == E::L_Calf01;
+            p.turn_of[bone] = (thigh || calf) ? static_cast<s8>((left ? 0 : 2) + (calf ? 1 : 0))
+                                              : s8{-1};
+            p.turn_k[bone] = knees_on && (thigh || calf) ? std::clamp(cfg.knee_reach, 0.0f, 1.0f)
+                                                          : 0.0f;
         }
     }
     g_published.Store(p);
@@ -1918,6 +2095,10 @@ void EvasionRenderTick(const VR::CameraOverride* result, bool fp_follow) {
 
 bool IsEvasionInstalled() {
     return g_installed;
+}
+
+bool EvasionCancelsKnees() {
+    return g_installed && g_main_ragdoll.load(std::memory_order_acquire) != 0;
 }
 
 } // namespace VR::Bloodborne

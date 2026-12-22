@@ -104,6 +104,7 @@ struct TransformRunInfo {
     bool aborted{false};      // it stopped before its switch (no form change)
     s64 start_ns{0};          // the squeeze it started on
     s64 switched_ns{0};
+    float t{0.0f}; // its clip time (s; the pose tick's)
 };
 [[nodiscard]] const TransformRunInfo& TransformRun();
 

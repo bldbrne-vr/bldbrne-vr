@@ -34,6 +34,7 @@ namespace VR::Bloodborne {
 
 // OnEbootLoaded (VR enabled): checks the sites. Logs one line either way.
 void InstallHeld(VAddr base, u64 size);
+[[nodiscard]] bool HeldVialReady();
 
 // OnEbootLoaded, before the game's params are prepared (VR or not; nothing without VR): checks the
 // effect sites alone, which the torch, the Boom Hammer and the Tonitrus use whatever the vial's
@@ -81,6 +82,8 @@ void HeldRenderTick(u64 record_id, const float* rows, const float* position);
 // ... and the same vial asked for in another player's hand (the game's own effect on his palm,
 // a slot of its own per player; it ends by itself when no longer asked). Game loop thread.
 void HeldRemoteVial(u8* chr, int who);
+// Renew the cosmetic green chest effect only for a confirmed partner vial.
+void HeldVialGlow(u8* chr, int layers);
 // A flat copy (VR off) in co-op: the game's own held effect of another player's quick item on his
 // palm (core/vr/quick_items.h HeldFfx: the bottle, the knife, the pebble the game itself shows in
 // a throw's clip), asked every update while he holds it. A VR copy draws our own model instead.

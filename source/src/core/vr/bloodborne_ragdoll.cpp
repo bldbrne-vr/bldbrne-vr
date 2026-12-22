@@ -599,8 +599,10 @@ void Push(Pending& p, u8* rag) {
     for (s32 i = 0; i < n; ++i) {
         bodies[i] = read[i].body;
     }
-    const R::PushConfig cfg =
-        R::AttackPushConfig(VR::GetSettings().melee_ragdoll_impulse, p.push_attack);
+    // (Arcade mode: 10% stronger. The push's own momentum and caps, never its calming of the
+    // body's own motion.)
+    const R::PushConfig cfg = R::AttackPushConfig(
+        VR::GetSettings().melee_ragdoll_impulse * Assists::live.PushScale(), p.push_attack);
     R::PushIn in{};
     in.hit = p.hit;
     in.hunter = p.hunter_pos;
@@ -1129,7 +1131,9 @@ bool ArmHookStep(u8* ctrl) {
         if ((p.free_fling || valid_tether) && physics &&
             Body::LengthSq(p.launch_velocity) > 0.f) {
             const auto way = Body::Normalize(p.launch_velocity);
-            const float speed = Body::Length(p.launch_velocity) * in.scale;
+            // (Arcade mode: a fling or a knockdown 10% stronger; a tethered yank is a pull.)
+            const float speed = Body::Length(p.launch_velocity) * in.scale *
+                                (p.free_fling ? Assists::live.PushScale() : 1.0f);
             for (int i = 0; i < count; ++i) {
                 const auto& b = bodies[i];
                 if (!b.body.dynamic || !(b.body.mass > .01f && b.body.mass < 10000.f) ||
@@ -1160,7 +1164,8 @@ bool ArmHookStep(u8* ctrl) {
             p.status.attached = false;
             // Let go mid-swing (the trigger, not a broken line): thrown on at the lever tip's
             // speed (AmygdalanHook::Launch), its pelvis and the hooked part (the rest of the body
-            // follows them). A slow hand adds nothing: native momentum only.
+            // follows them). A slow hand adds nothing: native momentum only. (Arcade mode: a throw
+            // 10% stronger.)
             if (valid_tether && !in.held && p.lever_ns > 0 &&
                 now - p.lever_ns <= AmygdalanHook::MaxAgeNs) {
                 for (BodyRead* b : {caught, pelvis}) {
@@ -1168,7 +1173,8 @@ bool ArmHookStep(u8* ctrl) {
                         continue;
                     const Body::Vec3 j = AmygdalanHook::Launch(p.lever_v * (1.f / in.scale),
                                                                b->body.vel * (1.f / in.scale),
-                                                               b->body.mass) *
+                                                               b->body.mass,
+                                                               Assists::live.PushScale()) *
                                          (in.scale * p.budget.power);
                     if (b->body.dynamic && Body::LengthSq(j) > 0.f) {
                         alignas(16) const float v[4]{j.x, j.y, j.z, 0};
@@ -2145,6 +2151,7 @@ void SeverOnPlayerHit(u8* res, u8* player, float damage) {
     h.form_b = info.form_b;
     h.charged = info.charged;
     h.chikage_draw = info.chikage_draw;
+    h.two_handed = info.two_handed;
     // Only a kill matters (and, logged, a heavy too).
     if (!h.kill && !(log && h.heavy)) {
         return;
@@ -2209,7 +2216,9 @@ void SeverOnPlayerHit(u8* res, u8* player, float damage) {
              Read<s32>(target + OffsetChrId), Read<s32>(target + OffsetNpcParam),
              info.weapon_variation == VR::Sever::BurialBladeVariation ? "Burial Blade"
              : info.weapon_variation == VR::Sever::ChikageVariation   ? "Chikage's quick draw"
-                                                                      : "Beast Claw",
+             : info.weapon_variation == VR::Sever::HunterAxeVariation
+                 ? (info.two_handed ? "Hunter Axe (two hands)" : "Hunter Axe")
+                 : "Beast Claw",
              info.form_b ? "form B" : "form A",
              info.left ? fmt::format(" left claw (the game's hand {}, category {})",
                                      Read<s32>(res + ResHand), Read<u8>(res + ResCategory))

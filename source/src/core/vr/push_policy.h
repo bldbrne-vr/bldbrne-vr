@@ -50,6 +50,12 @@ constexpr const char* HitName(Hit h) {
                                      : "nothing";
 }
 
+// The game's own knock-back of a hit (the damage result's metres) `scale` times as far. A hit that
+// holds its enemy in place (0) and a value that is none stay as they are.
+inline float KnockbackAt(float metres, float scale) {
+    return std::isfinite(metres) && metres > 0.0f ? metres * scale : metres;
+}
+
 struct Shove {
     float metres{0.0f};  // on a person-sized enemy
     float seconds{0.0f}; // eased out over this
@@ -82,18 +88,21 @@ constexpr bool HammerMob(int model) {
 // The slower or narrower part of a stroke limits its chance. The previous
 // strong-stroke odds are the middle anchor; extra follow-through has a ceiling.
 inline float HammerKnockdownChance(float peak_mps, float arc_deg, bool charged, bool heavy,
-                                   bool judged_light) {
+                                   bool judged_light, float streak_scale = 1.f) {
     if (!std::isfinite(peak_mps) || !std::isfinite(arc_deg) || peak_mps <= 2.8f || arc_deg <= 40.f)
         return 0.f;
     const bool charged_hit = charged && !judged_light;
     const bool heavy_hit = heavy && !judged_light;
+    // Scale the one roll before the weight check. Keep a successful launch intact.
+    const float scale = charged_hit ? 1.f : std::clamp(streak_scale, 0.f, 1.f);
+    if (!(scale > 0.f)) return 0.f;
     const float strong = charged_hit ? .65f : heavy_hit ? .20f : .05f;
     if (peak_mps <= 4.f || arc_deg <= 70.f) {
-        return strong * std::min((peak_mps - 2.8f) / (4.f - 2.8f), (arc_deg - 40.f) / 30.f);
+        return scale * strong * std::min((peak_mps - 2.8f) / (4.f - 2.8f), (arc_deg - 40.f) / 30.f);
     }
     const float full = charged_hit ? .75f : heavy_hit ? .24f : .06f;
     const float follow = std::min({(peak_mps - 4.f) / (4.8f - 4.f), (arc_deg - 70.f) / 15.f, 1.f});
-    return std::lerp(strong, full, follow);
+    return scale * std::lerp(strong, full, follow);
 }
 
 // One roll per swing and victim, including repeat damage callbacks from the shaft and head.

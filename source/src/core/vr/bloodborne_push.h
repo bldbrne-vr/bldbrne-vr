@@ -35,6 +35,12 @@ bool PushInstalled();
 // (`dir_x`, `dir_z`, world) over `seconds`, eased out. False when the detour is not in or the
 // table is full. Any thread.
 bool PushChr(const u8* chr, float dir_x, float dir_z, float metres, float seconds);
+// How much of a push `chr` takes for its size (push_policy.h SizeShare: 1 a person or smaller,
+// UnknownShare not known) and its hit capsule's radius (m; 0 not known). Any thread.
+float PushSizeOf(const u8* chr, float& radius);
+// The Beasthunter Saif's haste (core/vr/saif_haste.h): a kill with it, now, starts or extends the
+// hunter's faster walk and run. Game:Main (the damage detour).
+void StartSaifHaste();
 
 // ... one that yields to the game's own knock-back (core/vr/push_policy.h YieldOf): it first looks
 // at what the character does after the hit. It plays no hit reaction: the push as ordered. The
@@ -62,10 +68,22 @@ bool PushChr(const u8* chr, const PushOrder& order);
 // stands: bloodborne_push.cpp).
 void HitPush(u8* res, u8* player, u8* target, float damage);
 
+// Arcade mode (core/vr/assist_settings.h): the game's own knock-back of any hit of the hunter's 10%
+// further, once per hit, after everything that shortens it or takes it off. Truthful: untouched.
+void ArcadeKnockback(u8* res, u8* player, u8* target);
+
 // Main player update. Ends pushes whose character stopped updating; with VR_PUSH_TEST=<metres>
 // (tests only) pushes the nearest live character away from the hunter every VR_PUSH_TEST_EVERY_S
 // (3) over VR_PUSH_TEST_S (0.25) when one is within VR_PUSH_TEST_RANGE_M (6); VR_PUSH_TEST_CHR=<id>
 // takes only that model (2710 = c2710).
 void PushUpdate(u8* player);
+
+// The dodge steer (vr.ini dodge_steer_deg / dodge_steer_deg_s, core/vr/dodge_steer.h): the same
+// detour turns the hunter's own step of the frame while a quickstep or backstep plays, toward the
+// left stick, gently. The VR input calls this every frame with the stick that drives the game
+// (+y = ahead of the view, +x = right) and the two settings; a stick not given for 150 ms, the
+// first-person VR view off (the facing reading) or a 0 setting steers nothing. Any thread.
+// Logs builds log each steered dodge once (VR_DODGE_STEER_LOG=0: none, 2: every frame of it).
+void SetDodgeStick(float x, float y, float max_deg, float rate_deg_s);
 
 } // namespace VR::Bloodborne

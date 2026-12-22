@@ -95,27 +95,41 @@ class Confirmation {
 // A shoulder's zone, shared by the shoulder switch (the hand at its own shoulder + B / Y) and the
 // shoulder vial (core/vr/holsters.h: the left hand over the right shoulder + grip; the user,
 // 2026-10-26: the same shoulder position). From the eyes `head` along the torso's lazy heading
-// `forward` (level, unit; Belt::Torso): a capsule from just in front of the shoulder (20 cm out to
-// the side, 20 cm below the eyes, 3 cm ahead; 6 cm ahead until 2026-10-16) stretched 45 cm back so
-// a hand reaching past the shoulder counts, RadiusM round (20 cm until 2026-10-14, 22 until
-// 2026-10-15: the user, "+2 cm" each time); all times the body scale.
+// `forward` (level, unit; Belt::Torso): a capsule from the shoulder (20 cm out to the side, 20 cm
+// below the eyes, AheadM ahead of them) stretched to BackEndM behind them so a hand reaching past
+// the shoulder counts, RadiusM round (20 cm until 2026-10-14, 22 until 2026-10-15: the user, "+2 cm"
+// each time); all times the body scale. Both fronts were 3 cm ahead (6 until 2026-10-16) until
+// 2026-12-21 (the user: "they are a bit too much out, so sometimes when I swing and press grip to
+// transform it ends up grabbing a vial (but I do not want to make grabbing a vial not work)"; then
+// "let's move the left shoulder zone 6cm back and the right shoulder zone only 3cm back"): the left
+// one, where the right hand slowing after a swing across the body drew the empty syringe instead of
+// transforming (18 times in that night's session), 6 cm back; the right one (the left hand's vial)
+// 3 cm. The back end stays where it was.
 inline constexpr float RadiusM = .24f;
+inline constexpr float AheadLeftM = -.03f; // (+.03 until 2026-12-21)
+inline constexpr float AheadRightM = .00f; // (+.03 until 2026-12-21)
+inline constexpr float BackEndM = .42f;    // behind the eyes (the capsule's far end: .03 + .45)
+inline constexpr float AheadM(bool left) {
+    return left ? AheadLeftM : AheadRightM;
+}
 struct Zone {
     Body::Vec3 centre{}, forward{0, 0, -1};
     float k{1};
+    float back{(BackEndM + AheadRightM)}; // the capsule's length behind `centre` (m, scaled)
 };
 inline Zone ZoneAt(Body::Vec3 head, Body::Vec3 forward, float scale, bool left) {
     Zone z{};
     z.k = std::isfinite(scale) ? std::clamp(scale, .6f, 1.5f) : 1.f;
     z.forward = forward;
     const Body::Vec3 right{-forward.z, 0, forward.x};
-    z.centre = head + right * ((left ? -.20f : .20f) * z.k) + forward * (.03f * z.k) +
+    z.centre = head + right * ((left ? -.20f : .20f) * z.k) + forward * (AheadM(left) * z.k) +
                Body::Vec3{0, -.20f * z.k, 0};
+    z.back = (BackEndM + AheadM(left)) * z.k;
     return z;
 }
 // The hand's distance from the zone's axis: inside below RadiusM * k.
 inline float Reach(const Zone& z, Body::Vec3 hand) {
-    const float back = std::clamp(-Body::Dot(hand - z.centre, z.forward), 0.f, .45f * z.k);
+    const float back = std::clamp(-Body::Dot(hand - z.centre, z.forward), 0.f, z.back);
     return Body::Length(hand - (z.centre - z.forward * back));
 }
 struct Input {

@@ -37,6 +37,7 @@
 #include "core/vr/arm_insect_pcm.h"
 #include "core/vr/shield_impact_pcm.h"
 #include "core/vr/cold_one_audio.h"
+#include "core/vr/coop_touch_audio.h"
 #include "core/vr/cold_one_smash_pcm.h"
 #include "core/vr/furnace_audio.h"
 #include "core/vr/bell_audio.h"
@@ -214,6 +215,7 @@ static void AudioOutputThread(std::shared_ptr<PortOut> port, const std::stop_tok
     VR::Whip::RecallAudioMixer whip_audio(VR::Whip::RecallClinkPcm(), VR::Whip::RecallClinkPcm(),
                                           0.48f, VR::Whip::CutterReelGain);
     bool whip_close = false;
+    VR::Coop::Touch::Mixer social_audio;
     VR::Quick::UseAudioMixer use_audio;
     VR::ToolEmptyAudio::Mixer tool_empty_audio;
     tool_empty_audio.SetPcm(VR::ToolEmptyAudio::Pcm()); // once, before the buffer loop
@@ -452,6 +454,9 @@ static void AudioOutputThread(std::shared_ptr<PortOut> port, const std::stop_tok
                                        port->format_info.is_float,
                                        VR::DodgeAudio::Mixer::Cue(VR::Bloodborne::IframesDuckCueNs()),
                                        now);
+                        social_audio.Mix(port->output_buffer, port->buffer_frames,
+                                         port->format_info.num_channels, port->sample_rate,
+                                         port->format_info.is_float, now);
                         smash_audio.Mix(port->output_buffer, port->buffer_frames,
                                         port->format_info.num_channels, port->sample_rate,
                                         port->format_info.is_float,

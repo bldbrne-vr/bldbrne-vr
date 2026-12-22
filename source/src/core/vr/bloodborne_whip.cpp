@@ -31,6 +31,7 @@
 #include "core/file_sys/fs.h"
 #include "core/vr/amygdalan_arm.h"
 #include "core/vr/amygdalan_hook.h"
+#include "core/vr/amygdalan_hunger.h"
 #include "core/vr/arm_ik.h"
 #include "core/vr/bb_weapons.h"
 #include "core/vr/bloodborne_layout.h"
@@ -60,6 +61,7 @@
 #include "core/vr/whip_input.h"
 #include "core/vr/whip_moves.h"
 #include "core/vr/whip_settings.h"
+#include "core/vr/cane_spin.h"
 #include "core/vr/whip_spin.h"
 
 namespace VR::Bloodborne {
@@ -483,6 +485,7 @@ struct HookState {
     bool forced_in{false}; // this frame: the trigger, the flick back or a recall pull (the trace)
     W::WristFlick flick{}; // the Beast Cutter's flick recall (core/vr/whip_flick.h)
     W::Payout payout{}; // the extension the swing's speed asks for
+    W::CaneSpin cane_spin{}; // the Threaded Cane spun overhead
     bool full{false};   // at the full payout (locked out)
     u32 locks{0};       // ... counted (the presenter's tick)
     u32 reels{0};       // reel-ins started (counted)
@@ -956,13 +959,18 @@ void KosBundleTick(u8* chr, bool kos_b, bool body_on) {
 // switch restarts it (a review, 2026-11-09: a flapping source wiped strokes mid-swing). False: no
 // head or view, or no controller for that long; the path reads the hand bone and his frame.
 bool KosSwingFrame(int xr_hand, s64 now, KosSwingHold& hold, W::PathFrame& pf) {
+    B::HandsSample hs{};
     B::Anchor at{};
-    if (!pf.head_ok || !B::LatestAnchor(at) || !at.valid) {
+    if (!B::LatestHands(hs) || !hs.head_valid || !B::LatestAnchor(at) || !at.valid ||
+        !B::IsFinite(hs.head_p) || !B::IsFinite(hs.head_q) || B::Dot(hs.head_q, hs.head_q) <= 0.5f) {
         return false;
     }
-    B::HandsSample hs{};
-    if (B::LatestHands(hs) && hs.head_valid && now >= hs.steady_ns &&
-        now - hs.steady_ns < 100 * Ms && B::IsFinite(hs.head_p) &&
+    // Use one snapshot for both the eye and controller, including during a transformation.
+    pf.eye = at.eye_world + B::TrackingToWorld(hs.head_p - at.head_k, at.base_yaw, at.world_scale);
+    pf.forward = B::TrackingToWorld(B::Rotate(B::Normalize(hs.head_q), {0.0f, 0.0f, -1.0f}),
+                                    at.base_yaw, 1.0f);
+    pf.head_ok = true;
+    if (now >= hs.steady_ns && now - hs.steady_ns < 100 * Ms &&
         hs.hand[xr_hand].position_valid && hs.hand[xr_hand].orientation_valid) {
         const B::TrackedHand& c = hs.hand[xr_hand];
         const B::Vec3 rel = c.p - hs.head_p;
@@ -977,6 +985,25 @@ bool KosSwingFrame(int xr_hand, s64 now, KosSwingHold& hold, W::PathFrame& pf) {
     }
     W::ReadFromView(pf, hold.rel, hold.line, at.base_yaw, at.world_scale);
     return true;
+}
+
+// Kos needs the idle pose before simulating its tendrils. While the transform owns the
+// bones, measure the controller only, never the animated grip or an uninitialized rest pose.
+void TrackKosOpening(W::CutterPath& path, bool& tracked, KosSwingHold& hold, int hand,
+                     s64 now, float dt, bool drive, s32 playing) {
+    if (drive && W::IsTransformClip(playing) && dt >= 0.0f && dt < 0.1f) {
+        W::PathFrame pf{};
+        pf.dt = dt;
+        pf.cap = 2.0f;
+        if (KosSwingFrame(hand, now, hold, pf)) {
+            if (!tracked) path.Reset();
+            tracked = true;
+            path.Step(pf, W::Kos::Lab());
+            return;
+        }
+    }
+    path.Reset();
+    tracked = false;
 }
 
 struct KosTendrilState {
@@ -1120,9 +1147,8 @@ bool KosBundleHook(u8* node) {
             }
             h.t[i].chain.ResetTo(pts.data(), 1.0f);
         }
-        // ... and the swing starts afresh (across the gap a hand's move read as one frame's swing).
-        h.path.Reset();
-        h.path_tracked = false;
+        TrackKosOpening(h.path, h.path_tracked, h.swing_hold, hand == 0 ? 1 : 0, now, dt,
+                        r.drive, playing);
         h.bundle.Reset();
         for (auto& t : h.t) {
             t.recoil.Reset();
@@ -1149,16 +1175,6 @@ bool KosBundleHook(u8* node) {
     pf.body_ok = hunter;
     pf.feet = feet;
     pf.facing = fwd;
-    B::HandsSample head{};
-    B::Anchor at{};
-    if (B::LatestHands(head) && head.head_valid && B::LatestAnchor(at) && at.valid &&
-        B::IsFinite(head.head_q) && B::Dot(head.head_q, head.head_q) > 0.5f) {
-        pf.eye =
-            at.eye_world + B::TrackingToWorld(head.head_p - at.head_k, at.base_yaw, at.world_scale);
-        pf.forward = B::TrackingToWorld(B::Rotate(B::Normalize(head.head_q), {0.0f, 0.0f, -1.0f}),
-                                        at.base_yaw, 1.0f);
-        pf.head_ok = true;
-    }
     // (A change of source restarts the path: one frame across two frames is no swing.)
     const bool tracked = KosSwingFrame(hand == 0 ? 1 : 0, now, h.swing_hold, pf);
     if (tracked != h.path_tracked) {
@@ -1838,6 +1854,7 @@ void PS4_SYSV_ABI WhipHook(u8* node) {
         if (g_log >= 1 && was_out != arm.Out())
             LOG_INFO(Core, "VR Arm motion: {} (controller {:.2f} m/s, trigger {})",
                      arm.Out() ? "out" : "folded", intent.arm_speed, lash);
+        bool automatic = false;
         if (arm_cached) {
             if (intent.arm_trigger == W::ArmTrigger::Unavailable) arm.DisarmCast();
             if (on_enemy) AmygdalanArm::AimTip(out, W::ApplyInverse(grip, hooked));
@@ -1863,6 +1880,26 @@ void PS4_SYSV_ABI WhipHook(u8* node) {
                     out[3].q = B::Normalize(out[3].q * B::AxisAngle({0,1,0}, angle));
                 }
             }
+            namespace A = ArmHunger;
+            if (idle && !closing && !arm.Out() && !recoil_frame && !wag_start &&
+                intent.arm_trigger == W::ArmTrigger::Open && intent.arm_speed < A::RestSpeed) {
+                A::ReachPose reach{};
+                A::Guard guard{};
+                const bool quick = A::reflex.Load(reach) && reach.start && now >= reach.start &&
+                                   now - reach.start < A::ReflexEnd && A::guard.Load(guard) &&
+                                   guard.player == reach.player && guard.since <= reach.start;
+                if ((quick || A::pose.Load(reach)) && reach.start &&
+                    reach.player == reinterpret_cast<u64>(r.chr)) {
+                    automatic = A::Animate(out, W::ApplyInverse(grip, reach.point),
+                                           now - reach.start, reach.curious, quick);
+                }
+                if (automatic && !reach.curious &&
+                    now - reach.start >= (quick ? A::ReflexStrike : A::Strike) &&
+                    now - reach.start <= (quick ? A::ReflexReturn : A::Return)) {
+                    (quick ? A::reflex_tip : A::contact).Store(
+                        {reach.start, now, W::Apply(grip, AmygdalanArm::TipOf(out))});
+                }
+            }
             arm_bones = {out[1], out[2], out[3]};
             {
                 CoopOwnBones own{}; // co-op: the other players pose their copy of the Arm with these
@@ -1885,14 +1922,15 @@ void PS4_SYSV_ABI WhipHook(u8* node) {
             static bool arm_have_tip = false;
             static s64 arm_fast_ns = 0;
             const B::Vec3 tip = W::Apply(grip, AmygdalanArm::TipOf(arm_cached ? out : clip));
-            const bool continuous = arm_have_tip && dt > 0.f && dt <= .1f && !recoil_frame &&
+            const bool continuous = !automatic && arm_have_tip && dt > 0.f && dt <= .1f && !recoil_frame &&
                                     B::LengthSq(tip - arm_tip) <= 2.25f;
             if (!continuous)
                 arm_fast_ns = 0; // tracking discontinuities and cosmetic snapback cannot hit
             else if (B::LengthSq(tip - arm_tip) >= ArmHurtTipMps * ArmHurtTipMps * dt * dt)
                 arm_fast_ns = now;
             arm_tip = tip;
-            arm_have_tip = B::IsFinite(tip);
+            // Neither the idle reach nor the move back to player control is a swing.
+            arm_have_tip = !automatic && B::IsFinite(tip);
             g_arm_out.Store({now, arm.Out(), arm_fast_ns, arm.Out() && !on_enemy, grip.t,
                              arm.Sagging() && !on_enemy && !recoil_frame,
                              arm.Casting() && straight_press && !on_enemy && !closing,
@@ -2009,6 +2047,10 @@ void PS4_SYSV_ABI WhipHook(u8* node) {
         }
     }
     if (!h.have_rest) {
+        if (r.variation == KosVariation) {
+            TrackKosOpening(h.path, h.kos_tracked, h.kos_hold, 1, now,
+                            h.clock.Step(pose_grip ? r.grip_ns : now), r.drive, playing);
+        }
         return;
     }
     // RestToBlade already corrects the Cane's simulated basis. Correct the animation's
@@ -2229,16 +2271,6 @@ void PS4_SYSV_ABI WhipHook(u8* node) {
         pf.body_ok = HunterFrame(r.chr, feet, fwd, left) && B::IsFinite(feet) && B::IsFinite(fwd);
         pf.feet = feet;
         pf.facing = fwd;
-        B::HandsSample head{};
-        B::Anchor at{};
-        if (B::LatestHands(head) && head.head_valid && B::LatestAnchor(at) && at.valid &&
-            B::IsFinite(head.head_q) && B::Dot(head.head_q, head.head_q) > 0.5f) {
-            pf.eye = at.eye_world + B::TrackingToWorld(head.head_p - at.head_k, at.base_yaw,
-                                                       at.world_scale);
-            pf.forward = B::TrackingToWorld(B::Rotate(B::Normalize(head.head_q), {0.0f, 0.0f, -1.0f}),
-                                            at.base_yaw, 1.0f);
-            pf.head_ok = true;
-        }
         // (The Kos Parasite's tendril and, since 2026-12-01, the Beast Cutter's chain. A change
         // of source restarts the path: one frame across two frames is no swing.)
         const bool tracked = KosSwingFrame(1, now, h.kos_hold, pf);
@@ -2315,6 +2347,7 @@ void PS4_SYSV_ABI WhipHook(u8* node) {
             pts[k] = W::Apply(grip, mod[r.chain[k]].t);
         }
         h.chain.ResetTo(pts.data(), 1.0f);
+        h.cane_spin.Reset();
         h.prev = grip;
         h.have_prev = true;
         h.payout.Reset();
@@ -2323,7 +2356,9 @@ void PS4_SYSV_ABI WhipHook(u8* node) {
         h.throw_left = 0.0f;
         h.meter = 0.0f;
         h.have_front = false;
-        h.path.Reset();
+        // StepDrive needs an actual swing to take over. Without the previous controller
+        // sample the measured speed would be zero on every frame of the transform.
+        h.path.FollowClip(r.drive && thrown && lab.on && lab.path_model, playing, h.kos_tracked);
         h.flick.Reset();
         h.recall_sound.Reset();
         W::PublishRecallAudio({}, false, 0, now);
@@ -2379,6 +2414,35 @@ void PS4_SYSV_ABI WhipHook(u8* node) {
     if (thrown && !kos) {
         h.cfg.spine = ws.cutter_spine;
         h.cfg.unfold = ws.cutter_unfold;
+    }
+    if (r.variation == 2200) {
+        // The Threaded Cane spun overhead flies lighter (core/vr/cane_spin.h). The eyes: the
+        // headset's, through the body's anchor.
+        W::CaneSpinInput in{};
+        in.dt = dt;
+        in.hand = grip.t;
+        in.weapon = B::Rotate(B::Normalize(grip.q), B::Normalize(h.rest[r.n - 1] - h.rest[0]));
+        B::Vec3 left{};
+        in.body_ok = HunterFrame(r.chr, in.feet, in.facing, left);
+        in.driven = r.drive && want;
+        B::HandsSample head{};
+        B::Anchor at{};
+        if (B::LatestHands(head) && head.head_valid && now - head.steady_ns < 100 * Ms &&
+            B::LatestAnchor(at) && at.valid && now - at.steady_ns < 100 * Ms) {
+            in.eye_y = (at.eye_world + B::TrackingToWorld(head.head_p - at.head_k, at.base_yaw,
+                                                          at.world_scale)).y;
+            in.eye_ok = true;
+        }
+        const float was = h.cane_spin.Weight();
+        const float spun = h.cane_spin.Step(in);
+        W::ApplyCaneSpin(lash ? spun : 0.0f, h.cfg);
+        if (g_log >= 1 && (was < 0.5f) != (spun < 0.5f)) {
+            LOG_INFO(Core, "VR whip: Threaded Cane: {} (the tip {:.1f} m/s, {:+.2f} m over the hand)",
+                     spun < 0.5f ? "the overhead spin is over" : "spun overhead: the light chain",
+                     h.chain.TipSpeed(), h.chain.Point(r.n - 1).y - grip.t.y);
+        }
+    } else {
+        h.cane_spin.Reset();
     }
     if (compact) { h.cfg.t_in = 0.18f; h.cfg.lock_closed = true; }
     h.cfg.release = W::ReleaseForSpeed(speed, pc.v_keep, h.cfg); // slow: the chain hangs

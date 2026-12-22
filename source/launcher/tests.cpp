@@ -5,6 +5,7 @@
 // LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR, offer your
 // changes under the same licence, and release any model trained on this file as it requires.
 #include "core.h"
+#include "first_run.h"
 #include "mods.h"
 #include "controls_guide.h"
 #include "core/vr/controls_view.h"
@@ -127,6 +128,37 @@ int main() {
         const auto root = fs::temp_directory_path() /
                           ("bbvr-launcher-test-" + std::to_string(GetCurrentProcessId()));
         fs::create_directories(root);
+        {
+            const Paths fresh{root / "first-run"};
+            fs::create_directories(fresh.User());
+            Check(FreshPlayerData(fresh.root), "an empty user folder is new");
+            {
+                // The frame rate follows the headset by default (90 when it cannot be read); a
+                // fixed rate picked by hand stays.
+                Check(Profile{}.follow_headset, "a new profile follows the headset");
+                Check(GameRefreshRate(true, 90, 0.0f) == 90 && GameRefreshRate(true, 90, 72.0f) == 72,
+                      "follow headset: its rate, else 90");
+                const Paths old{root / "old-profile"};
+                fs::create_directories(old.User());
+                Write(old.Profile(), "{\"refresh_hz\":90}");
+                Check(Profile::Load(old).follow_headset, "an old profile at 90 follows the headset");
+                Write(old.Profile(), "{\"refresh_hz\":72}");
+                Check(!Profile::Load(old).follow_headset, "an old hand-picked 72 stays fixed");
+                Write(old.Profile(), "{\"refresh_hz\":90,\"follow_headset\":false}");
+                Check(!Profile::Load(old).follow_headset, "an explicit fixed choice stays");
+            }
+            Check(VR::Ini::ValueOf(VR::Ini::ApplyEdits("", {NewPlayerDodge()}),
+                                  "dodge_iframes_extra") == "1", "one extra dodge frame");
+            Profile::Load(fresh); // Creates user/home. Check before this in the launcher.
+            Check(!FreshPlayerData(fresh.root), "save home alone survives a profile reset");
+            for (const auto &file : {"launcher.json", "user/vr.ini", "user/config.json",
+                                     "user/home/1000/save", "save_backups/slot"}) {
+                const auto data = root / "returning" / fs::path(file).filename();
+                fs::create_directories(data / "user");
+                Write(data / file, "");
+                Check(!FreshPlayerData(data), "prior data keeps the player's dodge setting");
+            }
+        }
         {
             // The install folder's copy of the launcher hands over to the updater
             // (install_root.h); the launcher in the current folder and any other copy run as
@@ -390,6 +422,32 @@ int main() {
         Check(VR::Ini::ValueOf(launch_ini, "laser") == "1" && launch_ini.starts_with("# mine\r\n"),
               "player keys and comments kept");
         Check(LaunchIni(launch_ini) == launch_ini, "renderer keys are idempotent");
+        Check(CodeDefault("coop_difficulty") == "1" && !CodeDefault("coop_shared_items"),
+              "Normal difficulty and no legacy shared pickup setting");
+        for (const char* key : {"coop_independent_drops", "coop_personal_treasures",
+                                "coop_shared_boss_progression"}) {
+            const auto disabled = LaunchIni(user_ini + key + "=0\r\ncoop_shared_items=1\r\n");
+            Check(CodeDefault(key) == "1" && VR::Ini::ValueOf(disabled, key) == "0" &&
+                      !VR::Ini::ValueOf(disabled, "coop_shared_items"),
+                  "personal loot defaults on, explicit opt-outs survive old configs");
+        }
+        for (const char* preset : {"0", "1", "2", "3"}) {
+            const auto custom = user_ini + "coop_boss_hp_pct=72\r\ncoop_enemy_hp_pct=30\r\n"
+                "coop_shared_items=1\r\ncoop_difficulty=" + preset + "\r\n";
+            const auto session = LaunchIni(custom);
+            Check(VR::Ini::ValueOf(session, "coop_difficulty") == preset &&
+                      !VR::Ini::ValueOf(session, "coop_shared_items") &&
+                      VR::Ini::ValueOf(session, "coop_boss_hp_pct") == "72" &&
+                      VR::Ini::ValueOf(session, "coop_enemy_hp_pct") == "30",
+                  "launch retires shared pickups and retains presets and Classic tuning");
+        }
+        {
+            const auto session = LaunchIni(user_ini + "coop_difficulty=0\r\n"
+                "coop_boss_hp_pct=300\r\ncoop_enemy_hp_pct=200\r\n");
+            Check(VR::Ini::ValueOf(session, "coop_boss_hp_pct") == "300" &&
+                      VR::Ini::ValueOf(session, "coop_enemy_hp_pct") == "200",
+                  "Classic health bonuses above 150 percent survive launch");
+        }
         {
             // The streaming mirror (Profile::stream_mirror): on writes every frame + the wide
             // view; off takes back only those values (a hand-set view stays).
@@ -1416,7 +1474,8 @@ int main() {
                   VR::Ini::ValueOf(dibr_ini, "ipd_mm") == "60" &&
                   VR::Ini::ValueOf(dibr_ini, "laser") == "1",
               "DIBR enables stereo and late warp, preserving player settings");
-        Check(LaunchIni(dibr_ini, StereoPreset::Dibr) == dibr_ini,
+        Check(LaunchIni(dibr_ini, StereoPreset::Dibr, profile.refresh_hz, profile.follow_headset,
+                        profile.stream_mirror) == dibr_ini,
               "DIBR configuration is idempotent");
         for (const auto *saved : {"1,0,1,1,1,0,1,100,80,85",
                                   "1,0,2,1,1,0,1,100,80,85",
@@ -1854,14 +1913,15 @@ int main() {
                   CodeDefault("height_base") == "hunter" &&
                   SameValue(*CodeDefault("ui_hud_scale_deg"), "0.042"),
               "the game's own defaults, in vr.ini's words");
-        // Co-op with friends (2026-12-10; four words from 2026-12-12): a made password reads out
-        // as four words and four digits, differs each time, and the name box keeps what the game
-        // takes.
+        // Generated group codes must fit the original Network menu and the VR keyboard.
         {
             const auto a = FriendsPassword(), b = FriendsPassword(), c = FriendsPassword();
-            const bool shaped = std::count(a.begin(), a.end(), ' ') == 4 && a.size() >= 16 &&
-                                std::isdigit(static_cast<unsigned char>(a.back()));
-            Check(shaped && !(a == b && b == c), "a made friends password is words and digits, new each time");
+            const auto fits = [](const std::string& code) {
+                return code.size() == 8 &&
+                       code.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789") == std::string::npos;
+            };
+            Check(fits(a) && fits(b) && fits(c) && !(a == b && b == c),
+                  "generated passwords fit Password Matching and vary");
             Check(FriendsName("Hunter One!") == "HunterOne" &&
                       FriendsName("a_very-long-name-12345") == "a_very-long-name" && FriendsName("") == "" &&
                       FriendsName("Ébrietas") == "brietas",
@@ -1892,6 +1952,9 @@ int main() {
         Check(!FogEnabled(std::nullopt, tier_bytes[0]) && FogEnabled(std::nullopt, tier_bytes[3]) &&
                   FogEnabled("true", tier_bytes[0]) && !FogEnabled("0", tier_bytes[3]),
               "Moon glow follows the pending Fog choice, including Auto");
+        Check(ParallaxEnabled(std::nullopt) && ParallaxEnabled("1") && ParallaxEnabled("true") &&
+                  !ParallaxEnabled("0") && !ParallaxEnabled("false"),
+              "Stone detail follows the pending Parallax choice, including its On default");
         Check(!CardDefault("laser", tier_bytes[3]), "ordinary settings keep their own defaults");
         // The legacy generated detail line by itself still lets the card choose enablement.
         const auto shadow_choice = [&](const std::string &ini, uint64_t bytes) {
@@ -1961,7 +2024,7 @@ int main() {
                  {"lamp_travel", "On"}, {"physical_levers", "On"}, {"physical_summon_bell", "On"},
                  {"holster_haptics", "On"}, {"shoulder_vial", "On"}, {"shoulder_switch", "On"},
                  {"aa_mode", "SMAA"}, {"lod_bias", "Performance"}, {"eye_adaptation", "On"},
-                 {"shadows_far", "Reduced"}, {"shadows_busy", "Off"}, {"raised_bricks", "On"},
+                 {"shadows_far", "Reduced"}, {"shadows_busy", "Off"}, {"raised_bricks", "On"}, {"stone_detail", "Off"},
                  {"body_cutaway", "Fade"}, {"tp_view_follows_pitch", "Off"}, {"body_comfort", "Off"},
                  {"height_base", "As the hunter"}, {"body_mode", "Full"}}) {
             const auto row = row_of(key);

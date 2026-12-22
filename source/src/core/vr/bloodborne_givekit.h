@@ -31,7 +31,27 @@
 // give_kit: 0 = off; 1 (or "kit") = the default kit; or a list "<id>[:<qty>],..." (goods ids;
 // ids >= 1000000 are weapons, given once if no weapon of that family is owned), which may include
 // "kit" to add the default kit.
+namespace VR::CoopPickup {
+struct Treasure;
+}
+
 namespace VR::Bloodborne {
+
+// Fixed supplies only. Both calls check the live hunter and the native shop capacity.
+bool SharedGoods(u8* module, u64 module_size, u8* player, u8* inventory,
+                 const CoopPickup::Treasure& supply, bool commit);
+
+// Repeatable non-native enemy supplies, validated against the same catalogue.
+bool SharedEnemyDrop(u8* module, u64 module_size, u8* player, u8* inventory,
+                     const CoopPickup::Treasure& supply, s32 quantity);
+
+// Fixed test reward only. Caller verifies both key sections and own-world state.
+bool SharedBossKey(u8* module, u64 module_size, u8* player, u8* inventory, u32 event, bool commit);
+bool PersonalGoodsFit(u8* module, u64 size, u32 item, s32 held, s32 quantity);
+
+// Game thread only, after validating the local debit and current inventory.
+[[nodiscard]] bool VialBagFull(u8* module);
+[[nodiscard]] bool RestoreSpentVial(u8* module, u8* egd);
 
 // The main player's update (site A, core/vr/bloodborne_heal.cpp). `module` = the eboot base.
 void GiveKitSiteA(u8* module, u8* player);

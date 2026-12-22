@@ -47,8 +47,12 @@
 // The pose may already carry part of the lean (the body build's UpperPos shift `s`, which moves
 // Spine01, Spine02, Head01 and the arms, by `shift_reach` of it; with body_posture=lean the trunk
 // lean `l`, the eye's move, which moves each of them by `lean_reach` times its LeanReach share of
-// it): that much is subtracted so each hurtbox ends at the vanilla animation body plus its profile
-// offset, whatever the visual body does. IK-owned arms already sit at the real controllers, which
+// it; the bent knees' hips move `h`, which moves the pelvis, the thighs and everything above by
+// `hips_reach` of it, and each knee's `k`, its calf by `knee_reach` of it): that much is
+// subtracted so each hurtbox ends at the vanilla animation body plus its profile offset, whatever
+// the visual body does. The knees are always cancelled in full (they are the look only), also
+// while the lean is off or fading and with `pelvis` off; the keyframe hook turns the thighs and
+// calves back to the animation's angle too (bloodborne_evasion.cpp). IK-owned arms already sit at the real controllers, which
 // carry your lean once: they only get the gain's extra ((gain - 1) of the profile), so the whole
 // body ends at gain times the lean.
 //
@@ -162,6 +166,36 @@ struct Vec3 {
     float x{}, y{}, z{};
 };
 
+// The keyframe hook's rotation math (the bent legs' turn back; Hamilton product, x y z w).
+struct Quat {
+    float x{}, y{}, z{}, w{1.0f};
+};
+inline Quat Mul(const Quat& a, const Quat& b) {
+    return {a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+            a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+            a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+            a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
+}
+// `t` (0..1) of the rotation q (the shorter way), normalised.
+inline Quat Partial(Quat q, float t) {
+    if (q.w < 0.0f) {
+        q = {-q.x, -q.y, -q.z, -q.w};
+    }
+    t = std::clamp(t, 0.0f, 1.0f);
+    const float n = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+    if (!(n > 1e-6f)) {
+        return {};
+    }
+    q = {q.x / n, q.y / n, q.z / n, q.w / n};
+    const float half = std::acos(std::clamp(q.w, -1.0f, 1.0f));
+    const float s = std::sin(half);
+    if (s < 1e-6f) {
+        return {};
+    }
+    const float k = std::sin(half * t) / s;
+    return {q.x * k, q.y * k, q.z * k, std::cos(half * t)};
+}
+
 struct Config {
     float gain{1.3f};           // hurtbox offset per meter of counted lean
     float max_m{0.40f};         // horizontal lean cap (before gain)
@@ -190,6 +224,11 @@ struct Config {
     // How much of the visual body's trunk lean reaches the hurtboxes (times LeanReach per body;
     // the head: measured 0.8 - 0.9).
     float lean_reach{0.85f};
+    // How much of the bent knees' hips move (body_solver.h knee_share: the pelvis, and the upper
+    // body with it, down and back) reaches the hurtboxes of the pelvis, the thighs and the upper
+    // body, and of each knee's move the calf's (measured in the mock, 2026-12-18).
+    float hips_reach{1.0f};
+    float knee_reach{1.0f};
 };
 
 struct Input {
@@ -205,11 +244,56 @@ struct Input {
     float wall_m{-1.0f};
     Vec3 pose_shift; // the UpperPos shift already in this frame's pose (world, m)
     Vec3 pose_lean;  // the eye's move by the trunk lean already in this frame's pose (world, m)
+    Vec3 pose_hips;  // the bent knees' hips move already in this frame's pose (world, m)
+    // ... and how much of the upper body's slide they took back (up; pose_shift is the slide
+    // without them, so the shift's own cancel is the duck's as before; world, m)
+    Vec3 pose_lift;
+    std::array<Vec3, 2> pose_knee{}; // each knee's move by them (left, right; world, m)
     float ik_left{}; // arm IK weights (0 = game animation, 1 = real controller)
     float ik_right{};
     // pose_shift and pose_lean are the look only (a kept hit or dodge): cancel them at full weight.
     bool look_only{false};
 };
+
+// An arm's IK weight (1: drawn at your real controller), 0 for every other body.
+inline float IkOf(size_t b, const Input& in) {
+    return IsLeftArm(b)    ? std::clamp(in.ik_left, 0.0f, 1.0f)
+           : IsRightArm(b) ? std::clamp(in.ik_right, 0.0f, 1.0f)
+                           : 0.0f;
+}
+
+// What the bent knees moved a body against the duck without them (the part that reaches it):
+// each knee's move for its calf; nothing for the feet (they stay where the animation has them);
+// the hips' move for the pelvis and the thighs (their hip ends); and for the bodies under UpperPos
+// the hips' move AND the upper body's slide the knees took back (`lift` up: the body without them
+// slid that much further down, of which the ragdoll follows shift_reach, FollowedShiftY). `shift`
+// is the slide the body would have without the knees. Units: `unit` per metre (1 = metres; the
+// keyframe hook calls it in game units).
+inline Vec3 KneesVector(size_t b, const Vec3& hips, const std::array<Vec3, 2>& knee,
+                        const Vec3& shift, const Vec3& lift, float hips_reach, float knee_reach,
+                        float shift_reach, float unit = 1.0f) {
+    if (b == L_Foot01 || b == R_Foot01) {
+        return {};
+    }
+    if (b == L_Calf01 || b == R_Calf01) {
+        const Vec3& k = knee[b == L_Calf01 ? 0 : 1];
+        const float r = std::max(knee_reach, 0.0f);
+        return {k.x * r, k.y * r, k.z * r};
+    }
+    const float r = std::max(hips_reach, 0.0f);
+    Vec3 v{hips.x * r, hips.y * r, hips.z * r};
+    if (UnderUpperPos(b)) {
+        const float s = std::max(shift_reach, 0.0f);
+        v.x += s * lift.x;
+        v.y += s * (FollowedShiftY(shift.y + lift.y, unit) - FollowedShiftY(shift.y, unit));
+        v.z += s * lift.z;
+    }
+    return v;
+}
+inline Vec3 KneesMove(size_t b, const Input& in, const Config& cfg) {
+    return KneesVector(b, in.pose_hips, in.pose_knee, in.pose_shift, in.pose_lift, cfg.hips_reach,
+                       cfg.knee_reach, cfg.shift_reach);
+}
 
 struct Output {
     std::array<Vec3, BodyCount> offset{}; // per-body hurtbox offset (world, m)
@@ -255,6 +339,12 @@ public:
             ResetLean();
             weight = 0.0f;
             look_w = 0.0f;
+            // The bent knees are the look only, whatever the lean does: cancelled always.
+            for (size_t b = 0; b < BodyCount; ++b) {
+                const Vec3 k = KneesMove(b, in, cfg);
+                const float c = 1.0f - IkOf(b, in);
+                out.offset[b] = {-k.x * c, -k.y * c, -k.z * c};
+            }
             return out;
         }
 
@@ -391,7 +481,12 @@ public:
         const float pivot = std::min(d, a);
         const float step = std::max(d - a, 0.0f);
         for (size_t b = 0; b < BodyCount; ++b) {
+            // The bent knees are the look only: cancelled at full weight, whatever the fades and
+            // the pelvis setting (an arm on IK sits at your controller: nothing to cancel).
+            const Vec3 knees = KneesMove(b, in, cfg);
+            const float knees_c = 1.0f - IkOf(b, in);
             if (b == Pelvis01 && !cfg.pelvis) {
+                out.offset[b] = {-knees.x * knees_c, -knees.y * knees_c, -knees.z * knees_c};
                 continue;
             }
             const float h = gain * (LeanWeight(b) * pivot + step);
@@ -418,8 +513,9 @@ public:
                      o.z + (real.z - o.z) * ik};
             }
             const float c = cw * (1.0f - ik);
-            out.offset[b] = {o.x * weight - comp.x * c, o.y * weight - comp.y * c,
-                             o.z * weight - comp.z * c};
+            out.offset[b] = {o.x * weight - comp.x * c - knees.x * knees_c,
+                             o.y * weight - comp.y * c - knees.y * knees_c,
+                             o.z * weight - comp.z * c - knees.z * knees_c};
         }
         return out;
     }

@@ -2587,6 +2587,11 @@ void Rasterizer::VrEndFrame(bool used_layer_scene) {
             namespace Scene = Shader::Optimization::LightShadow::SceneMaps;
             static_assert(VrScene::SlotCount == Scene::Slots);
             constexpr size_t SlotN = VrScene::SlotCount;
+            // Keep the position for reassociation, but stop tracing a moving torch's discarded
+            // positions after two missed frames. Both CPU and shader matching require SlotUsed.
+            constexpr u32 trail = 1u << 4; // reserved in the CPU history, ignored by shaders
+            static_assert(!(trail & (Scene::SlotUsed | Scene::SlotFresh | Scene::SlotHis | Scene::SlotHero)));
+            constexpr u32 occupied = Scene::SlotUsed | trail;
             std::array<VrScene::Lamp, SlotN> next{};
             std::array<u32, SlotN> next_flags{};
             std::array<u32, SlotN> next_age{};
@@ -2613,7 +2618,7 @@ void Rasterizer::VrEndFrame(bool used_layer_scene) {
                     const float dx = o.world[0] - cand[i].world[0], dy = o.world[1] - cand[i].world[1],
                                 dz = o.world[2] - cand[i].world[2];
                     const float d2 = dx * dx + dy * dy + dz * dz;
-                    if (!taken[j] && (vr_scene.flags[j] & Scene::SlotUsed) && d2 < best_d2 &&
+                    if (!taken[j] && (vr_scene.flags[j] & occupied) && d2 < best_d2 &&
                         std::abs(o.k - cand[i].k) <= Scene::KeepReachShare * o.k) {
                         best_d2 = d2;
                         best = s32(j);
@@ -2621,12 +2626,13 @@ void Rasterizer::VrEndFrame(bool used_layer_scene) {
                 }
                 if (best >= 0) {
                     next[best] = cand[i];
-                    next_flags[best] = Scene::SlotUsed;
-                    next_age[best] = std::min(vr_scene.age[best] + 1, 1u << 30);
+                    const bool waking = !(vr_scene.flags[best] & Scene::SlotUsed);
+                    next_flags[best] = waking ? Scene::SlotUsed | Scene::SlotFresh : Scene::SlotUsed;
+                    next_age[best] = waking ? 0 : std::min(vr_scene.age[best] + 1, 1u << 30);
                     taken[best] = placed[i] = true;
                     // Its resting spot (light_shadow.h AnchorHoldM): its shadows' place follows the
                     // lamp's over AnchorTauS and stays within `hold` of it; its reach the same.
-                    if (!cand[i].held && hold > 0.0f) {
+                    if (!waking && !cand[i].held && hold > 0.0f) {
                         const auto& was = vr_scene.chosen[best];
                         auto& lamp = next[best];
                         std::array<float, 3> spot{};
@@ -2649,19 +2655,49 @@ void Rasterizer::VrEndFrame(bool used_layer_scene) {
                 }
             }
             // A lamp not listed this frame (looked away from) keeps its slot LingerFrames: its cube
-            // stays warm, no blink when it comes back. One a draw listed past its range (a live
+            // stays warm unless it was a moving light's trail. One listed past its range (a live
             // switch to a shorter tier, a warp) keeps it too, with no shadow (its fade there).
             std::array<u32, SlotN> next_unseen{};
             std::array<bool, SlotN> lingering{};
             const u32 out_of_range = std::exchange(vr_scene.out_of_range, 0u);
             for (u32 j = 0; j < vr_scene.count; ++j) {
-                if (!taken[j] && (vr_scene.flags[j] & Scene::SlotUsed) && vr_scene.unseen[j] < Scene::LingerFrames) {
+                if (!taken[j] && (vr_scene.flags[j] & occupied) && vr_scene.unseen[j] < Scene::LingerFrames) {
                     next[j] = vr_scene.chosen[j];
                     if ((out_of_range >> j) & 1u) {
                         next[j].strength = 0.0f;
                     }
-                    next_flags[j] = Scene::SlotUsed;
-                    next_age[j] = std::min(vr_scene.age[j] + 1, 1u << 30);
+                    const auto& lamp = next[j];
+                    const auto distance2 = [&](const auto& pos) {
+                        const float x = lamp.world[0] - pos[0], y = lamp.world[1] - pos[1],
+                                    z = lamp.world[2] - pos[2];
+                        return x * x + y * y + z * z;
+                    };
+                    // Only classify on disappearance. Require motion and a nearby successor of
+                    // similar reach. Looking away from a fixture must leave its cube warm.
+                    bool abandoned = (vr_scene.flags[j] & trail) != 0;
+                    // Use the distance when last seen, even if the hunter has since moved.
+                    // Keep the hunter's torch warm even at arm's length.
+                    if (!vr_scene.unseen[j] && lamp.eye_m > 1.4f &&
+                        distance2(vr_scene.prev[j]) > 0.01f * 0.01f) {
+                        abandoned = std::any_of(cand.begin(), cand.begin() + n, [&](const auto& c) {
+                            return distance2(c.world) < 0.6f * 0.6f &&
+                                   std::abs(lamp.k - c.k) <= Scene::KeepReachShare * lamp.k;
+                        });
+                    }
+                    // Prewarm before a lamp can reverse into a discarded position. Allow two
+                    // fast torch steps (up to 0.6 m each) plus the draw lookup radius.
+                    constexpr float warm = 2.0f * 0.6f + Scene::SlotKeepM;
+                    next_flags[j] = abandoned ? trail : 0u;
+                    if (!abandoned || vr_scene.unseen[j] < 2 ||
+                        std::any_of(cand.begin(), cand.begin() + n, [&](const auto& c) {
+                            return distance2(c.world) < warm * warm;
+                        })) {
+                        next_flags[j] |= Scene::SlotUsed;
+                        if (!(vr_scene.flags[j] & Scene::SlotUsed)) {
+                            next_flags[j] |= Scene::SlotFresh;
+                        }
+                    }
+                    next_age[j] = (next_flags[j] & Scene::SlotFresh) ? 0 : std::min(vr_scene.age[j] + 1, 1u << 30);
                     next_unseen[j] = vr_scene.unseen[j] + 1;
                     taken[j] = lingering[j] = true;
                 }

@@ -144,6 +144,8 @@ bool ParseMeleeSetting(const std::string& key, const std::string& value) {
         s.regen_1213_seen = Flag(value);
     } else if (key == "large_790_seen") {
         s.large_790_seen = Flag(value);
+    } else if (key == "regen_1220_seen") {
+        s.regen_1220_seen = Flag(value);
     } else if (key == "melee_telegraph") {
         if (value != "heavy" && value != "all" && value != "off") {
             throw std::invalid_argument{"heavy, all or off expected"};
@@ -303,6 +305,7 @@ void WriteMeleeDefaults(std::ostream& out) {
         << "large_660_seen=1\n"
         << "regen_1213_seen=1\n"
         << "large_790_seen=1\n"
+        << "regen_1220_seen=1\n"
         << "# which swings the enemies can read and react to: heavy = a wind-up, a heavy, charged, "
            "long or wide\n# swing (a quick light flick never), all = every swing (as the game's "
            "own attacks), off = none\n"

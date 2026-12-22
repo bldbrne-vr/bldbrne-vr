@@ -615,6 +615,7 @@ private:
         u8 draw_need{NeedKeep};
         float pushed_depth{0.0f}; // what the last draw pushed
         float depth_m{0.0f};
+        float stone_detail{};
         u64 frame{1};
         u64 recheck_frame{0};
         u64 poll_frame{0};

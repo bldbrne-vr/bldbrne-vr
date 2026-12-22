@@ -467,7 +467,8 @@ struct SwingDetector {
     template <typename ChordFn>
     Result Update(bool valid, V3 v, float own_speed, float world_speed, V3 p, V3 fwd_flat, float dt,
                   const Stroke* cur, ChordFn&& chord, bool clutchless = false,
-                  float stab_speed = StabSpeed, float min_travel = MinTravel) {
+                  float stab_speed = StabSpeed, float min_travel = MinTravel,
+                  bool scrape_ready = false) {
         // A recovery stroke (Stroke::recovery) is not yet a swing: keep measuring while the hand
         // stays fast; it may still speed up to a strike.
         const bool recovery = cur != nullptr && cur->recovery;
@@ -563,7 +564,12 @@ struct SwingDetector {
             ignored_stroke = stroke;
             return Result::Ignored;
         }
-        if (v.y > 0.75f * speed) {
+        // A rising cut out of a primed scrape can peak almost vertically. Require
+        // the blade to have swept forward and the hand to still be going forward.
+        // A simple lift, a retraction and all ordinary wind-ups remain excluded.
+        if (v.y > 0.75f * speed &&
+            !(scrape_ready && ch.strike_like && ch.db.z < -0.1f &&
+              v.x * fwd_flat.x + v.z * fwd_flat.z > 0.2f * speed)) {
             reason = "upward";
             ignored_stroke = stroke;
             return Result::Ignored;
@@ -585,7 +591,7 @@ class Classifier {
 public:
     // Call once per XR frame, also while the weapon is not drawn (the rest pose must be known
     // when it is drawn).
-    Output Update(const Input& in, const Config& cfg) {
+    Output Update(const Input& in, const Config& cfg, bool scrape_ready = false) {
         Output out{};
         if (have_t && in.t <= t_prev) {
             return out;
@@ -662,7 +668,7 @@ public:
         det.rejudge = cfg.rejudge;
         const auto result = det.Update(
             pos_ok, v_rel, Length(v_own), Length(in.v), p_rel, fwd_flat, dtx, cur_ptr,
-            [this] { return Chord(); }, cfg.clutchless, cfg.stab_speed, cfg.min_travel);
+            [this] { return Chord(); }, cfg.clutchless, cfg.stab_speed, cfg.min_travel, scrape_ready);
 
         // C. Arbiter.
         const Stroke* decided = nullptr;

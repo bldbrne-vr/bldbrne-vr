@@ -1141,7 +1141,7 @@ void BumpHeightPass(IR::Program& program, const RuntimeInfo& runtime_info) {
                  info.pgm_hash, parallax_why);
         return skip("a layered material whose first layer cannot move alone");
     }
-    // The program's bump map, for the per-draw class (VrPushData::bump_depth / bump_scale).
+    // The program's bump map, for the per-draw class (VrPushData::bump_depth).
     const u32 bump_handle = bump->Arg(0).U32();
     if ((bump_handle & 0xffffu) < 0xffu) {
         info.vr_bump_image = static_cast<u8>(bump_handle & 0xffffu);

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstring>
 #include <iostream>
 
 #include <magic_enum/magic_enum.hpp>
@@ -60,11 +61,12 @@ fs::path SaveInstance::MakeDirSavePath(OrbisUserServiceUserId user_id, std::stri
 
 uint64_t SaveInstance::GetMaxBlockFromSFO(const PSF& psf) {
     const auto vec = psf.GetBinary(std::string{SaveParams::SAVEDATA_BLOCKS});
-    if (!vec.has_value()) {
+    if (!vec || vec->size() != sizeof(uint64_t)) {
         return OrbisSaveDataBlocksMax;
     }
-    auto value = vec.value();
-    return *(uint64_t*)value.data();
+    uint64_t blocks;
+    std::memcpy(&blocks, vec->data(), sizeof(blocks));
+    return blocks;
 }
 
 fs::path SaveInstance::GetParamSFOPath(const fs::path& dir_path) {
@@ -148,6 +150,10 @@ void SaveInstance::SetupAndMount(bool read_only, bool copy_icon, bool ignore_cor
     if (mounted) {
         UNREACHABLE_MSG("Save instance is already mounted");
     }
+    if (fs::exists(save_path / Backup::RestoreWork)) {
+        throw fs::filesystem_error("Interrupted restore", save_path,
+                                   std::make_error_code(std::errc::io_error));
+    }
     this->exists = fs::exists(param_sfo_path); // check again just in case
     if (!exists) {
         CreateFiles();
@@ -163,20 +169,21 @@ void SaveInstance::SetupAndMount(bool read_only, bool copy_icon, bool ignore_cor
         }
         exists = true;
     } else {
-        std::optional<fs::filesystem_error> err;
         if (!ignore_corrupt && fs::exists(corrupt_file_path)) {
-            err = fs::filesystem_error("Corrupted save data", corrupt_file_path,
-                                       std::make_error_code(std::errc::illegal_byte_sequence));
-        } else if (!param_sfo.Open(param_sfo_path)) {
-            err = fs::filesystem_error("Failed to read param.sfo", param_sfo_path,
-                                       std::make_error_code(std::errc::illegal_byte_sequence));
-        }
-        if (err.has_value()) {
             if (dont_restore_backup) {
-                throw err.value();
+                throw fs::filesystem_error("Corrupted save data", corrupt_file_path,
+                                           std::make_error_code(std::errc::illegal_byte_sequence));
             }
-            if (Backup::Restore(save_path)) {
+            if (!read_only && Backup::Restore(save_path, Backup::RestoreMode::OnMount)) {
                 return SetupAndMount(read_only, copy_icon, ignore_corrupt, true);
+            }
+        }
+        if (!param_sfo.Open(param_sfo_path)) {
+            // A damaged descriptor alone must not roll back newer character data.
+            // Recover only the metadata, and publish it on a successful writable unmount.
+            if (!Backup::Detail::ReadBackupMetadata(save_path, param_sfo)) {
+                SetupDefaultParamSFO(param_sfo, dir_name, game_serial);
+                param_sfo.AddBinary(std::string{SaveParams::SAVEDATA_BLOCKS}, max_blocks, true);
             }
         }
     }
@@ -198,21 +205,29 @@ void SaveInstance::SetupAndMount(bool read_only, bool copy_icon, bool ignore_cor
     this->read_only = read_only;
 }
 
-void SaveInstance::Umount() {
+bool SaveInstance::Umount() {
     if (!mounted) {
         UNREACHABLE_MSG("Save instance is not mounted");
-        return;
+        return false;
     }
     mounted = false;
-    const bool ok = param_sfo.Encode(param_sfo_path);
-    if (!ok) {
-        throw fs::filesystem_error("Failed to write param.sfo", param_sfo_path,
-                                   std::make_error_code(std::errc::permission_denied));
+    // Always release the mount, even on a failed flush. Leave the recovery marker
+    // in place and let the caller skip the backup instead of throwing on teardown.
+    const auto mount = g_mnt->GetMount(mount_point);
+    bool ok = mount && !mount->save_failed.load();
+    if (ok && !read_only) {
+        ok = param_sfo.Encode(param_sfo_path);
+        if (ok) {
+            std::error_code ec;
+            fs::remove(corrupt_file_path, ec);
+            ok = !ec;
+        }
     }
-    param_sfo = PSF();
-
-    fs::remove(corrupt_file_path);
+    if (!ok) {
+        LOG_ERROR(Lib_SaveData, "Could not finish save on {}", mount_point);
+    }
     g_mnt->Unmount(save_path, mount_point);
+    return ok;
 }
 
 void SaveInstance::CreateFiles() {

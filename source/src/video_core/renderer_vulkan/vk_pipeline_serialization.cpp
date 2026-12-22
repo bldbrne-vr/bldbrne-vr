@@ -122,6 +122,11 @@ static u32 ShaderBinaryVersionOf(const Shader::RuntimeInfo& runtime_info) {
                     (runtime_info.vr_ambient_occlusion & lamp_mask) == lamp_mask
                 ? 0x1000'0000u
                 : 0u) ^
+           // Only map variants with the live detail branch need the new binary.
+           // Its strength is a push constant and never changes this version.
+           (fragment && (runtime_info.vr_composite_light & Shader::RuntimeInfo::VrBumpGaps)
+                ? 0x0810'0000u
+                : 0u) ^
            Shader::EyeSpec::ExperimentWord();
 }
 

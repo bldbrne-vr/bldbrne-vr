@@ -230,6 +230,13 @@ struct StageSpecialization {
             return false;
         }
 
+        // VR passes can add resources to only some variants. Counts also determine
+        // where the image bits start, even when a particular buffer is unbound.
+        if (buffers.size() != other.buffers.size() || images.size() != other.images.size() ||
+            samplers.size() != other.samplers.size()) {
+            return false;
+        }
+
         if (bitset.none() && other.bitset.none()) {
             return info->MatchesBindingStart(start, other.start);
         }

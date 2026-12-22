@@ -12,10 +12,12 @@
 #include <SDL3/SDL.h>
 
 #include "common/logging/log.h"
+#include "common/singleton.h"
 #include "core/emulator_settings.h"
 #include "core/libraries/kernel/time.h"
 #include "core/libraries/system/userservice.h"
 #include "core/user_settings.h"
+#include "core/vr/coop_flat_assist.h"
 #include "core/vr/vr_session.h"
 #include "input/controller.h"
 
@@ -98,13 +100,40 @@ int GameController::ReadStates(State* states, int states_num) {
 
 void GameController::Button(OrbisPadButtonDataOffset button, bool is_pressed) {
     std::lock_guard lock{m_state_mutex};
-    m_state.OnButton(button, m_layers.PhysicalButton(static_cast<u32>(button), is_pressed));
-    PushStateLocked();
+    const u32 bit = static_cast<u32>(button);
+    const bool was_down = (m_layers.phys_buttons & bit) != 0;
+    bool shown = m_layers.PhysicalButton(bit, is_pressed);
+    u64 report_time = 0;
+    // Capture only a new physical press, before queuing any reports. Historical reads
+    // must never replay a hidden hold, even after leaving range or changing targets.
+    auto& assist = VR::FlatAssist::channel;
+    if (button == OrbisPadButtonDataOffset::Triangle) {
+        if (m_deferred_triangle ||
+            (is_pressed && !was_down && assist.WantsPad() && m_state.connected &&
+             this == (*Common::Singleton<GameControllers>::Instance())[0] &&
+             VR::FlatAssist::ReadPad(!m_layers.inj_buttons, m_layers.phys_buttons,
+                                     m_layers.phys_axes) == VR::FlatAssist::Input::Held)) {
+            if (!is_pressed) {
+                report_time = Libraries::Kernel::sceKernelGetProcessTime();
+            }
+            shown = VR::FlatAssist::PhysicalTriangle(
+                assist, m_deferred_triangle, is_pressed, was_down, (m_layers.inj_buttons & bit) != 0,
+                VR::FlatAssist::Now(), report_time);
+        }
+    } else if (m_deferred_triangle && is_pressed) {
+        assist.Interrupt(VR::FlatAssist::ReadPad(true, m_layers.phys_buttons, m_layers.phys_axes));
+    }
+    m_state.OnButton(button, shown);
+    PushStateLocked(report_time);
 }
 
 void GameController::Axis(Input::Axis axis, int value, bool smooth) {
     std::lock_guard lock{m_state_mutex};
     const auto shown = m_layers.PhysicalAxis(std::to_underlying(axis), value);
+    if (m_deferred_triangle) {
+        VR::FlatAssist::channel.Interrupt(
+            VR::FlatAssist::ReadPad(true, m_layers.phys_buttons, m_layers.phys_axes));
+    }
     if (!shown) {
         return; // the presenter drives it: the gamepad's shows when it lets go
     }
@@ -113,9 +142,17 @@ void GameController::Axis(Input::Axis axis, int value, bool smooth) {
     PushStateLocked(timestamp);
 }
 
-void GameController::InjectButton(OrbisPadButtonDataOffset button, bool is_pressed) {
+void GameController::InjectButton(OrbisPadButtonDataOffset button, bool is_pressed, bool menu) {
     std::lock_guard lock{m_state_mutex};
-    m_state.OnButton(button, m_layers.InjectButton(static_cast<u32>(button), is_pressed));
+    bool shown = m_layers.InjectButton(static_cast<u32>(button), is_pressed, menu);
+    if (is_pressed && VR::FlatAssist::channel.WantsPad() &&
+        this == (*Common::Singleton<GameControllers>::Instance())[0]) {
+        VR::FlatAssist::channel.Cancel();
+    }
+    if (m_deferred_triangle && button == OrbisPadButtonDataOffset::Triangle) {
+        shown = is_pressed; // injected release cannot uncover a suppressed physical hold
+    }
+    m_state.OnButton(button, shown);
     PushStateLocked();
 }
 
@@ -216,6 +253,11 @@ void GameController::ConnectController(SDL_Gamepad* pad) {
 
 void GameController::DisconnectController() {
     std::lock_guard lock{m_state_mutex};
+    if (VR::FlatAssist::channel.WantsPad() &&
+        this == (*Common::Singleton<GameControllers>::Instance())[0]) {
+        VR::FlatAssist::channel.Cancel();
+    }
+    m_deferred_triangle = false;
     m_states_queue.Clear();
     m_sdl_gamepad = nullptr;
     m_gamepad_type.store(SDL_GAMEPAD_TYPE_UNKNOWN, std::memory_order_relaxed);
@@ -259,6 +301,7 @@ void GameController::PushStateLocked(u64 timestamp) {
     m_state.time = timestamp;
     m_state.touch_time_since_held_down =
         m_touch_down_timestamp == 0 ? 0 : timestamp - m_touch_down_timestamp;
+    m_state.sources = m_layers.ButtonSources();
     m_states_queue.Push(m_state);
 }
 

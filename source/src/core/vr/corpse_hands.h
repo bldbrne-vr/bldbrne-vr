@@ -55,14 +55,24 @@ constexpr int MaxParts = 64;
     return seen > 0 && now >= seen && now - seen <= 100'000'000;
 }
 
-// PlayerGameData stores Strength in the range 1..99. Missing or invalid stats use the base grip.
-constexpr float HoldForce(int strength) {
+// The Amygdalan Arm's pull on a hooked enemy by Strength (N; core/vr/amygdalan_hook.h), and the bare
+// hands' own until 2026-12-21. PlayerGameData stores Strength in the range 1..99. Missing or invalid
+// stats use the base grip.
+constexpr float HookForce(int strength) {
     constexpr float base = 720.0f;
     if (strength < 1 || strength > 99) return base;
     if (strength >= 40) return 1380.0f + 20.0f * (std::min(strength, 42) - 40);
     const float progress = (std::max(strength, 10) - 10) / 30.0f;
     // Half linear, half quadratic: each early level helps, later ones add more.
     return base + 330.0f * progress * (1.0f + progress);
+}
+// The bare hands' on a corpse: stronger from the start, the same at the end and the same shape
+// between (the user, 2026-12-21: "higher values from the get go and keep the current scaling and
+// have it reach the same value at the end - but it should be much stronger for lower levels").
+constexpr float HoldForce(int strength) {
+    constexpr float from = 1000.0f; // (720 until then)
+    const float top = HookForce(99), was = HookForce(0);
+    return top - (top - HookForce(strength)) * (top - from) / (top - was);
 }
 
 struct Config {

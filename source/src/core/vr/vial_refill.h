@@ -51,6 +51,19 @@ constexpr std::optional<VialRestPlan> PlanVialRest(std::optional<int> carried,
     return VialRestPlan{take, grant, *carried + take + grant, *stored - take};
 }
 
+// Both guest stacks use the same storage-only rule. Re-read each side
+// after the native transfer. An ambiguous result must stop the whole refill.
+template <class Transfer, class Verify>
+bool GuestRest(std::optional<int> carried, std::optional<int> stored, int room,
+               Transfer transfer, Verify verify) {
+    const auto plan = PlanVialRest(carried, stored, room, false, 0);
+    if (!plan || plan->carried_after > 99)
+        return false;
+    if (plan->take && !transfer(plan->take))
+        return false;
+    return verify(plan->carried_after, plan->stored_after);
+}
+
 // low_bullet_refill sets the minimum carried Quicksilver Bullets after storage replenishment.
 // Zero disables the free top-up.
 inline constexpr int MinBulletsWhenLow = 0;

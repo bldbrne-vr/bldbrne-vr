@@ -21,6 +21,15 @@ struct PadLayers {
 
     std::uint32_t phys_buttons{0};
     std::uint32_t inj_buttons{0};
+    std::uint32_t menu_buttons{0};
+    // Only the low 16 bits contain item, direction and menu-close buttons.
+    // Snapshot both sources under the same lock as the queued button state.
+    struct Report {
+        std::uint16_t menu{}, physical{};
+    };
+    [[nodiscard]] Report ButtonSources() const {
+        return {static_cast<std::uint16_t>(menu_buttons), static_cast<std::uint16_t>(phys_buttons)};
+    }
     std::array<int, Axes> phys_axes{128, 128, 128, 128, 0, 0};
     std::array<bool, Axes> inj_axis{};
     // Left-handed play's gameplay (the VR presenter, SetMirrorX): the gamepad's and the keyboard's
@@ -61,7 +70,8 @@ struct PadLayers {
         }
         return Shown(axis, value);
     }
-    bool InjectButton(std::uint32_t bit, bool pressed) {
+    bool InjectButton(std::uint32_t bit, bool pressed, bool menu = false) {
+        menu_buttons = pressed && menu ? menu_buttons | bit : menu_buttons & ~bit;
         inj_buttons = pressed ? inj_buttons | bit : inj_buttons & ~bit;
         return pressed || (phys_buttons & bit) != 0;
     }

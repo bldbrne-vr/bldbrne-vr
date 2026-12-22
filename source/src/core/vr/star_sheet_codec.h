@@ -8,16 +8,16 @@
 #include "core/vr/star_sheet.h"
 
 namespace VR::StarSheet {
-// The area's effect archive (as the game ships it: the retail DCX container) with the star sheet
+// `sheet`'s area effect archive (as the game ships it: the retail DCX container) with the sheet
 // sized to `fit`; empty, when it is not that archive or its effect is not the retail one. Packed
 // fast (level 1): it is made while the area loads and only ever read from memory.
-inline Bytes Build(View file, const Fit& fit) {
+inline Bytes Build(View file, const Sheet& sheet, const Fit& fit) {
     const auto dcx = EbrietasEffect::Container(file);
     if (!dcx) {
         return {};
     }
     auto raw = EbrietasEffect::Unpack(file);
-    if (!raw || !Patch(*raw, fit)) {
+    if (!raw || !Patch(*raw, sheet, fit)) {
         return {};
     }
     mz_ulong size = mz_compressBound(static_cast<mz_ulong>(raw->size()));

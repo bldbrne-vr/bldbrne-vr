@@ -240,6 +240,10 @@ bool FogEnabled(const std::optional<std::string> &choice, uint64_t dedicated_byt
     return VR::CardTier::For(VR::CardTier::Of(dedicated_bytes)).fog_banks;
 }
 
+bool ParallaxEnabled(const std::optional<std::string> &choice) {
+    return !choice || *choice == "1" || *choice == "true";
+}
+
 std::optional<std::string> CodeDefault(const std::string &key) {
     // core/vr/vr_session.h, two_hand_grip.h, body_settings.h and quick_settings.h (2026-10-31);
     // foveation: core/vr/graphics_settings.h (-1, Auto: on where the card supports it).
@@ -299,11 +303,16 @@ std::optional<std::string> CodeDefault(const std::string &key) {
             // Online, Flat Screen
             {"coop_boss_hp_pct", std::to_string(s.coop_boss_hp_pct)},
             {"coop_enemy_hp_pct", std::to_string(s.coop_enemy_hp_pct)},
+            {"coop_difficulty", std::to_string(s.coop_difficulty)},
+            {"coop_independent_drops", flag(s.coop_independent_drops)},
+            {"coop_personal_treasures", flag(s.coop_personal_treasures)},
+            {"coop_shared_boss_progression", flag(s.coop_shared_boss_progression)},
             {"coop_seamless", flag(s.coop_seamless)},
             {"coop_allow_joins", flag(s.coop_allow_joins)},
             {"flat_fps", std::to_string(s.flat_fps)},
             {"melee_stamina_pct", std::to_string(VR::Melee::MeleeSettings{}.stamina_pct)},
             {"dodge_iframes_extra", std::to_string(s.dodge_iframes_extra)},
+            {"truthful_soulslike", flag(s.truthful_soulslike)},
             // Extras
             {"first_person", std::to_string(s.first_person)},
             {"cinematic", flag(s.cinematic)},
@@ -331,6 +340,7 @@ std::optional<std::string> CodeDefault(const std::string &key) {
             {"shadows_far", s.shadows_far_reduced ? "reduced" : "full"},
             {"shadows_busy", flag(s.shadows_busy)},
             {"raised_bricks", flag(s.raised_bricks)},
+            {"stone_detail", flag(s.stone_detail.Load())},
             {"frame_overlap", flag(s.frame_overlap)},
             // You
             {"body_cutaway", flag(b.body_cutaway)},
@@ -723,8 +733,8 @@ const RowNote Notes[]{
      "quicksilver bullets ammo free refill death respawn lamp rest empty farm difficulty off",
      VR::Lamps::DefaultBulletsWhenLow},
     {"iframes",
-     "Extra invincibility after a quickstep or roll, in 1/30 s frames (off by default). "
-     "Backsteps get none.",
+     "Extra invincibility after a quickstep or roll, in 1/30 s frames. New players start "
+     "with +1 frame. Reset selects Off. Backsteps get none.",
      "dodge roll quickstep invincibility frames iframes"},
     {"attack_stamina",
      "Light swings cost this share of the game's stamina (80% by default). Strong swings always "
@@ -816,6 +826,10 @@ const RowNote Notes[]{
      "takes a moment to show). Not set: by your graphics card's memory (AO from 10 GB, bounce "
      "from 13.8 GiB).",
      "ambient occlusion ao gtao bounce gi global illumination lighting"},
+    {"stone_detail",
+     "Adds fine surface grain to nearby stonework and fades it with distance. Requires "
+     "Parallax. May add shimmer on wet paving. Off by default. Applies immediately.",
+     "stone detail grain stonework bricks masonry texture"},
     {"raised_bricks",
      "On: brick walls, big stone blocks and roof tiles get real depth. Their joints sink and "
      "darken, and each eye sees them from its own side, so they look built rather than painted. "

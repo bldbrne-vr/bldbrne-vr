@@ -455,6 +455,10 @@ void AppendLaser(std::vector<DrawItem>& out, const Mat4& world_from_aim, const L
 void AppendArrow(std::vector<DrawItem>& out, const Mat4& world_from_nock, float length_m,
                  float alpha = 1.0f);
 
+// A single soft highlight on the solved blade, moving from heel to tip as the scrape primes.
+void AppendLudwigGlint(std::vector<DrawItem>& out, Vec3 base, Vec3 tip, bool greatsword,
+                       float progress, float fade);
+
 // A spark (core/vr/sparks.h): a streak glowing `color` (linear rgb) at `alpha`, brightest and
 // `radius_m` thick at its `head`, fading out back to its `tail` (the laser's beam, additive).
 // A soft, palm-sized halo aligned with the handle at the off-hand contact.

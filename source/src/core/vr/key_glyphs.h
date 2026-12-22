@@ -126,6 +126,59 @@ inline constexpr std::array<Glyph, Glyphs.size()> MirroredGlyphs = [] {
     return out;
 }();
 
+// The physical control (as the right-handed menu layout presses it) behind each of Glyphs, in its
+// order: the menu branch's slots. Menu (OPTIONS) has none of its own badge (≡ for every family).
+inline constexpr std::array<Thumbs::Control, Glyphs.size()> GlyphControls{{
+    Thumbs::Control::A,        // ✕
+    Thumbs::Control::B,        // ○
+    Thumbs::Control::GripL,    // □
+    Thumbs::Control::GripR,    // △
+    Thumbs::Control::TriggerL, // L1
+    Thumbs::Control::TriggerR, // R1
+    Thumbs::Control::ClickL,   // L3
+    Thumbs::Control::ClickR,   // R3
+    Thumbs::Control::ClickL,   // L2 (held)
+    Thumbs::Control::ClickR,   // R2 (held)
+    Thumbs::Control::X,        // the touchpad's left half (tapped)
+    Thumbs::Control::X,        // its right half (held)
+    Thumbs::Control::Menu,     // OPTIONS
+}};
+
+// Glyphs named as the controllers in your hands print them (Thumbs::Badge), where your hands
+// press them (`mirror`: left-handed play, the other hand's control). The shapes stay: a disc for a
+// tap of a face button or a stick click, a pill for a grip, a trigger or a hold. Touch gives
+// exactly Glyphs (MirroredGlyphs with `mirror`).
+inline constexpr std::array<Glyph, Glyphs.size()> MenuGlyphs(Thumbs::Printed printed, bool mirror) {
+    std::array<Glyph, Glyphs.size()> out = Glyphs;
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        if (out[i].shape == Shape::Menu) {
+            continue;
+        }
+        const Thumbs::Control c = GlyphControls[i];
+        out[i].text = Thumbs::Badge(mirror ? Thumbs::Mirrored(c) : c, printed);
+    }
+    return out;
+}
+
+// One character (a letter or a symbol such as ×), in UTF-8: drawn at the single letter's size.
+constexpr bool OneCharacter(const char* text) {
+    if (text == nullptr || text[0] == '\0') {
+        return false;
+    }
+    int starts = 0;
+    for (const char* p = text; *p != '\0'; ++p) {
+        if ((static_cast<unsigned char>(*p) & 0xC0) != 0x80) {
+            ++starts;
+        }
+    }
+    return starts == 1;
+}
+
+// How large a symbol is drawn against a letter (Thumbs::BadgeScale: ○ □ △ fill more of the em).
+inline float SymbolScale(const char* text) {
+    return Thumbs::BadgeScale(text);
+}
+
 // An Xbox pad's buttons instead (a gamepad play style with an Xbox or other non-PlayStation pad
 // connected at the start: bloodborne_vrtile.cpp): the face buttons' letters in the Xbox colours, the
 // bumpers, triggers and stick clicks in the game's own gold (its L1 / L3), so they sit with its
@@ -264,10 +317,11 @@ inline std::vector<u8> Draw(const Glyph& g, const GameText::GameFont* font, int 
             return {};
         }
         // Two letters on a disc (LS, RS) a size down, as the game's own L3.
-        const float em = (g.shape == Shape::Pill                         ? 14.0f
-                          : g.text[0] != '\0' && g.text[1] != '\0' ? 15.0f
-                                                                     : 19.0f) *
-                         s;
+        // (PS VR2's shapes: the font's ○ and □ fill their em, its △ nearly; × is letter-sized.)
+        const float em = (g.shape == Shape::Pill   ? 14.0f
+                          : !OneCharacter(g.text) ? 15.0f
+                                                  : 19.0f) *
+                         SymbolScale(g.text) * s;
         GameText::Line line;
         if (!GameText::RasterizeLine(*font, g.text, em, g.shape == Shape::Pill ? 0.4f * s : 0.0f,
                                      2, line) ||
@@ -716,7 +770,8 @@ inline Glyph XboxHudGlyph(const HudGlyph& h) {
 // those blocks keep the game's texels): the gameplay layout's buttons (`swap`: swap_sticks), or with
 // `xbox` an Xbox pad's. `written` counts them; the returned text lists what was refused ("" = all).
 inline std::string ApplyHud(std::span<u8> tpf, const GameText::GameFont* font, bool swap,
-                            int& written, bool xbox = false, bool mirror = false) {
+                            int& written, bool xbox = false, bool mirror = false,
+                            Thumbs::Printed printed = Thumbs::Printed::Touch) {
     written = 0;
     std::string why;
     const auto refuse = [&why](const HudGlyph& h, const char* reason) {
@@ -737,10 +792,11 @@ inline std::string ApplyHud(std::span<u8> tpf, const GameText::GameFont* font, b
             refuse(h, "not the HUD's BC7 atlas");
             continue;
         }
-        // (`mirror`: left-handed play, the button where your hand presses it.)
+        // (`mirror`: left-handed play, the button where your hand presses it; `printed`: its
+        // name on the controllers in your hands.)
         const Glyph g = xbox ? XboxHudGlyph(h)
                              : Glyph{h.texture, Shape::Disc,
-                                     Thumbs::LabelFor(h.logical, swap, mirror)};
+                                     Thumbs::BadgeFor(h.logical, swap, mirror, printed)};
         // The game's discs fill their cells: ours too (26 texels across in a 32-texel icon).
         const std::vector<u8> badge =
             Draw(g, font, static_cast<int>(h.size), (static_cast<float>(h.size) - 0.5f) / 26.0f);

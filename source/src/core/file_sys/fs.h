@@ -51,6 +51,8 @@ public:
         bool read_only;
         std::vector<std::shared_ptr<IBackend>> backends;
         size_t first_game_backend{}; // skip all mod overlays
+        // Sticky for this mount only. Never promote a failed save to the next backup.
+        mutable std::atomic_bool save_failed{};
     };
 
     enum class HostPathType {

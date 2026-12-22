@@ -995,7 +995,7 @@ void EmitContext::DefinePushDataBlock() {
         MemberName(struct_type, VrPushData::MotionIndex, "vr_motion_params");
         MemberName(struct_type, VrPushData::MotionIndex + 1, "vr_motion_positions");
         MemberName(struct_type, VrPushData::BumpDepthIndex, "vr_bump_depth");
-        MemberName(struct_type, VrPushData::BumpDepthIndex + 1, "vr_bump_scale");
+        MemberName(struct_type, VrPushData::StoneDetailIndex, "vr_stone_detail");
         MemberDecorate(struct_type, VrPushData::CutNearIndex, spv::Decoration::Offset,
                        VrPushData::CutNearOffset);
         MemberDecorate(struct_type, VrPushData::CutScaleIndex, spv::Decoration::Offset,
@@ -1014,7 +1014,7 @@ void EmitContext::DefinePushDataBlock() {
                        VrPushData::MotionOffset + 8u);
         MemberDecorate(struct_type, VrPushData::BumpDepthIndex, spv::Decoration::Offset,
                        VrPushData::BumpOffset);
-        MemberDecorate(struct_type, VrPushData::BumpDepthIndex + 1, spv::Decoration::Offset,
+        MemberDecorate(struct_type, VrPushData::StoneDetailIndex, spv::Decoration::Offset,
                        VrPushData::BumpOffset + 4u);
     }
     push_data_block = DefineVar(struct_type, spv::StorageClass::PushConstant);

@@ -50,6 +50,11 @@ enum class Family : std::uint8_t {
     Sprayer,      // Rosmarinus, Flamesprayer (1800, 1810)
 };
 
+constexpr bool CanSeverHead(Family f) {
+    return f == Family::Pistol || f == Family::Repeating || f == Family::Blunderbuss ||
+           f == Family::Rifle || f == Family::Piercing || f == Family::Gatling;
+}
+
 inline const char* FamilyName(Family f) {
     switch (f) {
     case Family::None:
@@ -180,10 +185,29 @@ inline std::optional<AttachFrame> AttachOf(std::int32_t attach) {
     }
     for (const Body::C0000::DummyPoly* d :
          {&sk->left_gun, &sk->left_gun2, &sk->left_gun3, &sk->left_gun4}) {
-        if (d->id == attach) {
-            return AttachFrame{d->id, {d->forward[0], d->forward[1], d->forward[2]},
-                               {d->up[0], d->up[1], d->up[2]}};
+        if (d->id != attach) {
+            continue;
         }
+        Vec3 forward{d->forward[0], d->forward[1], d->forward[2]};
+        Vec3 up{d->up[0], d->up[1], d->up[2]};
+        // The Church Cannon's 350 hangs on L_Forearm, not L_Weapon (its frame is in the forearm's
+        // axes, about 170 degrees turned from the weapon bone's): taken into L_Weapon's through the
+        // reference pose, where it lies exactly on the Cannon's 348. Read as L_Weapon axes it shot
+        // almost straight up, about 46 degrees off the drawn barrel (mock, 2026-12-20).
+        const auto b = static_cast<std::size_t>(d->bone);
+        const auto w = static_cast<std::size_t>(Body::C0000::L_Weapon);
+        if (b != w) {
+            if (b >= sk->model.size()) {
+                return std::nullopt;
+            }
+            const auto q_of = [](const Body::C0000::Transform& t) {
+                return Body::Normalize(Quat{t.q[0], t.q[1], t.q[2], t.q[3]});
+            };
+            const Quat to_weapon = Body::Conjugate(q_of(sk->model[w])) * q_of(sk->model[b]);
+            forward = Body::Rotate(to_weapon, forward);
+            up = Body::Rotate(to_weapon, up);
+        }
+        return AttachFrame{d->id, forward, up};
     }
     return std::nullopt;
 }

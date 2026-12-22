@@ -10,6 +10,7 @@
 #include "core/libraries/pad/pad_errors.h"
 #include "core/user_settings.h"
 #include "core/vr/bloodborne_menu.h"
+#include "core/vr/coop_flat_assist.h"
 #include "core/vr/lamp_channel.h"
 #include "core/vr/menu_exit_input.h"
 #include "core/vr/pad_menu.h"
@@ -28,6 +29,7 @@
 namespace Libraries::Pad {
 
 static_assert(static_cast<u32>(OrbisPadButtonDataOffset::Cross) == VR::PagePad::Bit::Cross &&
+              static_cast<u32>(OrbisPadButtonDataOffset::Triangle) == VR::PagePad::Bit::Triangle &&
               static_cast<u32>(OrbisPadButtonDataOffset::Circle) == VR::PagePad::Bit::Circle &&
               static_cast<u32>(OrbisPadButtonDataOffset::L1) == VR::PagePad::Bit::L1 &&
               static_cast<u32>(OrbisPadButtonDataOffset::R1) == VR::PagePad::Bit::R1 &&
@@ -397,8 +399,11 @@ int PS4_SYSV_ABI scePadOutputReport() {
 }
 
 int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num,
-                  const Input::PadLayers::Physical& physical) {
+                  const Input::PadLayers::Physical& physical, bool assist_pad) {
     if (num > 0 && !states[0].connected) {
+        if (assist_pad) {
+            VR::FlatAssist::channel.Cancel();
+        }
         pData[0] = {};
         pData[0].orientation = {0.0f, 0.0f, 0.0f, 1.0f};
         pData[0].connected = false;
@@ -464,7 +469,7 @@ int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num,
     // a menu is a gameplay press after it (core/vr/menu_exit_input.h PadHold: a grip down as
     // the Options grid closed was a Blood Vial). A button the gamepad holds too is the
     // gamepad's, as ever.
-    u32 menu_drop = 0;
+    VR::MenuInput::PadHold::Reports reports;
     {
         using Hold = VR::MenuInput::PadHold;
         static std::mutex menu_hold_mutex;
@@ -474,7 +479,7 @@ int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num,
         const u32 muted_was = menu_hold.muted;
         const int since = menu_hold.since;
         const bool menu_now = VR::Bloodborne::MenuOpenNow();
-        menu_drop = menu_hold.Step(menu_now, injected) & ~physical.buttons;
+        reports = menu_hold.BeginRead(menu_now, injected, physical.buttons, states, num);
         if ((menu_hold.muted & ~muted_was) != 0) {
             LOG_INFO(Lib_Pad, "VR menu: buttons {:#x} (items, D-pad) down {} of the game's pad reads "
                               "after a press that can close its menu{}: not shown to the game "
@@ -487,7 +492,7 @@ int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num,
             LOG_INFO(Lib_Pad, "VR menu: the game's menu closed {} pad reads after the last press "
                               "that can close one (-1: none; item buttons stay hidden {} reads); "
                               "held through the close and kept from the game until let go: {:#x}",
-                     since, Hold::QuietReads, menu_drop);
+                     since, Hold::QuietReads, reports.drop);
         }
     }
     for (int i = 0; i < num; i++) {
@@ -547,6 +552,8 @@ int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num,
             pData[i].analogButtons = {};
             pData[i].touchData = {};
         }
+        const auto sources = states[i].sources;
+        const u32 menu_drop = reports.Filter(sources.menu, sources.physical);
         if (menu_drop != 0) {
             pData[i].buttons &= ~static_cast<OrbisPadButtonDataOffset>(menu_drop);
             if (menu_drop & VR::PagePad::Bit::L2) {
@@ -587,6 +594,15 @@ int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num,
             pData[i].buttons &= ~OrbisPadButtonDataOffset::Options;
         }
     }
+    if (assist_pad) {
+        const bool available = !gamepad_input_intercepted && !lamp_owns && !flat_lamp_drop &&
+                               !page_has_pad && !VR::IsEnabled() && !injected &&
+                               VR::Bloodborne::FlatGameplayMenuClosed();
+        const auto input = VR::FlatAssist::ReadPad(available, physical.buttons, physical.axes);
+        // Only the newest delivered report gets the tap. A repeated or empty read
+        // cannot replay it, and nothing is inserted into the controller's history.
+        VR::FlatAssist::Deliver(VR::FlatAssist::channel, input, VR::FlatAssist::Now(), pData, num);
+    }
     // The press edges of the Cross the game gets (its interact): the co-op host's own lamp opens
     // on one (core/vr/lamp_channel.h CountInteract). Never one the lamp or a page holds.
     {
@@ -617,7 +633,9 @@ int PS4_SYSV_ABI scePadRead(s32 handle, OrbisPadData* pData, s32 num) {
     auto& controller = *it->second;
     std::array<Input::State, ORBIS_PAD_MAX_DATA_NUM> states;
     const int ret_num = controller.ReadStates(states.data(), num);
-    return ProcessStates(pData, states.data(), ret_num, controller.Physical());
+    const bool assist_pad = VR::FlatAssist::channel.WantsPad() &&
+                            &controller == (*Common::Singleton<GameControllers>::Instance())[0];
+    return ProcessStates(pData, states.data(), ret_num, controller.Physical(), assist_pad);
 }
 
 int PS4_SYSV_ABI scePadReadBlasterForTracker() {

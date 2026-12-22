@@ -80,7 +80,7 @@ struct Row {
     bool next_load{false};          // applies at the next load of an area (the help line says so)
 };
 
-enum class ButtonAction : unsigned char { None, ShowControls, Defaults, AcceptGraphics, RestartGraphics, SoftSave, ClearSoftSave, FreeCamera };
+enum class ButtonAction : unsigned char { None, ShowControls, Defaults, AcceptGraphics, RestartGraphics, SoftSave, ClearSoftSave, Regroup, FreeCamera };
 
 struct Button {
     const char* label{nullptr}; // nullptr = no button there
@@ -236,7 +236,7 @@ inline const std::vector<Row>& Rows() {
                      {{"On", {"1", nullptr}}, {"Off", {"0", nullptr}}},
                      0, 10, 1, nullptr, "", 0, 1.0f, true});
         r.push_back({"friends_password", "Password",
-                     "Friends who type the same password find each other. Select it to type.",
+                     "Any length works. Up to 8 letters or digits also syncs to Network.",
                      Widget::Text, {"friends_password", nullptr}, {}, 0, 10, 1, "Not set"});
         // core/vr/bloodborne_seamless.cpp AllowJoinsTick (the user, 2026-12-13: "a checkbox that
         // says 'allow connections' and then ON any player using their bell + password can join").
@@ -608,6 +608,10 @@ inline const std::vector<Row>& Rows() {
                        {"raised_bricks", nullptr},
                        {{"Off", {"0", nullptr}}, {"On", {"1", nullptr}}}};
             r.push_back(bricks);
+            r.push_back({"stone_detail", "Stone detail",
+                         "Adds fine grain to nearby masonry. Requires Parallax. Off by default.",
+                         Widget::Choice, {"stone_detail", nullptr},
+                         {{"Off", {"0", nullptr}}, {"On", {"1", nullptr}}}});
         }
         r.push_back({"cinematic_look", "Tone mapping",
                      "Deeper blacks and a film curve on the game's colors. 0 is the game's look.",
@@ -862,7 +866,7 @@ inline const std::vector<Row>& Rows() {
                       {"Strong", {"1", "2"}},
                       {"Strongest", {"1", "3"}}}});
         r.push_back({"two_handed", "Two-handed controls",
-                     "Optimized: the stick transforms, the left trigger grabs (hold, or toggle).",
+                     "In Optimized mode, click the right stick to transform. Grab with left trigger, or left grip on the Burial Blade. Left trigger dashes with the scythe.",
                      Widget::Choice, {"two_hand_optimized_controls", "two_hand_trigger_hold"},
                      {{"Original", {"0", nullptr}}, // the default
                       {"Optimized, hold", {"1", "1"}},
@@ -894,11 +898,11 @@ inline const std::vector<Row>& Rows() {
                      Widget::Choice, {"two_hand_guide", nullptr},
                      {{"On", {"1", nullptr}}, {"Off", {"0", nullptr}}}});
         r.push_back({"two_hand_optimized_controls", "Two-handed optimized controls",
-                     "Off (default): existing {button:B}/{button:Y} controls. On: stick transforms; left trigger grabs (Hold or Toggle); each grip slides its own hand, including past the other; release to catch. The front hand after a slide leads, as with {button:B}. Right trigger handles specials. Unsupported two-handed swings deal half damage. Bow controls stay unchanged.",
+                     "Off keeps {button:B}/{button:Y} controls. When enabled, click the right stick to transform, grab with left trigger and slide with the grips. Right trigger handles specials. The Burial Blade grabs with left grip and dashes with left trigger. Unsupported two-handed swings deal half damage. Bow controls stay unchanged.",
                      Widget::Choice, {"two_hand_optimized_controls", nullptr},
                      {{"Off", {"0", nullptr}}, {"On", {"1", nullptr}}}});
         r.push_back({"two_hand_trigger_hold", "Two-hand attachment",
-                     "Optimized controls only. Hold (default): squeeze left trigger near the handle to grab, release to let go. Toggle: press to grab, again to release. Your own weapons do not clash while attached. Bow controls are unchanged.",
+                     "Optimized controls only. Use left trigger near the handle, or left grip on the Burial Blade. Hold to grab and release to let go. In Toggle mode press once to grab and again to release. Your weapons do not clash while attached. Bow controls are unchanged.",
                      Widget::Choice, {"two_hand_trigger_hold", nullptr},
                      {{"Hold", {"1", nullptr}}, {"Toggle", {"0", nullptr}}}});
         r.push_back({"two_hand_swing_hum", "Swing feel",
@@ -1005,17 +1009,16 @@ inline const std::vector<Tab>& Tabs() {
                      {{{"Rendering", "Shadows"},
                        {RowIndex("foveation"), RowIndex("native_turn_warp"), RowIndex("shadows_far"),
                         RowIndex("shadows_busy"), -1}},
-                      // New graphics (2026-11-10, the user): the lighting this mod adds; since
-                      // 2026-11-11 the reflections too (water and wet streets off by default).
-                      // (0.9.6: the user's five rows, in his order.)
-                      {{"Shadows & fog", "Light & water"},
+                      // New graphics has five slots. Wetness sits beside Parallax on Film look.
+                      {{"Shadows & fog", "Light & stone"},
                        {RowIndex("new_shadows"), RowIndex("new_fog"), RowIndex("moon_glow"),
-                        RowIndex("new_ambient"), RowIndex("reflections")}},
+                        RowIndex("new_ambient"), RowIndex("stone_detail")}},
                       // Film look (2026-11-11, the user's polish list): the grade and the tone
-                      // map's highlights, both live.
-                      {{"Tone", "Depth & eyes"},
-                       {RowIndex("cinematic_look"), -1, RowIndex("raised_bricks"),
-                        RowIndex("eye_adaptation"), -1}}},
+                      // map's highlights, both live. Eye adaptation is exposure, so it sits under
+                      // Tone; each header names only the rows below it.
+                      {{"Tone", "Depth & wetness"},
+                       {RowIndex("cinematic_look"), RowIndex("eye_adaptation"),
+                        RowIndex("raised_bricks"), RowIndex("reflections"), -1}}},
                      {"Image & color", "Performance", "New graphics", "Film look"}});
         // Upscaling: pending until ACCEPT, applied by SAVE AND RESTART; one page, never more.
         t.push_back({"Upscaling",
@@ -1037,7 +1040,7 @@ inline const std::vector<Tab>& Tabs() {
         t.push_back({"Co-op",
                      {"Friends", nullptr},
                      {RowIndex("friends_coop"), RowIndex("friends_password"), -1, -1, -1},
-                     {},
+                     {"Regroup with host", "Guests only. Retry failed travel or move beside your host in this area. Both hunters need clear ground away from other characters.", ButtonAction::Regroup},
                      defaults});
         t.push_back({"Save", {"Soft save", nullptr}, {-1, -1, -1, -1, -1},
                      {"Soft save", "Solo only. Replace your soft save. Using a lantern clears it.", ButtonAction::SoftSave},
@@ -1312,6 +1315,8 @@ inline bool Enabled(const Row& row, Store& store) {
     if (id == "native_turn_warp")
         return store.Get("native_turn_available") != "0" && store.Get("snap_turn_deg") == "0" &&
                (store.Get("late_warp_motion") != "0" || store.Get("native_turn_motion_forced") == "1");
+    if (id == "stone_detail" && store.Get("raised_bricks") == "0")
+        return false;
     if (row.widget == Widget::ReadOnly || FogRequiresMoonGlow(row, store))
         return false;
     // A gamepad play style sets it (core/vr/play_style.h): shown, locked. A row of two settings
@@ -1487,6 +1492,8 @@ inline std::string RowHelp(const Row& row, Store& store) {
     const std::string_view id = row.id != nullptr ? row.id : "";
     if (id == "upscale_focus" && store.Get("upscale_focus_live_path") == "0")
         help = "Your choice is saved. Live preview needs native stereo with whole-frame DLSS or FSR active.";
+    if (id == "stone_detail" && store.Get("raised_bricks") == "0")
+        help = "Enable Parallax under Film look to use Stone detail. Your preference is saved.";
     if (id == "native_turn_warp" && !Enabled(row, store)) {
         if (store.Get("native_turn_available") == "0")
             help = "Unavailable in this session. Requires native stereo with unmirrored eyes.";
@@ -1763,7 +1770,8 @@ inline Change Defaults(const Tab& tab, Store& store) {
         // a locked Smooth stick turning choice back to Off (else a saved On would wake up the
         // next time a Smooth speed is picked, after a reset).
         const std::string_view id = row.id;
-        if (id == "moon_glow" || id == "native_turn_warp" || Enabled(row, store))
+        if (id == "moon_glow" || id == "native_turn_warp" || id == "stone_detail" ||
+            Enabled(row, store))
             enabled.push_back(r);
     }
     for (const int r : enabled) {
@@ -1853,7 +1861,7 @@ struct Hover {
 
 // What the page asks of its owner.
 // EditText: A (or the pointer) on a text row: the owner opens the keyboard for it (TextRow()).
-enum class Action : unsigned char { None, Close, ShowControls, RestartGraphics, SoftSave, ClearSoftSave, FreeCamera, EditText };
+enum class Action : unsigned char { None, Close, ShowControls, RestartGraphics, SoftSave, ClearSoftSave, Regroup, FreeCamera, EditText };
 
 struct State {
     int tab{0};
@@ -2014,7 +2022,11 @@ public:
     }
 
     Action Confirm() {
-        if (!state.notice.empty()) {
+        const auto button = state.focus == FocusLeftButton    ? CurrentTab().left.action
+                            : state.focus == FocusRightButton ? CurrentTab().right.action
+                                                              : ButtonAction::None;
+        // The runtime replaces the notice only when it accepts a new request.
+        if (!state.notice.empty() && (state.confirm || button != ButtonAction::Regroup)) {
             state.notice.clear();
             dirty = true;
         }
@@ -2036,8 +2048,9 @@ public:
             return Action::None;
         }
         if (state.focus == FocusLeftButton || state.focus == FocusRightButton) {
-            const Button& b = state.focus == FocusLeftButton ? CurrentTab().left : CurrentTab().right;
-            switch (b.action) {
+            switch (button) {
+            case ButtonAction::Regroup:
+                return Action::Regroup;
             case ButtonAction::SoftSave:
                 return Action::SoftSave;
             case ButtonAction::ClearSoftSave:
@@ -2184,7 +2197,8 @@ public:
     // The trigger pressed with the ray on the page (`fraction`: along a slider's bar).
     Action Click(float fraction = 0.0f) {
         const Hover h = state.hover;
-        if (!state.notice.empty()) {
+        // Button clicks go through Confirm(), just like gamepad presses.
+        if (!state.notice.empty() && h.target != Target::ButtonLeft && h.target != Target::ButtonRight) {
             state.notice.clear();
             dirty = true;
         }

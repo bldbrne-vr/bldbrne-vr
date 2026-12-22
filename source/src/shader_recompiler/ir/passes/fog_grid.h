@@ -371,7 +371,13 @@ inline constexpr u32 BlastVec4 = LampSoftVec4 + 1;
 inline constexpr u32 BlastVec4s = 4;
 // Continuous blend centre, independent of the snapped texture origin in WorldVec4.
 inline constexpr u32 WorldCenterVec4 = BlastVec4 + BlastVec4s * MaxBlasts;
-inline constexpr u32 ParamVec4s = WorldCenterVec4 + 1;
+// The torch held up (core/vr/torch_fog.h): its flame's trail through the stir field: how many
+// places, 1 / r^2, the churn's share, the longest stretch^2 | each place (x, z), its share now, 0;
+// the newest first.
+inline constexpr u32 TorchPoints = 9;
+inline constexpr u32 TorchVec4 = WorldCenterVec4 + 1;
+inline constexpr u32 TorchVec4s = 1 + TorchPoints;
+inline constexpr u32 ParamVec4s = TorchVec4 + TorchVec4s;
 inline constexpr u32 ParamDwords = ParamVec4s * 4;
 
 // The moon's shadow in the mist (live keys lighting.grid_contrast, lighting.grid_lit): the mist's

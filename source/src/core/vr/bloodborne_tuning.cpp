@@ -6,7 +6,10 @@
 // https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
 // and meet the conditions of the licence you choose.
 
-#include "core/vr/coop_pose.h"
+#include "core/vr/coop_boss.h"
+#include "core/vr/coop_health.h"
+#include "core/vr/coop_stagger.h"
+#include "core/memory.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -20,10 +23,13 @@
 #include <xbyak/xbyak.h>
 
 #include "common/logging/log.h"
+#include "common/render_diagnostic.h"
 #include "core/vr/bloodborne_deflect.h"
 #include "core/vr/bloodborne_gun.h"
+#include "core/vr/rifle_spear.h"
 #include "core/vr/bloodborne_melee.h"
 #include "core/vr/bloodborne_headshot.h"
+#include "core/vr/boss_target.h"
 #include "core/vr/bloodborne_push.h"
 #include "core/vr/bloodborne_ragdoll.h"
 #include "core/vr/bloodborne_seamless.h"
@@ -33,6 +39,7 @@
 #include "core/vr/body_channel.h"
 #include "core/vr/dual_blade_lean.h"
 #include "core/vr/bow.h"
+#include "core/vr/gun_aim.h"
 #include "core/vr/health_bonus.h"
 #include "core/vr/outgoing_damage.h"
 #include "core/vr/hit_direction.h"
@@ -105,12 +112,14 @@ constexpr size_t IsMainPlayerLeaEnd = 17;
 constexpr u64 WorldChrManRva = 0x553E878;
 
 constexpr u32 OffsetMainPlayer = 0x60;  // WorldChrMan -> main PlayerIns*
+constexpr u64 CoopEnemyInsVtableRva = 0x538EBC0; // (as bloodborne_melee.cpp)
 constexpr u32 OffsetSpEffects = 0x1C8;  // PlayerIns -> SpEffect manager*
 constexpr u32 OffsetChrModules = 0x3B0; // PlayerIns -> modules, +0x20 = ChrDataModule
 constexpr u32 OffsetDataModule = 0x20;
 constexpr u32 OffsetPlayerGameData = 0x3C0;
 constexpr u32 OffsetHp = 0xF8;
 constexpr u32 OffsetMaxHp = 0xFC;
+static_assert(OffsetMaxHp == OffsetHp + sizeof(s32));
 constexpr u32 OffsetBaseMaxHp = 0x100;
 constexpr u32 OffsetTrackMaxHp = 0x104;
 constexpr u32 OffsetPgdMaxHp = 0x18;
@@ -134,30 +143,47 @@ std::unique_ptr<Xbyak::CodeGenerator> g_code;
 
 // HP bonus (the stub reads g_hp_mult through its address).
 float g_hp_mult = 1.0f;
+// Arcade mode as g_hp_mult has it: a switch keeps the health's share (PlanHealthChange keep_share).
+bool g_hp_arcade = false;
 
-// Co-op (TRIAL): while every player in the session runs this build, the enemies' most health is
-// raised through the same product (the user, 2026-12-08: bosses +66%, the others +44%). The stub
+// Co-op: while every player supports the HP hello, maximum health is raised through the
+// same product (defaults: bosses +66%, the others +44%). The stub
 // looks at g_coop_hp_on alone (0: nothing more); the table is the pose tick's (CoopEnemyHpTick).
 alignas(8) std::atomic<u32> g_coop_hp_on{0};
-constexpr size_t CoopHpMax = 1024;
-// Publish the guest address and its percentage together. A concurrent table refresh
-// cannot pair one enemy's address with a different entry's multiplier.
-constexpr u64 CoopAddressMask = (u64{1} << 48) - 1;
-std::array<std::atomic<u64>, CoopHpMax> g_coop_hp_entries{};
-std::atomic<u32> g_coop_hp_count{0};
-std::atomic<u64> g_coop_hp_calls{0}, g_coop_hp_asked{0};
+Coop::HpRates g_coop_rates;
+Coop::Boss::PartRates g_part_rates; // pose thread only, cleared before every 2 Hz scan
 
-float PS4_SYSV_ABI CoopEnemyHpMult(u64 manager) {
-    g_coop_hp_asked.fetch_add(1, std::memory_order_relaxed);
-    const u32 n = std::min<u32>(g_coop_hp_count.load(std::memory_order_acquire), CoopHpMax);
-    for (u32 i = 0; i < n; ++i) {
-        const u64 entry = g_coop_hp_entries[i].load(std::memory_order_relaxed);
-        if ((entry & CoopAddressMask) == manager) {
-            g_coop_hp_calls.fetch_add(1, std::memory_order_relaxed);
-            return 1.0f + static_cast<float>(entry >> 48) / 100.0f;
+// Same active SpEffect node layout and skip mask as bloodborne_held.cpp.
+// Ambiguous or malformed chains are unsafe to normalize during a phase change.
+Coop::NativePartyHp NativeCoopHp(const u8* manager) {
+    using Native = Coop::NativePartyHp;
+    if (!Plausible(manager))
+        return Native::Unknown;
+    auto result = Native::None;
+    auto* node = Read<u8*>(manager + 0x08);
+    for (unsigned i = 0; i < 512 && Plausible(node); ++i) {
+        if (!(Read<u32>(node + 0x1c) & 0x800C0003)) {
+            const auto id = Read<s32>(node + 0x40);
+            if (id == 7500 || id == 7501) {
+                const auto* row = Read<const u8*>(node + 0x48);
+                if (result != Native::None || !Plausible(row, 4))
+                    return Native::Unknown;
+                result = Coop::NativeEffect(id, Read<float>(row + 0x10));
+            }
         }
+        node = Read<u8*>(node + 0x58);
     }
-    return 1.0f;
+    return node ? Native::Unknown : result;
+}
+
+float PS4_SYSV_ABI CoopEnemyHpMult(u64 manager, u64 caller, float product) {
+    const auto rate = g_coop_rates.Find(manager);
+    if (!rate)
+        return 1.0f;
+    const bool part = rate->normalize && Coop::Boss::IsPartCaller(caller - reinterpret_cast<u64>(g_base));
+    return rate->Multiplier(product, part, [manager] {
+        return NativeCoopHp(reinterpret_cast<const u8*>(manager));
+    });
 }
 std::atomic<u64> g_hp_calls{0};
 MaxHpRateFn g_max_hp_rate = nullptr; // trampoline into the original
@@ -168,6 +194,7 @@ bool g_hp_autotest = false;
 // Off-hand damage.
 float g_offhand_mult = 1.0f;
 bool g_offhand_installed = false;
+bool g_flat_damage_only = false;
 int g_offhand_log = 0;
 bool g_offhand_dry = false;
 std::atomic<u64> g_hits_player{0};
@@ -183,6 +210,7 @@ std::atomic<s64> g_taken_ns{0};
 // The main player's bullets that hit another character with damage (the presenter's hit ticks):
 // his left-hand gun's (hand -2 with a behaviour id) and his thrown items' (no behaviour id).
 std::atomic<u32> g_gun_hits{0};
+std::atomic<u32> g_spray_hits{0};
 std::atomic<u32> g_thrown_hits{0};
 
 using Clock = std::chrono::steady_clock;
@@ -332,12 +360,21 @@ void NoteHitDirection(u8* res, u8* player, u8* attacker) {
 }
 
 void PS4_SYSV_ABI OffhandDamageHook(u8* res, u8* saved_ymm, u8* attacker) {
+    if (g_flat_damage_only && !Coop::CurrentDifficulty().damage)
+        return;
     u8* const player = MainPlayer();
     if (player == nullptr) {
         return;
     }
     float* const damage = reinterpret_cast<float*>(saved_ymm + 32); // xmm1, low lane
     u8* const target = Read<u8*>(res + ResTarget);
+    if (target == player) {
+        const auto policy = Coop::CurrentDifficulty();
+        if (policy.damage && Plausible(attacker) && Read<u8*>(attacker) == g_base + CoopEnemyInsVtableRva)
+            *damage = Coop::IncomingDamage(*damage, true, policy);
+    }
+    if (g_flat_damage_only)
+        return; // Flat co-op never invokes VR weapon, blocking or hit feedback code.
     if (target == player && std::isfinite(*damage) && *damage > 0.0f) {
         if (ArmBlocksIncomingHit(attacker, player)) {
             *damage = 0.f;
@@ -360,7 +397,7 @@ void PS4_SYSV_ABI OffhandDamageHook(u8* res, u8* saved_ymm, u8* attacker) {
         if (g_offhand_log >= 2 && target == player) {
             std::scoped_lock lock{g_hit_mutex};
             if (HitLineAllowed()) {
-                LOG_INFO(Core, "VR dmg: TAKEN atk={} hand={} dmg {:.2f} (untouched)",
+                LOG_INFO(Core, "VR dmg: TAKEN atk={} hand={} dmg {:.2f}",
                          Read<s32>(res + ResAtkParam), Read<s32>(res + ResHand), *damage);
             }
         }
@@ -373,7 +410,9 @@ void PS4_SYSV_ABI OffhandDamageHook(u8* res, u8* saved_ymm, u8* attacker) {
         // thrown item's (a knife, a Molotov, a pebble: hand -1, no behaviour id).
         const s32 bid = Read<s32>(res + ResBehaviorId);
         if (Read<s32>(res + ResHand) == HandLeft && bid != -1) {
-            g_gun_hits.fetch_add(1, std::memory_order_release);
+            // Attribute by the projectile's behaviour even if the hunter has switched guns.
+            const bool spray = Gun::GunOfBehavior(bid).family == Gun::Family::Sprayer;
+            (spray ? g_spray_hits : g_gun_hits).fetch_add(1, std::memory_order_release);
         } else if (bid == -1) {
             g_thrown_hits.fetch_add(1, std::memory_order_release);
         }
@@ -405,8 +444,11 @@ void PS4_SYSV_ABI OffhandDamageHook(u8* res, u8* saved_ymm, u8* attacker) {
         *damage *= VR::Bow::ArrowDamageScale(bid, bullet, attacker == player, other_target,
                                              VR::Bow::GetBowSettings());
         *damage *= GunBowOverDamage(bid, bullet, attacker == player, other_target, target);
-        if (bullet && other_target && bid >= 101000000 && bid < 101001000)
+        if (bullet && other_target && bid >= 101000000 && bid < 101001000) {
+            *damage = RifleSpear::PelletDamage(*damage, bid, Read<s32>(res + ResBullet),
+                                               Read<s32>(res + ResHand), Read<s32>(res + ResAtkParam));
             spear_shot = SpearShotDamage(target, bid, *damage);
+        }
     }
     const float raw = *damage;
     DualBlades::LeanHit blade_hit{};
@@ -441,7 +483,11 @@ void PS4_SYSV_ABI OffhandDamageHook(u8* res, u8* saved_ymm, u8* attacker) {
         *damage = after;
     }
     if (other && !g_offhand_dry) {
-        *damage = GunHeadshotDamage(res, target, *damage);
+        std::array<char, 64> bullet_head;
+        *damage = GunHeadshotDamage(res, target, *damage, bullet_head);
+        if (bullet_head[0] && Plausible(target)) {
+            SeverGunHeadshot(res, target, *damage, bullet_head);
+        }
         after = *damage;
     }
     // Beast Claw dismemberment (core/vr/sever_policy.h): the final damage decides a kill; it is
@@ -453,10 +499,17 @@ void PS4_SYSV_ABI OffhandDamageHook(u8* res, u8* saved_ymm, u8* attacker) {
         if (blade_hit.swing_ns && std::isfinite(*damage) && *damage >= 1.0f && ChrHp(target) > 0) {
             DualBlades::lean_charge.Hit(blade_hit, VR::Body::SteadyNowNs() / 1'000'000);
         }
+        // A Saw Spear pin's enemy stays on the point, unless this hit kills it (the final damage:
+        // asked before the left hand's bonus and the headshot's until 2026-12-21, a hit those made
+        // deadly lost its throw).
+        if (attacker == player && Plausible(target)) {
+            SteadyPinnedHit(res, target, *damage);
+        }
         SeverOnPlayerHit(res, player, *damage);
         // A strong hit the enemy lives through drives it back (core/vr/bloodborne_push.h): the
         // final damage decides whether it lives.
         HitPush(res, player, target, *damage);
+        ArcadeKnockback(res, player, target);
     }
     // A blast the blade sent back hitting its shooter (bloodborne_deflect.cpp): felt in the hand.
     if (other && Read<s32>(res + ResBullet) != -1 && std::isfinite(*damage) && *damage > 0.0f) {
@@ -567,8 +620,9 @@ bool InstallHpBonus(u8* module, u64 size, int pct, bool wcm_ok) {
     c.cmp(dword[rax], 0);
     c.je(done);
     c.sub(rsp, 16);
-    c.vmovss(ptr[rsp], xmm0);
+    c.vmovss(ptr[rsp], xmm0); // SysV passes the native product as the first float argument in xmm0.
     c.mov(rdi, rbx);
+    c.mov(rsi, ptr[rsp + 24]); // Original return address above 16-byte scratch and saved rbx.
     c.mov(rax, reinterpret_cast<u64>(&CoopEnemyHpMult));
     c.call(rax);
     c.vmulss(xmm0, xmm0, ptr[rsp]);
@@ -592,10 +646,10 @@ bool InstallHpBonus(u8* module, u64 size, int pct, bool wcm_ok) {
 
 bool InstallOffhandDamage(u8* module, u64 size, int pct, bool wcm_ok) {
     // Physical melee scales its swings' hits here too (core/vr/bloodborne_melee.h).
-    const bool melee = MeleePhysicalWanted();
+    const bool melee = !g_flat_damage_only && MeleePhysicalWanted();
     // The kill ragdoll classifies every hit here too (core/vr/bloodborne_ragdoll.h).
-    const bool ragdoll = RagdollWanted();
-    const bool burst = Quick::BurstDamage::Enabled(Quick::GetQuickSettings());
+    const bool ragdoll = !g_flat_damage_only && RagdollWanted();
+    const bool burst = !g_flat_damage_only && Quick::BurstDamage::Enabled(Quick::GetQuickSettings());
     // Keep the signature-checked damage hook available for live outgoing-damage changes,
     // including when all other damage assists start disabled.
     pct = std::max(pct, 0);
@@ -836,7 +890,9 @@ void InstallTuning(VAddr base, u64 size) {
     g_offhand_dry = std::getenv("VR_OFFHAND_DRYRUN") != nullptr;
     try {
         g_code = std::make_unique<Xbyak::CodeGenerator>(2048);
-        g_hp_installed = InstallHpBonus(module, size, settings.player_hp_bonus_pct, wcm_ok);
+        // (Assists: the player's bonus, with Arcade mode's on top from the start, so a load is at full HP.)
+        g_hp_installed = InstallHpBonus(module, size, Assists::live.HpBonus(), wcm_ok);
+        g_hp_arcade = Assists::live.Arcade();
         g_offhand_installed =
             InstallOffhandDamage(module, size, settings.offhand_damage_pct, wcm_ok);
     } catch (const Xbyak::Error& error) {
@@ -854,6 +910,7 @@ void TuningUpdate(u8* player) {
     if (g_hp_installed) {
         if (!g_hp_autotest) {
             const float multiplier = Assists::live.HpMultiplier();
+            const bool arcade = Assists::live.Arcade();
             if (g_hp_mult != multiplier) {
                 u8* const data = DataModule(player);
                 u8* const manager = Read<u8*>(player + OffsetSpEffects);
@@ -862,14 +919,19 @@ void TuningUpdate(u8* player) {
                     const auto change = Assists::PlanHealthChange(
                         Read<s32>(data + OffsetBaseMaxHp), g_max_hp_rate(manager, false),
                         g_hp_mult, multiplier, current_hp,
-                        Read<s32>(data + OffsetTrackMaxHp));
+                        Read<s32>(data + OffsetTrackMaxHp), arcade != g_hp_arcade);
                     if (change) {
-                        if (change->current < current_hp) {
+                        // (A raise only for an Arcade switch: its share of the new max.)
+                        if (change->current < current_hp ||
+                            (arcade != g_hp_arcade && change->current > current_hp)) {
                             std::memcpy(data + OffsetHp, &change->current, sizeof(s32));
                         }
                         std::memcpy(data + OffsetTrackMaxHp, &change->tracked_max, sizeof(s32));
+                        LOG_INFO(Core, "VR hp: live multiplier {:.3f}{} (hp {} -> {})", multiplier,
+                                 arcade != g_hp_arcade ? (arcade ? ", Arcade" : ", Truthful") : "",
+                                 current_hp, std::max(0, change->current));
                         g_hp_mult = multiplier;
-                        LOG_INFO(Core, "VR hp: live multiplier {:.3f}", multiplier);
+                        g_hp_arcade = arcade;
                     }
                 }
             }
@@ -904,13 +966,13 @@ u32 PlayerDamageEvents(s64& last_steady_ns) {
 
 RangedHits PlayerRangedHits() {
     return {g_gun_hits.load(std::memory_order_acquire),
-            g_thrown_hits.load(std::memory_order_acquire)};
+            g_thrown_hits.load(std::memory_order_acquire),
+            g_spray_hits.load(std::memory_order_acquire)};
 }
 
 // ---- Co-op: the enemies' health while a partner is here (TRIAL) ---------------------------------
 namespace {
-constexpr u64 CoopEnemyInsVtableRva = 0x538EBC0; // (as bloodborne_melee.cpp)
-constexpr u64 CoopBossMenuRva = 0x5562878;       // the three boss bars' handles (as the melee's)
+constexpr u64 CoopBossMenuRva = BossTarget::MenuRva;       // the three boss bars' handles (as the melee's)
 bool g_coop_boss_layout = false;
 Coop::HpPolicy g_local_policy{66, 44};
 
@@ -920,13 +982,11 @@ void CoopHpSetup(u8* module, u64 size) {
         return;
     }
     done = true;
-    constexpr u8 boss_load[] = {0x8b, 0x47, 0x08, 0xb9, 0x5c, 0x16, 0, 0, 0x48, 0x03, 0x0d, 0xa4, 0x3d, 0xb3, 0x03};
-    constexpr u8 boss_loop[] = {0x83, 0xfa, 2, 0x7f, 0x0f, 0xff, 0xc2, 0x39, 1, 0x48, 0x8d, 0x49, 0x14, 0x75, 0xf1};
-    g_coop_boss_layout = size >= CoopBossMenuRva + sizeof(void*) &&
-                         !std::memcmp(module + 0x1a2eac5, boss_load, sizeof(boss_load)) &&
-                         !std::memcmp(module + 0x1a2eae0, boss_loop, sizeof(boss_loop));
-    // vr.ini coop_boss_hp_pct / coop_enemy_hp_pct; VR_COOP_HP=<boss %>,<enemy %> for tests (0,0 = off).
-    int boss = VR::GetSettings().coop_boss_hp_pct, enemy = VR::GetSettings().coop_enemy_hp_pct;
+    g_coop_boss_layout = BossTarget::Verified(module, size);
+    // Classic is the game's own co-op scaling (the user, 2026-12-18): no bonus of ours, also when
+    // a group falls back to it. The old vr.ini coop_boss_hp_pct / coop_enemy_hp_pct are retired.
+    // VR_COOP_HP=<boss %>,<enemy %> for tests.
+    int boss = 0, enemy = 0;
     if (const char* env = std::getenv("VR_COOP_HP")) {
         int b, e;
         if (std::sscanf(env, "%d,%d", &b, &e) == 2) {
@@ -943,12 +1003,41 @@ bool CanApplyCoopHp() {
     return g_hp_installed && g_coop_boss_layout;
 }
 
-Coop::HpPolicy LocalCoopHpPolicy() {
-    return g_local_policy;
+Coop::HpPolicy LocalCoopHpPolicy(std::size_t confirmed_guests) {
+    // The native HP product may already include encounter-specific co-op effects.
+    // Keep additive party scaling experimental until live boss tests measure both.
+    static const bool per_guest = [] {
+        const char* v = std::getenv("VR_COOP_HP_PER_GUEST");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return Coop::PartyHp(g_local_policy, confirmed_guests, per_guest);
+}
+
+void CoopStaggerTick(unsigned guests) {
+    static Coop::Stagger::Table table;
+    const auto difficulty = Coop::CurrentDifficulty();
+    static Coop::DifficultyPolicy last{};
+    if (last.preset != difficulty.preset || last.guests != difficulty.guests) {
+        constexpr const char* names[] = {"Classic (the game's own)", "Normal", "Hard", "Nightmare"};
+        Common::RenderDiagnostic::WriteCoop(fmt::format(
+            "difficulty {} ({} confirmed guests)", names[static_cast<unsigned>(difficulty.preset)],
+            difficulty.guests));
+        last = difficulty;
+    }
+    Coop::Boss::Tick(g_base, CanApplyCoopHp(), difficulty, g_part_rates);
+    if ((!guests && !table.Active()) || !CanApplyCoopHp() || !g_base) return;
+    // SoloParamRepository, as in bloodborne_lamps.cpp. Read the live table
+    // again on each co-op health tick. Contention/loading retries next tick.
+    Core::Memory::Instance()->TryVisitCpuRanges([&](auto read, auto write) {
+        const auto repo = Read<uintptr_t>(g_base + 0x5540340);
+        return table.Tick(repo, guests, read, write, difficulty.preset);
+    });
 }
 
 void CoopEnemyHpTick(const Coop::HpPolicy* policy) {
-    static Coop::HpPolicy applied{};
+    static Coop::EnemyHpScaling scaling;
+    static Coop::BossHpHistory history;
+    g_part_rates.count = 0;
     // `prev_on`: the boost as the last pass left it; `after`: passes still to run once it went off
     // (the healths brought back), then idle. (A review, 2026-12-09: the first form armed the
     // countdown on every pass and never went idle.)
@@ -957,9 +1046,16 @@ void CoopEnemyHpTick(const Coop::HpPolicy* policy) {
     if (!g_hp_installed || g_base == nullptr) {
         return;
     }
+    static const bool hp_log = [] {
+        const char* v = std::getenv("VR_COOP_HP_LOG");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    static unsigned ticks = 0;
+    const bool periodic = hp_log && ++ticks % 20 == 0;
     const bool on = policy && (policy->boss || policy->enemy);
-    if (!on && !prev_on && after <= 0) {
-        return; // (the idle path)
+    const bool probe_only = !on && !prev_on && after <= 0;
+    if (probe_only && (!periodic || !g_coop_boss_layout)) {
+        return; // Idle except for opt-in, read-only measurements of native boss HP.
     }
     if (!on && prev_on) {
         // A load may temporarily remove WorldChrMan. Stop consulting its old managers now;
@@ -969,11 +1065,16 @@ void CoopEnemyHpTick(const Coop::HpPolicy* policy) {
     u8* const mgr = Read<u8*>(g_base + WorldChrManRva);
     u8* const blocks = Plausible(mgr) ? Read<u8*>(mgr + 0x08) : nullptr;
     if (!Plausible(blocks)) {
+        g_coop_hp_on.store(0, std::memory_order_release); // No stale manager lookups during a load.
+        history.SetWorld(0);
         return;
     }
-    const auto next = on ? *policy : applied;
-    const float boss_mult = 1.0f + next.boss / 100.0f, enemy_mult = 1.0f + next.enemy / 100.0f;
-    const float old_boss = 1.0f + applied.boss / 100.0f, old_enemy = 1.0f + applied.enemy / 100.0f;
+    history.SetWorld(reinterpret_cast<u64>(mgr));
+    const auto next = on ? *policy : Coop::HpPolicy{};
+    scaling.Remember(next);
+    const bool normalize = scaling.latest.normalize_native || scaling.previous.normalize_native;
+    if (on)
+        g_coop_rates.Begin();
     std::array<u32, 3> boss{};
     if (const u8* const menu = g_coop_boss_layout ? Read<const u8*>(g_base + CoopBossMenuRva) : nullptr;
         Plausible(menu)) {
@@ -1001,7 +1102,7 @@ void CoopEnemyHpTick(const Coop::HpPolicy* policy) {
             }
             u8* const data = DataModule(chr);
             const u64 manager = Read<u64>(chr + OffsetSpEffects);
-            if (data == nullptr || manager == 0) {
+            if (data == nullptr || !Plausible(reinterpret_cast<u8*>(manager))) {
                 continue;
             }
             const u32 handle = Read<u32>(chr + 0x08);
@@ -1010,60 +1111,62 @@ void CoopEnemyHpTick(const Coop::HpPolicy* policy) {
             if (hp <= 0 || max <= 0) {
                 continue;
             }
-            const bool is_boss = handle != 0 && (handle == boss[0] || handle == boss[1] || handle == boss[2]);
-            // The game works an enemy's most health out when it wakes, not every update: the same
-            // sum here (its base x the product), written only over a number that is that sum's.
+            const bool boss_bar = handle && (handle == boss[0] || handle == boss[1] || handle == boss[2]);
+            if (probe_only && !boss_bar)
+                continue;
+            // Native co-op effects can outlive a boss bar across a phase change.
+            const auto native = normalize ? NativeCoopHp(reinterpret_cast<u8*>(manager))
+                                          : Coop::NativePartyHp::None;
+            const bool native_boss = native == Coop::NativePartyHp::One || native == Coop::NativePartyHp::Two;
+            const bool is_boss = boss_bar || (next.normalize_native &&
+                (native_boss || Coop::Stagger::MappedBoss(Read<u32>(chr + 0x70))));
             const s32 base = Read<s32>(data + OffsetBaseMaxHp);
             const float product = g_max_hp_rate(reinterpret_cast<void*>(manager), false);
-            if (base > 0 && std::isfinite(product) && product > 0.0f) {
-                const auto sum = [&](float m) {
-                    return std::max(1, static_cast<s32>(static_cast<float>(base) * (product * m)));
-                };
-                const s32 plain = std::max(1, static_cast<s32>(static_cast<float>(base) * product));
-                // (Either of ours counts as ours: a boss is a regular enemy until its bar is up.)
-                const s32 as_enemy = sum(enemy_mult), as_boss = sum(boss_mult);
-                const s32 want = on ? (is_boss ? as_boss : as_enemy) : plain;
-                if (max != want && (max == plain || max == as_enemy || max == as_boss ||
-                                    max == sum(old_boss) || max == sum(old_enemy))) {
-                    // Its health keeps its share of the most (full stays full, half stays half):
-                    // never a heal or a kill from the boost coming or going.
-                    const s32 scaled = hp >= max ? want
-                                                 : std::clamp(static_cast<s32>(std::llround(
-                                                                  static_cast<double>(hp) * want / max)),
-                                                              1, want);
-                    std::memcpy(data + OffsetMaxHp, &want, sizeof(want));
-                    std::memcpy(data + OffsetHp, &scaled, sizeof(scaled));
-                    ++(want > max ? raised : lowered);
-                } else if (max != want) {
-                    ++odd;
-                }
+            if (is_boss && next.normalize_native && Coop::Stagger::LimbBoss(Read<u32>(chr + 0x70)))
+                g_part_rates.Add(handle, product, native);
+            const Coop::BossHpHistory::Actor actor{manager, reinterpret_cast<u64>(data), handle, base};
+            auto change = scaling.Plan(base, product, {hp, max}, is_boss, on, native);
+            if (!change && history.Matches(actor, max))
+                change = scaling.Plan(base, product, {hp, max}, is_boss, on, native, true);
+            if (!change) {
+                ++odd;
+            } else if (!probe_only && change->max != max &&
+                       Coop::ReplaceHealth(data + OffsetHp, {hp, max}, *change)) {
+                ++(change->max > max ? raised : lowered);
+                if (is_boss || history.Matches(actor, max))
+                    history.Remember(actor, on ? change->max : 0);
             }
-            if (on && n < CoopHpMax && manager <= CoopAddressMask) {
+            if (hp_log && is_boss && (periodic || (change && change->max != max))) {
+                Common::RenderDiagnostic::WriteCoop(fmt::format(
+                    "boss {:x} base={} native_rate={:.5f} normalized_effect={} bonus={}%, live={}/{} target={}/{} recognized={}",
+                    handle, base, product, !next.normalize_native ? 0 :
+                        native == Coop::NativePartyHp::One ? 7500 : native == Coop::NativePartyHp::Two ? 7501 : 0,
+                    next.boss, hp, max, change ? change->hp : hp,
+                    change ? change->max : max, change.has_value()));
+            }
+            if (on && change && g_coop_rates.Insert(manager,
+                    {product, is_boss ? next.boss : next.enemy, next.boss, native, next.normalize_native})) {
                 bosses += is_boss;
-                const u64 pct = is_boss ? next.boss : next.enemy;
-                g_coop_hp_entries[n].store(manager | (pct << 48), std::memory_order_relaxed);
                 ++n;
             }
         }
     }
-    g_coop_hp_count.store(on ? n : 0, std::memory_order_release);
+    if (probe_only)
+        return;
+    if (on)
+        g_coop_rates.Publish();
     g_coop_hp_on.store(on ? 1 : 0, std::memory_order_release);
     static u32 told_n = ~0u;
     static int told_bosses = -1;
-    static int ticks = 0;
-    static const bool hp_log = std::getenv("VR_COOP_HP_LOG") != nullptr;
     if (on != prev_on || raised + lowered > 0 || (on && (n != told_n || bosses != told_bosses)) ||
-        (hp_log && on && ++ticks % 20 == 0)) {
+        periodic) {
         told_n = n;
         told_bosses = bosses;
         LOG_INFO(Core, "VR coop HP: the boost is {}: {} enemies ({} of them bosses); most health raised on {}, "
-                       "brought back on {}, {} with a number that is not the game's sum (left alone); "
-                       "{} of {} lookups were enemies so far",
-                 on ? "on" : "off", n, bosses, raised, lowered, odd, g_coop_hp_calls.load(std::memory_order_relaxed),
-                 g_coop_hp_asked.load(std::memory_order_relaxed));
+                       "brought back on {}, {} with a number that is not the game's sum (left alone)",
+                 on ? "on" : "off", n, bosses, raised, lowered, odd);
     }
     if (on) {
-        applied = next;
         prev_on = true;
         after = 0;
         return;
@@ -1073,7 +1176,10 @@ void CoopEnemyHpTick(const Coop::HpPolicy* policy) {
         after = 6;
     }
     prev_on = false;
-    --after;
+    if (--after == 0) {
+        scaling = {}; // Don't carry a previous room's recognized maxima into another session.
+        history.SetWorld(0);
+    }
 }
 
 void InstallCoopEnemyHp(VAddr base, u64 size) {
@@ -1082,7 +1188,7 @@ void InstallCoopEnemyHp(VAddr base, u64 size) {
         return;
     }
     if (!g_hp_installed) {
-        // A flat copy (InstallTuning is the VR build's): the product's detour alone, no bonus.
+        // Flat builds need the HP product and incoming enemy hit hooks only.
         const bool wcm_ok = size > WorldChrManRva + 8 && ProvesWorldChrMan(module);
         g_base = module;
         try {
@@ -1090,6 +1196,10 @@ void InstallCoopEnemyHp(VAddr base, u64 size) {
                 g_code = std::make_unique<Xbyak::CodeGenerator>(2048);
             }
             g_hp_installed = InstallHpBonus(module, size, 0, wcm_ok);
+            if (g_hp_installed && !VR::IsEnabled() && !g_offhand_installed) {
+                g_flat_damage_only = true;
+                g_offhand_installed = InstallOffhandDamage(module, size, 0, wcm_ok);
+            }
         } catch (const Xbyak::Error& error) {
             LOG_ERROR(Core, "VR coop HP: code emission failed ({})", error.what());
         }

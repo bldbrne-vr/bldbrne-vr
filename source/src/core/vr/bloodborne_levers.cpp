@@ -2732,8 +2732,10 @@ void InstallLeverProbe(VAddr base, u64 size) {
     if ((!runtime_enabled && !diagnostics) || g_code || !base) {
         return;
     }
-#ifndef _WIN32
-    LOG_WARNING(Core, "VR lever probe: safe diagnostic reads currently require Windows");
+    // Copy and Writable have Windows and Linux versions (linux_game_memory.h). Linux once stopped
+    // here, so physical levers never installed there and only the button worked.
+#if !defined(_WIN32) && !defined(__linux__)
+    LOG_WARNING(Core, "VR lever probe: safe game-memory reads need Windows or Linux");
     return;
 #endif
     auto *module = reinterpret_cast<u8 *>(base);

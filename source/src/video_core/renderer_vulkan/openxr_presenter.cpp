@@ -8,12 +8,14 @@
 // https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
 // and meet the conditions of the licence you choose.
 
+#include "core/vr/assist_settings.h"
 #include "core/vr/coop_down.h"
 #include "core/vr/bloodborne_coop.h"
 #include "core/vr/graphics_settings.h"
 #include "core/vr/eye_distance.h"
 #include "core/vr/eye_history.h"
 #include "core/vr/free_camera.h"
+#include "core/vr/coop_touch.h"
 #include "core/vr/native_turn.h"
 #include "core/vr/native_turn_prepare.h"
 #include "video_core/renderer_vulkan/vr_native_turn.h"
@@ -65,6 +67,7 @@
 #include "core/vr/bloodborne_iframes.h"
 #include "core/vr/bloodborne_melee.h"
 #include "core/vr/bloodborne_motion.h"
+#include "core/vr/bloodborne_push.h"
 #include "core/vr/bloodborne_quickitems.h"
 #include "core/vr/monocular.h"
 #include "core/vr/monocular_audio.h"
@@ -96,6 +99,7 @@
 #include "core/vr/bloodborne_wheelchair.h"
 #include "core/vr/haptic_output.h"
 #include "core/vr/object_break_haptics.h"
+#include "core/vr/sprayer_haptics.h"
 #include "core/vr/held_item.h"
 #include "core/vr/hit_direction.h"
 #include "core/vr/hit_stun.h"
@@ -103,10 +107,13 @@
 #include "core/vr/inframe.h"
 #include "core/vr/inject_hold.h"
 #include "core/vr/lean_dodge.h"
+#include "core/vr/beast_claw_movement.h"
+#include "core/vr/burial_dash.h"
 #include "core/vr/left_locomotion.h"
 #include "core/vr/live_tune.h"
 #include "core/vr/grip_preview.h"
 #include "core/vr/melee_settings.h"
+#include "core/vr/blade_sounds.h"
 #include "core/vr/charge_audio.h"
 #include "core/vr/chikage.h"
 #include "core/vr/blood_blast.h"
@@ -119,6 +126,7 @@
 #include "core/vr/bowblade_moves.h"
 #include "core/vr/sever_feel.h"
 #include "core/vr/melee_window.h"
+#include "core/vr/rakuyo_rear.h"
 #include "core/vr/music_box.h"
 #include "core/vr/blood_draw_channel.h"
 #include "core/vr/status_corners.h"
@@ -994,6 +1002,11 @@ public:
         return pulse.left > 0.0f || pulse.queued ? 0.0f : released[bit];
     }
 
+    bool CanStartTap(PadButton button) const {
+        const auto& pulse = pulses[std::countr_zero(static_cast<u32>(button))];
+        return suppress_left <= 0.0f && !pulse.queued && pulse.left <= 0.0f && pulse.gap <= 0.0f;
+    }
+
     // Pending button actions and context suppression take priority over automatic walking.
     bool RoomscaleIdle() const {
         if (suppress_left > 0.0f) return false;
@@ -1017,7 +1030,7 @@ public:
         return last_mask;
     }
 
-    void Apply(u32 held, std::array<s32, 6> axes, float dt) {
+    void Apply(u32 held, std::array<s32, 6> axes, float dt, bool native_menu = false) {
         frame = std::clamp(VR::GameFrameSeconds(), 1.0f / 60.0f, 1.0f / 15.0f);
         auto* controller = (*Common::Singleton<Input::GameControllers>::Instance())[0];
         // A (re)connected pad starts from a clean state: resend everything we hold.
@@ -1063,7 +1076,7 @@ public:
         for (int bit = 0; bit < 32; ++bit) {
             if (changed & (1u << bit)) {
                 controller->InjectButton(static_cast<PadButton>(1u << bit),
-                                         (mask & (1u << bit)) != 0);
+                                         (mask & (1u << bit)) != 0, native_menu);
             }
             released[bit] = (mask & (1u << bit)) != 0 ? 0.0f : std::min(released[bit] + dt, 10.0f);
         }
@@ -1081,6 +1094,10 @@ public:
         pulses.fill({});
         suppress_left = 0.f;
         Apply(mask, {128, 128, 128, 128, 0, 0}, dt);
+    }
+
+    void CancelMenuUp() {
+        pulses[std::countr_zero(static_cast<u32>(PadButton::Up))] = {};
     }
 
     void ReleaseAll() {
@@ -1810,6 +1827,7 @@ struct OpenXRPresenter::Impl {
         // Left-handed play: decided once, before the bindings (SuggestBindings) and the overlay.
         mirror_world = VR::LatchMirrorWorld();
         actions.ready = CreateActions();
+        VR::LoadingTips::actions_ready.store(actions.ready, std::memory_order_relaxed);
         if (!actions.ready) {
             LOG_WARNING(Render_Vulkan, "OpenXR controller actions unavailable; use a gamepad");
             if (mirror_world) {
@@ -1905,6 +1923,7 @@ struct OpenXRPresenter::Impl {
     }
 
     ~Impl() {
+        VR::LoadingTips::actions_ready.store(false, std::memory_order_relaxed);
         VR::Exit::ClearTeardown(); // waits for a teardown in progress
         if (torn_down) {
             return; // TeardownForExit ended it all (and holds the locks): nothing left to destroy
@@ -2139,6 +2158,11 @@ struct OpenXRPresenter::Impl {
                                strnlen(system_properties.systemName, XR_MAX_SYSTEM_NAME_SIZE));
             panel = VrEyeScale::KnownPanel(system_name);
             steamvr_meta_link = VrXrQueuePolicy::SteamVrOverMetaLink(system_name);
+            // The controllers that come with this headset: the button badges' names while the
+            // runtime has not named the bound ones (a controller asleep at the start; the game's
+            // button icons are drawn once, early). VR::LoadingTips::ButtonFamily.
+            VR::LoadingTips::headset_family.store(VR::ControlsView::HeadsetFamily(system_name),
+                                                  std::memory_order_relaxed);
             if (xr_runtime == VrXrQueuePolicy::Runtime::SteamVr) {
                 LOG_INFO(Render_Vulkan, "VR: SteamVR's display-time retarget {}",
                          Plus0NextDisplay(steamvr_meta_link)
@@ -3569,7 +3593,7 @@ struct OpenXRPresenter::Impl {
         // UpdateRangedHits).
         hit_haptic_seen = VR::HitTakenCount();
         ranged_seen = VR::Bloodborne::PlayerRangedHits();
-        gun_hit_pending_ns = 0;
+        gun_hit_ticks = {};
     }
 
     void LogInteractionProfiles() {
@@ -5119,6 +5143,7 @@ struct OpenXRPresenter::Impl {
     }
 
     bool free_camera_sticks_armed = false;
+    bool was_spectator = false;
 
     void ResetMachines() {
         VR::DualBlades::lean_charge.Clear();
@@ -5158,6 +5183,7 @@ struct OpenXRPresenter::Impl {
         const auto& window = melee_window.Current();
         const bool publish_reset = window.open ||
             (chikage_blood_until_ns && window.serial && !window.interrupted);
+        rakuyo_motion = {};
         melee_window.Reset("a context switch");
         if (publish_reset) {
             PublishMeleeWindowNow();
@@ -5211,6 +5237,8 @@ struct OpenXRPresenter::Impl {
         two_hand_combat = false;
         two_hand_hum = {};
         two_hand_hum_level = 0.0f;
+        sprayer = {};
+        spray = {};
         two_hand_out.weight = 0.0f;
         two_hand_turn_ok = false;
         zone_was = false;
@@ -5221,6 +5249,8 @@ struct OpenXRPresenter::Impl {
         spear_chord = {};
         spear_charge_live = false;
         spear_left_stamp = 0;
+        saw_spear_stamp = 0;
+        saw_trigger_fresh = saw_trigger_down = saw_spear_pin_hold = false;
         blast.Reset(true);
         blast_sustain = 0.0f;
         saw_spin.Reset();
@@ -5254,6 +5284,8 @@ struct OpenXRPresenter::Impl {
         y_x_combo = false;
         loco.Reset();
         loco_seq.Cancel();
+        CancelBeastLeap();
+        VR::BurialDash::dash.Cancel();
         pick_hook.Reset();
         pick_hook_live = false;
         pick_drive = pick_hop = 0; // Never replay locomotion across an input context reset.
@@ -5295,6 +5327,7 @@ struct OpenXRPresenter::Impl {
         lean.Reset();
         lean_iframes.Reset();
         lean_attack = {};
+        lean_repeat = {};
         iframes_granted_duck = false;
         iframes_early_t = iframes_full_until = -1.0;
         duck_iframes.Reset();
@@ -5437,6 +5470,9 @@ struct OpenXRPresenter::Impl {
             in.tick = h.Sample(dt, in.tick_hz);
             // Swing feel is a background layer, never the owner of another effect's sustain.
             in.hum = h.sustain > 0.0f || h.playing ? h.sustain : two_hand_hum_level;
+            if (hand == 0) {
+                sprayer.Mix(in, spray, now, h.playing);
+            }
             // A failure pattern (priority 3: the deny double tick, the combo budget's dull buzz)
             // owns its hand while it plays: the game's rumble (an enemy's blows, 0.8) would drown
             // it otherwise (2 of 5 empty buzzes near the beast).
@@ -5843,6 +5879,7 @@ struct OpenXRPresenter::Impl {
 
     void UpdateInput(XrTime time, float dt, float input_dt) {
         two_hand_hum_level = 0.0f; // menus/early exits cannot leave a swing buzz running
+        spray = {};
         overlay_in.valid = false;
         // The smooth turn's speed this frame (the free camera or UpdateGameplay sets it), once:
         // a menu, the page or an early exit turns nothing.
@@ -6024,7 +6061,8 @@ struct OpenXRPresenter::Impl {
         // 0.2 s, so a roll right after closing a menu is still a roll).
         const bool lamp_owned = VR::Lamps::Mailbox().Input().has_value();
         // (The game's Chalice Glyph box keeps the menu controls while the headset keyboard is up.)
-        const bool menu_open = VR::IsGameMenuOpen() || lamp_owned || VR::SoftSave::Mailbox().Prompt() ||
+        const bool native_menu_open = VR::IsGameMenuOpen();
+        const bool menu_open = native_menu_open || lamp_owned || VR::SoftSave::Mailbox().Prompt() ||
                                VR::Keyboard::Mailbox().Busy();
         const float closed_for = menu_closed_time;
         menu_closed_time = menu_open ? 0.0f : std::min(menu_closed_time + dt, 10.0f);
@@ -6097,9 +6135,25 @@ struct OpenXRPresenter::Impl {
         }
         // Free camera owns gameplay controls before any physical/combat gesture runs.
         // Title/loading and open menus retain the normal menu path.
-        if (VR::IsFreeCamera() && !game_menu && !page.IsOpen() &&
+        // Keep the boss notice visible and its pad neutral. Interactive pages
+        // and every other death state still own both controllers as before.
+        const bool spectator = VR::IsBossSpectator();
+        if (spectator != was_spectator) {
+            was_spectator = spectator;
+            free_camera_sticks_armed = false;
+            free_camera_y.Reset();
+        }
+        if ((spectator || VR::IsManualFreeCamera()) && !game_menu &&
+            (!page.IsOpen() || (spectator && page.Compact())) &&
             (!screen || VR::IsCameraActive() || VR::CinematicActive())) {
             for (size_t i=0; i<blocked.size(); ++i) if (!raw[i]) blocked[i]=false;
+            if (spectator && pad_play_style) {
+                const auto axis = [this](Input::Axis a) {
+                    return (static_cast<float>(pad_phys.axes[static_cast<size_t>(a)]) - 128.f) / 127.f;
+                };
+                move = {axis(Input::Axis::LeftX), -axis(Input::Axis::LeftY)};
+                look = {axis(Input::Axis::RightX), -axis(Input::Axis::RightY)};
+            }
             if (std::hypot(move.x,move.y)<.2f && std::hypot(look.x,look.y)<.2f)
                 free_camera_sticks_armed = true;
             const bool fly = VR::IsImmersive() && !VR::CinematicActive() &&
@@ -6111,7 +6165,7 @@ struct OpenXRPresenter::Impl {
                 for (const u32 b : {static_cast<u32>(PhysTriggerR), static_cast<u32>(PhysGripL),
                                     static_cast<u32>(PhysGripR), static_cast<u32>(PhysStickL)})
                     speed += raw[b] && !blocked[b] ? 1 : 0;
-                VR::SetFreeCameraInput(move.x, move.y, look.y, speed,
+                VR::SetFreeCameraInput(move.x, move.y, look.y, spectator ? 0 : speed,
                     raw[PhysX] && !blocked[PhysX]);
                 // Use the user's existing snap/smooth turn preference; no roll or stick pitch.
                 if (std::abs(look.x)<.3f) stick_armed=true;
@@ -6135,6 +6189,10 @@ struct OpenXRPresenter::Impl {
                 StartRecenter("Y held in the free camera (y_menu)");
                 break;
             case VR::FreeCamera::YButton::Event::Back:
+                if (spectator) {
+                    VR::SetFreeCameraInput(0, 0, 0, 0, true);
+                    break;
+                }
                 VR::SetFreeCamera(false, "Y");
                 SwitchContext(raw, "free camera off (Y): back to the hunter");
                 return;
@@ -6155,6 +6213,7 @@ struct OpenXRPresenter::Impl {
             if (chord_time >= 1.0f && !chord_fired && !VR::PlayStyleForces("controls")) {
                 chord_fired = true;
                 settings.controls_classic = !settings.controls_classic;
+                VR::UpdateArcade(settings); // (Buttons play Truthful: Arcade is motion only)
                 VR::LoadingTips::PublishControls();
                 SwitchContext(raw, "switched controls");
                 haptics[0].Play(Repeat(2, 0.5f, 40.0f, 80.0f, 2));
@@ -6661,6 +6720,8 @@ struct OpenXRPresenter::Impl {
             }
         }
         if (screen_context || menu_context || page.IsOpen()) {
+            CancelBeastLeap();
+            VR::BurialDash::dash.Cancel();
             // Virtual screen: Quest menu conventions. While the game itself shows its title,
             // menus or a loading screen (no gameplay camera updates), the left stick steps
             // through menus as the D-pad (its analog axes stay neutral so the cursor never moves
@@ -6884,7 +6945,7 @@ struct OpenXRPresenter::Impl {
                     mask = static_cast<u32>(PadButton::Left);
                 pad.ApplyLamp(mask, dt);
         })) {
-            pad.Apply(held, axes, dt);
+            pad.Apply(held, axes, dt, native_menu_open);
         }
         UpdateBodyFeedback(dt);
         HandleEvadeEvents();
@@ -7117,6 +7178,8 @@ struct OpenXRPresenter::Impl {
     // (SpEffect 390), so it is a roll, never a leap. The stick stays until the sequence ends.
     // Locked on, the game only quicksteps.
     void StartRoll(const VR::Roll::Output& o) {
+        CancelBeastLeap();
+        VR::BurialDash::dash.Cancel();
         roll_dir = {o.roll_x, o.roll_y};
         roll_active = true;
         roll_t = roll_after = 0.0f;
@@ -7507,9 +7570,29 @@ struct OpenXRPresenter::Impl {
         }
     }
 
+    VR::Coop::Touch::HapticListener social_feel{};
     void UpdateBodyFeedback(float dt) {
         namespace B = VR::Body;
         const auto& body = B::GetBodySettings();
+        if (body.body_haptics && VR::Bloodborne::CoopInSession()) {
+            const auto now = B::SteadyNowNs();
+            for (unsigned i = 0; i < 2; ++i) {
+                using Cue = VR::Coop::Touch::Cue;
+                const auto cue = social_feel.Poll(i, now);
+                if (cue == Cue::None || haptics[i].playing || screen_context || menu_context)
+                    continue;
+                if (cue == Cue::Bump) {
+                    auto bump = Tick(.65f, 32.f, 0, VR::Haptics::ThumpHz);
+                    haptics[i].Play(bump.Ramp(.4f, 0.f, 38.f));
+                } else if (cue == Cue::Slap) {
+                    haptics[i].Play(Tick(.53f, 23.f, 0));
+                } else if (cue == Cue::Revive) {
+                    haptics[i].Play(Tick(.27f, 42.f, 0, VR::Haptics::ThumpHz));
+                } else {
+                    haptics[i].Play(Tick(cue == Cue::Glass ? .32f : .20f, 18.f, 0));
+                }
+            }
+        }
         std::array<B::BodyEvent, 16> events{};
         const u32 count = B::PollBodyEvents(events.data(), static_cast<u32>(events.size()));
         for (u32 i = 0; i < count; ++i) {
@@ -7572,6 +7655,16 @@ struct OpenXRPresenter::Impl {
     void MenuStick(const XrVector2f& stick, float dt) {
         const float ax = std::abs(stick.x);
         const float ay = std::abs(stick.y);
+        // Sticks bypass the button gate. Cancel any remaining Up pulse and
+        // require a push to walk away during Back to centre before reuse.
+        if (menu_exit_guard.Settling()) {
+            pad.CancelMenuUp();
+            if (stick.y >= 0.35f && stick.y > ax) {
+                menu_armed = false;
+                menu_dir = PadButton{};
+                return;
+            }
+        }
         if (ax < 0.35f && ay < 0.35f) {
             menu_armed = true;
             menu_dir = PadButton{};
@@ -7650,18 +7743,31 @@ struct OpenXRPresenter::Impl {
             g.confirm = "Pad";
             g.back = "Menu";
         }
+        // As the controllers in your hands print them (PS VR2: × ○ L1 R1 L2 R2; Index: LA LB;
+        // Steam Frame: its d-pad), the same names as the game's redrawn icons.
+        namespace T = VR::Thumbs;
+        const T::Printed printed = VR::ControlsView::PrintedOf(VR::LoadingTips::ButtonFamily());
+        const bool pads = g.back != "B";
+        if (!pads) {
+            g.confirm = T::Badge(T::Control::A, printed);
+            g.back = T::Badge(T::Control::B, printed);
+        }
+        g.prev = T::Badge(T::Control::GripL, printed);
+        g.next = T::Badge(T::Control::GripR, printed);
+        g.value_prev = T::Badge(T::Control::TriggerL, printed);
+        g.value_next = T::Badge(T::Control::TriggerR, printed);
         if (mirror_world) {
             // Left-handed play: each control drives the other hand's action (XrBindings::Mirror):
             // the tabs come from the other hand's grip, the values from the other trigger, and
-            // back from the face button that is not the Y menu's (UpdatePage's b).
-            g.prev = "RG";
-            g.next = "LG";
-            g.value_prev = "RT";
-            g.value_next = "LT";
-            if (g.back == "B") {
-                g.back = VR::Thumbs::LabelFor(YMenuOwns(PhysB) ? VR::Thumbs::Control::Y
-                                                                : VR::Thumbs::Control::B,
-                                              thumbs_swapped, true);
+            // back from the face button that is not the Y menu's (UpdatePage's b). (Confirm: A
+            // and X both are, so its name stays.)
+            g.prev = T::Badge(T::Control::GripR, printed);
+            g.next = T::Badge(T::Control::GripL, printed);
+            g.value_prev = T::Badge(T::Control::TriggerR, printed);
+            g.value_next = T::Badge(T::Control::TriggerL, printed);
+            if (!pads) {
+                g.back = T::BadgeFor(YMenuOwns(PhysB) ? T::Control::Y : T::Control::B,
+                                     thumbs_swapped, true, printed);
             }
         }
         return g;
@@ -8375,7 +8481,8 @@ struct OpenXRPresenter::Impl {
     // game's L2 as before, with only the break tick at the pull; the thump comes with the game's
     // own (late) shot. Every pull is published either way: the barrel-ray hook aims the game's own
     // shot with the grip of its pull. Exactly one route per pull: never a shot and an L2 press.
-    void UpdateGun(const PhysicalState& in, const VR::Quick::Output& quick, u32& held) {
+    void UpdateGun(const PhysicalState& in, const VR::Quick::Output& quick, u32& held,
+                   const XrVector2f& move, const VR::Bloodborne::FacingReading& facing) {
         namespace Cb = VR::Combat;
         namespace Gn = VR::Gun;
         const auto& gs = Gn::GetGunSettings();
@@ -8431,10 +8538,42 @@ struct OpenXRPresenter::Impl {
                          rev.step, VR::WheelRev::Steps);
             }
         }
-        const bool no_special = special && !canned && !bow_string && !wheel_rev_on;
+        // The transformed claw has no shared handle. Keep explicit native L2 overrides
+        // and never use a trigger pull that belongs to an item or an attachment.
+        const bool claw = right_family == VR::BeastClaw::Family && RightFormB() &&
+                          !canned && !pad_play_style && melee_physical && VR::IsFirstPerson();
+        const bool scythe = special && right_family == VR::BurialDash::Family && !canned &&
+                            !pad_play_style && melee_physical && VR::IsFirstPerson();
+        const bool no_special = special && !canned && !bow_string && !wheel_rev_on && !claw && !scythe;
         // A pull of it: a soft no in the hand, never silence (the saw's spin is its own).
         const bool l_press = in[PhysTriggerL] && !l2_trigger_prev;
         l2_trigger_prev = in[PhysTriggerL];
+        // Both layouts use a fresh physical left pull. Never inherit a held
+        // trigger from a grab, an item, a different weapon or a menu.
+        auto& dash = VR::BurialDash::dash;
+        const auto start = dash.Start();
+        const bool dash_press = scythe && l_press && in_press[PhysTriggerL] &&
+                                !gun_trigger_wait && !two_hand_out.grabbed;
+        if (dash_press || start) {
+            if (scythe && !quick.block_l2 && !bow_string && !vial_armed &&
+                this->quick.GetPhase() == VR::Quick::Phase::Idle && !blocked[PhysTriggerL] &&
+                !roll_active && !loco_seq.Active() && lean_stick_left <= 0.0f &&
+                !VR::Bloodborne::LadderActive() && !in[PhysMenu] && !grip_adjust.Frozen() &&
+                !VR::CinematicActive() && VR::IsImmersive() && pad.CanStartTap(PadButton::Circle) &&
+                now >= two_hand_status.ns && now - two_hand_status.ns < 250'000'000 &&
+                facing.valid && now >= facing.steady_ns && now - facing.steady_ns < 150'000'000) {
+                dash.Input(now, dash_press, move.x, move.y, facing.stick_yaw);
+            } else {
+                dash.Cancel(start);
+            }
+        }
+        if (claw && l_press && !quick.block_l2 && !bow_string && !vial_armed &&
+            this->quick.GetPhase() == VR::Quick::Phase::Idle && !blocked[PhysTriggerL] &&
+            !roll_active && !loco_seq.Active() && lean_stick_left <= 0.0f &&
+            pad.CanStartTap(PadButton::Circle) &&
+            now >= two_hand_status.ns && now - two_hand_status.ns < 250'000'000) {
+            VR::BeastClaw::leap.Request(now);
+        }
         if (no_special && l_press && !quick.block_l2 &&
             !(right_family == VR::Tricks::SawFamily && VR::Tricks::GetTrickSettings().saw_spin)) {
             if (VR::Tricks::GetTrickSettings().haptics) {
@@ -8469,12 +8608,13 @@ struct OpenXRPresenter::Impl {
         // An empty left hand punches through motion only. Keep two-handed weapon specials
         // on their existing route; the unused left equipment slot can be empty in that form.
         VR::Body::BodyStatus body{};
-        const bool unarmed = !special && VR::Body::LatestBodyStatus(body) &&
-                             now - body.steady_ns < 250'000'000 &&
-                             body.left_weapon_family == 10; // Bare Fists
+        const bool body_fresh = !special && VR::Body::LatestBodyStatus(body) &&
+                                now - body.steady_ns < 250'000'000;
+        const bool unarmed = body_fresh && body.left_weapon_family == 10; // Bare Fists
         // The Wheel's spin owns the trigger: never the game's L2 too (its canned spin, the hunter's).
-        const bool no_gun = unarmed || freed || chikage_hand_held || no_special || wheel_rev_on ||
-                            (two_hand.Engaged() && !canned) || (kos_spit_on && !kos_spit.ritual);
+        const bool no_gun = unarmed || freed || chikage_hand_held || no_special || claw || scythe ||
+                            wheel_rev_on || (two_hand.Engaged() && !canned) ||
+                            (kos_spit_on && !kos_spit.ritual);
         gun_trigger_wait = in[PhysTriggerL] && (gun_trigger_wait || no_gun);
         if (kos_spit_on && kos_spit.ritual) {
             gun_trigger_wait = false; // the hold became the ritual: the game's L2 from here
@@ -8489,6 +8629,8 @@ struct OpenXRPresenter::Impl {
         const bool reload_enabled = Gn::WristReloadEnabled(gs.wrist_reload, VR::IsFirstPerson());
         if (fresh && st.player_epoch != reload_player_epoch) {
             wrist_reload.Reset();
+            sprayer = {};
+            gun_hit_ticks = {};
             reload_player_epoch = st.player_epoch;
             reload_seen_shot_ns = 0;
         }
@@ -8506,6 +8648,10 @@ struct OpenXRPresenter::Impl {
                     VR::GetSettings().blade_pitch_deg, trim.yaw_deg, trim.pitch_deg, trim.roll_deg);
                 wrist_reload.Shot(confirmed_shot_ns, barrel, family);
             }
+        }
+        if (fresh && family == Gn::Family::Sprayer && st.in_hand && body_fresh && gs.haptics &&
+            !no_gun && !quick.block_l2 && !bow_string && !gun_trigger_wait) {
+            spray = {body.left_weapon_family, gun, st.can_fire, gs.recoil_gain};
         }
         // The game's answers.
         std::array<Cb::GunEvent, 64> events{};
@@ -8557,7 +8703,11 @@ struct OpenXRPresenter::Impl {
                 }
                 break;
             case Cb::GunEventKind::GameShot:
-                if (gs.haptics) {
+                if (f == Gn::Family::Sprayer) {
+                    if (e.ns >= st.player_since_ns) {
+                        spray.shot_ns = std::max(spray.shot_ns, e.ns);
+                    }
+                } else if (gs.haptics) {
                     gun_hand.Play(GunThump(f, gs.recoil_gain));
                 }
                 gun_shot_ns = now;
@@ -8625,6 +8775,9 @@ struct OpenXRPresenter::Impl {
             if (gs.haptics) gun_hand.Play(Tick(0.2f, 8.0f));
         }
         if (requested && !reload_block) {
+            if (fresh && family == Gn::Family::Sprayer) {
+                gun_hit_ticks.BeginSpray();
+            }
             const bool direct = gs.fire_direct && fresh && st.direct_ok;
             if (pulled) {
                 gun_route_direct = direct; // a held pull keeps its route until released
@@ -8993,8 +9146,22 @@ struct OpenXRPresenter::Impl {
             x_fan = inject && settings.x_fan && quick_arc_ready && !y_x_combo;
         }
         bool x_tap = x_fan && in_press[PhysX];
+        // The dodge steer (core/vr/dodge_steer.h): the stick that drives the game (a gamepad play
+        // style: the gamepad's own), its quickstep bent toward it on the game thread.
+        {
+            XrVector2f steer = move;
+            if (pad_play_style) {
+                const auto axis = [this](Input::Axis a) {
+                    return (static_cast<float>(pad_phys.axes[static_cast<size_t>(a)]) - 128.f) /
+                           127.f;
+                };
+                steer = {axis(Input::Axis::LeftX), -axis(Input::Axis::LeftY)};
+            }
+            VR::Bloodborne::SetDodgeStick(steer.x, steer.y, settings.dodge_steer_deg,
+                                          settings.dodge_steer_deg_s);
+        }
         // Circle: the sprint, the dodge, A's leap and the second click.
-        UpdateLocomotion(in, move, scheme2, l3.jump, held, axes, dt);
+        const auto move_facing = UpdateLocomotion(in, move, scheme2, l3.jump, held, axes, dt);
         hold(PadButton::Triangle, in[PhysX] && !inject && !y_x_combo && !x_fan);
 
         // The quick-item arc (UpdateQuickItems): Y (left_scheme=1) or Y's tap (2), and the left
@@ -9019,6 +9186,40 @@ struct OpenXRPresenter::Impl {
             } else if (spear_left_stamp) {
                 if (!spear_charge_live) VR::RifleSpear::charge.Disarm(spear_left_stamp);
                 spear_left_stamp = 0;
+            }
+        }
+        // The Saw Spear's impale (RifleSpear::SawSpearVariation): its form B armed by the RIGHT
+        // trigger held (its heavy / charged thrust), never the left: that hand stays free for its
+        // gun or a tool while the enemy is pinned (an item in it does not stop the arming). Only
+        // a squeeze begun with the extended Saw Spear in hand (not one still held from a crank or
+        // the syringe). Let go, its unpinned stamp goes.
+        const bool saw_spear_mode = melee_physical &&
+                                    melee_variation == VR::RifleSpear::SawSpearVariation &&
+                                    melee_form_b;
+        if (!in[PhysTriggerR]) {
+            saw_trigger_fresh = false;
+            saw_spear_pin_hold = false; // the next squeeze charges swings again
+        } else if (!saw_trigger_down && saw_spear_mode) {
+            saw_trigger_fresh = true;
+        }
+        saw_trigger_down = in[PhysTriggerR];
+        // A pin made with the trigger held: it no longer charges the swings until it is let go
+        // (a full charge's buzz mid-pin, read as the slipping tug, then a charged swing's cost).
+        if (saw_spear_mode && in[PhysTriggerR] &&
+            VR::RifleSpear::charge.stamp.load(std::memory_order_relaxed) < 0) {
+            saw_spear_pin_hold = true;
+        }
+        if (saw_spear_mode || saw_spear_stamp) {
+            const bool armed = saw_spear_mode && right.valid && in[PhysTriggerR] && saw_trigger_fresh;
+            const s64 held_now = VR::Body::SteadyNowNs();
+            VR::RifleSpear::both_held_ns.store(armed ? held_now : 0, std::memory_order_release);
+            if (armed) {
+                if (VR::RifleSpear::charge.stamp.load(std::memory_order_relaxed) == 0 &&
+                    VR::RifleSpear::charge.Arm(held_now))
+                    saw_spear_stamp = held_now;
+            } else if (saw_spear_stamp) {
+                VR::RifleSpear::charge.Disarm(saw_spear_stamp);
+                saw_spear_stamp = 0;
             }
         }
         PhysicalState qin = in;
@@ -9288,7 +9489,7 @@ struct OpenXRPresenter::Impl {
         }
         if (spear_chord.owns_left) weapon_in[PhysTriggerL] = false;
         UpdateBloodBlast(weapon_in, quick, right, gesture, dt);
-        UpdateGun(weapon_in, quick, held);
+        UpdateGun(weapon_in, quick, held, move, move_facing);
         // The attachment trigger never starts the saw in the optimized scheme.
         if (OptimizedTwoHand() && RightFamily() != 320) weapon_in[PhysTriggerL] = false;
         UpdateSawSpin(weapon_in, quick, dt);
@@ -9410,7 +9611,7 @@ struct OpenXRPresenter::Impl {
             drawn = false;
         } else {
             PhysicalState motion_in = in;
-            if (optimized_special_wait) motion_in[PhysTriggerR] = false;
+            if (optimized_special_wait || saw_spear_pin_hold) motion_in[PhysTriggerR] = false;
             UpdateMotionWeapon(motion_in, right, left, gesture, held, dt);
         }
 
@@ -9595,6 +9796,14 @@ struct OpenXRPresenter::Impl {
         ApplyRoll(axes, dt);
     }
 
+    void CancelBeastLeap() {
+        VR::BeastClaw::leap.Cancel();
+        if (beast_leaping) {
+            loco_seq.Cancel();
+            beast_leaping = false;
+        }
+    }
+
     // Circle for this frame: the sprint, the dodge and the leap (core/vr/left_locomotion.h).
     // left_scheme=2: the left stick click latches the sprint until the stick is centred or the game
     // stops dashing with the stick pushed ahead of the hunter (out of stamina, a swing: Circle let
@@ -9606,8 +9815,9 @@ struct OpenXRPresenter::Impl {
     // while SpEffect 390 is on, the 0.2 s window after a dash (core/vr/bloodborne_motion.h reads
     // it): the Sequencer lets go of the sprint, then taps Circle into that window (a leap) or
     // around it (a dodge).
-    void UpdateLocomotion(const PhysicalState& in, const XrVector2f& move, bool scheme2,
-                          bool l3_jump, u32& held, std::array<s32, 6>& axes, float dt) {
+    VR::Bloodborne::FacingReading UpdateLocomotion(
+        const PhysicalState& in, const XrVector2f& move, bool scheme2, bool l3_jump,
+        u32& held, std::array<s32, 6>& axes, float dt) {
         namespace L = VR::Loco;
         using TC = VR::Thumbs::Control;
         // The move stick's hand (swap_sticks: the right one); the controls named as pressed.
@@ -9671,8 +9881,8 @@ struct OpenXRPresenter::Impl {
         // of him the game strafes and never dashes (the latch's no-dash rule waits).
         float facing_off = -1.0f;
         float facing_yaw = 0.0f; // logs: his facing against the view (deg)
-        if (const VR::Bloodborne::FacingReading fr = VR::Bloodborne::LatestFacing();
-            fr.valid && SteadyNs() - fr.steady_ns < 150'000'000 &&
+        const auto fr = VR::Bloodborne::LatestFacing();
+        if (fr.valid && SteadyNs() - fr.steady_ns < 150'000'000 &&
             std::hypot(move.x, move.y) > 1e-3f) {
             constexpr float Pi = 3.14159265f;
             const auto wrap = [](float a) {
@@ -9798,6 +10008,25 @@ struct OpenXRPresenter::Impl {
             action = L::Action::Leap;
             why = fmt::format("the {} while {} sprints", click_name, a_name);
         }
+        // Give an ordinary dodge or sprint leap priority. The claw gets one native
+        // leap only after Game:Main has accepted this exact press, including from idle.
+        if (action != L::Action::None) {
+            CancelBeastLeap();
+            VR::BurialDash::dash.Cancel();
+        } else if (VR::BeastClaw::leap.Pending() || beast_leaping) {
+            if (RightFamily() != VR::BeastClaw::Family || !RightFormB() || !melee_physical ||
+                lf.ladder || roll_active || vial_armed || quick.GetPhase() != VR::Quick::Phase::Idle ||
+                VR::CinematicActive() || pad_play_style || !VR::IsImmersive() ||
+                !pad.CanStartTap(PadButton::Circle) || lean_stick_left > 0.0f) {
+                CancelBeastLeap();
+            } else if (VR::BeastClaw::leap.Take(
+                           SteadyNs(), dash_now == 0 && window_now == 0 ? dash.steady_ns : 0)) {
+                loco.NoteExternalLeap();
+                beast_leaping = true;
+                action = L::Action::Leap;
+                why = "Beast Claw";
+            }
+        }
         if (action != L::Action::None) {
             // The open quick-item arc closes on it (left_scheme=2: UpdateQuickItems, this frame).
             loco_combat = action == L::Action::Leap ? "a leap" : "a dodge";
@@ -9815,7 +10044,9 @@ struct OpenXRPresenter::Impl {
         L::SeqFrame sf{};
         sf.dt = dt;
         sf.frame_s = std::clamp(VR::GameFrameSeconds(), 1.0f / 60.0f, 1.0f / 15.0f);
-        sf.window = window_now;
+        sf.window = beast_leaping
+                        ? VR::BeastClaw::leap.Window(dash_now, window_now, dash.steady_ns)
+                        : window_now;
         sf.dash = dash_now;
         const L::Action seq_action = loco_seq.Current();
         const L::SeqOut so = loco_seq.Update(sc, sf);
@@ -9824,6 +10055,9 @@ struct OpenXRPresenter::Impl {
             circle = so.circle == 1;
         }
         if (so.released) {
+            if (beast_leaping && so.by_window && seq_action == L::Action::Leap) {
+                VR::BeastClaw::leap.MarkLaunch(SteadyNs());
+            }
             LOG_INFO(Render_Vulkan,
                      "VR input: {}: the tap let go {:.0f} ms after the sprint's release ({}) | "
                      "t {:.3f}",
@@ -9842,14 +10076,21 @@ struct OpenXRPresenter::Impl {
         // centre): the game's jump is a roll request, and a tap with the stick centred is a
         // backstep (measured: A 57 ms after the latch ended backstepped), so the stick is held
         // along the run until the sequence ends.
-        if (loco_seq.Active() && loco_seq.Current() == L::Action::Leap &&
-            std::hypot(move.x, move.y) < c.centre_dz) {
+        if (beast_leaping) {
+            beast_leaping = loco_seq.Active();
+            if (beast_leaping) {
+                axes[0] = 128;
+                axes[1] = 1; // forward through the release, even from a standstill
+            }
+        } else if (loco_seq.Active() && loco_seq.Current() == L::Action::Leap &&
+                   std::hypot(move.x, move.y) < c.centre_dz) {
             const auto axis = [](float v) {
                 return std::clamp(static_cast<s32>(std::lround(128.0f + v * 127.0f)), 0, 255);
             };
             axes[0] = axis(loco.RunX());
             axes[1] = axis(-loco.RunY());
         }
+        return fr;
     }
 
     // VR_LEAN_LOG=1: the lean's and the duck's near misses too. Their lines (all "VR lean:") log on
@@ -9976,14 +10217,23 @@ struct OpenXRPresenter::Impl {
         // for that many ms of game time (no animation; physical evasion moves his hurtboxes as
         // before).
         // A physical counter can start with a fast hand during either gesture. Only a
-        // paid commit from either hand blocks new protection and resets both histories.
+        // paid commit from either hand blocks new protection and resets both histories. A lean
+        // under way when it came may still grow into the full one (as long as CounterEndS leaves).
+        // Arcade mode: a full lean keeps growing into the long one too, a strike or not. Only the
+        // lean already granted: it ends with its protection, so the swing's sway starts none.
         const bool use_commit = melee_physical && !blade_equipped;
-        const bool can_protect = !settings.seated && !settings.controls_classic &&
-                                 !in[PhysMenu] && !(use_commit && lean_attack.Blocks(input.t)) &&
-                                 VR::IsImmersive() && !VR::CinematicActive();
+        const bool protect_mode = !settings.seated && !settings.controls_classic &&
+                                  !in[PhysMenu] && VR::IsImmersive() && !VR::CinematicActive();
+        const bool blocked = use_commit && lean_attack.Blocks(input.t);
+        const bool can_protect = protect_mode && !blocked;
+        const bool lengthening = VR::Assists::live.Arcade() && lean_iframes.Lengthening() &&
+                                 input.t < iframes_full_until;
+        const bool growing = lengthening || (lean_iframes.Growing() && iframes_early_t >= 0.0 &&
+                                             input.t - iframes_early_t < 0.4);
         VR::Lean::Input iframes_input = input;
         iframes_input.enabled =
-            can_protect && settings.lean_iframes_ms > 0 && !settings.lean_dodge;
+            protect_mode && (!blocked || growing) &&
+            settings.lean_iframes_ms > 0 && !settings.lean_dodge;
         if (use_commit) iframes_input.swing = false;
         if (duck_space != recenter_serial) lean_iframes.Reset();
         VR::Lean::Config iframes_config = config;
@@ -10026,7 +10276,12 @@ struct OpenXRPresenter::Impl {
             iframes_input.swing = !blade_follow &&
                 (melee.Pending() || melee_left.Pending() || hand_speed > 1.5f ||
                  relative_speed(left) > 1.5f);
+        } else if (split) {
+            VR::DualBlades::EaseSplitLean(iframes_config); // (a little, without a hit)
         }
+        // (Arcade mode, the blades that are read by their speed: a cut in the middle of a full lean
+        // does not stop it from growing into the long one either.)
+        if (lengthening) iframes_input.swing = false;
         const s32 full_ms =
             VR::DualBlades::FullLeanMs(settings.lean_iframes_ms, split != 0, blade_hit != 0);
         // The early lean: a short grant at once, extended by the full lean (lean_dodge.h EarlyMs).
@@ -10035,12 +10290,18 @@ struct OpenXRPresenter::Impl {
         // The long lean adds ExtraMs once after another 3.5 cm.
         iframes_config.extra_dist_m = VR::Lean::ExtraDistM;
         const VR::Lean::Output iframes_out = lean_iframes.Update(iframes_input, iframes_config);
+        const float ordinary_dist =
+            VR::Lean::FullDistOf(config.dist_m, iframes_config.early_dist_m, iframes_out.back);
         const bool ordinary_full = blade_hit && iframes_out.fire && !input.swing &&
-            iframes_out.dist >= config.dist_m && iframes_out.speed >= config.speed;
+            iframes_out.dist >= ordinary_dist &&
+            iframes_out.speed >= VR::Lean::FullSpeedAt(config.speed,
+                                                       VR::Lean::EarlySpeedOf(config.speed),
+                                                       iframes_out.back, iframes_out.dist,
+                                                       ordinary_dist);
         // A lean just after a duck (a duck to the side trips both): the lean's length counted from
         // the duck's start, so a sideways duck protects as long as a lean, never longer.
         const s32 after_duck_ms =
-            iframes_granted_duck
+            iframes_granted_duck && !iframes_duck_repeat
                 ? settings.lean_iframes_ms -
                       static_cast<s32>(std::lround((input.t - iframes_granted_t) * 1000.0))
                 : 0;
@@ -10057,13 +10318,14 @@ struct OpenXRPresenter::Impl {
             // Never past the player's own lean_iframes_ms.
             const u32 early_ms = VR::DualBlades::EarlyGrantMs(
                 static_cast<u32>(std::max(settings.lean_iframes_ms, 0)), split != 0,
-                blade_hit != 0);
+                blade_hit != 0, iframes_out.back);
             const bool granted =
                 early_ms > 0 && VR::Bloodborne::IframesEarlyLeanGrant(early_ms, name);
             iframes_granted_t = input.t;
             iframes_granted_duck = false;
             lean_attack.OnGrant(granted, blade_equipped);
             iframes_early_t = input.t;
+            iframes_early_ms = static_cast<s32>(early_ms);
             iframes_full_until = -1.0;
             LOG_INFO(Core,
                      "VR lean: I-FRAMES {} ms early {} ({:+.0f} deg) | head {:.2f} m/s travel "
@@ -10072,24 +10334,38 @@ struct OpenXRPresenter::Impl {
                      iframes_out.dist, granted ? "" : " - NOT GIVEN (the i-frame hook is not installed)");
         } else if (iframes_out.fire && iframes_early_t >= 0.0 && input.t - iframes_early_t < 0.4) {
             // The same lean, now full: its grant to lean_iframes_ms from the early one's start.
-            const s32 rest = full_ms -
-                             static_cast<s32>(std::lround((input.t - iframes_early_t) * 1000.0));
+            // (Struck since: what the strike leaves of it, and no long lean.)
+            const bool struck = lean_attack.struck >= 0.0;
+            // (Soon after the last dodge: half, never less than its early part gave. The split
+            // blades' earned lean cost a hit: whole.)
+            const bool soon = lean_repeat.Soon(iframes_early_t);
+            const bool repeat = !blade_hit && soon;
+            const s32 elapsed_ms =
+                static_cast<s32>(std::lround((input.t - iframes_early_t) * 1000.0));
+            const s32 rest = lean_attack.Rest(
+                iframes_early_t, input.t,
+                repeat ? VR::Lean::RepeatRestMs(full_ms, iframes_early_ms, elapsed_ms,
+                                                VR::DualBlades::RepeatPct(split != 0))
+                       : full_ms - elapsed_ms);
             const char* const name = direction(iframes_out.angle_deg);
             dodge_side = VR::DodgeGlow::OfLean(iframes_out.angle_deg);
             const bool granted =
                 rest > 0 && VR::Bloodborne::IframesLeanGrant(static_cast<u32>(rest), name,
-                                                             blade_hit, true, ordinary_full);
-            lean_attack.OnGrant(granted, blade_equipped);
-            iframes_full_until = granted ? iframes_early_t + full_ms * 0.001 : -1.0;
+                                                             blade_hit, true, ordinary_full, soon);
+            lean_attack.OnGrant(granted, blade_equipped, true);
+            lean_repeat.last = iframes_early_t; // a full lean, whatever a strike left of it
+            iframes_full_until = granted && !struck ? input.t + rest * 0.001 : -1.0;
             iframes_blade_variation = granted && blade_hit ? split : 0;
-            iframes_long_bonus_ms =
-                VR::DualBlades::LongBonusMs(full_ms, split != 0, blade_hit != 0);
+            iframes_long_bonus_ms = VR::DualBlades::RepeatBonusMs(
+                VR::DualBlades::LongBonusMs(full_ms, split != 0, blade_hit != 0), repeat,
+                split != 0);
             iframes_early_t = -1.0;
             LOG_INFO(Core,
                      "VR lean: I-FRAMES extended by the full lean: {} ms more ({} ms in all) {} | "
-                     "head {:.2f} m/s travel {:.2f} m{}",
-                     std::max(rest, 0), full_ms, name, iframes_out.speed,
-                     iframes_out.dist, granted || rest <= 0 ? "" : " - NOT GIVEN");
+                     "head {:.2f} m/s travel {:.2f} m{}{}{}",
+                     std::max(rest, 0), elapsed_ms + std::max(rest, 0), name, iframes_out.speed,
+                     iframes_out.dist, repeat ? " (soon after the last dodge: half)" : "", struck ? " (cut short by a strike)" : "",
+                     granted || rest <= 0 ? "" : " - NOT GIVEN");
         } else if (iframes_out.fire && !iframes_ready() && after_duck_ms > 0) {
             const char* const name = direction(iframes_out.angle_deg);
             // A duck to the side: the glow between the bottom and the lean's side.
@@ -10098,7 +10374,7 @@ struct OpenXRPresenter::Impl {
             const bool granted =
                 VR::Bloodborne::IframesLeanGrant(static_cast<u32>(after_duck_ms), name, 0, true);
             iframes_full_until = granted ? iframes_granted_t + settings.lean_iframes_ms * 0.001 : -1.0;
-            lean_attack.OnGrant(granted, blade_equipped);
+            lean_attack.OnGrant(granted, blade_equipped, true);
             iframes_granted_duck = false; // the cooldown still runs from the duck
             iframes_blade_variation = 0;
             iframes_long_bonus_ms = VR::Lean::ExtraMs;
@@ -10119,20 +10395,27 @@ struct OpenXRPresenter::Impl {
         } else if (iframes_out.fire) {
             const char* const name = direction(iframes_out.angle_deg);
             dodge_side = VR::DodgeGlow::OfLean(iframes_out.angle_deg);
+            const bool soon = lean_repeat.Soon(input.t);
+            const bool repeat = !blade_hit && soon;
+            const s32 lean_ms =
+                repeat ? VR::Lean::RepeatMs(full_ms, 0, VR::DualBlades::RepeatPct(split != 0))
+                       : full_ms;
             const bool granted =
-                VR::Bloodborne::IframesLeanGrant(static_cast<u32>(full_ms), name, blade_hit,
-                                                 false, ordinary_full);
+                VR::Bloodborne::IframesLeanGrant(static_cast<u32>(lean_ms), name, blade_hit,
+                                                 false, ordinary_full, soon);
+            if (granted) lean_repeat.last = input.t;
             iframes_granted_t = input.t;
             iframes_granted_duck = false;
             lean_attack.OnGrant(granted, blade_equipped);
-            iframes_full_until = granted ? input.t + full_ms * 0.001 : -1.0;
+            iframes_full_until = granted ? input.t + lean_ms * 0.001 : -1.0;
             iframes_blade_variation = granted && blade_hit ? split : 0;
-            iframes_long_bonus_ms =
-                VR::DualBlades::LongBonusMs(full_ms, split != 0, blade_hit != 0);
+            iframes_long_bonus_ms = VR::DualBlades::RepeatBonusMs(
+                VR::DualBlades::LongBonusMs(full_ms, split != 0, blade_hit != 0), repeat,
+                split != 0);
             LOG_INFO(Core,
                      "VR lean: I-FRAMES {} ms {} ({:+.0f} deg from the view) | head {:.2f} "
                      "m/s travel {:.2f} m yaw {:.0f} deg/s{}",
-                     full_ms, name, iframes_out.angle_deg, iframes_out.speed,
+                     lean_ms, name, iframes_out.angle_deg, iframes_out.speed,
                      iframes_out.dist, iframes_out.yaw_rate * 57.2957795f,
                      granted ? "" : " - NOT GIVEN (the i-frame hook is not installed)");
         } else if (iframes_out.rejected[0] != '\0' && LeanLogEnabled()) {
@@ -10141,7 +10424,7 @@ struct OpenXRPresenter::Impl {
                      iframes_out.dist);
         }
 
-        // Duck i-frames (duck_iframes_ms, 160 by default): a quick duck
+        // Duck i-frames (duck_iframes_ms, 170 by default): a quick duck
         // (core/vr/lean_dodge.h DuckDetector, the neck pivot: looking down moves nothing) makes
         // the hunter invulnerable for that many ms of game time, through the lean's grant and its
         // cooldown. With lean_dodge too (a duck is no dodge).
@@ -10178,6 +10461,9 @@ struct OpenXRPresenter::Impl {
                 VR::Bloodborne::IframesDuckGrant(static_cast<u32>(settings.duck_iframes_ms));
             iframes_granted_t = input.t;
             lean_attack.OnGrant(granted, blade_equipped);
+            // (Soon after the last dodge it does not grow into a lean: its own time is short.)
+            iframes_duck_repeat = lean_repeat.Soon(input.t);
+            if (granted) lean_repeat.last = input.t;
             iframes_granted_duck = granted;
             iframes_early_t = -1.0;
             iframes_full_until = -1.0;
@@ -12285,7 +12571,8 @@ struct OpenXRPresenter::Impl {
         q.corpse_grab = q.gameplay && q.body && q.hand_valid &&
                         status.left_weapon_family == 10 &&
                         ((VR::GetSettings().corpse_hands && VR::Bloodborne::CorpseGrabAvailable(0, now)) ||
-                         VR::Bloodborne::GehrmanChairGrabAvailable(0, now));
+                         VR::Bloodborne::GehrmanChairGrabAvailable(0, now) ||
+                         VR::Coop::Touch::Offered(now));
 
         // The Great Cold One found (its urn smashed: core/vr/cold_one.h): a hand closed within
         // reach of it takes it. The left hand's squeeze is then the take's, not the item fan's.
@@ -14004,11 +14291,11 @@ struct OpenXRPresenter::Impl {
         const auto& settings = VR::GetSettings();
         const T::Settings& ts = T::GetTwoHandSettings();
         const bool optimized = OptimizedTwoHand();
-        if (optimized != optimized_mode_was) {
+        const bool mode_changed = optimized != optimized_mode_was;
+        if (mode_changed) {
             two_hand.Reset();
             two_hand_support.Reset();
             two_hand_out = {};
-            optimized_attachment.Reset(in[PhysTriggerL]);
             optimized_trigger_owned = false;
             near_hold_ns = slip_ns = grab_transform_ns = 0;
             hold_form = {};
@@ -14052,11 +14339,9 @@ struct OpenXRPresenter::Impl {
         // the grip still squeezed stays the grab's and grabs nothing again until it is let go.
         const s64 gap_ns = two_hand_update_ns != 0 ? now - two_hand_update_ns : 0;
         two_hand_update_ns = now;
-        if (gap_ns > 1'000'000'000) {
-            two_hand_guide_gesture.Reset(in[PhysGripR]);
-            optimized_attachment.Reset(in[PhysTriggerL]);
-        }
-        if (gap_ns > 1'000'000'000 && two_hand.Drop()) {
+        const bool input_gap = gap_ns > 1'000'000'000;
+        if (input_gap) two_hand_guide_gesture.Reset(in[PhysGripR]);
+        if (input_gap && two_hand.Drop()) {
             two_hand_out = {};
             two_hand_out.owns_grip = true; // (the grip stays the grab's: Drop)
             two_hand_turn_ok = false;
@@ -14139,22 +14424,36 @@ struct OpenXRPresenter::Impl {
         ti.left_bone = T::BoneOrigin(TwoHandPose(left), st.left);
         ti.right_q_ok = ti.right_tracked;
         ti.right_q = TwoHandPose(right).q;
+        // Free the left trigger for the scythe dash. Retain the configured
+        // hold/toggle behavior and keep the support hand fixed while gripping.
+        const bool scythe_grip = optimized && st.family == VR::BurialDash::Family &&
+                                 !pad_play_style && VR::IsFirstPerson() && !OptimizedCannedSpecial();
         if (optimized) {
             // Open item interfaces win over attachment; the bow owns both of its triggers.
             ti.busy = ti.busy || phase != Q::Phase::Idle;
             ti.enabled = ti.enabled && T::OptimizedHandle(st.family);
-            ti.blocked = blocked[PhysTriggerL] || physical_lever_out.owns_grip[0];
+            const auto attach = scythe_grip ? PhysGripL : PhysTriggerL;
+            if (mode_changed || input_gap) {
+                // Seed the edge detector from the actual attachment button. A
+                // squeeze held across a gap must neither toggle nor open items.
+                optimized_attachment.Reset(in[attach]);
+                if (scythe_grip && in[attach]) optimized_grip_wait = true;
+            }
+            ti.blocked = blocked[attach] || physical_lever_out.owns_grip[0];
             ti.hold_near = ti.grab_held = ti.grab_transforms = false;
             const bool context = ti.enabled && ti.gameplay && ti.two_handed &&
                                  !ti.busy && !ti.blocked;
             const auto attachment = optimized_attachment.Step(
                 context, ti.left_tracked && ti.right_tracked,
                 T::ZoneOf(ti.handle, ti.left_bone, ts.zone_m).inside,
-                in[PhysTriggerL] && (!spear_chord.owns_left || optimized_trigger_owned),
+                in[attach] && (scythe_grip || !spear_chord.owns_left || optimized_trigger_owned),
                 ti.family, ts.trigger_hold);
-            optimized_trigger_owned = attachment.consume;
+            optimized_trigger_owned = !scythe_grip && attachment.consume;
+            // The toggle's second squeeze detaches. It still owns the grip
+            // until release, even though the support hand is already free.
+            if (scythe_grip && attachment.consume) optimized_grip_wait = true;
             ti.grip = attachment.held ? 1.0f : 0.0f;
-            ti.right_grip = 0.0f; // grip buttons loosen hands; never retain attachment
+            ti.right_grip = 0.0f; // the right grip never retains attachment
         } else {
             optimized_trigger_owned = false;
         }
@@ -14274,7 +14573,7 @@ struct OpenXRPresenter::Impl {
         support.grip_locked = false; // old scheme: B holds slide mode, never toggles a lock
         support.push = two_hand_push_out.active;
         support.explicit_slide = optimized;
-        support.slide_left = in[PhysGripL] && !blocked[PhysGripL];
+        support.slide_left = !scythe_grip && in[PhysGripL] && !blocked[PhysGripL];
         support.slide_right = in[PhysGripR] && !blocked[PhysGripR];
         support.family = st.family;
         support.target = st.grip;
@@ -15603,6 +15902,7 @@ struct OpenXRPresenter::Impl {
             arrow_swing_was = arrow_swing;
         }
         if (bow_form && !arrow_swing) {
+            if (ludwig_scrape.last) ludwig_scrape.Cancel();
             return;
         }
         if (arrow_swing) {
@@ -15790,7 +16090,10 @@ struct OpenXRPresenter::Impl {
                     std::min(swing_config.min_travel, VR::TwoHand::PushMinTravelM);
             }
         }
-        const VR::Melee::Output out = melee.Update(input, swing_config);
+        const bool scrape_ready = UpdateLudwigScrape(
+            melee_variation == 810 && physical && swings && physical_right.ForSwing().valid &&
+            VR::Tricks::GetTrickSettings().weapon_wall && VR::Tricks::GetTrickSettings().weapon_wall_map);
+        const VR::Melee::Output out = melee.Update(input, swing_config, scrape_ready);
         if (!clutch) {
             // Swings held back by SwingGate for a reason the player may not see (the vial at the
             // wrist, a context switch, the hand at the face, the hand not still
@@ -15885,7 +16188,7 @@ struct OpenXRPresenter::Impl {
                 swings &&
                     !(stake_melee && trigger && !discharge &&
                       !(melee_window.Current().open && melee_window.Current().powered)),
-                trigger && !gun_blade && !saw_trigger_r && !arm_owns, dt, discharge,
+                trigger && !gun_blade && !saw_trigger_r && !arm_owns, dt, scrape_ready, discharge,
                 swings && melee_variation == 2500 && melee_form_b
                     ? ArmSwingInput(right, gesture, config) : VR::Whip::SwingInput{});
             if (!stake_melee) {
@@ -16240,10 +16543,10 @@ struct OpenXRPresenter::Impl {
         tc.onset = ms.open_onset && !st.left_gun;
         tc.charge_full_s = ms.charge_s;
         tc.budget.enabled = ms.budget; // the right hand's charges (PayFrom)
-        tc.budget.charges = ms.budget_charges;
+        tc.budget.charges = ms.budget_charges + VR::Assists::live.BudgetBonus(); // (Arcade: +1)
         tc.budget.scale = ms.budget_scale;
         tc.budget.offset_s = ms.budget_offset_ms * 0.001f;
-        tc.budget.quick_charges = ms.budget_quick_charges;
+        tc.budget.quick_charges = ms.budget_quick_charges + VR::Assists::live.BudgetBonus();
         tc.budget.quick_s = ms.budget_quick_s;
         tc.budget.miss_refund = ms.budget_miss_refund;
         tc.budget.chain_pct = ms.budget_chain_pct;
@@ -16339,12 +16642,14 @@ struct OpenXRPresenter::Impl {
 
     void CommittedLeanAttack(const GestureFrame& gesture) {
         const double now = static_cast<double>(gesture.time) * 1e-9;
-        const bool keep = lean_attack.ordinary && VR::GetSettings().dodge_attack_iframes;
+        const bool keep = lean_attack.ordinary && (VR::GetSettings().dodge_attack_iframes ||
+                                                   VR::Assists::live.Arcade());
         if (lean_attack.Commit(now, keep)) {
             VR::Bloodborne::IframesCutLean();
-            // The same duck cannot resume as a sideways lean. Keep its cooldown timestamp.
+            // The same duck cannot resume as a sideways lean. Keep its cooldown timestamp. A lean's
+            // early part may still become the full one (iframes_early_t), never a long one.
             iframes_granted_duck = false;
-            iframes_early_t = iframes_full_until = -1.0;
+            iframes_full_until = -1.0;
         }
     }
 
@@ -16362,8 +16667,8 @@ struct OpenXRPresenter::Impl {
     // A split blade hand's budget (melee_dual_charges at the game's own pace: no third quick
     // charge, no melee_budget_offset_ms).
     static void DualBudget(VR::Melee::BudgetConfig& b, const VR::Melee::MeleeSettings& ms) {
-        b.charges = ms.dual_charges;
-        b.quick_charges = ms.dual_charges;
+        b.charges = ms.dual_charges + VR::Assists::live.BudgetBonus(); // (Arcade: +1)
+        b.quick_charges = b.charges;
         b.offset_s = 0.0f;
     }
 
@@ -17182,7 +17487,7 @@ struct OpenXRPresenter::Impl {
         p.aborted = w.aborted;
         p.verdict_known = w.verdict_known;
         p.verdict = static_cast<u8>(w.verdict);
-        p.tip_speed = w.open ? tip : w.tip_speed;
+        p.tip_speed = w.rakuyo_rear ? w.tip_peak : (w.open ? tip : w.tip_speed);
         p.current_tip_speed = w.tip_speed;
         p.tip_sample_ns = melee_tip_sample_ns;
         p.tip_peak = w.tip_peak;
@@ -17227,6 +17532,7 @@ struct OpenXRPresenter::Impl {
         // The Bloodletter's flail: every swing of it x two_hand_damage, one hand or two (the user,
         // 2026-11-21: "make the bloodletter do 0.9 damage in its transformed form since its unfair
         // otherwise ... except its blast", the game's own L2, which no window carries).
+        p.rakuyo_rear = w.rakuyo_rear;
         p.ludwig_scrape = w.scrape_heavy;
         p.blood_blast = blood_blast_window != 0 && w.serial == blood_blast_window;
         if (p.blood_blast) {
@@ -17360,7 +17666,9 @@ struct OpenXRPresenter::Impl {
                     // and the guard: nothing but another impact cuts it for 200 ms (the same
                     // swing's wall clank came 1 .. 20 ms after half the tester's hits).
                     const auto& vs = VR::GetSettings();
-                    const float hit_ms = vs.haptic_melee_hit_ms;
+                    const bool rear = melee_window.Current().rakuyo_rear &&
+                                      melee_window.Current().serial == e.serial;
+                    const float hit_ms = vs.haptic_melee_hit_ms * (rear ? 0.75f : 1.f);
                     // Over the right trigger's charge buzz (the trigger held for a heavy): a
                     // little more, so the hit stands out of the buzz (ImpactOverChargeBoost).
                     const bool over_charge = dealt && melee_trigger_held;
@@ -17453,6 +17761,7 @@ struct OpenXRPresenter::Impl {
                                          .Ramp(0.72f, 0.0f, 38.0f));
                 }
                 break;
+            case Cb::MeleeEventKind::ArmSlap:
             case Cb::MeleeEventKind::ArmRefusal:
                 if (feel && VR::Body::SteadyNowNs() - e.ns < 100'000'000) {
                     HapticPattern tick{};
@@ -17916,10 +18225,10 @@ struct OpenXRPresenter::Impl {
                     const auto& ms = VR::Melee::GetMeleeSettings();
                     VR::Melee::BudgetConfig cfg{};
                     cfg.enabled = ms.budget;
-                    cfg.charges = ms.budget_charges;
+                    cfg.charges = ms.budget_charges + VR::Assists::live.BudgetBonus();
                     cfg.scale = ms.budget_scale;
                     cfg.offset_s = ms.budget_offset_ms * .001f;
-                    cfg.quick_charges = ms.budget_quick_charges;
+                    cfg.quick_charges = ms.budget_quick_charges + VR::Assists::live.BudgetBonus();
                     cfg.quick_s = ms.budget_quick_s;
                     cfg.chain_pct = ms.budget_chain_pct;
                     cfg.chain_rest_s = ms.budget_chain_rest_s;
@@ -18590,6 +18899,8 @@ struct OpenXRPresenter::Impl {
         st.verdict_window = thrust_verdict.window;
         st.verdict = static_cast<u8>(thrust_verdict.verdict);
         st.why = thrust_verdict.why;
+        st.repeat = thrust_verdict.verdict == T::Verdict::Swing &&
+                    thrust_verdict.why == T::RightAfterThrust;
         Cb::ThrustChannel().Store(st);
         if (visceral_open && thrust_verdict.window != 0 &&
             thrust_verdict.window != thrust_logged_window &&
@@ -18621,6 +18932,34 @@ struct OpenXRPresenter::Impl {
         }
     }
 
+    // Take one contact snapshot for both stroke classification and the attack window.
+    bool UpdateLudwigScrape(bool enabled) {
+        namespace M = VR::Melee;
+        if (!enabled) {
+            if (ludwig_scrape.last) ludwig_scrape.Cancel();
+            return false;
+        }
+        ludwig_scrape.Form(melee_form_b);
+        const auto sample = M::ludwig_surface.latest.load(std::memory_order_relaxed);
+        const s64 now = VR::Body::SteadyNowNs();
+        if (ludwig_scrape.Observe(sample, now, VR::LastPlayerArrivalNs())) {
+            // The same ready ring as a held charge, once per completed drag.
+            if (VR::BladeSound::GetSettings().on) VR::ChargeAudio::Play(now);
+            if (M::GetMeleeSettings().haptics) {
+                const auto chunk = [](float part) {
+                    HapticPattern cue{};
+                    cue.priority = 2;
+                    return cue.Pulse(part * 0.7f, 30.0f).Ramp(part * 0.35f, 0.0f, 80.0f);
+                };
+                haptics[1].Play(chunk(1.0f));
+                if (two_hand_out.engaged) {
+                    haptics[0].Play(chunk(0.6f));
+                }
+            }
+        }
+        return ludwig_scrape.Ready(now);
+    }
+
     // melee=physical: this XR frame's swing for the game (core/vr/melee_window.h WindowTracker).
     // No R1 / R2: a window opens as a real stroke starts (or at its commit), the game's own attack
     // follows the blade while it is open, and it closes when the blade slows. The right trigger
@@ -18629,7 +18968,8 @@ struct OpenXRPresenter::Impl {
     // the swing commits; the game's answers (HandleMeleeEvents) give the hits their feel.
     void UpdatePhysicalMelee(const HandState& right, const GestureFrame& gesture,
                              const VR::Melee::Output& out, const VR::Melee::Config& config,
-                             bool swings, bool trigger, float dt, bool discharge = false,
+                             bool swings, bool trigger, float dt, bool scrape_ready,
+                             bool discharge = false,
                              const VR::Whip::SwingInput& arm_intent = {}) {
         namespace M = VR::Melee;
         namespace Cb = VR::Combat;
@@ -18715,10 +19055,10 @@ struct OpenXRPresenter::Impl {
         // A wound-up heavy at most every HeavyCooldownS (a whip form's lash keeps its own rules).
         tc.heavy_cooldown_s = whip_form ? 0.0f : M::HeavyCooldownS;
         tc.budget.enabled = ms.budget;
-        tc.budget.charges = ms.budget_charges;
+        tc.budget.charges = ms.budget_charges + VR::Assists::live.BudgetBonus(); // (Arcade: +1)
         tc.budget.scale = ms.budget_scale;
         tc.budget.offset_s = ms.budget_offset_ms * 0.001f;
-        tc.budget.quick_charges = ms.budget_quick_charges;
+        tc.budget.quick_charges = ms.budget_quick_charges + VR::Assists::live.BudgetBonus();
         tc.budget.quick_s = ms.budget_quick_s;
         tc.budget.miss_refund = ms.budget_miss_refund;
         tc.budget.chain_pct = ms.budget_chain_pct;
@@ -18799,6 +19139,7 @@ struct OpenXRPresenter::Impl {
         if (melee_step_ns != 0) {
             const double gap = static_cast<double>(now - melee_step_ns) * 1e-9 - dt;
             if (gap > 0.02) {
+                if (gap > 0.055) rakuyo_motion = {};
                 melee_window.Advance(gap);
             }
         }
@@ -18847,44 +19188,35 @@ struct OpenXRPresenter::Impl {
             ti.fired = false;
             ti.stroke_live = false;
         }
-        // Ludwig's Holy Blade, either form (the greatsword in two hands since 2026-12-02: the
-        // user's "to also have it for two handed mode"), each for its own heavy.
-        const bool scrape_sword = swings && right.valid && melee_variation == 810 &&
-                                  VR::Tricks::GetTrickSettings().weapon_wall;
-        if (scrape_sword) {
-            ludwig_scrape.Form(melee_form_b);
-            const auto sample = M::ludwig_surface.latest.load(std::memory_order_relaxed);
-            const auto stamp = sample & ~s64{3};
-            if (sample && now - stamp <= M::LudwigScrape::Grace) {
-                const s64 observed = stamp > now ? VR::Body::SteadyNowNs() : now;
-                if (ludwig_scrape.Observe(sample, observed, VR::LastPlayerArrivalNs())) {
-                    // Ready: a chunk in the hand over the scrape's own grit (a level-2 pulse the
-                    // grit's ticks do not replace; the 0.18 tick before was weaker than them and
-                    // could not be told from them), the off hand's share with both on the hilt
-                    // (as UpdateWeaponWall's 60%); and the game's own steel tap where the sword
-                    // touches, played by the pose thread (LudwigSurface::Hear).
-                    M::ludwig_surface.ready.store(observed, std::memory_order_relaxed);
-                    if (ms.haptics) {
-                        const auto chunk = [](float part) {
-                            HapticPattern cue{};
-                            cue.priority = 2;
-                            return cue.Pulse(part * 0.7f, 30.0f).Ramp(part * 0.35f, 0.0f, 80.0f);
-                        };
-                        weapon_hand.Play(chunk(1.0f));
-                        if (two_hand_out.engaged) {
-                            haptics[0].Play(chunk(0.6f));
-                        }
-                    }
-                }
-                ti.scrape_ready = ludwig_scrape.Ready(now);
-            } else if (ludwig_scrape.last) {
-                ludwig_scrape.Cancel();
+        if (melee_variation == M::Rakuyo::Variation && !melee_form_b && swings &&
+            ti.hand_tracked && right.orientation_valid && !two_hand_combat &&
+            !discharge && !quick_draw && !chikage_sheathed && !blood_blast_gate.WatchingImpact()) {
+            const M::Q4 q{right.orientation.x, right.orientation.y, right.orientation.z,
+                          right.orientation.w};
+            const M::V3 axis = M::Normalize(M::Rotate(q, config.blade_local));
+            const M::V3 hand{right.position.x - gesture.head_position.x,
+                             right.position.y - gesture.head_position.y,
+                             right.position.z - gesture.head_position.z};
+            const bool front_hit = before.open && !before.rakuyo_rear && !before.hit &&
+                                   ti.hit_serial == before.serial;
+            ti.rear_strike = rakuyo_motion.Step(hand, axis, ti.fwd_flat, ti.hand_speed, dt, front_hit);
+            if (M::Dot(axis, ti.fwd_flat) < -0.25f || rakuyo_motion.spent) {
+                ti.fired = ti.stroke_live = false;
             }
-        } else if (ludwig_scrape.last) {
-            ludwig_scrape.Cancel();
+            if (ti.rear_strike || (before.open && before.rakuyo_rear)) {
+                const M::V3 omega{right.angular.x, right.angular.y, right.angular.z};
+                const auto v = right.angular_valid && M::Length(omega) <= M::GlitchMax
+                                   ? ti.hand_v - M::Cross(omega, axis) * M::Rakuyo::Reach
+                                   : ti.hand_v;
+                const float speed = M::Length(v);
+                ti.tip_speed = std::isfinite(speed) ? std::min(speed, TipMaxMps) : 0.0f;
+            }
+        } else if (rakuyo_motion.tracking) {
+            rakuyo_motion = {};
         }
+        ti.scrape_ready = scrape_ready;
         M::TrackerOutput to = melee_window.Step(ti, tc);
-        if (to.scrape_spent && scrape_sword) {
+        if (to.scrape_spent && melee_variation == 810) {
             ludwig_scrape.Spend(now);
         }
         if (discharge || quick_draw) {
@@ -19055,6 +19387,9 @@ struct OpenXRPresenter::Impl {
         if (to.charge_full && ti.top == M::MoveKind::Charged) {
             // Fully charged: its ring (core/vr/charge_audio.h), with vibration on or off.
             VR::ChargeAudio::Play(now);
+        } else if (to.charge_heavy && melee_variation == 900 && melee_form_b &&
+                   ti.top == M::MoveKind::Heavy) {
+            VR::ChargeAudio::Play(now, VR::ChargeAudio::Cue::ClawHeavy);
         }
         if (ms.haptics) {
             if (to.empty && !revolution) {
@@ -19704,6 +20039,24 @@ struct OpenXRPresenter::Impl {
             }
         }
 
+
+        // A warm sweep up the steel, then a small glint until spent or faded.
+        if (ludwig_scrape.primed != ludwig_show) {
+            ludwig_show = ludwig_scrape.primed;
+            VR::Melee::ludwig_surface.show.store(ludwig_show, std::memory_order_relaxed);
+        }
+        if (ludwig_show && gameplay && colors_visible && !held_shown && !vial_on) {
+            VR::Melee::LudwigSurface::Blade blade{};
+            const float fade = ludwig_scrape.Shine(burst_now);
+            if (fade > 0 && VR::Melee::ludwig_surface.blade.Load(blade, 3) &&
+                blade.form_b == ludwig_scrape.form_b && blade.ns >= ludwig_scrape.start &&
+                burst_now - blade.ns <= 80'000'000) {
+                const float age = float(burst_now - ludwig_scrape.start - VR::Melee::LudwigScrape::Drag);
+                const float sweep = std::clamp(age / 240'000'000.f, 0.f, 1.f);
+                O::AppendLudwigGlint(items, {blade.base.x, blade.base.y, blade.base.z},
+                                     {blade.tip.x, blade.tip.y, blade.tip.z}, blade.form_b, sweep, fade);
+            }
+        }
 
         // TEST (VR_OOMPH_TEST=<seconds>): the Rifle Spear's impale flash every so often, with no
         // weapon and no enemy (the mock's clips of how it looks; its real trigger is the pin).
@@ -20476,22 +20829,17 @@ struct OpenXRPresenter::Impl {
         const auto& s = VR::GetSettings();
         const VR::Bloodborne::RangedHits hits = VR::Bloodborne::PlayerRangedHits();
         auto& left = haptics[0];
-        if (hits.gun != ranged_seen.gun && gun_shot_ns != 0 && now - gun_shot_ns < 2'000'000'000 &&
+        const bool gun_hit = hits.gun != ranged_seen.gun;
+        const bool spray_hit = hits.spray != ranged_seen.spray;
+        if ((gun_hit || spray_hit) && gun_shot_ns != 0 && now - gun_shot_ns < 2'000'000'000 &&
             s.haptic_gun_hit > 0.0f && VR::Gun::GetGunSettings().haptics) {
-            if (gun_hit_pending_ns == 0) {
+            if (gun_hit_ticks.Queue(now, gun_hit, spray_hit)) {
                 LOG_INFO(Render_Vulkan, "VR gun: hit ({} ms after the shot): the hit tick",
                          (now - gun_shot_ns) / 1'000'000);
             }
-            gun_hit_pending_ns = now;
         }
-        if (gun_hit_pending_ns != 0) {
-            const bool busy = left.playing && left.pattern.priority >= 2;
-            if (now - gun_hit_pending_ns > 400'000'000) {
-                gun_hit_pending_ns = 0; // the recoil (or another strong pattern) went on too long
-            } else if (!busy) {
-                left.Play(CombatPattern(HC::GunHit(s.haptic_gun_hit), 2, false));
-                gun_hit_pending_ns = 0;
-            }
+        if (gun_hit_ticks.Take(now, left.playing && left.pattern.priority >= 2)) {
+            left.Play(CombatPattern(HC::GunHit(s.haptic_gun_hit), 2, false));
         }
         if (hits.thrown != ranged_seen.thrown && throw_ns != 0 && now - throw_ns < 5'000'000'000 &&
             now - throw_tick_ns > 150'000'000 && s.haptic_throw_hit > 0.0f &&
@@ -29818,6 +30166,7 @@ struct OpenXRPresenter::Impl {
     // edges of a leap or a dodge out of a sprint (both schemes): core/vr/left_locomotion.h.
     VR::Loco::Controller loco;
     VR::Loco::Sequencer loco_seq;
+    bool beast_leaping{false};
     bool loco_logged{false};
     int loco_log_dash{-2}; // VR_LOCO_LOG: the last logged dash reading (391, 390)
     int loco_log_window{-2};
@@ -29880,8 +30229,10 @@ struct OpenXRPresenter::Impl {
     // seconds of one), a gun hit waiting for the shot's recoil to play out.
     VR::Bloodborne::RangedHits ranged_seen{VR::Bloodborne::PlayerRangedHits()};
     s64 gun_shot_ns{0};
+    VR::Haptics::Sprayer sprayer{};
+    VR::Haptics::Sprayer::Drive spray{};
     s64 throw_ns{0};
-    s64 gun_hit_pending_ns{0};
+    VR::Haptics::GunHitTicks gun_hit_ticks{};
     s64 throw_tick_ns{0};
     VR::Body::TrackedHand grip_left_located{};
     // The head of the same sample (the reload's near-body test).
@@ -30019,6 +30370,7 @@ struct OpenXRPresenter::Impl {
     VR::Melee::WindowTracker melee_window{};
     bool melee_physical{false};
     const char* melee_route_why{""};
+    VR::Melee::Rakuyo::Motion rakuyo_motion{};
     float melee_clock{0.0f};
     s64 melee_step_ns{0}; // the last WindowTracker::Step (the budget's real-time gap, Advance)
     s64 melee_left_step_ns{0}; // ... the left hand's (its own budget's gap, split blades)
@@ -30171,6 +30523,9 @@ struct OpenXRPresenter::Impl {
     VR::RifleSpear::Chord spear_chord{};
     bool spear_charge_live{};
     s64 spear_left_stamp{}; // the left trigger's impale stamp (RifleSpear::Charge::Arm), 0: none
+    s64 saw_spear_stamp{};  // the Saw Spear's: the right trigger's, 0: none
+    bool saw_trigger_down{}, saw_trigger_fresh{}; // its squeeze, begun with the Saw Spear out
+    bool saw_spear_pin_hold{}; // a pin made with it held: no swing charge until it is let go
     bool blade_trigger_down{false};
     u32 blade_shots{0};
     struct KosSpitInput {
@@ -30212,6 +30567,7 @@ struct OpenXRPresenter::Impl {
     std::array<float, 2> wall_grain_s{};
     VR::Sparks::Field wall_sparks{};
     VR::Melee::LudwigScrape ludwig_scrape{};
+    bool ludwig_show{};
     std::array<float, 3> wall_spark_carry{}; // ... the sparks each contact's scrape owes
     bool wall_on{false}; // weapon_wall on last frame (off: let go once, then nothing runs)
     u32 wave_window{0};     // moon_wave: the swing window its slash is of ...
@@ -30672,6 +31028,9 @@ struct OpenXRPresenter::Impl {
     VR::DodgeGlow::Side dodge_side_drawn{}; // as drawn (eased toward it while the glow shows)
     u8 dodge_glow_logged{};                 // 0 not shown, 1 its start logged, 2 an earned one's
     bool iframes_granted_duck{false};      // ... it was a duck's (a lean may still top it up)
+    bool iframes_duck_repeat{false};       // ... soon after another dodge (no topping up)
+    VR::Lean::Repeat lean_repeat{};        // the last full lean or duck: the next lean's half
+    s32 iframes_early_ms{};                // what the early lean at iframes_early_t gave
     XrVector2f lean_stick{0.0f, 0.0f}; // the dodge direction (+y = view forward)
     // The Chikage's quick draw (core/vr/chikage.h; OnScabbardEvent, UpdatePhysicalMelee).
     VR::Chikage::DrawRequest chikage_draw_request{VR::Chikage::DrawRequest::None};

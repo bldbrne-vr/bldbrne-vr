@@ -10,13 +10,27 @@
 #ifdef _WIN64
 #include <source_location>
 #endif
+#include <cstddef>
+#include <cstdint>
 #include <string>
 
 // A crash's note in user/log/crash.txt, written in every build (the play build has no log):
-// a failed check's source file and line, or an exception's code and module+offset (the
-// executable loads at its fixed base, so an offset maps to a function in its linker map), and
-// how much memory there was left. Lines that begin with two spaces belong to the note above.
+// a failed check's source file and line, or an exception's code, module+offset, instruction
+// bytes and remaining memory. Lines that begin with two spaces belong to the note above.
 namespace Common::CrashRecord {
+
+#ifdef _WIN32
+// Publish once at eboot load. The fatal handler cannot take the guest loader's locks.
+void SetGameImage(std::uintptr_t base, std::size_t size) noexcept;
+
+// Up to 15 bytes at the instruction pointer, space-separated hex with a trailing NUL.
+// The debug log and the always-on crash record must never dereference a bad PC.
+struct InstructionText {
+    static constexpr std::size_t MaxBytes = 15; // longest x86-64 instruction
+    char text[3 * MaxBytes]{};
+};
+InstructionText InstructionAt(const void* pc) noexcept;
+#endif
 
 // A failed ASSERT / UNREACHABLE at `file`:`line` (the file's name only is written).
 void NoteFailedCheck(const char* file, int line, bool unreachable);

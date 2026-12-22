@@ -4862,7 +4862,14 @@ Id VrFogLightParts(EmitContext& ctx, Id ndc, Id uv, Id depth, bool air_part, boo
                                     ctx.ConstU32(FogTune::MaxLights));
     const Id count_glow = ctx.OpUMin(ctx.U32[1], ctx.OpShiftRightLogical(ctx.U32[1], count_word, ctx.ConstU32(16u)),
                                      count_all);
-    const Id count = vote != nullptr ? ctx.OpSelect(ctx.U32[1], vote->on, count_all, count_glow) : count_glow;
+    // The surface-only composite cannot contribute beyond FillLights. Keep the complete
+    // list for a combined pass and for pixels voting on potential light sources.
+    Id count = count_glow;
+    if (vote != nullptr) {
+        count = ctx.OpSelect(ctx.U32[1], vote->on, count_all, count_glow);
+    } else if (!air_part) {
+        count = ctx.OpUMin(ctx.U32[1], count_glow, ctx.ConstU32(FogTune::FillLights));
+    }
     // Native stereo: each eye's view is the flat camera's moved along its x, the lists' lights
     // the flat camera's (NativeProjection::RemapLightList's shift).
     Id shift = ctx.ConstF32(0.0f);
@@ -4902,7 +4909,7 @@ Id VrFogLightParts(EmitContext& ctx, Id ndc, Id uv, Id depth, bool air_part, boo
     if (surface_part) {
         // The flame's light round the room: (1 - d^2 / R^2)^2 out to R = FillRadiusScale of its
         // radius (R^2 = FillRadiusScale^2 / reach), in front of the surface's plane; the first
-        // FillLights only (a select, not a branch: the loop is uniform).
+        // FillLights only (the combined pass visits the remaining lights for their halos).
         const Id to_light = ctx.OpFSub(ctx.F32[3], l, s.p);
         const Id d2 = ctx.OpDot(ctx.F32[1], to_light, to_light);
         const Id window = ctx.OpFMax(
@@ -4916,9 +4923,11 @@ Id VrFogLightParts(EmitContext& ctx, Id ndc, Id uv, Id depth, bool air_part, boo
             ctx, FogTune::FillFaceFrom, FogTune::FillFaceTo,
             mul(ctx.OpDot(ctx.F32[1], normal, to_light),
                 ctx.OpInverseSqrt(ctx.F32[1], ctx.OpFMax(ctx.F32[1], d2, ctx.ConstF32(1e-6f)))));
-        const Id weight = ctx.OpSelect(
-            ctx.F32[1], ctx.OpULessThan(ctx.U1[1], i, ctx.ConstU32(FogTune::FillLights)),
-            mul(mul(window, window), facing), ctx.ConstF32(0.0f));
+        Id weight = mul(mul(window, window), facing);
+        if (air_part) {
+            weight = ctx.OpSelect(ctx.F32[1], ctx.OpULessThan(ctx.U1[1], i, ctx.ConstU32(FogTune::FillLights)),
+                                  weight, ctx.ConstF32(0.0f));
+        }
         const Id fill_colour = ctx.OpCompositeConstruct(ctx.F32[3], std::array{at(4), at(5), at(6)});
         ctx.OpStore(fill_sum, ctx.OpFAdd(ctx.F32[3], ctx.OpLoad(ctx.F32[3], fill_sum),
                                          ctx.OpVectorTimesScalar(ctx.F32[3], fill_colour, weight)));

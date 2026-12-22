@@ -139,6 +139,48 @@ constexpr float GrindFromS = 0.35f;
 constexpr float GrindEveryS = 0.40f;
 constexpr float GrindPushM = 0.25f;
 constexpr float GrindPushS = 0.20f;
+// Applies only to contact while revving. Row 421's motion value of 15 scales to about 21.
+constexpr float GrindDamageScale = 1.40f;
+
+// Now and then the enemy feels it (the user, 2026-12-21, asked whether it should: "Small flinch
+// sometimes"): the first grinding hit on an enemy and every FlinchEvery-th after it make it flinch
+// (FlinchLevel: the game's small flinch, as a shield bash's least; the row's own 8, the smallest,
+// was kept at first and the user saw nothing: "the flinch thing didn't work"), its knock-back still
+// off (the push moves it); the rest none. An enemy with its poise up (mid-attack, a boss) shrugs
+// it off, as any small flinch. An enemy not ground for ForgetNs starts again at a flinch. Per
+// enemy, a few at once.
+constexpr std::int32_t FlinchLevel = 1;
+class GrindFlinch {
+public:
+    static constexpr int FlinchEvery = 3;
+    static constexpr std::int64_t ForgetNs = 2'000'000'000;
+    // `target`: the enemy (compared only); `now`: steady ns. True: this hit flinches.
+    bool Hit(std::uint64_t target, std::int64_t now) {
+        Slot* slot = nullptr;
+        Slot* oldest = &slots_[0];
+        for (Slot& s : slots_) {
+            if (s.target == target && now - s.last < ForgetNs && now >= s.last) {
+                slot = &s;
+                break;
+            }
+            if (s.last < oldest->last) oldest = &s;
+        }
+        if (slot == nullptr) {
+            slot = oldest;
+            *slot = {target, 0, now};
+        }
+        slot->last = now;
+        return slot->hits++ % FlinchEvery == 0;
+    }
+
+private:
+    struct Slot {
+        std::uint64_t target{};
+        int hits{};
+        std::int64_t last{};
+    };
+    std::array<Slot, 8> slots_{};
+};
 
 class Grind {
 public:

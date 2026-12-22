@@ -33,7 +33,7 @@ void SetIcon(u32 slot_id, void* buf = nullptr, size_t buf_size = 0);
 [[nodiscard]] std::vector<u8> GetIcon(u32 slot_id);
 
 // Save now or wait for the background thread to save
-void SaveSFO(u32 slot_id);
+[[nodiscard]] bool SaveSFO(u32 slot_id);
 
 void ReadMemory(u32 slot_id, void* buf, size_t buf_size, int64_t offset);
 

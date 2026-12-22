@@ -42,6 +42,8 @@ namespace VR::PickHook { class SlideSweep; }
 
 namespace VR::Bloodborne {
 
+// Shared by VR and flat seamless play. No evasion hooks are installed here.
+void InitMapCast(VAddr base, u64 size);
 // OnEbootLoaded (VR enabled; before guest threads exist): checks the site and installs the patch.
 void EvasionEbootLoaded(VAddr base, u64 size);
 
@@ -50,6 +52,9 @@ void EvasionEbootLoaded(VAddr base, u64 size);
 void EvasionRenderTick(const VR::CameraOverride* result, bool fp_follow);
 
 [[nodiscard]] bool IsEvasionInstalled();
+// Installed and hooked to the hunter's ragdoll (its bones found): the hurtboxes cancel the body's
+// bent knees, so the body may bend them (body_solver.h knee_share).
+[[nodiscard]] bool EvasionCancelsKnees();
 
 // The game's own sphere cast (its follow camera's) against the static map, the layers the ragdolls
 // collide with (characters never): a sphere of `radius` (m) from `from` to `to`, its first

@@ -74,6 +74,12 @@ struct Shape {
     int extra{0};
 };
 
+// Map sweeps only. A thinner probe lets the two pointed greatswords reach low targets.
+// Keep the native reach, safety skin, hand sphere and the separate clash shape.
+constexpr float MapBladeRadius(int family, bool transformed, float radius) {
+    return transformed && (family == 81 || family == 260) ? radius * 0.5f : radius;
+}
+
 // How far out of the hand the weapon reaches (its tip's arc per radian of turn).
 inline float ReachOf(const Shape& s) {
     if (!s.line) {

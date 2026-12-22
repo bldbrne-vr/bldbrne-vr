@@ -26,7 +26,12 @@
 #include "core/vr/bloodborne_assets.h"
 #include "core/file_sys/file_override.h"
 #include "core/file_sys/fs.h"
+#include "core/vr/bloodborne_body.h"
+#include "core/vr/bloodborne_heal.h"
+#include "core/vr/bloodborne_held.h"
+#include "core/vr/bloodborne_quickitems.h"
 #include "core/vr/bloodborne_vrtile.h"
+#include "core/vr/inframe.h"
 #include "core/vr/gfx_area_name.h"
 #include "core/vr/gfx_hud_slots.h"
 #include "core/vr/gfx_talk_window.h"
@@ -330,33 +335,40 @@ bool PrepareAtlas(bool icon_wanted, Buttons buttons) {
         const auto drawing = std::chrono::steady_clock::now();
         const auto font = ReadButtonFont();
         // Left-handed play: the menu layout's buttons come from the other hand's controls, so the
-        // badges name those (KeyGlyphs::MirroredGlyphs).
+        // badges name those. Their names: as the controllers in your hands print them (PS VR2's
+        // shapes, the Steam Frame's d-pad, the Index's left A / B): the bound ones when the
+        // runtime has named them by now, else the headset's own (LoadingTips::ButtonFamily);
+        // else the Quest's letters. Drawn once: the game reads this file once.
         const bool mirror = VR::MirrorWorld(); // left-handed play: your hands' buttons
-        const std::string refused = VR::KeyGlyphs::Apply(
-            *tpf, font.get(), written,
-            mirror ? std::span<const VR::KeyGlyphs::Glyph>{VR::KeyGlyphs::MirroredGlyphs}
-                   : std::span<const VR::KeyGlyphs::Glyph>{VR::KeyGlyphs::Glyphs});
+        const auto family = LoadingTips::ButtonFamily();
+        const auto printed = VR::ControlsView::PrintedOf(family);
+        const auto glyphs = VR::KeyGlyphs::MenuGlyphs(printed, mirror);
+        const std::string refused = VR::KeyGlyphs::Apply(*tpf, font.get(), written, glyphs);
         // The gameplay HUD's own (the action prompts): the gameplay layout's buttons.
         const bool swap = VR::GetSettings().swap_sticks;
         int hud = 0;
         const std::string hud_refused =
-            VR::KeyGlyphs::ApplyHud(*tpf, font.get(), swap, hud, false, mirror);
+            VR::KeyGlyphs::ApplyHud(*tpf, font.get(), swap, hud, false, mirror, printed);
         written += hud;
+        std::string names;
+        for (std::size_t i = 0; i + 1 < glyphs.size(); ++i) {
+            names += fmt::format("{}{}", i == 0 ? "" : " ", glyphs[i].text);
+        }
+        namespace T = VR::Thumbs;
         LOG_INFO(Core,
-                 "VR buttons: {} of {} menu button icons are the VR controllers' (cross A, circle "
-                 "B, square LG, triangle RG, L1 LT, R1 RT, L3 / R3 round LS / RS, L2 / R2 long "
-                 "LS / RS, touchpad round / long X, OPTIONS Menu){}{}{}; {} of {} HUD ones (the "
-                 "action prompts: cross {}, circle {}, triangle {}){}{}; in {:.1f} ms",
+                 "VR buttons: {} of {} menu button icons are the VR controllers' ({} controllers{}: "
+                 "cross, circle, square, triangle, L1, R1, L3, R3, L2, R2, touchpad left / right "
+                 "= {}, OPTIONS Menu){}{}; {} of {} HUD ones (the action prompts: cross {}, circle "
+                 "{}, triangle {}){}{}; in {:.1f} ms",
                  written - hud, VR::KeyGlyphs::Glyphs.size(),
-                 refused.empty() ? "" : "; kept the game's: ", refused,
-                 mirror ? "; left-handed: each from the other hand's control (cross X, circle Y, "
-                          "square RG, triangle LG, L1 RT, R1 LT, the clicks the other stick's, "
-                          "touchpad A)"
-                        : "",
-                 hud, VR::KeyGlyphs::HudGlyphs.size(),
-                 VR::Thumbs::LabelFor(VR::Thumbs::Control::B, swap, mirror),
-                 VR::Thumbs::LabelFor(VR::Thumbs::Control::A, swap, mirror),
-                 VR::Thumbs::LabelFor(VR::Thumbs::Control::X, swap, mirror),
+                 family == VR::ControlsView::Family::Simple
+                     ? "not yet known: Quest-named"
+                     : VR::ControlsView::FamilyName(family),
+                 mirror ? ", left-handed: each from the other hand's control" : "", names,
+                 refused.empty() ? "" : "; kept the game's: ", refused, hud,
+                 VR::KeyGlyphs::HudGlyphs.size(), T::BadgeFor(T::Control::B, swap, mirror, printed),
+                 T::BadgeFor(T::Control::A, swap, mirror, printed),
+                 T::BadgeFor(T::Control::X, swap, mirror, printed),
                  hud_refused.empty() ? "" : "; kept the game's: ", hud_refused, ms_since(drawing));
     }
 
@@ -733,23 +745,27 @@ constexpr u32 FillLoadingPageRva = 0x1BDD240;
 using FillLoadingPage = void(PS4_SYSV_ABI*)(void*);
 using SetLoadingText = void(PS4_SYSV_ABI*)(void*, void*, const char16_t*, int);
 
-std::mutex g_loading_page_mutex;
-LoadingTips::Rotation g_loading_rotation{1};
+// Initialized once before the guest calls either patched site.
+FillLoadingPage g_fill_loading_page{};
+LoadingTips::Player g_loading_player{};
 thread_local LoadingTips::Tip g_filling_tip{};
 
 // Both callers enter the native card filler, which advances the item index even on
 // an already-open movie. Pick once per fill so its title and body describe one card.
 void PS4_SYSV_ABI PopulateLoadingPage(void* movie) {
     const auto previous = g_filling_tip;
-    if (VR::GetSettings().loading_tips) {
-        std::scoped_lock lock{g_loading_page_mutex};
-        g_filling_tip = LoadingTips::Text(g_loading_rotation.Next(),
-            LoadingTips::controls.load(std::memory_order_relaxed),
-            LoadingTips::family.load(std::memory_order_relaxed), VR::MirrorWorld());
-    } else {
-        g_filling_tip = {};
+    const auto controls = LoadingTips::controls.load(std::memory_order_relaxed);
+    auto player = g_loading_player;
+    if (!player.flat && player.vial_ready && controls.enabled && controls.motion && controls.stab) {
+        // These can become available after installation or stop working at runtime.
+        player.vial_ready = LoadingTips::actions_ready.load(std::memory_order_relaxed) &&
+                            VR::InstantInjectAvailable() && PoseHookInstalled() &&
+                            VR::InFrame::CanShowItems();
     }
-    reinterpret_cast<FillLoadingPage>(g_base + FillLoadingPageRva)(movie);
+    const auto page = LoadingTips::pages.Next(controls, player);
+    g_filling_tip = LoadingTips::Text(page, controls,
+        LoadingTips::family.load(std::memory_order_relaxed), VR::MirrorWorld());
+    g_fill_loading_page(movie);
     g_filling_tip = previous;
 }
 
@@ -762,16 +778,16 @@ void PS4_SYSV_ABI WriteLoadingText(void* self, void* field, const char16_t* text
     Read<SetLoadingText>(table + 0x138)(self, field, text, type);
 }
 
-void InstallLoadingTips() {
+void InstallLoadingTips(u8* module, u64 size, LoadingTips::Player player) {
     // Retail 1.09. Agree on both calls to the page filler and the two text fields before
     // redirecting anything. A different executable or an overlapping mod keeps its own page.
     constexpr u8 prologue[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53};
     constexpr u8 setter[]{0x48, 0x8b, 0x07, 0xb9, 0x01, 0x00, 0x00,
                           0x00, 0xff, 0x90, 0x38, 0x01, 0x00, 0x00};
     constexpr u32 title = 0x1BDD423, body = 0x1BDD4FB;
-    if (g_size < body + 6 || std::memcmp(g_base + FillLoadingPageRva, prologue, sizeof(prologue)) ||
-        std::memcmp(g_base + title - 8, setter, sizeof(setter)) ||
-        std::memcmp(g_base + body - 8, setter, sizeof(setter))) {
+    if (size < body + 6 || std::memcmp(module + FillLoadingPageRva, prologue, sizeof(prologue)) ||
+        std::memcmp(module + title - 8, setter, sizeof(setter)) ||
+        std::memcmp(module + body - 8, setter, sizeof(setter))) {
         LOG_INFO(Core, "VR loading tips: off (the loading page's code is not as expected: the "
                        "game's own pages)");
         return;
@@ -787,35 +803,33 @@ void InstallLoadingTips() {
         Site{title, 6, reinterpret_cast<void*>(&WriteLoadingText<true>)},
         Site{body, 6, reinterpret_cast<void*>(&WriteLoadingText<false>)}};
     for (const auto& site : sites) {
-        if (site.length == 5 && (g_base[site.rva] != 0xe8 ||
-            Read<s32>(g_base + site.rva + 1) != static_cast<s32>(FillLoadingPageRva - site.rva - 5))) {
+        if (site.length == 5 && (module[site.rva] != 0xe8 ||
+            Read<s32>(module + site.rva + 1) != static_cast<s32>(FillLoadingPageRva - site.rva - 5))) {
             return;
         }
     }
     constexpr size_t stride = 16;
-    auto* thunks = Hook::NearAlloc(reinterpret_cast<u64>(g_base), g_size, sites.size() * stride);
+    auto* thunks = Hook::NearAlloc(reinterpret_cast<u64>(module), size, sites.size() * stride);
     if (!thunks) {
         return;
     }
     std::array<s32, sites.size()> offsets{};
     for (size_t i = 0; i < sites.size(); ++i) {
         const auto& site = sites[i];
-        auto* at = g_base + site.rva;
+        auto* at = module + site.rva;
         if (!Hook::Rel32(reinterpret_cast<u64>(at + 5), reinterpret_cast<u64>(thunks + i * stride),
                          offsets[i]) || !Hook::MakeWritable(at, site.length)) {
             return;
         }
     }
-    // Each new guest boot gets its two opening pages, even if the host process is reused.
-    {
-        std::scoped_lock lock{g_loading_page_mutex};
-        g_loading_rotation = LoadingTips::Rotation{
-            static_cast<u32>(std::chrono::steady_clock::now().time_since_epoch().count())};
-    }
+    g_fill_loading_page = reinterpret_cast<FillLoadingPage>(module + FillLoadingPageRva);
+    g_loading_player = player;
+    // Reset the ordinary deck and any pending trip when the host process is reused.
+    LoadingTips::pages.Reset(static_cast<u32>(std::chrono::steady_clock::now().time_since_epoch().count()));
     for (size_t i = 0; i < sites.size(); ++i) {
         const auto& site = sites[i];
         Hook::WriteJump(thunks + i * stride, stride, site.target);
-        auto* at = g_base + site.rva;
+        auto* at = module + site.rva;
         at[0] = 0xe8;
         std::memcpy(at + 1, &offsets[i], sizeof(offsets[i]));
         if (site.length == 6) {
@@ -823,19 +837,24 @@ void InstallLoadingTips() {
         }
         Hook::FlushCode(at, site.length);
     }
-    LOG_INFO(Core, "VR loading tips: installed (the first three loading pages and one in three "
-                   "after show a VR tip; vr.ini loading_tips={})",
-             VR::GetSettings().loading_tips ? 1 : 0);
+    LOG_INFO(Core, "VR loading tips: installed ({}; vr.ini loading_tips={})",
+             player.flat ? "flat co-op only" : "VR and co-op", VR::GetSettings().loading_tips ? 1 : 0);
 }
 
 } // Anonymous namespace
+
+void InstallFlatLoadingTips(u8* module, u64 size, bool vial_ready) {
+    if (VR::GetSettings().loading_tips)
+        InstallLoadingTips(module, size, {.flat = true, .vial_ready = vial_ready});
+}
 
 void VrTileEbootLoaded(VAddr base, u64 size) {
     InstallTitleLabel();
     InstallAreaNameDim();
     g_base = reinterpret_cast<u8*>(base);
     g_size = size;
-    InstallLoadingTips();
+    const bool stab = HeldVialReady() && VialContactReady() && VialGiftSupported(g_base, g_size);
+    InstallLoadingTips(g_base, g_size, {.vial_ready = stab});
     if (VR::GetSettings().vr_menu == 0) {
         // Read only: whether the sites hold the game's own bytes (they are never written).
         const std::string mismatch = CheckTileSites(g_base, g_size);

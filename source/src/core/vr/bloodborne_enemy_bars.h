@@ -59,4 +59,7 @@ void SetEnemyTagScale(bool on, float half_w, float half_h);
 // update asks at every update, so the 0.5 s count from a bar's last update.
 [[nodiscard]] int BossBarsShown();
 
+// Monotonic count of visible updates across all slots, without the HUD's half-second hold.
+[[nodiscard]] u64 BossBarUpdates();
+
 } // namespace VR::Bloodborne

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
 // SPDX-License-Identifier: LicenseRef-GPTL-1.0
 #include "../core.h"
+#include "../first_run.h"
 #include "core/vr/provider_files.h"
 #include "../mods.h"
 #include "../controls_guide.h"
@@ -30,6 +31,11 @@ int main() try {
             const auto ini = request.at("ini").get<std::string>();
             const auto fields = StartupGraphics(hw);
             std::vector<VR::Ini::Edit> edits;
+            // Independent of the GPU and installed upscalers. Older frontends
+            // without a data path keep the runtime fallback.
+            if (ini.empty() && request.contains("data_root") &&
+                FreshPlayerData(request.at("data_root").get<std::string>()))
+                edits.push_back(NewPlayerDodge());
             std::string upscaler;
             bool reduced_shadows = false;
             if (!hw.gpu.empty() && !VR::Ini::ValueOf(ini, "graphics_config") &&

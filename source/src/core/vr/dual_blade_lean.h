@@ -33,15 +33,28 @@ constexpr float LeanDistanceScale = 0.85f;
 // The transformed Blade of Mercy and Rakuyo lengthen leans. A landed hit earns a longer
 // lean. Durations in ms with lean_iframes_ms set to its default of 280.
 //              early  full  long
-//   any other     90   280   360
-//   split        120   320   364
+//   any other     95   280   370   (125 early for a lean back; 360 until 2026-12-21)
+//   split        120   320   374   (364 until 2026-12-21)
 //   earned       135   370   405
 constexpr u32 SplitEarlyMs = 120;
 constexpr u32 SplitLeanMs = 40;
-constexpr u32 SplitLongBonusMs = 44;
+// 44 until 2026-12-21: the ordinary long lean's 10 ms more (Lean::ExtraMs), the split's as well,
+// so the split blades' long lean stays longer than another weapon's.
+constexpr u32 SplitLongBonusMs = 54;
 constexpr u32 EarnedEarlyMs = 135;
 constexpr u32 LeanExtraMs = 90;
 constexpr u32 LeanLongBonusMs = 35;
+// Split, even without a hit, a little easier and kept longer when repeated (the user, 2026-12-21:
+// "can we strengthen it a bit for rakuyo/blade of mercy to make them more useful?", then "make it
+// somewhere in between from before and now": 0.80 m/s, 92% and 3/4 for a few minutes): the full
+// lean at 0.84 m/s and 96% of the travel (0.875 m/s and 9.5 cm by default, the earned one 0.701
+// and 85%), and a lean within Lean::RepeatS of the last keeps 62% (any other weapon half).
+constexpr float SplitSpeedScale = 0.84f / Lean::DefaultSpeed;
+constexpr float SplitDistanceScale = 0.96f;
+constexpr int SplitRepeatPct = 62;
+constexpr int RepeatPct(bool split) {
+    return split ? SplitRepeatPct : 50;
+}
 // What an earned lean's request loses when its hit is not claimed (it stays a split lean).
 constexpr u32 LeanOverSplitMs = LeanExtraMs - SplitLeanMs;
 
@@ -50,9 +63,34 @@ constexpr s32 FullLeanMs(s32 base_ms, bool split, bool earned) {
     return base_ms + static_cast<s32>(earned ? LeanExtraMs : split ? SplitLeanMs : 0u);
 }
 
-constexpr u32 EarlyGrantMs(u32 configured_ms, bool split, bool earned) {
+// The hit may expire before the game claims it. Apply the repeat rule to the whole
+// split lean before subtracting time already spent in its early stage.
+constexpr u32 SplitFallbackMs(u32 request_ms, s32 base_ms, bool repeat) {
+    if (request_ms <= LeanOverSplitMs) return 0;
+    const u32 remaining = request_ms - LeanOverSplitMs;
+    if (!repeat) return remaining;
+    const int full = FullLeanMs(base_ms, true, false);
+    const int elapsed = full - static_cast<int>(remaining);
+    if (elapsed <= 0) return Lean::RepeatMs(full, 0, SplitRepeatPct); // direct, no early grant
+    return Lean::RepeatRestMs(full, std::min<int>(base_ms, EarnedEarlyMs), elapsed, SplitRepeatPct);
+}
+
+constexpr u32 SplitFallbackBonusMs(bool repeat) {
+    return repeat ? SplitLongBonusMs * SplitRepeatPct / 100 : SplitLongBonusMs;
+}
+// The long lean's bonus for a repeat (`repeat`) of a split lean or another weapon's.
+constexpr u32 RepeatBonusMs(u32 bonus_ms, bool repeat, bool split) {
+    return repeat ? bonus_ms * static_cast<u32>(RepeatPct(split)) / 100u : bonus_ms;
+}
+
+constexpr u32 EarlyGrantMs(u32 configured_ms, bool split, bool earned, bool back = false) {
     const u32 duration = earned ? EarnedEarlyMs : split ? SplitEarlyMs : Lean::EarlyMs;
-    return std::min(configured_ms, duration);
+    return std::min(configured_ms, back ? std::max(duration, u32{Lean::BackEarlyMs}) : duration);
+}
+
+inline void EaseSplitLean(Lean::Config& config) {
+    config.speed *= SplitSpeedScale;
+    config.dist_m *= SplitDistanceScale;
 }
 
 inline void EaseFullLean(Lean::Config& config) {

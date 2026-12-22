@@ -41,6 +41,13 @@ struct ActorKey {
     friend constexpr bool operator==(const ActorKey&, const ActorKey&) = default;
 };
 
+// A second pellet can land before the worker has reserved the mesh job. The caller holds
+// the capture queue lock across the hand-off from waiting to processing.
+inline bool CapturePending(ActorKey key, ActorKey processing, const auto& waiting) {
+    return key == processing || std::any_of(waiting.begin(), waiting.end(),
+                                           [key](const auto& c) { return c.key == key; });
+}
+
 struct Ticket {
     std::uint16_t slot{0xFFFF};
     std::uint32_t serial{0};

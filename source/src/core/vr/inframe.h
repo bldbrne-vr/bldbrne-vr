@@ -648,6 +648,8 @@ void NoteDrawn();
 // weapons' sparks: the overlay's) keeps that one until this says 1.
 inline std::atomic<int> translucent_state{0};
 void NoteDisabled();
+// Loading tips must not start or advance the presenter's retry timer.
+[[nodiscard]] bool CanShowItems();
 // GPU thread: a list taken for a frame the renderer can draw into, but nothing of it in view (the
 // pouches on your hips while you look up): not a refusal, Available()'s 30 start again.
 void NoteNothingInView();

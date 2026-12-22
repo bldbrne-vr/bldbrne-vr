@@ -102,7 +102,7 @@ bool ParseGunSetting(const std::string& key, const std::string& value) {
 void WriteGunDefaults(std::ostream& out) {
     const GunSettings d{};
     out << "# ---- The gun (left trigger) ----\n"
-        << "# confirmed head collision: multiplier of final gun damage; 1 disables (1..10)\n"
+        << "# confirmed non-boss head collision: multiplier of final gun damage; 1 disables (1..10)\n"
         << "gun_headshot_multiplier=" << d.headshot_multiplier << "\n"
         << "# 1 = Wrist flick; 0 = Off/Original, fire without a reload gesture (VR Settings > Weapons)\n"
         << "gun_wrist_reload=" << (d.wrist_reload ? 1 : 0) << "\n"

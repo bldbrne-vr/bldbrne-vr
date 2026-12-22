@@ -189,6 +189,97 @@ constexpr const char* LabelFor(Control logical, bool swap, bool mirror = false) 
     return Label(Pressed(logical, swap, mirror));
 }
 
+// The names printed on the controllers in your hands, for the button badges (the game's menu and
+// prompt icons, the VR page's key guide). Quest Touch and the rest: A B X Y, LG RG, LT RT, LS RS.
+// PS VR2 Sense: the PlayStation shapes (the game's font has × ○ □ △), L1 R1 its grips, L2 R2 its
+// triggers, L3 R3 its stick clicks. Steam Frame: its left d-pad is the X / Y pair (down or right,
+// up or left: core/vr/xr_bindings.h Frame), so ↓ and ↑. Valve Index: A / B on each hand, the left
+// ones LA / LB.
+enum class Printed : std::uint8_t { Touch, Sense, Frame, Index };
+
+// The short badge of a physical control on `printed` controllers (UTF-8, static text).
+constexpr const char* Badge(Control c, Printed printed) {
+    switch (printed) {
+    case Printed::Sense:
+        switch (c) {
+        case Control::A:
+            return "\xC3\x97"; // × (Cross)
+        case Control::B:
+            return "\xE2\x97\x8B"; // ○ (Circle)
+        case Control::X:
+            return "\xE2\x96\xA1"; // □ (Square)
+        case Control::Y:
+            return "\xE2\x96\xB3"; // △ (Triangle)
+        case Control::GripL:
+            return "L1";
+        case Control::GripR:
+            return "R1";
+        case Control::TriggerL:
+            return "L2";
+        case Control::TriggerR:
+            return "R2";
+        case Control::ClickL:
+            return "L3";
+        case Control::ClickR:
+            return "R3";
+        default:
+            break;
+        }
+        break;
+    case Printed::Frame:
+        if (c == Control::X) {
+            return "\xE2\x86\x93"; // ↓ (the left d-pad's down or right)
+        }
+        if (c == Control::Y) {
+            return "\xE2\x86\x91"; // ↑ (its up or left)
+        }
+        break;
+    case Printed::Index:
+        if (c == Control::X) {
+            return "LA";
+        }
+        if (c == Control::Y) {
+            return "LB";
+        }
+        break;
+    case Printed::Touch:
+        break;
+    }
+    switch (c) {
+    case Control::GripL:
+        return "LG";
+    case Control::GripR:
+        return "RG";
+    case Control::TriggerL:
+        return "LT";
+    case Control::TriggerR:
+        return "RT";
+    case Control::ClickL:
+        return "LS";
+    case Control::ClickR:
+        return "RS";
+    default:
+        return Label(c);
+    }
+}
+
+// How large a badge's text is drawn against a letter: the game font's ○ and □ fill the whole em and
+// its △ nearly, so they are drawn smaller to sit inside a badge as a letter does.
+inline float BadgeScale(std::string_view text) {
+    if (text == Badge(Control::B, Printed::Sense) || text == Badge(Control::X, Printed::Sense)) {
+        return 0.72f; // the circle and the square
+    }
+    if (text == Badge(Control::Y, Printed::Sense)) {
+        return 0.8f; // the triangle
+    }
+    return 1.0f;
+}
+
+// The badge of the control your hand presses for `logical` (the stick swap, left-handed play).
+constexpr const char* BadgeFor(Control logical, bool swap, bool mirror, Printed printed) {
+    return Badge(Pressed(logical, swap, mirror), printed);
+}
+
 // ---- The scheme tables ----------------------------------------------------------------------
 
 struct Layout {

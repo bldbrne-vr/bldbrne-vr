@@ -44,6 +44,8 @@ void QuickItemsRenderTick(u64 record_id, const float* rows, const float* positio
 
 // Installed (the slots can be read).
 [[nodiscard]] bool QuickItemsReady();
+// The vial tip also needs the palm attachment.
+[[nodiscard]] bool VialContactReady();
 
 // Existing hand-pose loop: bounded cosmetic pressure, zero for stale/put-away scenes.
 [[nodiscard]] float CallBeyondSqueeze(s64 now_ns);

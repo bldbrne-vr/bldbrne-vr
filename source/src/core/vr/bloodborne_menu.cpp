@@ -466,6 +466,16 @@ bool MenuOpenNow() {
     return Read<u64>(system + OffsetModalMenu) != 0;
 }
 
+bool FlatGameplayMenuClosed() {
+    if (!g_base || g_size < MenuSystemCopyRva + 8 || !Read<u8>(g_base + NewSystemRva)) {
+        return false;
+    }
+    u8* const system = Read<u8*>(g_base + MenuSystemRva);
+    return Plausible(system) && Read<u8*>(g_base + MenuSystemCopyRva) == system &&
+           Read<u8*>(system) == g_base + MenuSystemVtableRva &&
+           Read<u64>(system + OffsetModalMenu) == 0;
+}
+
 bool MenuIsMessageBox(u64 serial) {
     return serial == g_named_serial.load(std::memory_order_acquire) &&
            g_named_box.load(std::memory_order_relaxed);

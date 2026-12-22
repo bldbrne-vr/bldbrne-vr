@@ -22,6 +22,7 @@ const int MAX_PATCHES = 32; // fog_grid.h MaxPatches
 const int GROUND_CELLS = 32; // core/vr/mist_ground.h Cells
 const int MAX_MOVERS = 12;   // fog_grid.h Stir::MaxMovers
 const int MAX_BLASTS = 6;    // fog_grid.h MaxBlasts
+const int TORCH_POINTS = 9;  // fog_grid.h TorchPoints
 const int MAX_LAMPS = 25;  // fog_grid.h Lamps: MaxLights, the tiles
 const ivec3 LAMP_TILES = ivec3(20, 12, 8);
 
@@ -82,6 +83,8 @@ layout(std430, binding = 0) readonly buffer FogGridParams {
     vec4 lamp_soft;        // the lamps' light a ray gathers, softly limited (fog_grid.h Lamps::Soft*): the bare lamps' limit, the haloed lamps' (0: none), 0, 0
     vec4 blast[4 * MAX_BLASTS]; // (| its long way (x, z), the height (y) its fog has come back up to, 0) (| its ring: where (x), 1 / its width, how much thicker; the wisps' turn, a metre from its middle) a shot's or a swing's blast (core/vr/fog_impulse.h Blasts): its middle (x, z), 1 / r^2, the hole's depth | the wisps' carry (x, z; m), their shove outward (a metre from its middle), their churn
     vec4 world_center;     // continuous centre of the volume fade (xyz), unused w
+    vec4 torch0;           // the torch held up (core/vr/torch_fog.h): how many places of its trail, 1 / r^2, the churn's share, the longest stretch^2
+    vec4 torch_pt[TORCH_POINTS]; // its trail, the newest first: a place (x, z), its share now, 0
 } par;
 
 layout(std430, binding = 1) writeonly restrict buffer FogGrid {
@@ -589,6 +592,27 @@ void main() {
         const float heart = 1.0 / (1.0 + x * x);
         f.z = mix(f.z, b.z * (heart - STIR_RIM * x * heart), clamp(3.0 * exp(-0.25 * x), 0.0, 1.0));
         f.w = max(f.w, b.w * bell);
+    }
+    // The torch held up (core/vr/torch_fog.h): its flame thins the fog where it is and where it has
+    // just been, never all of it (its share), with the body's soft heart. The most of any stretch
+    // of its trail, over what the field holds (it only thins: nothing it does piles fog up or
+    // fills a clearing); what it leaves closes as the field's clearing does, and its places fade.
+    const int torch_points = clamp(int(par.torch0.x), 0, TORCH_POINTS);
+    if (torch_points > 0) {
+        float thin = 0.0;
+        for (int k = 0; k < torch_points; ++k) {
+            const vec3 a = par.torch_pt[k].xyz;
+            const vec3 b = par.torch_pt[min(k + 1, torch_points - 1)].xyz;
+            vec2 ab = b.xy - a.xy;
+            const float ab2 = dot(ab, ab);
+            // (A place with no neighbour near: itself alone.)
+            const float t = ab2 > 1e-6 && ab2 < par.torch0.w ? clamp(dot(xz - a.xy, ab) / ab2, 0.0, 1.0) : 0.0;
+            const vec2 r = xz - a.xy - t * ab;
+            const float x = dot(r, r) * par.torch0.y;
+            thin = max(thin, mix(a.z, b.z, t) / (1.0 + x * x));
+        }
+        f.z = max(f.z, thin);
+        f.w = max(f.w, par.torch0.z * thin);
     }
     const float far = length(f.xy);
     if (far > STIR_MAX_M) {

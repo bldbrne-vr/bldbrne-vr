@@ -28,41 +28,6 @@ namespace fs = std::filesystem;
 
 namespace Libraries::SaveData::Backup {
 
-static void CopyShareReadWrite(const std::filesystem::path& from, const std::filesystem::path& to) {
-    std::error_code ec;
-    if (fs::is_directory(from, ec)) {
-        fs::create_directories(to, ec);
-        for (const auto& entry : fs::directory_iterator(from)) {
-            CopyShareReadWrite(entry.path(), to / entry.path().filename());
-        }
-        return;
-    }
-
-    Common::FS::IOFile src{from, Common::FS::FileAccessMode::Read, Common::FS::FileType::BinaryFile,
-                           Common::FS::FileShareFlag::ShareReadWrite};
-    if (!src.IsOpen()) {
-        LOG_ERROR(Lib_SaveData, "Backup: failed to open source {}", fmt::UTF(from.u8string()));
-        return;
-    }
-    const u64 size = src.GetSize();
-    std::vector<u8> buf(size);
-    if (size > 0) {
-        src.ReadRaw<u8>(buf.data(), size);
-    }
-    src.Close();
-
-    Common::FS::IOFile dst{to, Common::FS::FileAccessMode::Create, Common::FS::FileType::BinaryFile,
-                           Common::FS::FileShareFlag::ShareReadWrite};
-    if (!dst.IsOpen()) {
-        LOG_ERROR(Lib_SaveData, "Backup: failed to open destination {}", fmt::UTF(to.u8string()));
-        return;
-    }
-    if (size > 0) {
-        dst.WriteRaw<u8>(buf.data(), size);
-    }
-    dst.Close();
-}
-
 static std::jthread g_backup_thread;
 static std::counting_semaphore g_backup_thread_semaphore{0};
 
@@ -75,21 +40,26 @@ static std::atomic g_backup_status = WorkerStatus::NotStarted;
 
 static void backup(const std::filesystem::path& dir_name) {
     std::unique_lock lk{RunningMutex()};
-    if (!fs::exists(dir_name)) {
-        return;
+    if (!fs::exists(dir_name) || fs::exists(dir_name / RestoreWork) ||
+        fs::exists(dir_name / sce_sys / "corrupted")) {
+        throw fs::filesystem_error("Save unavailable for backup", dir_name,
+                                   std::make_error_code(std::errc::device_or_resource_busy));
     }
 
     const auto backup_dir = dir_name / ::backup_dir;
     const auto backup_dir_tmp = dir_name / ::backup_dir_tmp;
     const auto backup_dir_old = dir_name / ::backup_dir_old;
 
+    // A previous rotation may have stopped between the two renames.
+    if (!fs::exists(backup_dir) && fs::exists(backup_dir_old)) {
+        fs::rename(backup_dir_old, backup_dir);
+    }
     fs::remove_all(backup_dir_tmp);
-    fs::remove_all(backup_dir_old);
 
     std::vector<std::filesystem::path> backup_files;
     for (const auto& entry : fs::directory_iterator(dir_name)) {
         const auto filename = entry.path().filename();
-        if (filename != ::backup_dir) {
+        if (filename != ::backup_dir && filename != ::backup_dir_old) {
             backup_files.push_back(entry.path());
         }
     }
@@ -101,18 +71,11 @@ static void backup(const std::filesystem::path& dir_name) {
 
     fs::create_directory(backup_dir_tmp);
     for (const auto& file : backup_files) {
-        CopyShareReadWrite(file, backup_dir_tmp / file.filename());
+        Detail::CopyCommitted(file, backup_dir_tmp / file.filename());
         current_count++;
         g_backup_progress = current_count * 100 / total_count;
     }
-    bool has_existing_backup = fs::exists(backup_dir);
-    if (has_existing_backup) {
-        fs::rename(backup_dir, backup_dir_old);
-    }
-    fs::rename(backup_dir_tmp, backup_dir);
-    if (has_existing_backup) {
-        fs::remove_all(backup_dir_old);
-    }
+    Detail::PublishBackup(dir_name);
 }
 
 static void BackupThreadBody() {
@@ -149,6 +112,7 @@ static void BackupThreadBody() {
         try {
             backup(req.save_path);
         } catch (const std::filesystem::filesystem_error& err) {
+            req.failed = true;
             LOG_ERROR(Lib_SaveData, "Failed to backup {}: {}", fmt::UTF(req.save_path.u8string()),
                       err.what());
         }
@@ -233,25 +197,18 @@ bool NewRequest(Libraries::UserService::OrbisUserServiceUserId user_id, std::str
     return true;
 }
 
-bool Restore(const std::filesystem::path& save_path) {
-    LOG_INFO(Lib_SaveData, "Restoring backup for {}", fmt::UTF(save_path.u8string()));
+bool Restore(const std::filesystem::path& save_path, RestoreMode mode) {
     std::unique_lock lk{RunningMutex()};
-    if (!fs::exists(save_path) || !fs::exists(save_path / backup_dir)) {
+    if (mode == RestoreMode::OnMount) {
+        // Mount maps disk and corruption errors to the corresponding guest result.
+        return Detail::RestoreFiles(save_path, mode);
+    }
+    try {
+        return Detail::RestoreFiles(save_path, mode);
+    } catch (const fs::filesystem_error& e) {
+        LOG_ERROR(Lib_SaveData, "Backup restore failed: {}", e.what());
         return false;
     }
-    for (const auto& entry : fs::directory_iterator(save_path)) {
-        const auto filename = entry.path().filename();
-        if (filename != backup_dir) {
-            fs::remove_all(entry.path());
-        }
-    }
-
-    for (const auto& entry : fs::directory_iterator(save_path / backup_dir)) {
-        const auto filename = entry.path().filename();
-        fs::copy(entry.path(), save_path / filename, fs::copy_options::recursive);
-    }
-
-    return true;
 }
 
 WorkerStatus GetWorkerStatus() {
@@ -266,7 +223,7 @@ bool IsBackupExecutingFor(const std::filesystem::path& save_path) {
 }
 
 std::filesystem::path MakeBackupPath(const std::filesystem::path& save_path) {
-    return save_path / backup_dir;
+    return Detail::SnapshotPath(save_path);
 }
 
 std::optional<BackupRequest> PopLastEvent() {

@@ -3,7 +3,8 @@
 #pragma once
 
 namespace VR::Bloodborne {
-// The Living Failures' night sky sized to the headset's view (core/vr/star_sheet.h). Called once,
-// VR on, with the game's mounts ready and before the game opens the area's effects.
+// The game's camera-fixed dark sheets (the Living Failures' night sky, Mergo's Wet Nurse's
+// darkness) sized to the headset's view (core/vr/star_sheet.h). Called once, VR on, with the
+// game's mounts ready and before the game opens the areas' effects.
 void StarSheetEbootLoaded();
 } // namespace VR::Bloodborne

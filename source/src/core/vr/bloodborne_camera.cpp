@@ -76,6 +76,7 @@
 #include "core/vr/bloodborne_whip.h"
 #include "core/vr/camera_shake.h"
 #include "core/vr/hook_util.h"
+#include "core/vr/bloodborne_movie.h"
 #include "core/vr/bloodborne_render_jobs.h"
 #include "core/vr/bloodborne_visceral_stage.h"
 #include "core/vr/visceral_stage.h"
@@ -992,7 +993,7 @@ void InstallFlatRenderCamera(u64 base, u64 size) {
 }
 
 void PS4_SYSV_ABI RenderCameraHook(u8* field_camera, u8* /*saved_ymm*/, u8* render) {
-    FreeCameraStealth(VR::IsFreeCamera()); // every rendered frame, before any early return
+    FreeCameraStealth(VR::IsManualFreeCamera()); // every rendered frame, before any early return
     final_visceral_view = {};
     static VR::GrabCamera::PairPosition grab_position;
     static VR::GrabCamera::ThrowCamera throw_camera;
@@ -1750,6 +1751,7 @@ void OnEbootLoaded(VAddr base, u64 size) {
         gpu_memory_installed = true;
         GpuMemoryEbootLoaded(base, size);
         RenderJobsEbootLoaded(base, size); // failed/cancelled render jobs must not exhaust the pool
+        Movie::Install(base, size); // prerecorded movie draws and close share GX state
         FrameRateEbootLoaded(base, size); // frame_hooks: the frame rate by hooks, VR or not
         PrepareHeldEffects(base, size); // VR: the effect sites, before the params (the Tonitrus)
         KosLightsEbootLoaded(); // the Kos Lights item in the game's data, VR or not (saves own it)
@@ -1775,6 +1777,12 @@ void OnEbootLoaded(VAddr base, u64 size) {
         VR::Lamps::SetFlatScreen(); // (on whatever the VR play style says: lamp_channel.h)
         MenuFlatEbootLoaded(base, size);
         LampsEbootLoaded(base, size);
+        if ((VR::GetSettings().coop_seamless && VR::GetSettings().coop_independent_drops) ||
+            PickupTrialActive()) {
+            InstallPickup(base, size);
+            if (PickupTrialActive() || VR::GetSettings().coop_personal_treasures)
+                SoftSave::EbootLoaded(base, size, true);
+        }
     }
     if (!VR::IsEnabled() || g_installed) {
         return;

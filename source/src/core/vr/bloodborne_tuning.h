@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include <cstddef>
+
 #include "common/types.h"
 
 //
@@ -33,11 +35,13 @@ void InstallTuning(VAddr base, u64 size);
 
 void TuningUpdate(u8* player);
 
-// The matching room owner specifies both percentages. A null policy restores native HP.
+// The tick takes the room owner's agreed totals. A null policy restores native HP.
+// VR_COOP_HP_PER_GUEST=1 tests per-guest bonuses on the owner only.
 void InstallCoopEnemyHp(VAddr base, u64 size);
 bool CanApplyCoopHp();
-Coop::HpPolicy LocalCoopHpPolicy();
+Coop::HpPolicy LocalCoopHpPolicy(std::size_t confirmed_guests);
 void CoopEnemyHpTick(const Coop::HpPolicy* policy);
+void CoopStaggerTick(unsigned guests);
 
 [[nodiscard]] bool IsHpBonusInstalled();
 [[nodiscard]] bool IsOffhandDamageInstalled();
@@ -55,8 +59,9 @@ void CoopEnemyHpTick(const Coop::HpPolicy* policy);
 // left-hand gun's and his thrown items' (a knife, a Molotov, a pebble), while the damage hook is
 // installed. The presenter's hit ticks (the gun hand's after a shot, the throw's).
 struct RangedHits {
-    u32 gun{0};
+    u32 gun{0}; // excludes sprayers, which have a separate hit tick cadence
     u32 thrown{0};
+    u32 spray{0};
 };
 [[nodiscard]] RangedHits PlayerRangedHits();
 

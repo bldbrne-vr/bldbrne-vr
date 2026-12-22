@@ -295,6 +295,60 @@ Id EmitVrBumpSample(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id 
     ctx.OpStore(result, plain());
     ctx.OpBranch(merge);
     ctx.AddLabel(merge);
+    // Only the recognized normal map of a map material. The draw-uniform switch
+    // keeps the extra texture fetch out of the off path, including on flat tiles.
+    if (!texture.is_integer && ctx.info.vr_bump_image != 0xff &&
+        (handle & 0xffffu) == ctx.info.vr_bump_image) {
+        const Id strength = ctx.PushF32(VrPushData::StoneDetailIndex);
+        const Id detail = ctx.OpLabel(), done = ctx.OpLabel();
+        const Id enabled = ctx.OpFOrdGreaterThan(ctx.U1[1], strength, ctx.ConstF32(0.0f));
+        ctx.OpSelectionMerge(done, spv::SelectionControlMask::DontFlatten);
+        ctx.OpBranchConditional(enabled, detail, done);
+        ctx.AddLabel(detail);
+        const auto f = ctx.F32[1];
+        const auto scale = [&](Id uv) {
+            return ctx.OpVectorTimesScalar(ctx.F32[2], uv, ctx.ConstF32(6.0f));
+        };
+        const auto saturate = [&](Id x) {
+            return ctx.OpFClamp(f, x, ctx.ConstF32(0.0f), ctx.ConstF32(1.0f));
+        };
+        Id dx = ctx.OpDPdx(ctx.F32[2], coords);
+        Id dy = ctx.OpDPdy(ctx.F32[2], coords);
+        if (Sirit::ValidId(bias)) {
+            const Id grow = ctx.OpSelect(f, moves, ctx.OpExp2(f, bias), ctx.ConstF32(1.0f));
+            dx = ctx.OpVectorTimesScalar(ctx.F32[2], dx, grow);
+            dy = ctx.OpVectorTimesScalar(ctx.F32[2], dy, grow);
+        }
+        const Id footprint = ctx.OpFMax(f, ctx.OpDot(f, dx, dx), ctx.OpDot(f, dy, dy));
+        const Id fade = saturate(ctx.OpFSub(f, ctx.ConstF32(1.15f),
+                                             ctx.OpFMul(f, ctx.ConstF32(106250.0f), footprint)));
+        // Distant surfaces contribute nothing. Compute derivatives above this
+        // per-pixel branch and use explicit gradients inside it.
+        const Id near_label = ctx.OpLabel(), near_done = ctx.OpLabel();
+        const Id visible = ctx.OpFOrdGreaterThan(ctx.U1[1], fade, ctx.ConstF32(0.0f));
+        ctx.OpSelectionMerge(near_done, spv::SelectionControlMask::DontFlatten);
+        ctx.OpBranchConditional(visible, near_label, near_done);
+        ctx.AddLabel(near_label);
+        const Id amount = ctx.OpFMul(f, strength, fade);
+        const Id uv = scale(ctx.OpSelect(ctx.F32[2], moves, moved, coords));
+        ImageOperands grad;
+        grad.AddDerivatives(ctx, scale(dx), scale(dy));
+        const Id extra = ctx.OpImageSampleExplicitLod(result_type, sampled_image(), uv, grad.mask,
+                                                      grad.operands);
+        Id value = ctx.OpLoad(ctx.F32[4], result);
+        // Preserve the height and material mask in blue and alpha.
+        for (u32 i = 0; i < 2; ++i) {
+            const Id grain = ctx.OpFSub(f, ctx.OpCompositeExtract(f, extra, i), ctx.ConstF32(0.5f));
+            const Id base = ctx.OpCompositeExtract(f, value, i);
+            const Id channel = saturate(ctx.OpFAdd(f, base, ctx.OpFMul(f, grain, amount)));
+            value = ctx.OpCompositeInsert(ctx.F32[4], channel, value, i);
+        }
+        ctx.OpStore(result, value);
+        ctx.OpBranch(near_done);
+        ctx.AddLabel(near_done);
+        ctx.OpBranch(done);
+        ctx.AddLabel(done);
+    }
     return ctx.OpLoad(ctx.F32[4], result);
 }
 

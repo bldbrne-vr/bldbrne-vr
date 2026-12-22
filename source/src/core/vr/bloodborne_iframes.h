@@ -56,12 +56,12 @@ void IframesAttackCut(const char* what, u32 serial);
 // The initial stage grants protection silently until a full lean is accepted.
 bool IframesEarlyLeanGrant(u32 ms, const char* what);
 bool IframesLeanGrant(u32 ms, const char* what, u64 blade_hit = 0, bool continuation = false,
-                      bool ordinary_full = false);
+                      bool ordinary_full = false, bool repeat = false);
 bool IframesDuckGrant(u32 ms);
 // Request the long-lean bonus. Only the game hook can extend a still-active grant.
 void IframesExtendActiveLean(u32 ms, bool ordinary_extra = false);
 void IframesCancelBladeLean();
-// End an in-place dodge on a committed strike, preserving up to its first 80 ms.
+// End an in-place dodge early on a committed strike (core/vr/lean_dodge.h CounterEndS).
 // A button dodge keeps its own attack rules.
 void IframesCutLean();
 // The alternative lean-to-quickstep mode asks for feedback when its Circle press is accepted.

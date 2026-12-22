@@ -23,6 +23,7 @@
 #include "core/file_sys/directories/normal_directory.h"
 #include "core/file_sys/directories/pfs_directory.h"
 #include "core/file_sys/fs.h"
+#include "core/file_sys/save_write.h"
 #include "core/file_sys/staged_read.h"
 #include "core/file_sys/backends/host_fs.h"
 #include "core/file_sys/file_override.h"
@@ -295,6 +296,22 @@ s32 PS4_SYSV_ABI close(s32 fd) {
         *__Error() = POSIX_EPERM;
         return -1;
     }
+    bool committed = true;
+    // A save's bytes are on the disk before the game goes on (core/file_sys/save_write.h). Before
+    // the lock: a slow disk must not hold up the game thread's soft save, which waits for this
+    // file's close anyway.
+    if (file->type == Core::FileSys::FileType::Regular &&
+        Core::FileSys::IsSavePath(file->m_guest_name)) {
+        if (const auto* host = file->GetHostFile();
+            host && host->GetAccessMode() != Common::FS::FileAccessMode::Read) {
+            auto* mnt = Common::Singleton<Core::FileSys::MntPoints>::Instance();
+            const auto mount = mnt->GetMount(file->m_guest_name);
+            committed = host->Commit();
+            if (!committed && mount) {
+                mount->save_failed.store(true);
+            }
+        }
+    }
     auto soft_save_io = VR::SoftSave::LockIo(file->m_guest_name);
     if (file->type == Core::FileSys::FileType::Regular) {
         file->handle.reset();
@@ -303,9 +320,13 @@ s32 PS4_SYSV_ABI close(s32 fd) {
     }
     file->is_opened = false;
     LOG_INFO(Kernel_Fs, "Closing {}", file->m_guest_name);
-    VR::SoftSave::NoteClose(fd, file->m_guest_name);
+    VR::SoftSave::NoteClose(fd, file->m_guest_name, file->m_host_name, committed);
     // FIXME: Lock file mutex before deleting it?
     h->DeleteHandle(fd);
+    if (!committed) {
+        *__Error() = POSIX_EIO;
+        return -1;
+    }
     return ORBIS_OK;
 }
 
@@ -990,11 +1011,16 @@ s32 PS4_SYSV_ABI posix_rename(const char* from, const char* to) {
         }
     }
 
+    auto* h = Common::Singleton<Core::FileSys::HandleTable>::Instance();
+    auto file = h->GetFile(src_path);
+    // The file itself moved: a save's backup keeps the bytes the disk already has
+    // (core/file_sys/save_write.h).
+    if (!file && Core::FileSys::MoveFileOver(src_path, dst_path)) {
+        return ORBIS_OK;
+    }
     // On Windows, fs::rename will error if the file has been opened before.
     fs::copy(src_path, dst_path,
              fs::copy_options::overwrite_existing | fs::copy_options::recursive);
-    auto* h = Common::Singleton<Core::FileSys::HandleTable>::Instance();
-    auto file = h->GetFile(src_path);
     if (file) {
         Common::FS::FileAccessMode access_mode = Common::FS::FileAccessMode::ReadWrite;
         if (auto* host = file->GetHostFile()) {

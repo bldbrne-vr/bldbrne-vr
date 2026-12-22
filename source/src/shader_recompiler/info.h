@@ -105,7 +105,7 @@ struct InfoPersistent {
     ScreenRect vr_screen_rect{};
     // VR (BumpHeightPass, parallax.h BumpGaps): the G-buffer program's bump map, an index into
     // `images` (0xFF: none); the rasterizer classifies the texture bound there per draw
-    // (VrBumpClassify) and pushes its class (VrPushData::bump_depth / bump_scale).
+    // (VrBumpClassify) and pushes its class (VrPushData::bump_depth).
     u8 vr_bump_image = 0xFF;
 
     InfoPersistent() = default;

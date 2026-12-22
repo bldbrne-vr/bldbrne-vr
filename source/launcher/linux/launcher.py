@@ -546,9 +546,13 @@ def main():
             fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
             saved = json.loads(read(PROFILE, "{}"))
             ini_path = DATA/"user/vr.ini"
-            ini = read(ini_path,"")
+            original = read(ini_path, None)
+            ini = original or ""
             if not PROFILE.exists():
-                initial = hardware(dict(action="initial-graphics",ini=ini))
+                initial = hardware(dict(action="initial-graphics", ini=ini, data_root=str(DATA)))
+                # The headset probe can take seconds. Keep settings imported in the meantime.
+                if read(ini_path, None) != original or PROFILE.exists():
+                    raise ValueError("Settings changed during setup. Reopen the launcher.")
                 if initial["ini"] != ini:
                     save(ini_path, initial["ini"])
                     first_graphics = {key: initial[key] for key in ("upscaler", "reduced_shadows")}

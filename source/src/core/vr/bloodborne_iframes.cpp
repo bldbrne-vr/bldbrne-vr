@@ -159,6 +159,7 @@ constexpr u64 LeanOrdinaryExtraBit = u64{1} << 41;
 constexpr u64 LeanDuckBit = u64{1} << 42;
 constexpr u64 LeanCutBit = u64{1} << 43;
 constexpr u64 LeanEarlyBit = u64{1} << 44;
+constexpr u64 LeanRepeatBit = u64{1} << 45;
 constexpr unsigned LeanGestureShift = 48;
 constexpr u16 LeanGestureMask = 0x7fff;
 constexpr u64 LeanCancelBit = u64{1} << 63;
@@ -244,11 +245,14 @@ struct HookState {
     u8* player{};
     I::Extender ext{};
     u16 lean_gesture{}, last_audible_gesture{};
+    Clock::time_point lean_begun{}; // the hook's first update with lean_gesture
     bool duck_gesture{};
+    bool repeat_fallback{}; // also applies to a long stage arriving on a later update
     s64 step_press_ns{};
     bool lean_step{}, step_cued{};
     bool first_logged{};
     bool af_warned{};
+    s32 log_hp{-1}; // the last update's HP (the hit line)
     u8* phys_vtable{};
     // TimeAct ring cursor.
     u8* ring_module{};
@@ -509,6 +513,14 @@ void PS4_SYSV_ABI IframesHook(u8* player, u8* /*saved_ymm*/) {
     in.alive = s.hp > 0;
     in.interrupted = s.interrupted;
     in.dt = s.dt;
+    // Logs (the user, 2026-12-20: why a dodge felt harder): each damage, grab, fall, landing or
+    // death clip, with the HP it cost and whether a dodge and its i-frames were on.
+    if (g_log >= 1 && s.interrupted) {
+        LOG_INFO(Core, "VR iframes: HIT-type clip {} (hp {} -> {}){}{}", ClipText(s.interrupt_clip),
+                 h.log_hp, s.hp, s.sp392 ? ", in a dodge" : "",
+                 h.ext.InWindow() ? ", inside its i-frame window" : "");
+    }
+    h.log_hp = s.hp;
     // Only take write ownership of a request's cache line when there is something to consume.
     // A post after an empty load stays pending for the next player update.
     in.cut = g_cut_request.load(std::memory_order_relaxed) &&
@@ -524,14 +536,23 @@ void PS4_SYSV_ABI IframesHook(u8* player, u8* /*saved_ymm*/) {
     lean_in.blade_hit = (lean_request >> LeanHitShift) & LeanHitMask;
     // An earned lean that is also an ordinary one, should its hit not be claimed: the split
     // blades' lean without the hit, and its long lean (core/vr/dual_blade_lean.h).
-    if ((lean_request & LeanOrdinaryFullBit) && lean_in.request > DualBlades::LeanOverSplitMs) {
-        lean_in.fallback_ms = lean_in.request - DualBlades::LeanOverSplitMs;
+    if (lean_in.request) h.repeat_fallback = (lean_request & LeanRepeatBit) != 0;
+    if (lean_request & LeanOrdinaryFullBit) {
+        lean_in.fallback_ms = DualBlades::SplitFallbackMs(
+            lean_in.request, VR::GetSettings().lean_iframes_ms, h.repeat_fallback);
     }
-    lean_in.ordinary_bonus_ms =
-        (lean_request & LeanOrdinaryExtraBit) ? DualBlades::SplitLongBonusMs : 0;
+    if (lean_request & LeanOrdinaryExtraBit) {
+        lean_in.ordinary_bonus_ms = DualBlades::SplitFallbackBonusMs(h.repeat_fallback);
+    }
     if (lean_in.request) {
         const u16 gesture = (lean_request >> LeanGestureShift) & LeanGestureMask;
         lean_in.continuation = h.lean.Active() && h.lean_gesture == gesture;
+        if (h.lean_gesture != gesture) {
+            h.lean_begun = now;
+        } else if (!lean_in.continuation) {
+            // A later stage after the first one's time ran out: a strike counts from its start.
+            lean_in.begun = std::chrono::duration<float>(now - h.lean_begun).count();
+        }
         h.lean_gesture = gesture;
         h.duck_gesture = (lean_request & LeanDuckBit) != 0;
     }
@@ -866,6 +887,14 @@ void InstallIframes(VAddr base, u64 size) {
     g_base = module;
     g_size = size;
     g_log = EnvLevel("VR_IFRAMES_LOG", "VR_IFRAME_LOG");
+    if constexpr (Common::Log::Enabled) {
+        // Logs builds (the user, 2026-12-20: "how about my dodges? and my invincibility
+        // windows?"): each dodge's window and the 10 s stats without the switch, which the
+        // launcher does not pass on. VR_IFRAMES_LOG=0 still turns them off.
+        if (std::getenv("VR_IFRAMES_LOG") == nullptr && std::getenv("VR_IFRAME_LOG") == nullptr) {
+            g_log = 1;
+        }
+    }
     g_dry = std::getenv("VR_IFRAMES_DRYRUN") != nullptr;
     const auto& settings = VR::GetSettings();
     const s32 frames = settings.dodge_iframes_extra;
@@ -1008,8 +1037,8 @@ void IframesSiteA(u8* player) {
 
 void IframesAttackCut(const char* what, u32 serial) {
     const auto& settings = VR::GetSettings();
-    if (!settings.dodge_attack || settings.dodge_attack_iframes) {
-        return; // dodge_attack_iframes=1: the dodge keeps its i-frames (pure fun)
+    if (!settings.dodge_attack || settings.dodge_attack_iframes || Assists::live.Arcade()) {
+        return; // dodge_attack_iframes=1 or Arcade mode: the dodge keeps its i-frames (pure fun)
     }
     if (!g_installed) {
         static std::atomic<bool> logged{false};
@@ -1028,7 +1057,7 @@ void IframesAttackCut(const char* what, u32 serial) {
 enum class LeanKind { Early, Full, Duck };
 
 static bool RequestLeanGrant(u32 ms, const char* what, u64 blade_hit, bool continuation,
-                             bool ordinary_full, LeanKind kind) {
+                             bool ordinary_full, LeanKind kind, bool repeat = false) {
     if (ms == 0 || !g_installed) {
         return false;
     }
@@ -1040,9 +1069,14 @@ static bool RequestLeanGrant(u32 ms, const char* what, u64 blade_hit, bool conti
         const u64 id = 1 + sequence.fetch_add(1, std::memory_order_relaxed) % LeanGestureMask;
         gesture = (id << LeanGestureShift) | (kind == LeanKind::Duck ? LeanDuckBit : 0);
     }
+    // A strike the game has not read yet still counts against a later stage of its gesture (this
+    // thread alone writes requests; the game reading one in between sees the strike twice: once).
+    const u64 strike =
+        continuation ? g_lean_request.load(std::memory_order_relaxed) & LeanCutBit : 0;
     // Early belongs to this request only. A full lean reuses the gesture ID.
-    g_lean_request.store(gesture | (kind == LeanKind::Early ? LeanEarlyBit : 0) |
+    g_lean_request.store(gesture | strike | (kind == LeanKind::Early ? LeanEarlyBit : 0) |
                          (ordinary_full ? LeanOrdinaryFullBit : 0) |
+                         (ordinary_full && repeat ? LeanRepeatBit : 0) |
                          ((blade_hit & LeanHitMask) << LeanHitShift) | std::min(ms, I::LeanGrant::MaxMs),
                          std::memory_order_release);
     return true;
@@ -1053,8 +1087,8 @@ bool IframesEarlyLeanGrant(u32 ms, const char* what) {
 }
 
 bool IframesLeanGrant(u32 ms, const char* what, u64 blade_hit, bool continuation,
-                      bool ordinary_full) {
-    return RequestLeanGrant(ms, what, blade_hit, continuation, ordinary_full, LeanKind::Full);
+                      bool ordinary_full, bool repeat) {
+    return RequestLeanGrant(ms, what, blade_hit, continuation, ordinary_full, LeanKind::Full, repeat);
 }
 
 bool IframesDuckGrant(u32 ms) {
@@ -1072,8 +1106,8 @@ void IframesExtendActiveLean(u32 ms, bool ordinary_extra) {
 }
 
 void IframesCutLean() {
-    // Supersede an unconsumed grant too. The hook clears only our own protection.
-    g_lean_request.store(LeanCutBit, std::memory_order_release);
+    // With a grant the game has not read yet: that one starts, as short as the strike leaves it.
+    g_lean_request.fetch_or(LeanCutBit, std::memory_order_release);
 }
 
 void IframesCancelBladeLean() {

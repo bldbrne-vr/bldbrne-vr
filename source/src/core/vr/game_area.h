@@ -18,6 +18,11 @@
 // (bloodborne_body.cpp); 0: not known (no hunter yet, or a value that is no map id).
 namespace VR::GameArea {
 
+// m21_01 is the Abandoned Old Workshop, not the Dream (m21_00).
+inline constexpr bool IsHuntersDream(u32 map) {
+    return (map >> 16) == 0x1500;
+}
+
 inline constexpr u64 PlayerMapOffset = 0x3F8;
 
 inline std::atomic<u32>& Slot() {

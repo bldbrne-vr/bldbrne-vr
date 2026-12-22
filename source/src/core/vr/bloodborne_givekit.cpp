@@ -20,6 +20,9 @@
 #include "common/thread.h"
 #include "core/vr/bb_weapons.h"
 #include "core/vr/bloodborne_givekit.h"
+#include "core/vr/coop_cleric.h"
+#include "core/vr/coop_personal.h"
+#include "core/vr/coop_loot.h"
 #include "core/vr/bloodborne_cold_one.h"
 #include "core/vr/cigarette.h"
 #include "core/vr/bloodborne_heal.h"
@@ -1079,6 +1082,101 @@ void Check(u8* player, u8* egd) {
 }
 
 } // Anonymous namespace
+
+static bool SharedGrant(u8* module, u64 module_size, u8* player, u8* inventory,
+                        const CoopPickup::Treasure* supply, s32 count, bool commit, bool enemy,
+                        const CoopPickup::Cleric::KeyReward* key = nullptr) {
+    if (!supply && !key)
+        return false;
+    const u32 goods = supply ? supply->goods : key->goods;
+    const s32 capacity = supply ? supply->capacity : 1;
+    if (module_size < MenuManRva + sizeof(u64) ||
+        !Plausible(module) || !Plausible(player) || !goods || goods > MaxGoodsId ||
+        count <= 0 || count > capacity || capacity > 99 ||
+        std::memcmp(module + AddItemRva, AddItemSig.data(), AddItemSig.size()) ||
+        std::memcmp(module + RoomRva, RoomSig.data(), RoomSig.size()) ||
+        std::memcmp(module + RoomLeaRva, RoomLeaSig.data(), RoomLeaSig.size()) ||
+        std::memcmp(module + GoodsRowRva, GoodsRowSig.data(), GoodsRowSig.size()))
+        return false;
+    u8* egd = nullptr;
+    if (WaitReason(module, player, egd) || egd + OffsetInventory != inventory)
+        return false;
+    GoodsRowOut row{};
+    reinterpret_cast<GoodsRowFn>(module + GoodsRowRva)(&row, goods);
+    // Same goods restrictions as tools/coop_pickups/generate.py. Reject modified rows.
+    const auto* g = row.row;
+    if (row.id != static_cast<s32>(goods) || !Plausible(g, 1) || Read<s16>(g + 54) != capacity)
+        return false;
+    if (supply) {
+        // A mod may already let guests roll this item. Never issue a second copy.
+        // Also reject a changed 1.09 client drop filter, including the
+        // full-loot patch which bypasses the goods row's guest bit.
+        if (enemy && ((g[0x47] & 8) ||
+                      !CoopPickup::Loot::VanillaFilter(module, module_size)))
+            return false;
+        if (Read<s16>(g + 50) != -1 || Read<s16>(g + 52) != -1 ||
+            g[58] != (goods >= 3000 ? 2 : 0) || !(g[68] & 0x80) || (g[69] & 4) ||
+            (g[70] & 0xc0) || Read<s32>(g + 24) != -1 || Read<s32>(g + 100) != -1)
+            return false;
+    } else if (g[58] != 1 || Read<s16>(g + 72) > 0) {
+        return false; // Only a unique key with no storage.
+    }
+    const u32 item = CategoryGoods | goods;
+    if (reinterpret_cast<RoomFn>(module + RoomRva)(&item) < count)
+        return false;
+    return !commit || reinterpret_cast<AddItemFn>(module + AddItemRva)(
+                          egd, CategoryGoods, goods, count, 1, 0, 1) >= 0;
+}
+
+bool SharedGoods(u8* module, u64 module_size, u8* player, u8* inventory,
+                 const CoopPickup::Treasure& supply, bool commit) {
+    return CoopPickup::Find(supply.Flag()) == &supply &&
+           SharedGrant(module, module_size, player, inventory, &supply, supply.quantity, commit, false);
+}
+
+bool PersonalGoodsFit(u8* module, u64 size, u32 item, s32 held, s32 quantity) {
+    const u32 goods = item & 0x0fffffffu;
+    if (!Plausible(module) || size < MenuManRva + sizeof(u64) ||
+        (item & 0xf0000000u) != CategoryGoods || !goods || goods > MaxGoodsId ||
+        std::memcmp(module + RoomRva, RoomSig.data(), RoomSig.size()) ||
+        std::memcmp(module + RoomLeaRva, RoomLeaSig.data(), RoomLeaSig.size()) ||
+        std::memcmp(module + GoodsRowRva, GoodsRowSig.data(), GoodsRowSig.size()))
+        return false;
+    GoodsRowOut row{};
+    reinterpret_cast<GoodsRowFn>(module + GoodsRowRva)(&row, goods);
+    // No quest keys into the temporary summoned key section.
+    return row.id == static_cast<s32>(goods) && Plausible(row.row, 1) && row.row[58] != 1 &&
+           CoopPickup::Personal::Fits(held, quantity, Read<s16>(row.row + 54),
+                                     reinterpret_cast<RoomFn>(module + RoomRva)(&item));
+}
+
+bool SharedBossKey(u8* module, u64 module_size, u8* player, u8* inventory, u32 event, bool commit) {
+    return SharedGrant(module, module_size, player, inventory, nullptr, 1, commit, false,
+                       CoopPickup::Cleric::KeyFor(event));
+}
+
+bool SharedEnemyDrop(u8* module, u64 module_size, u8* player, u8* inventory,
+                     const CoopPickup::Treasure& supply, s32 quantity) {
+    return CoopPickup::Loot::Drop(supply.Item(), quantity) == &supply &&
+           SharedGrant(module, module_size, player, inventory, &supply, quantity, true, true);
+}
+
+bool VialBagFull(u8* module) {
+    if (!Plausible(module) ||
+        std::memcmp(module + RoomRva, RoomSig.data(), RoomSig.size()) != 0 ||
+        std::memcmp(module + RoomLeaRva, RoomLeaSig.data(), RoomLeaSig.size()) != 0)
+        return true;
+    constexpr u32 item = CategoryGoods | 1000;
+    return reinterpret_cast<RoomFn>(module + RoomRva)(&item) <= 0;
+}
+
+bool RestoreSpentVial(u8* module, u8* egd) {
+    if (!Plausible(module) || !Plausible(egd) ||
+        std::memcmp(module + AddItemRva, AddItemSig.data(), AddItemSig.size()) != 0 ||
+        VialBagFull(module))
+        return false;
+    return reinterpret_cast<AddItemFn>(module + AddItemRva)(egd, CategoryGoods, 1000, 1, 1, 0, 1) >= 0;
+}
 
 // With the wheelchair on (the default) it takes a verified ride; VR_GEHRMAN_CHAIR=0: the old grant.
 // Independent of debug kits. At most once a second.

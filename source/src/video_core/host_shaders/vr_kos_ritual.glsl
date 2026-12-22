@@ -12,6 +12,13 @@
 //   vec3 KosRitualFetch(vec2 c): the view's linear RGB (RGB order) at `c`, clamped to the view.
 
 const float KosRitualScale = 0.55;
+// How far in the tissue and its eyes reach (view units, as `c`): 0.08 further in since
+// 2026-12-21 (the user: "visible on recordings but doesn't encroach much in headset, only a
+// bit ... may be good for it to 'encroach' more towards the middle"; "up its range a tiny bit"):
+// they sat 44 to 50 degrees off the line of sight, at or past a headset's edge; now about 5
+// degrees nearer, the forward view (about 36 degrees round it) still clear.
+// 2026-12-22: increase the original 0.08 inward shift by 5%, then by another 2.5%.
+const float KosRitualInward = 0.0861;
 vec3 KosRitualFetch(vec2 c); // (the including shader's)
 #ifdef VR_KOS_IRIS
 // Conservative view-space width of an output pixel: explicit mip selection also works in
@@ -169,7 +176,7 @@ vec3 KosRitual(vec3 col, vec2 c, vec4 r_in) {
     const float a = atan(c.y, c.x);
     // Tiny local refraction, fading to zero before the clear centre. No rotation or tiling
     // of the scene: the apparent movement is bounded to 0.003 view units at peak strength.
-    const float peripheral = smoothstep(0.30, 0.62, r);
+    const float peripheral = smoothstep(0.30 - KosRitualInward, 0.62 - KosRitualInward, r);
     const float kw = k * peripheral;
     if (kw > 0.001) {
         const vec2 ripple = vec2(sin(c.y * 11.0 + t * 0.8), sin(c.x * 9.0 - t * 0.7));
@@ -179,7 +186,7 @@ vec3 KosRitual(vec3 col, vec2 c, vec4 r_in) {
     // Bruised, cold edges; preserve exposure and colour in the forward view.
     const float lumk = dot(col, vec3(0.2126, 0.7152, 0.0722));
     col = mix(col, vec3(lumk) * vec3(0.83, 0.85, 0.92), 0.24 * kw) * (1.0 - 0.18 * kw);
-    const float fr = 0.70 - 0.14 * k + 0.025 * sin(a * 3.0 + r_in.w * 6.0) +
+    const float fr = 0.70 - KosRitualInward - 0.14 * k + 0.025 * sin(a * 3.0 + r_in.w * 6.0) +
                      0.005 * sin(t * 1.6);
     const float fm = smoothstep(fr - 0.065, fr + 0.045, r) * k;
     if (fm > 0.001) {
@@ -188,14 +195,14 @@ vec3 KosRitual(vec3 col, vec2 c, vec4 r_in) {
     }
     // Nine irregular sites, partly closed and embedded in the peripheral tissue.
     // Only nearby eyes evaluate the expensive flesh/iris detail (KosEyeAt's distance cull).
-    if (r > 0.38 && fm > 0.001) {
+    if (r > 0.38 - KosRitualInward && fm > 0.001) {
         const float stare = smoothstep(0.45, 0.93, rit) + burst;
         const float dil = mix(0.24, 0.15, clamp(stare, 0.0, 1.0));
         for (int i = 0; i < 9; i++) {
             const float id = float(i);
             const float h = KosHash(vec2(id + r_in.w * 13.0, 7.3));
             const float ac = (id + 0.5) * (6.28318 / 9.0) + (h - 0.5) * 0.5 + 0.3;
-            const float rr = 0.53 + 0.12 * KosHash(vec2(id, 2.0));
+            const float rr = 0.53 - KosRitualInward + 0.12 * KosHash(vec2(id, 2.0));
             const vec2 ec = vec2(cos(ac), sin(ac)) * rr;
             const float size = 0.055 + 0.025 * KosHash(vec2(id, 4.0));
             const float rot = ac + 1.5708 + (h - 0.5) * 0.8;

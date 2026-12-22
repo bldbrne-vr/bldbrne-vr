@@ -9,10 +9,33 @@
 
 #include "common/scope_exit.h"
 #include "core/vr/arm_ik.h"
+#include "core/vr/boss_target.h"
 
 namespace VR::RifleSpear {
 using Body::Vec3;
 constexpr int Variation = 1000;
+// Retail a104 applies effect 6060 around its shots (judges 395, 500, 660).
+// Direct fire bypasses the animation. Use the equivalent, unused 510 row so
+// even delayed pellets carry their origin without a timer or shared hit state.
+constexpr int DirectJudge = 510;
+constexpr int DirectBehavior = 100000000 + Variation * 1000 + DirectJudge;
+constexpr int ShotEffect = 6060;
+constexpr float PelletDamage(float damage, int behavior, int bullet, int hand, int attack) {
+    return behavior == DirectBehavior && (bullet == 801 || bullet == 802) && hand == -1 &&
+                   attack == 1000930
+               ? damage * 0.1f
+               : damage;
+}
+// The Saw Spear impales too (a player's idea the user took, 2026-12-21: "copy the Rifle Spear's
+// impale mechanic when stabbing enemies while holding RT. Plus can do cool stuff with left hand
+// this way such as gun or hunters tools"): extended (form B), armed by the RIGHT trigger held
+// (its heavy / charged thrust), so the left hand stays free for its gun or a tool while the enemy
+// is pinned. The same catch, hold, yank and timeout; no shot of its own (it has no gun).
+constexpr int SawSpearVariation = 710;
+// A weapon whose form B impales.
+constexpr bool Impales(int variation) {
+    return variation == Variation || variation == SawSpearVariation;
+}
 constexpr std::int64_t FreshNs = 100'000'000;
 
 // The impale's flash (the user, 2026-12-02: "a small shader effect when the rifle spear impales
@@ -90,19 +113,7 @@ struct Chord {
         return armed;
     }
 };
-// Boss actors with shared health, hidden phases or ordinary lookalikes.
-// NpcParam rows distinguish the Forbidden Woods encounter from the roaming Shadows.
-constexpr bool SpecialBossRow(int npc) {
-    switch (npc) {
-    case 210020: // Witch of Hemwick
-    case 212700: case 212710: case 212720: // Shadows of Yharnam
-    case 250080: case 257010: // Celestial Emissary, small and giant
-    case 403000: case 403010: case 403020: case 403030: case 403050: // Living Failures
-        return true;
-    default:
-        return false;
-    }
-}
+using BossTarget::SpecialBossRow;
 inline bool Fresh(std::int64_t now, std::int64_t sample) {
     return sample > 0 && now >= sample && now - sample <= FreshNs;
 }
@@ -171,7 +182,10 @@ inline bool OnSpear(Vec3 contact, Vec3 base, Vec3 tip, Vec3 stroke_tip, float sc
     return FromSpearSq(contact, base, tip) <= limit ||
            Body::LengthSq(contact - stroke_tip) <= limit;
 }
-inline bool Wins(std::uint64_t roll) { return roll % 100 < 80; }
+// A clean catch pins WinPercent of the time, both spears (the user, 2026-12-21: "let's make the
+// roll be 86%", then "well maybe 84%"; 80 until then).
+constexpr int WinPercent = 84;
+inline bool Wins(std::uint64_t roll) { return roll % 100 < WinPercent; }
 // How long a pin holds without a yank or a shot (the user, 2026-12-02: "time should be
 // 2.3-3.6s"), then the enemy works itself free; "with a vibration to warn us" WarnNs before.
 inline std::int64_t Duration(std::uint64_t bits) {
@@ -180,8 +194,7 @@ inline std::int64_t Duration(std::uint64_t bits) {
 constexpr std::int64_t WarnNs = 600'000'000;
 // The pinned enemy's animation rate (the Amygdalan Arm's standing hold is 0.46: "as if stuck by
 // the amygdala, even slower").
-// (0.2 again since 2026-12-07 evening, the user: "rifle spear up to 0.2"; 0.15 from a52020408.)
-constexpr float PinnedRate = 0.2f;
+constexpr float PinnedRate = 0.18f;
 // The hold, forgiving (the user, 2026-12-02: "it needs to work and feel good in vr and be somewhat
 // forgiving in our movements"; the first headset try: a catch, then freed at once by the jab's
 // own recoil):
@@ -198,28 +211,61 @@ constexpr float YankM = 0.30f;
 constexpr float SideM = 0.43f; // (0.46 until 2026-12-08, the user: "3cm less to yank out")
 constexpr float TurnCos = 0.5f; // 60 degrees
 constexpr std::int64_t TearNs = 80'000'000;
-enum class HoldStep : std::uint8_t { Keep, Yank };
+enum class HoldStep : std::uint8_t { Keep, Yank, Sweep };
+
+// A brisk withdrawal covers the final 20 cm in a quarter second. Use the
+// actual stab damage once, without running a second attack or forcing death.
+inline int SawYankBonus(int variation, float damage) {
+    if (variation != SawSpearVariation || !std::isfinite(damage) || damage <= 0.f) return 0;
+    return static_cast<int>(std::min(40.f, damage * .15f));
+}
+
 struct Hold {
     Vec3 base{}, axis{};
     std::int64_t caught{};
     float deepest{};
     bool settled{};
     std::int64_t outside_since{-1};
+    std::int64_t near_ns{-1};
+
+    int YankLoss(HoldStep step, std::int64_t now, int bonus, int hp) const {
+        if (step != HoldStep::Yank || near_ns < 0 || now <= near_ns ||
+            now - near_ns > 250'000'000 || hp <= 1 || bonus <= 0) return 0;
+        return std::min(hp - 1, bonus);
+    }
+
+    // Only the confirmed pin's release calls this. Skip a concurrent hit
+    // instead of writing back an older HP sample or forcing a death.
+    int ApplyYank(void* address, HoldStep step, std::int64_t now, int bonus) const {
+        using Hp = std::atomic_ref<std::int32_t>;
+        if (!address || reinterpret_cast<std::uintptr_t>(address) % Hp::required_alignment)
+            return 0;
+        Hp hp(*static_cast<std::int32_t*>(address));
+        auto before = hp.load(std::memory_order_relaxed);
+        const int loss = YankLoss(step, now, bonus, before);
+        if (!loss || !hp.compare_exchange_strong(before, before - loss, std::memory_order_relaxed))
+            return 0;
+        return loss;
+    }
     // Current grip and unit spear direction, sampled together. Reused poses do not advance time.
     HoldStep Step(Vec3 current, Vec3 direction, float scale, std::int64_t now) {
         const Vec3 offset = current - base;
         const float depth = Body::Dot(offset, axis);
         deepest = std::max(deepest, depth);
-        if (deepest - depth >= (settled ? YankM : GraceYankM) * scale)
-            return HoldStep::Yank;
-        if (Body::LengthSq(offset - axis * depth) >= SideM * SideM * scale * scale ||
-            Body::Dot(axis, direction) <= TurnCos) {
+        const float back = deepest - depth;
+        const float limit = settled ? YankM : GraceYankM;
+        const bool outside = Body::LengthSq(offset - axis * depth) >= SideM * SideM * scale * scale ||
+                             Body::Dot(axis, direction) <= TurnCos;
+        if (back >= limit * scale) return outside ? HoldStep::Sweep : HoldStep::Yank;
+        if (outside) {
             if (outside_since < 0) outside_since = now;
-            if (now - outside_since >= TearNs) return HoldStep::Yank;
+            if (now - outside_since >= TearNs) return HoldStep::Sweep;
         } else {
             outside_since = -1;
+            if (back <= (limit - .20f) * scale) near_ns = now;
             if (!settled && now - caught >= SettleNs) {
                 settled = true;
+                near_ns = now;
                 base = current;
                 deepest = 0.0f;
                 axis = Body::Normalize(direction, axis);

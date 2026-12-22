@@ -7,6 +7,7 @@
 #include "common/alignment.h"
 #include "common/arch.h"
 #include "common/assert.h"
+#include "common/crash_record.h"
 #include "common/logging/log.h"
 #include "common/memory_patcher.h"
 #include "common/path_util.h"
@@ -370,6 +371,10 @@ void Module::LoadModuleToMemory(u32& max_tls_index) {
 
     if (MemoryPatcher::g_eboot_address == 0) {
         if (name == "eboot.bin") {
+#ifdef _WIN32
+            // Record the actual mapping, excluding the emulator's adjacent trampoline area.
+            Common::CrashRecord::SetGameImage(base_virtual_addr, base_size);
+#endif
             MemoryPatcher::g_eboot_address = base_virtual_addr;
             MemoryPatcher::g_eboot_image_size = base_size;
             MemoryPatcher::OnGameLoaded();

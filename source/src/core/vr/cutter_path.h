@@ -285,6 +285,11 @@ public:
         c.path_gravity = lab.pgrav;
     }
 
+    // The clip still owns the bones. Only real controller motion may carry through it.
+    void FollowClip(bool driven, int playing, bool tracked) {
+        if (!driven || !tracked || !IsTransformClip(playing)) Reset();
+    }
+
     void Reset() {
         *this = {};
     }

@@ -8,6 +8,7 @@
 
 #include <core/libraries/system/userservice.h>
 #include "common/types.h"
+#include "save_restore.h"
 
 namespace Libraries::SaveData {
 
@@ -30,6 +31,7 @@ enum class OrbisSaveDataEventType : u32 {
 
 struct BackupRequest {
     bool done{};
+    bool failed{};
 
     Libraries::UserService::OrbisUserServiceUserId user_id{};
     std::string title_id{};
@@ -47,7 +49,7 @@ void StopThread();
 bool NewRequest(Libraries::UserService::OrbisUserServiceUserId user_id, std::string_view title_id,
                 std::string_view dir_name, OrbisSaveDataEventType origin);
 
-bool Restore(const std::filesystem::path& save_path);
+bool Restore(const std::filesystem::path& save_path, RestoreMode mode = RestoreMode::Explicit);
 
 WorkerStatus GetWorkerStatus();
 

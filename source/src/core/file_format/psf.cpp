@@ -9,6 +9,7 @@
 #include "common/io_file.h"
 #include "common/logging/log.h"
 #include "core/file_format/psf.h"
+#include "core/file_sys/save_write.h"
 
 static const std::unordered_map<std::string_view, u32> psf_known_max_sizes = {
     {"ACCOUNT_ID", 8},  {"CATEGORY", 4},  {"DETAIL", 1024},       {"FORMAT", 4},
@@ -24,99 +25,112 @@ static inline u32 get_max_size(std::string_view key, u32 default_value) {
 
 bool PSF::Open(const std::filesystem::path& filepath) {
     using namespace std::chrono;
-    if (std::filesystem::exists(filepath)) {
-        const auto t = std::filesystem::last_write_time(filepath);
-        const auto rel =
-            duration_cast<seconds>(t - std::filesystem::file_time_type::clock::now()).count();
-        const auto tp = system_clock::to_time_t(system_clock::now() + seconds{rel});
-        last_write = system_clock::from_time_t(tp);
-    }
-
     Common::FS::IOFile file(filepath, Common::FS::FileAccessMode::Read);
     if (!file.IsOpen()) {
         return false;
     }
 
     const u64 psfSize = file.GetSize();
-    ASSERT_MSG(psfSize != 0, "SFO file at {} is empty!", filepath.string());
+    if (psfSize < sizeof(PSFHeader)) {
+        // Cut short (a PC crash as a save's was being written): no reason to stop the game.
+        LOG_ERROR(Core, "SFO file at {} is {} bytes: not read", filepath.string(), psfSize);
+        return false;
+    }
     std::vector<u8> psf(psfSize);
-    file.Seek(0);
-    file.Read(psf);
-    file.Close();
-    return Open(psf);
-}
-
-bool PSF::Open(const std::vector<u8>& psf_buffer) {
-    const u8* psf_data = psf_buffer.data();
-
-    entry_list.clear();
-    map_binaries.clear();
-    map_strings.clear();
-    map_integers.clear();
-
-    // Parse file contents
-    PSFHeader header{};
-    std::memcpy(&header, psf_data, sizeof(header));
-
-    if (header.magic != PSF_MAGIC) {
-        LOG_ERROR(Core, "Invalid PSF magic number");
+    if (!file.Seek(0) || file.Read(psf) != psf.size()) {
         return false;
     }
-    if (header.version != PSF_VERSION_1_1 && header.version != PSF_VERSION_1_0) {
-        LOG_ERROR(Core, "Unsupported PSF version: 0x{:08x}", header.version);
+    if (!Open(psf)) {
         return false;
     }
-
-    for (u32 i = 0; i < header.index_table_entries; i++) {
-        PSFRawEntry raw_entry{};
-        std::memcpy(&raw_entry, psf_data + sizeof(PSFHeader) + i * sizeof(PSFRawEntry),
-                    sizeof(raw_entry));
-
-        Entry& entry = entry_list.emplace_back();
-        entry.key = std::string{(char*)(psf_data + header.key_table_offset + raw_entry.key_offset)};
-        entry.param_fmt = static_cast<PSFEntryFmt>(raw_entry.param_fmt.Raw());
-        entry.max_len = raw_entry.param_max_len;
-
-        const u8* data = psf_data + header.data_table_offset + raw_entry.data_offset;
-
-        switch (entry.param_fmt) {
-        case PSFEntryFmt::Binary: {
-            std::vector<u8> value(raw_entry.param_len);
-            std::memcpy(value.data(), data, raw_entry.param_len);
-            map_binaries.emplace(i, std::move(value));
-        } break;
-        case PSFEntryFmt::Text: {
-            std::string c_str{reinterpret_cast<const char*>(data)};
-            map_strings.emplace(i, std::move(c_str));
-        } break;
-        case PSFEntryFmt::Integer: {
-            ASSERT_MSG(raw_entry.param_len == sizeof(s32), "PSF integer entry size mismatch");
-            s32 integer = *(s32*)data;
-            map_integers.emplace(i, integer);
-        } break;
-        default:
-            UNREACHABLE_MSG("Unknown PSF entry format");
-        }
+    std::error_code ec;
+    const auto t = std::filesystem::last_write_time(filepath, ec);
+    if (!ec) {
+        const auto age = std::filesystem::file_time_type::clock::now() - t;
+        last_write = system_clock::now() - duration_cast<system_clock::duration>(age);
     }
     return true;
 }
 
-bool PSF::Encode(const std::filesystem::path& filepath) const {
-    Common::FS::IOFile file(filepath, Common::FS::FileAccessMode::Create);
-    if (!file.IsOpen()) {
+bool PSF::Open(const std::vector<u8>& psf_buffer) {
+    // A power loss can leave a complete header but only part of any later table.
+    // Publish entries together so recovery never sees a partially parsed SFO.
+    if (psf_buffer.size() < sizeof(PSFHeader)) {
+        return false;
+    }
+    const u8* bytes = psf_buffer.data();
+    PSFHeader header{};
+    std::memcpy(&header, bytes, sizeof(header));
+    const size_t keys = header.key_table_offset;
+    const size_t values = header.data_table_offset;
+    const size_t count = header.index_table_entries;
+    if (header.magic != PSF_MAGIC ||
+        (header.version != PSF_VERSION_1_1 && header.version != PSF_VERSION_1_0) ||
+        keys < sizeof(header) || keys > values || values > psf_buffer.size() ||
+        count > (keys - sizeof(header)) / sizeof(PSFRawEntry)) {
         return false;
     }
 
-    last_write = std::chrono::system_clock::now();
-
-    const auto psf_buffer = Encode();
-    const size_t written = file.Write(psf_buffer);
-    if (written != psf_buffer.size()) {
-        LOG_ERROR(Core, "Failed to write PSF file. Written {} Expected {}", written,
-                  psf_buffer.size());
+    PSF parsed;
+    parsed.last_write = last_write;
+    parsed.entry_list.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        PSFRawEntry raw{};
+        std::memcpy(&raw, bytes + sizeof(header) + i * sizeof(raw), sizeof(raw));
+        const size_t key = raw.key_offset;
+        const size_t offset = raw.data_offset;
+        const size_t len = raw.param_len;
+        const size_t capacity = raw.param_max_len;
+        if (key >= values - keys || offset > psf_buffer.size() - values ||
+            len > capacity || capacity > psf_buffer.size() - values - offset) {
+            return false;
+        }
+        const auto* name = reinterpret_cast<const char*>(bytes + keys + key);
+        if (!*name || !std::memchr(name, 0, values - keys - key)) {
+            return false;
+        }
+        const u8* data = bytes + values + offset;
+        const auto fmt = static_cast<PSFEntryFmt>(raw.param_fmt.Raw());
+        switch (fmt) {
+        case PSFEntryFmt::Binary:
+            parsed.map_binaries.emplace(i, std::vector<u8>(data, data + len));
+            break;
+        case PSFEntryFmt::Text:
+            if (!std::memchr(data, 0, len)) {
+                return false;
+            }
+            parsed.map_strings.emplace(i, reinterpret_cast<const char*>(data));
+            break;
+        case PSFEntryFmt::Integer: {
+            if (len != sizeof(s32)) {
+                return false;
+            }
+            s32 value;
+            std::memcpy(&value, data, sizeof(value));
+            parsed.map_integers.emplace(i, value);
+            break;
+        }
+        default:
+            return false;
+        }
+        parsed.entry_list.push_back({name, fmt, raw.param_max_len});
     }
-    file.Close();
-    return written == psf_buffer.size();
+    *this = std::move(parsed);
+    return true;
+}
+
+bool PSF::Encode(const std::filesystem::path& filepath) const {
+    const auto bytes = Encode();
+    const bool ok = Core::FileSys::ReplaceSaveMetadata(filepath, [&](const auto& temp) {
+        Common::FS::IOFile file(temp, Common::FS::FileAccessMode::Create);
+        return file.IsOpen() && file.Write(bytes) == bytes.size() && file.Commit();
+    });
+    if (ok) {
+        last_write = std::chrono::system_clock::now();
+    } else {
+        LOG_ERROR(Core, "Failed to save PSF file {}", filepath.string());
+    }
+    return ok;
 }
 
 std::vector<u8> PSF::Encode() const {
@@ -191,28 +205,25 @@ void PSF::Encode(std::vector<u8>& psf_buffer) const {
 
 std::optional<std::span<const u8>> PSF::GetBinary(std::string_view key) const {
     const auto& [it, index] = FindEntry(key);
-    if (it == entry_list.end()) {
+    if (it == entry_list.end() || it->param_fmt != PSFEntryFmt::Binary) {
         return {};
     }
-    ASSERT(it->param_fmt == PSFEntryFmt::Binary);
     return std::span{map_binaries.at(index)};
 }
 
 std::optional<std::string_view> PSF::GetString(std::string_view key) const {
     const auto& [it, index] = FindEntry(key);
-    if (it == entry_list.end()) {
+    if (it == entry_list.end() || it->param_fmt != PSFEntryFmt::Text) {
         return {};
     }
-    ASSERT(it->param_fmt == PSFEntryFmt::Text);
     return std::string_view{map_strings.at(index)};
 }
 
 std::optional<s32> PSF::GetInteger(std::string_view key) const {
     const auto& [it, index] = FindEntry(key);
-    if (it == entry_list.end()) {
+    if (it == entry_list.end() || it->param_fmt != PSFEntryFmt::Integer) {
         return {};
     }
-    ASSERT(it->param_fmt == PSFEntryFmt::Integer);
     return map_integers.at(index);
 }
 

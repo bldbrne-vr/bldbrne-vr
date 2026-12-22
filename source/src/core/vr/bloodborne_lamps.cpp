@@ -14,6 +14,7 @@
 #include <optional>
 #include <utility>
 #include "common/logging/log.h"
+#include "common/render_diagnostic.h"
 #include "core/libraries/np/friends/friends_coop.h"
 #include "core/vr/bloodborne_lamps.h"
 #include "core/vr/bloodborne_menu.h"
@@ -150,7 +151,7 @@ const char* PlayerBlock(u8* player) {
         return "player inventory changed";
     return nullptr;
 }
-std::optional<int> CountInventory(u8* inv, u32 item) {
+std::optional<int> CountInventory(u8* inv, u32 item, int* slot = nullptr) {
     if (!Plausible(inv))
         return {};
     const u32 capacity = Read<u32>(inv + 0x10);
@@ -169,6 +170,8 @@ std::optional<int> CountInventory(u8* inv, u32 item) {
     if (!Read<u32>(entry) || Read<u32>(entry + 4) != item)
         return {};
     const int count = Read<s32>(entry + 8);
+    if (slot)
+        *slot = index;
     return count >= 0 && count <= 999 ? std::optional<int>(count) : std::nullopt;
 }
 std::optional<int> Count(u8* egd, u32 item) {
@@ -459,6 +462,8 @@ bool Warp(u8* player) {
         Refuse("warp effect rejected; respawn restored");
         return false;
     }
+    if (PartnerHere() && SeamlessKept())
+        NoteCoopLampWarp((static_cast<u32>(dest->area) << 24) | (dest->block << 16));
     SoftSave::LanternUsed();
     return true;
 }
@@ -699,6 +704,51 @@ P::CleanupArrival cleanup_arrival;
 // A lantern warp in flight (VR::PublishLampWarp): the player that left; the new one arrives.
 u8* warp_player{};
 } // namespace
+
+// Only after the guest has completed the corresponding host lamp load.
+// Native loading may already have topped up either stack. Transfer just
+// the remaining room from this hunter's own storage, never a bonus grant.
+void RefillGuestAtLamp(u8* player) {
+    if (!ready || !vial_transfer_ready || !SeamlessKept() || !Globals() || !Plausible(player) ||
+        Read<u8*>(Global(WorldChr) + 0x60) != player || Read<s32>(player + 0x78) != 1 ||
+        std::memcmp(base + 0x14da750, TransferBytes.data(), TransferBytes.size()))
+        return;
+    auto* pgd = Read<u8*>(Global(GameData) + 8);
+    if (!Plausible(pgd) || Read<u8*>(player + 0x3c0) != pgd)
+        return;
+    auto* storage = Read<u8*>(pgd + 0x5b0);
+    auto* carried = pgd + 0x328;
+    if (!Plausible(storage) || carried == storage)
+        return;
+    const auto current = [&] {
+        return Globals() && Read<u8*>(Global(GameData) + 8) == pgd &&
+               Read<u8*>(pgd + 0x5b0) == storage && Read<u8*>(Global(WorldChr) + 0x60) == player &&
+               Read<u8*>(player + 0x3c0) == pgd && Read<s32>(player + 0x78) == 1;
+    };
+    for (const u32 item : {0x400003e8u, 0x40000384u}) {
+        if (!current())
+            return;
+        const auto before = CountInventory(carried, item);
+        int index = -1;
+        const auto stock = CountInventory(storage, item, &index);
+        const auto room = Function<RoomFn>(0x1b5ca20)(&item);
+        const bool ok = P::GuestRest(before, stock, room, [&](int take) {
+            if (index < 0 || !current())
+                return false;
+            Function<TransferFn>(0x14da750)(index, storage, carried, take);
+            return true;
+        }, [&](int expected, int left) {
+            return current() && CountInventory(carried, item) == expected &&
+                   CountInventory(storage, item) == left;
+        });
+        Common::RenderDiagnostic::WriteCoop(fmt::format(
+            "guest lamp: {} carried {}, stored {}, room {}, {}",
+            item == 0x400003e8u ? "vials" : "bullets", before.value_or(-1), stock.value_or(-1),
+            room, ok ? "verified" : "uncertain, no retry"));
+        if (!ok)
+            return;
+    }
+}
 
 void LampsEbootLoaded(VAddr address, u64 size) {
     base = reinterpret_cast<u8*>(address);

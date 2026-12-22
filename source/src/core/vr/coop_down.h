@@ -17,8 +17,45 @@
 
 #include "common/types.h"
 #include "core/vr/coop_vial.h"
+#include "core/vr/coop_difficulty.h"
 
 namespace VR::CoopDown {
+
+// Game thread, one timer per death. The script may arrive after the repeat-death
+// watchdog. It can delay safe revival, but must never undo a Blood Vial.
+struct ReviveTimer {
+    static constexpr s64 Second = 1'000'000'000;
+    s64 until{}; // shown to both the flat and VR player
+    s64 blocked_until{}; // script safety, boss recovery or a failed attempt
+
+    // Snapshot both values together. A party change or late script must not
+    // change the price of a vial halfway through a countdown.
+    s64 vial_cut{10 * Second};
+    void Start(s64 down_at, Coop::DifficultyPolicy policy = Coop::CurrentDifficulty()) {
+        if (until)
+            return;
+        until = down_at + policy.revive_seconds * Second;
+        vial_cut = policy.vial_seconds * Second;
+    }
+    void BeginWipe() {
+        // A host trip replaces the countdown, never the script safety barrier.
+        until = 0;
+    }
+    void Defer(s64 earliest) {
+        blocked_until = std::max(blocked_until, earliest);
+    }
+    [[nodiscard]] bool Ready(s64 now) const {
+        return now >= until && now >= blocked_until;
+    }
+    [[nodiscard]] s64 Cut(s64 now) {
+        const s64 available = until - std::max(now, blocked_until);
+        if (available <= 0)
+            return 0;
+        const s64 removed = std::min(available, vial_cut);
+        until -= removed;
+        return removed;
+    }
+};
 
 enum class Kind : int {
     None = 0,
@@ -26,6 +63,8 @@ enum class Kind : int {
     Boss = 2, // down until the boss falls
     Wipe = 3, // everyone is down: all back at the host's lamp, together
     Rejoin,   // display only, never a death state
+    Following, // same input policy as Rejoin
+    Nightfall, BloodMoon, Nightmare, TravelFailed, TravelFailedFlat,
 };
 
 inline std::atomic<Kind> g_kind{Kind::None};
@@ -33,9 +72,42 @@ inline std::atomic<s64> g_until{0};
 // A rejoin under way (the user, 2026-12-15: "Can we make it feel seamless?"): our bell rings by
 // itself to bring the partner back (after the Hunter's Dream, or a drop). Alive: the line alone, the
 // VR page passive (never the controllers). A death's line comes first.
-inline std::atomic<bool> g_rejoin{false};
-inline void SetRejoin(bool on) {
-    g_rejoin.store(on, std::memory_order_release);
+inline std::atomic<Kind> g_travel{Kind::None};
+inline constexpr bool TravelFailure(Kind kind) {
+    return kind == Kind::TravelFailed || kind == Kind::TravelFailedFlat;
+}
+inline constexpr bool WorldNotice(Kind kind) {
+    return kind == Kind::Nightfall || kind == Kind::BloodMoon || kind == Kind::Nightmare ||
+           TravelFailure(kind);
+}
+// Game thread only. Let a load finish before starting the short display interval.
+struct Transition {
+    Kind kind{};
+    s64 expires{};
+    bool shown{};
+    void Queue(Kind event, s64 now) {
+        *this = {event, now + 45'000'000'000LL};
+    }
+    Kind Tick(s64 now, bool ready) {
+        if (now >= expires || (shown && !ready))
+            *this = {};
+        if (!ready || kind == Kind::None)
+            return Kind::None;
+        if (!shown) {
+            shown = true;
+            expires = now + (TravelFailure(kind) ? 6'000'000'000LL : 2'400'000'000LL);
+        }
+        return kind;
+    }
+};
+inline constexpr bool Passive(Kind kind) {
+    return kind == Kind::Rejoin || kind == Kind::Following || WorldNotice(kind);
+}
+inline void SetTravel(bool following, bool rejoining, Kind notice = Kind::None) {
+    // A follow can still be pending when the host drops mid-load.
+    const Kind next = rejoining ? Kind::Rejoin : following ? Kind::Following : notice;
+    if (g_travel.load(std::memory_order_relaxed) != next)
+        g_travel.store(next, std::memory_order_release);
 }
 
 inline void Set(Kind kind, s64 until_ns) {
@@ -51,7 +123,7 @@ inline void Clear() {
     const auto kind = g_kind.load(std::memory_order_acquire);
     if (kind != Kind::None)
         return kind;
-    return g_rejoin.load(std::memory_order_acquire) ? Kind::Rejoin : Kind::None;
+    return g_travel.load(std::memory_order_acquire);
 }
 [[nodiscard]] inline bool Active() {
     return Current() != Kind::None;
@@ -69,11 +141,11 @@ enum class PageMode : u8 { Closed, Interactive, Countdown, Passive };
 [[nodiscard]] constexpr PageMode SelectPage(Kind status, bool menu_requested, bool has_offer) {
     if (has_offer)
         return PageMode::Interactive;
-    if (status != Kind::None && status != Kind::Rejoin)
+    if (status != Kind::None && !Passive(status))
         return PageMode::Countdown;
     if (menu_requested)
         return PageMode::Interactive;
-    return status == Kind::Rejoin ? PageMode::Passive : PageMode::Closed;
+    return Passive(status) ? PageMode::Passive : PageMode::Closed;
 }
 
 [[nodiscard]] inline s64 Now() {
@@ -81,19 +153,28 @@ enum class PageMode : u8 { Closed, Interactive, Countdown, Passive };
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
 }
-// Whole seconds, rounded up (16 .. 1).
+inline constexpr char Waiting[] = "Waiting to revive...";
+// Whole seconds, rounded up (the wait .. 1). A blocked revive stays at zero.
 [[nodiscard]] inline std::string Text(s64 now, Kind kind = Current()) {
     if (kind == Kind::Boss) {
         return "You are down until the boss falls";
     }
     if (kind == Kind::Up) {
         const s64 left = g_until.load(std::memory_order_relaxed) - now;
-        const s64 seconds = std::max<s64>((left + 999'999'999) / 1'000'000'000, 1);
+        if (left <= 0)
+            return Waiting;
+        const s64 seconds = (left + 999'999'999) / 1'000'000'000;
         return fmt::format("Back up in {}", seconds);
     }
     if (kind == Kind::Wipe) {
         return "Everyone is down: back to the lamp";
     }
+    if (kind == Kind::Following) return "Following your host...";
+    if (kind == Kind::TravelFailed) return "Travel failed. Use Regroup with host to retry.";
+    if (kind == Kind::TravelFailedFlat) return "Travel failed. Ask your host to rest at a lamp.";
+    if (kind == Kind::Nightfall) return "Night has fallen over Yharnam.";
+    if (kind == Kind::BloodMoon) return "The Blood Moon rises.";
+    if (kind == Kind::Nightmare) return "Drawn into the Hunter's Nightmare.";
     if (kind == Kind::Rejoin) {
         return "Rejoining your partner...";
     }
@@ -101,7 +182,7 @@ enum class PageMode : u8 { Closed, Interactive, Countdown, Passive };
 }
 // The notice card's title and its big line (the countdown's seconds), from Text's line.
 [[nodiscard]] inline std::string Title(Kind kind, const std::string& text) {
-    return kind == Kind::Up ? std::string{"You are down"}
+    return kind == Kind::Up && text != Waiting ? std::string{"You are down"}
            : kind == Kind::Wipe ? std::string{"Everyone is down"}
                                 : text;
 }
@@ -113,10 +194,15 @@ enum class PageMode : u8 { Closed, Interactive, Countdown, Passive };
 }
 // The smaller line under it.
 [[nodiscard]] inline const char* Help(Kind kind) {
+    if (WorldNotice(kind)) return "";
     if (kind == Kind::Wipe)
         return "Back to the host's lamp together. The enemies and the boss are back.";
+    if (kind == Kind::Following) return "Stay connected. You will travel together.";
     if (kind == Kind::Rejoin)
         return "Your bell rings by itself. No item is used.";
+    // (The user, 2026-12-18: on voice, the fallen player can tell a friend what helps.)
+    if (kind == Kind::Up)
+        return "Ask your partner for a Blood Vial: each one gets you up sooner.";
     return "Your partner is still in the fight.";
 }
 
@@ -127,7 +213,7 @@ enum class PageMode : u8 { Closed, Interactive, Countdown, Passive };
 // together; the vial's contact sample reads it): his live collision capsules, world metres.
 struct PartnerBody {
     bool valid{};
-    bool down{}; // at 0 HP (the vial takes 5 s off his countdown)
+    bool down{}; // at 0 HP (the vial shortens the countdown)
     bool full{}; // at full HP (no vial is given: it would only be lost)
     bool boss{}; // down in a boss fight (down until the boss falls: no vial is given)
     bool fallback{}; // no live collision shapes available
@@ -141,7 +227,7 @@ struct PartnerBody {
 };
 inline std::mutex g_partner_mutex;
 inline PartnerBody g_partner{};
-inline void SetPartner(const PartnerBody& body) {
+inline u64 SetPartner(const PartnerBody& body) {
     std::lock_guard lock(g_partner_mutex);
     static u64 next = 0;
     u64 token = 0;
@@ -154,6 +240,7 @@ inline void SetPartner(const PartnerBody& body) {
     }
     g_partner = body;
     g_partner.token = token;
+    return token;
 }
 // His body if written in the last 250 ms.
 [[nodiscard]] inline bool LatestPartner(PartnerBody& out, s64 now) {

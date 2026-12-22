@@ -69,12 +69,16 @@ inline u32 EncodedBytes(std::span<const vk::WriteDescriptorSet> writes, const Ri
 inline void Encode(std::byte* dst, std::span<const vk::WriteDescriptorSet> writes,
                    const Rights& rights) {
     std::byte* tail = SetWriteCodec::Encode(dst, writes);
-    std::memcpy(tail, rights.handles.data(), size_t{rights.paired} * sizeof(u64));
-    tail += size_t{rights.paired} * sizeof(u64);
+    if (rights.paired != 0) {
+        std::memcpy(tail, rights.handles.data(), size_t{rights.paired} * sizeof(u64));
+        tail += size_t{rights.paired} * sizeof(u64);
+    }
     const u32 table[2]{rights.cameras_used, 0};
     std::memcpy(tail, table, sizeof(table));
     tail += sizeof(table);
-    std::memcpy(tail, rights.cameras.data(), size_t{rights.cameras_used} * sizeof(Camera));
+    if (rights.cameras_used != 0) {
+        std::memcpy(tail, rights.cameras.data(), size_t{rights.cameras_used} * sizeof(Camera));
+    }
 }
 
 /// The replay's scratch: the expanded writes and the infos they point into.
@@ -84,36 +88,43 @@ struct Expanded {
     std::vector<vk::DescriptorImageInfo> images;
 };
 
-/// The `count` writes encoded at `src` (`bytes` long) expanded into `out` (dstSet null). False
-/// when the encoding does not hold together (its counts run past its end): nothing is written.
+/// Expand the compact packet into replay scratch (dstSet null). Discard scratch on failure.
 inline bool Decode(const std::byte* src, u32 bytes, u32 count, Expanded& out) {
+    if (count > bytes / sizeof(SetWriteCodec::Entry)) {
+        return false;
+    }
     out.writes.resize(count);
-    SetWriteCodec::Decode(src, count, out.writes.data());
-    size_t buffer_infos = 0, image_infos = 0, paired = 0;
-    u32 base = static_cast<u32>(size_t{count} * sizeof(SetWriteCodec::Entry));
-    for (const auto& w : out.writes) {
-        base += SetWriteCodec::PayloadBytes(w);
+    size_t buffer_infos = 0, image_infos = 0;
+    size_t base = size_t{count} * sizeof(SetWriteCodec::Entry);
+    const auto* entry = src;
+    // Count paired infos while decoding, without walking all the writes a second time.
+    for (auto& w : out.writes) {
+        const size_t payload = SetWriteCodec::DecodeEntry(entry, src + base, w);
+        if (payload == 0 || payload > bytes - base) {
+            return false;
+        }
+        base += payload;
+        entry += sizeof(SetWriteCodec::Entry);
         switch (KindOf(w.descriptorType)) {
         case Kind::Buffer:
             buffer_infos += w.descriptorCount;
-            paired += w.descriptorCount;
             break;
         case Kind::Image:
             image_infos += w.descriptorCount;
-            paired += w.descriptorCount;
             break;
         default:
             break;
         }
     }
-    if (size_t{base} + paired * sizeof(u64) + 8 > bytes) {
+    const size_t paired = buffer_infos + image_infos;
+    if (base + paired * sizeof(u64) + 8 > bytes) {
         return false;
     }
     const std::byte* handles = src + base;
     u32 table[2];
     std::memcpy(table, handles + paired * sizeof(u64), sizeof(table));
     const std::byte* cameras = handles + paired * sizeof(u64) + sizeof(table);
-    if (size_t{base} + paired * sizeof(u64) + 8 + size_t{table[0]} * sizeof(Camera) > bytes) {
+    if (base + paired * sizeof(u64) + 8 + size_t{table[0]} * sizeof(Camera) > bytes) {
         return false;
     }
     out.buffers.resize(2 * buffer_infos);

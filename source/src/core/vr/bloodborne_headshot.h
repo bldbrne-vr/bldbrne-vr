@@ -14,7 +14,9 @@ bool HeadshotsWanted();
 void InitHeadshots(VAddr base, u64 size);
 // Called once for a confirmed player hit AFTER the existing offhand multiplier.
 // Resolves the target's collision bone; only left-hand firearm head hits get the bonus.
-float GunHeadshotDamage(const u8* result, const u8* target, float damage);
+// bullet_head is empty unless a direct bullet hit a verified head. Reuse the bone lookup.
+float GunHeadshotDamage(const u8* result, const u8* target, float damage,
+                        std::array<char, 64>& bullet_head);
 // The struck collision body's ragdoll name of a damage result (+0x1B0, fault-safe reads; the
 // same verified layout as the headshots'), NUL-terminated into `name`; false when the layout is
 // unverified or it cannot be read (Beast Claw dismemberment: core/vr/sever_policy.h SiteOf).

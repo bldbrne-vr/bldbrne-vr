@@ -64,8 +64,7 @@ static void SyncHeadsetKeyboard() {
     }
     if (auto answer = VR::Keyboard::Mailbox().TakeAnswer(g_ime_dlg_headset)) {
         g_ime_dlg_headset = 0;
-        LOG_INFO(Lib_ImeDialog, "VR: the headset keyboard answered {} (\"{}\")",
-                 answer->ok ? "Done" : "Cancel", answer->ok ? answer->text : std::string{});
+        LOG_INFO(Lib_ImeDialog, "VR: the headset keyboard answered {}", answer->ok ? "Done" : "Cancel");
         g_ime_dlg_ui.FinishFromHeadset(answer->ok, answer->text);
     }
 }
@@ -1039,7 +1038,7 @@ static bool AutoNameBox(const OrbisImeDialogParam& p) {
            p.max_text_length > 8 && p.input_text_buffer != nullptr;
 }
 
-// A Chalice Glyph box in VR (text of at most 8 characters, a buffer to answer in): the headset
+// Glyph and Network password boxes in VR (at most 8 characters) use the headset
 // keyboard. Never the name box (longer; auto_name answers it).
 static bool HeadsetKeyboardBox(const OrbisImeDialogParam& p) {
     return VR::IsEnabled() && p.type != OrbisImeType::Number && p.max_text_length <= 8 &&
@@ -1140,9 +1139,8 @@ static Error SetupDialogState(OrbisImeDialogParam* param, OrbisImeParamExtended*
     }
     g_ime_dlg_ui = ImeDialogUi(&g_ime_dlg_state, &g_ime_dlg_status, &g_ime_dlg_result);
 
-    // VR: a Chalice Glyph box (text, at most 8 characters) is typed on the headset keyboard
-    // (core/vr/keyboard_view.h; the user, 2026-12-10: the game's keyboard is drawn only on the
-    // desktop window). The desktop's keyboard stays usable too; whichever finishes first counts.
+    // Password Matching and Chalice Glyphs both use eight slots. The action selects
+    // the key layout only. The stock options Apply callback owns password changes.
     EndHeadsetKeyboard("a new box");
     if (HeadsetKeyboardBox(local_param) && !auto_name) {
         std::string text;
@@ -1152,9 +1150,13 @@ static Error SetupDialogState(OrbisImeDialogParam* param, OrbisImeParamExtended*
                 text += static_cast<char>(c);
             }
         }
+        const auto purpose = local_param.max_text_length == 8 &&
+                                     local_param.enter_label == OrbisImeEnterLabel::Default
+                                 ? VR::Keyboard::Purpose::Password
+                                 : VR::Keyboard::Purpose::Glyph;
         g_ime_dlg_headset = VR::Keyboard::Mailbox().Publish(
-            VR::Keyboard::Purpose::Glyph, text, static_cast<int>(local_param.max_text_length));
-        LOG_INFO(Lib_ImeDialog, "VR: the glyph box opens the headset keyboard");
+            purpose, text, static_cast<int>(local_param.max_text_length));
+        LOG_INFO(Lib_ImeDialog, "VR: opening the headset keyboard");
     }
 
     LOG_INFO(Lib_ImeDialog, "sceImeDialogInit: successful, status now=Running");

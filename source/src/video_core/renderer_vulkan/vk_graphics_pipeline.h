@@ -169,6 +169,7 @@ public:
     bool HasVrMotion() const { return vr_motion; }
     // A body-map capture variant (Shader::VrMotion::Capture, vr_body_maps.h).
     bool HasVrCapture() const { return vr_capture; }
+    bool SupportsStoneDetail() const { return stone_detail; }
 
     /// VR_EYE_SPEC (vr_eye_spec_variants.h), from Pipeline::BindResources after the draw's
     /// pairing and before its descriptors are recorded: sets drawn.handle to the eye-shared
@@ -198,6 +199,7 @@ private:
     const GraphicsPositionInputs position_inputs;
     bool vr_motion{};
     bool vr_capture{};
+    bool stone_detail{};
     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader{};
     // VR_EYE_SPEC: the layout's storage buffer bindings (below EyeSpec::MaxBindings), the copy of
     // the create info variants are built from (null: no variants), what the first draws shared,

@@ -1570,6 +1570,20 @@ void HeldRemoteVial(u8* chr, int who) {
     g_sfx_slot(chr + 0x2A0, 30040 + std::clamp(who, 0, 3), VialFfx, &dummy, 0);
 }
 
+void HeldVialGlow(u8* chr, int layers) {
+    // Common FFX 940, chest dummy 220 (SpEffectVfx 75). The visual alone,
+    // never the stamina effect. Like the hand lantern it ends when not renewed.
+    const auto request = g_torch_sfx ? g_torch_sfx : g_sfx_slot;
+    const auto base = g_torch_sfx ? g_torch_base : g_base;
+    if (!request || !base || !Plausible(chr) ||
+        Read<u8*>(chr + OffsetSfxCtl) != base + SfxCtlVtableRva)
+        return;
+    constexpr s32 chest = 220;
+    // Reserve 30048–30050 immediately after the four remote item slots.
+    for (int i = 0; i < std::min(layers, 3); ++i)
+        request(chr + OffsetSfxCtl, 30048 + i, 940, &chest, 0);
+}
+
 void HeldRemoteEffect(u8* chr, int who, s32 ffx) {
     if (g_sfx_slot == nullptr || chr == nullptr || g_base == nullptr || ffx < 0 ||
         Read<u8*>(chr + OffsetSfxCtl) != g_base + SfxCtlVtableRva) {
@@ -1596,6 +1610,10 @@ void InstallHeldForFlatCoop(VAddr base, u64 size) {
     g_base = module;
     g_sfx_slot = reinterpret_cast<SfxSlotRequestFn>(module + SfxSlotRequestRva);
     LOG_INFO(Core, "VR coop: VR is off: what another player holds is shown in his hand with the game's own effect");
+}
+
+bool HeldVialReady() {
+    return g_ready && !g_dry_run;
 }
 
 bool HeldVialOurs(s64 now_ns, u64& drain_word) {

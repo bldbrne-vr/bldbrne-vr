@@ -118,6 +118,40 @@ inline Family FamilyOf(std::string_view profile, std::string_view system_name) {
     return f == Family::Touch && headset != nullptr && headset->id == "psvr2" ? Family::Sense : f;
 }
 
+// Before the runtime names the bound controllers: the ones that come with this headset (PS VR2:
+// Sense, Steam Frame: its own, Valve Index: Index), else Simple (not known).
+inline Family HeadsetFamily(std::string_view system_name) {
+    const Headsets::Headset* headset = Headsets::FromSystemName(system_name);
+    if (headset == nullptr) {
+        return Family::Simple;
+    }
+    if (headset->id == "psvr2") {
+        return Family::Sense;
+    }
+    if (headset->id == "steamframe") {
+        return Family::Frame;
+    }
+    if (headset->id == "index") {
+        return Family::Index;
+    }
+    return Family::Simple;
+}
+
+// The names printed on this family's controllers, for the button badges (Thumbs::Badge). Vive,
+// Windows MR, simple and unknown keep the Quest's letters, as before.
+inline Thumbs::Printed PrintedOf(Family f) {
+    switch (f) {
+    case Family::Sense:
+        return Thumbs::Printed::Sense;
+    case Family::Frame:
+        return Thumbs::Printed::Frame;
+    case Family::Index:
+        return Thumbs::Printed::Index;
+    default:
+        return Thumbs::Printed::Touch;
+    }
+}
+
 inline const char* FamilyName(Family f) {
     switch (f) {
     case Family::Frame:

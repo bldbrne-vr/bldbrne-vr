@@ -70,7 +70,7 @@ inline constexpr float FadeEndLevel = 3.0f;
 // red, green and alpha; the plain bump materials never read their blue, which is 255 everywhere on
 // most of them and, on brick walls, big stone blocks and roof shingles, a height map: faces white,
 // joints grey (video_core/renderer_vulkan/vr_bump_class.h tells them apart from the texture's own
-// bytes, per draw: VrPushData::bump_depth / bump_scale). On those only, BumpHeightPass
+// bytes, per draw: VrPushData::bump_depth). On those only, BumpHeightPass
 // (parallax_pass.cpp), in the G-buffer programs (five or more colour targets) whose single bump
 // map is decoded from red, green and alpha:
 //  - parallax occlusion: VrBumpMarch walks down the view ray through the height map from the
@@ -130,6 +130,32 @@ static_assert(std::ranges::is_sorted(MapPrograms));
 
 inline bool IsMapProgram(u64 hash) {
     return hash <= 0xffffffffull && std::ranges::binary_search(MapPrograms, static_cast<u32>(hash));
+}
+
+// GXFlver_ColDifSpcBump*DOL_Gbuf, opaque rigid variants only. The same pixel
+// program can also draw skinned meshes. Match both stages once at pipeline
+// creation. Each family includes plain, clipped and instanced variants.
+inline constexpr bool StoneDetailPair(u64 vertex, u64 fragment) {
+    switch (fragment) {
+    case 0xbb10e440u: // plain
+    case 0xca7226ecu: // Env
+        return vertex == 0x9317dff2u || vertex == 0x9da6aacbu || vertex == 0x7abec1dbu ||
+               vertex == 0x6a833138u || vertex == 0x986471c8u || vertex == 0xcc0f4e5au;
+    case 0x8aba0ecdu: // DirtMask
+    case 0x50071941u: // DirtMaskEnv
+        return vertex == 0xe3ab1a98u || vertex == 0x7620368bu || vertex == 0xc7f7b783u ||
+               vertex == 0xecbef4c7u;
+    case 0x6b45aeffu: // Mul
+    case 0x8ec8cf38u: // MulEnv
+        return vertex == 0x846328f7u || vertex == 0x87724f59u || vertex == 0x7f3d4d47u ||
+               vertex == 0x37a8af3du;
+    case 0xdbb222ebu: // MulMask
+    case 0xe54449c7u: // MulMaskEnv
+        return vertex == 0x2ec8340eu || vertex == 0xc829ee58u || vertex == 0x1159dc12u ||
+               vertex == 0x63220f67u || vertex == 0xccc7d09cu || vertex == 0x2fb118adu;
+    default:
+        return false;
+    }
 }
 
 // The faces' level: a blue at or above it has no depth (vr_bump_class.h FaceLevel, 244 of 255).

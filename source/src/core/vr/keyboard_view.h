@@ -15,9 +15,8 @@
 // The headset keyboard (2026-12-10, the user: "I want #2 as well but not for typing a character
 // name in character creation. We can use it for changing the password coop ... in the game's own
 // settings"): the game's own text box is drawn only on the desktop window, so in the headset a
-// page of keys takes its place, drawn like the VR settings page. Two uses: the Chalice Glyph box
-// (Search by Chalice Glyph at the Ritual Altar; ime_dialog.cpp), and the co-op password row of the
-// VR page's Co-op tab. Never the new hunter's name (that box is answered with a name, auto_name).
+// page of keys takes its place. It handles the Ritual Altar glyph search, Network password
+// and VR Co-op password. Character creation still uses the separate name box.
 //
 // Header-only and pure (tests/test_keyboard_view.cpp): the keys and where they sit (stage px of
 // the page), moving the selection, typing. The page runtime owns it (vr_page_runtime.cpp), the
@@ -96,7 +95,7 @@ inline std::vector<Spec> Letters(std::string_view s) {
 
 // The keys of each use. The glyph's: its 32 letters in order (8 x 4), then Cancel, Delete and
 // Done. The password's: a keyboard's rows (digits, letters, '-', Space), then Cancel, Make one
-// (the launcher's: three words and four digits), Delete and Done.
+// (the same eight-character code as the launcher), Delete and Done.
 inline Layout MakeLayout(Purpose p) {
     using Detail::AddRow;
     using Detail::Letters;
@@ -370,7 +369,7 @@ inline View MakeView(const Model& m, const Page::Glyphs& glyphs, std::string not
     v.help = !notice.empty() ? std::move(notice)
              : v.purpose == Purpose::Glyph
                  ? "Enter a 4- or 8-character glyph, then select Done."
-                 : "Friends who type the same password play together.";
+                 : "Any length works. Up to 8 letters or digits also syncs to Network.";
     v.glyphs = glyphs;
     v.guide = {{Page::KeyGlyph::DpadUD, "Select"},
                {Page::KeyGlyph::Confirm, "Type"},

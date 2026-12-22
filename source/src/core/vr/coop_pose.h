@@ -11,6 +11,8 @@
 #include <cstring>
 #include <span>
 
+#include "core/vr/coop_difficulty.h"
+
 // Co-op: what a VR player's build tells the other players' builds about his head and hands, beside
 // the game's own netcode (which sends where he stands and which animation plays, never his arms).
 // One small frame, sent on the P2P side channel (core/libraries/network/sockets.h P2PSideSend)
@@ -54,6 +56,13 @@ enum Finger : std::uint8_t {
 constexpr std::uint8_t PackFingers(float thumb, float index, float grip) {
     return static_cast<std::uint8_t>(FingersValid | (thumb > 0.5f ? Thumb : 0) | (index > 0.5f ? Index : 0) |
                                      (grip > 0.5f ? Middle | RingPinky : 0));
+}
+
+// A punch still closes the drawn fist. Leave the social-valid bit clear so
+// even older peers ignore it for contact. Zero remains the native hand pose.
+constexpr std::uint8_t PunchFingers = Index | Middle | RingPinky;
+constexpr bool DrawCurls(std::uint8_t bits) {
+    return (bits & FingersValid) || bits == PunchFingers;
 }
 
 struct Frame {
@@ -283,7 +292,7 @@ constexpr std::uint8_t ClockOf(std::int64_t steady_ns) {
 // The other player's hands as we draw them (the user, 2026-12-12: "Play your partner's hands about
 // 50 ms in the past, blending evenly between the two frames on either side of that moment"): his
 // frames by his clock, his clock mapped onto ours by the quickest arrival lately; the hands are
-// drawn PlayDelayNs behind that, between the two frames around the moment, so they move evenly
+// drawn a short interval behind that, between the two frames around the moment, so they move evenly
 // however the network spaces his frames. Past his newest frame his hands go on the way they moved
 // for at most CarryOnNs, slowing to a stop, then hold. A gap of GapNs, or a clock that runs
 // backward, starts afresh. Pure; the receiver's mutex guards it.
@@ -292,7 +301,7 @@ constexpr std::uint8_t ClockOf(std::int64_t steady_ns) {
 // quickest (a game at a low frame rate sends less often; a busy route delays some): his largest
 // gap between frames lately plus his latest arrival, up to MaxDelayNs, so his hands rarely run
 // past his newest frame (in the mock at 30 fps they did a third of the time, 50 ms behind, and
-// jumped back on every turn of the hand). The delay changes slowly (DelaySlew), never in a step.
+// jumped back on every turn of the hand). Once moving, the delay changes slowly (DelaySlew).
 inline constexpr std::int64_t PlayDelayNs = 50'000'000;
 inline constexpr std::int64_t MaxDelayNs = 150'000'000;
 inline constexpr float DelaySlew = 0.1f; // the delay changes by at most a tenth of the time passing
@@ -303,6 +312,11 @@ struct HandTrack {
         std::int64_t t{}; // his clock, unwrapped (ns)
         std::array<Pose, 2> hand{};
         std::array<bool, 2> valid{};
+
+        bool RepeatsAfterIdle(const Sample& before) const {
+            return t - before.t >= 100'000'000 && valid == before.valid &&
+                   std::memcmp(&hand, &before.hand, sizeof(hand)) == 0;
+        }
     };
     std::array<Sample, 8> s{};
     int n{0};
@@ -310,7 +324,8 @@ struct HandTrack {
     std::int64_t last_in{};   // our time of his newest frame
     std::uint8_t last_clock{};
     std::array<std::int64_t, 8> late{}; // each frame's arrival after his quickest (ns), with s
-    std::int64_t delay{PlayDelayNs};    // the delay in use (ns), eased toward Wanted()
+    std::int64_t delay{PlayDelayNs};    // the delay in use (ns), eased toward wanted
+    std::int64_t wanted{PlayDelayNs};   // only changes when a frame arrives
     std::int64_t drawn_at{0};           // our time of the last Hands()
     // (Tests: how often the hands went past his newest frame, the largest drop of the mapping.)
     mutable int carried{0};
@@ -337,6 +352,19 @@ struct HandTrack {
         if (n != 0 && before - offset > drop_most) {
             drop_most = before - offset;
         }
+        // A stationary sender sends keepalives roughly 100 ms apart. When it resumes
+        // fast updates, start from the last identical pose. Never discard motion or
+        // shorten the buffer for a sender that is still updating slowly.
+        if (n >= 3 && delay > PlayDelayNs) {
+            const auto last = static_cast<std::size_t>(n - 1);
+            const auto& prev = s[last];
+            if (t - prev.t <= PlayDelayNs && prev.RepeatsAfterIdle(s[last - 1]) &&
+                s[last - 1].RepeatsAfterIdle(s[last - 2])) {
+                s[0] = prev;
+                late[0] = late[last];
+                n = 1;
+            }
+        }
         if (n == static_cast<int>(s.size())) {
             std::move(s.begin() + 1, s.end(), s.begin());
             std::move(late.begin() + 1, late.end(), late.begin());
@@ -355,9 +383,14 @@ struct HandTrack {
         s[static_cast<std::size_t>(n++)] = {t, {left, right}, {left_valid, right_valid}};
         last_in = now;
         last_clock = clock;
+        wanted = Wanted();
+        // A single sample was stationary. Seed the buffer from the first real interval
+        // before motion starts, rather than spending the first second overshooting it.
+        if (n == 2)
+            delay = wanted;
     }
 
-    // The delay his frames need lately: his largest gap plus his latest arrival, 50 to 150 ms.
+    // Allow for both the longest recent send interval and the latest arrival.
     std::int64_t Wanted() const {
         std::int64_t gap = 0, most_late = 0;
         for (int i = 0; i < n; ++i) {
@@ -374,10 +407,9 @@ struct HandTrack {
         if (n == 0) {
             return false;
         }
-        const std::int64_t want = Wanted();
         const std::int64_t passed = drawn_at != 0 && now > drawn_at ? now - drawn_at : 0;
         const auto step = static_cast<std::int64_t>(static_cast<float>(passed) * DelaySlew);
-        delay = drawn_at == 0 ? want : delay + std::clamp(want - delay, -step, step);
+        delay = drawn_at == 0 ? wanted : delay + std::clamp(wanted - delay, -step, step);
         drawn_at = now;
         const std::int64_t at = now - offset - delay;
         const Sample& newest = s[static_cast<std::size_t>(n - 1)];
@@ -391,7 +423,11 @@ struct HandTrack {
                 const float span = static_cast<float>(newest.t - before.t);
                 const float b = static_cast<float>(std::min(at - newest.t, CarryOnNs));
                 const float c = static_cast<float>(CarryOnNs);
-                const float go = span > 0.0f ? (b - b * b / (2.0f * c)) / span : 0.0f;
+                // Extrapolating a whole slow update can hit a palm that the sender
+                // never reached. Keep full prediction through 50 ms and taper to
+                // zero at 100 ms. Interpolated frames are unchanged.
+                const float trust = std::clamp((c - span) / (c * .5f), 0.f, 1.f);
+                const float go = span > 0.f ? (b - b * b / (2.f * c)) / span * trust : 0.f;
                 for (std::size_t h = 0; h < 2; ++h) {
                     if (valid[h] && before.valid[h]) {
                         out[h].pos.x += (newest.hand[h].pos.x - before.hand[h].pos.x) * go;
@@ -439,7 +475,27 @@ struct HandTrack {
 // Session hello is separate from arm frames so their wire format stays compatible.
 struct HpPolicy {
     std::uint16_t boss{}, enemy{};
+    bool normalize_native{}; // local only, never encoded in the v1 fallback
+    bool operator==(const HpPolicy&) const = default;
 };
+constexpr HpPolicy PresetHp(DifficultyPolicy policy) {
+    return {static_cast<std::uint16_t>(policy.boss_hp * policy.guests),
+            static_cast<std::uint16_t>(policy.enemy_hp * policy.guests),
+            policy.preset != Difficulty::Custom};
+}
+// Only the owner multiplies the settings. The v1 hello carries final bonuses,
+// including for older guests, whose decoders reject anything above +300%.
+inline constexpr std::uint16_t MaxHpBonus = 300;
+inline HpPolicy PartyHp(HpPolicy settings, std::size_t confirmed_guests, bool per_guest) {
+    // Keep the flat settings in a disabled hello. Sending zero during a reconnect
+    // would make guests treat a temporary loss of agreement as an explicit opt-out.
+    if (!per_guest || confirmed_guests != 2)
+        return settings;
+    const auto total = [confirmed_guests](std::uint16_t pct) {
+        return static_cast<std::uint16_t>(std::min<std::size_t>(MaxHpBonus, pct * confirmed_guests));
+    };
+    return {total(settings.boss), total(settings.enemy)};
+}
 struct SessionHello {
     std::uint64_t room{};
     HpPolicy hp{};
@@ -462,32 +518,75 @@ inline bool AllHpPeersReady(std::size_t members, int peers, int capable) {
 }
 
 // A reconnect can produce native packets before the peer sends a new hello.
-// Only bridge a previously agreed policy, within its original deadline.
+// Preserve the original deadline on every reconnect attempt. A suspended
+// pose loop can also miss every hello during a long boss introduction.
 struct HpReconnectGrace {
+    // The first guest can leave a cutscene ~2s ahead of the host. Allow
+    // another two seconds for the host's preset and both guests' echoes.
+    static constexpr std::int64_t ResumeWindow = 4'000'000'000;
+    static constexpr std::int64_t Window = 5'000'000'000;
     std::uint64_t room{}, revision{};
     std::int64_t until{};
     HpPolicy applied{};
+    Difficulty preset{};
+    DifficultyPolicy Effective() const {
+        return room && applied.normalize_native ? PolicyFor(preset, static_cast<unsigned>(confirmed_count))
+                                                : DifficultyPolicy{};
+    }
+    std::uint64_t preset_trio{};
+    std::int64_t fallback_after{};
     std::size_t confirmed_count{};
     std::array<std::uint64_t, 8> confirmed{};
 
     const HpPolicy* Select(std::int64_t now, std::uint64_t active_room, std::uint64_t authority_revision,
-                           std::size_t members, const HpPolicy* agreed, std::span<const std::uint64_t> peers) {
-        if (active_room && agreed && (agreed->boss || agreed->enemy) &&
-            !peers.empty() && peers.size() == members && members <= confirmed.size()) {
-            room = active_room;
-            revision = authority_revision;
-            until = now + 5'000'000'000;
-            applied = *agreed;
-            confirmed_count = members;
-            std::copy(peers.begin(), peers.end(), confirmed.begin());
-            return &applied;
-        }
+                           std::size_t members, const HpPolicy* agreed, std::span<const std::uint64_t> peers,
+                           std::int64_t previous_tick = 0, Difficulty voted = Difficulty::Custom) {
+        // The v1 hello can resume a few ticks before the preset handshake.
+        // Do not briefly stack the fallback bonus on a native boss multiplier.
+        // The shipping legacy hello is 0/0 even on Normal, Hard and Nightmare.
+        // It says nothing about a pending preset vote. Only bridge an already
+        // confirmed preset, never a legacy opt-out or a different membership.
+        const bool legacy = agreed && !agreed->normalize_native;
+        const bool fallback = legacy && (agreed->boss || agreed->enemy);
         if (room && room == active_room && revision == authority_revision && members == confirmed_count &&
-            !agreed && now < until &&
+            (!agreed || (applied.normalize_native && legacy)) &&
             std::all_of(peers.begin(), peers.end(), [this](auto id) {
                 const auto end = confirmed.begin() + confirmed_count;
                 return std::find(confirmed.begin(), end, id) != end;
             })) {
+            // Only resume with the same party. The previous tick must itself
+            // have confirmed the preset, so a retry can never renew the grace.
+            // A pause just shorter than Window also ages out the three-second
+            // hellos. Give the vote time to finish on the first tick back.
+            if (applied.normalize_native && previous_tick > 0 && now - previous_tick >= 3'000'000'000 &&
+                until - previous_tick == Window && peers.size() == members)
+                until = now + ResumeWindow;
+            if (now < until)
+                return &applied;
+        }
+        if (active_room && agreed && (agreed->boss || agreed->enemy) &&
+            !peers.empty() && peers.size() == members && members <= confirmed.size()) {
+            // When a reserved seat finally expires, the survivor's older
+            // hello can precede the two-player preset by one or two ticks.
+            // Stay native during that gap. Never reuse the three-player HP.
+            if (fallback && preset_trio == active_room && members == 1 &&
+                (peers[0] == confirmed[0] || peers[0] == confirmed[1])) {
+                if (!fallback_after)
+                    fallback_after = now + 1'500'000'000;
+                if (now < fallback_after) {
+                    room = 0;
+                    return nullptr;
+                }
+            }
+            preset_trio = agreed->normalize_native && members == 2 ? active_room : 0;
+            fallback_after = 0;
+            room = active_room;
+            revision = authority_revision;
+            until = now + Window;
+            applied = *agreed;
+            preset = voted;
+            confirmed_count = members;
+            std::copy(peers.begin(), peers.end(), confirmed.begin());
             return &applied;
         }
         room = 0;
@@ -517,7 +616,7 @@ inline bool DecodeHello(const std::uint8_t* b, std::size_t size, SessionHello& h
     }
     out.hp = {static_cast<std::uint16_t>(b[12] | b[13] << 8),
               static_cast<std::uint16_t>(b[14] | b[15] << 8)};
-    if (!out.room || out.hp.boss > 300 || out.hp.enemy > 300) {
+    if (!out.room || out.hp.boss > MaxHpBonus || out.hp.enemy > MaxHpBonus) {
         return false;
     }
     out.seq = b[3];
@@ -525,6 +624,156 @@ inline bool DecodeHello(const std::uint8_t* b, std::size_t size, SessionHello& h
     out.world_host = (b[16] & 2) != 0;
     h = out;
     return true;
+}
+
+// Keep the v1 health hello byte-for-byte compatible. Older builds ignore this
+// separate, room-scoped capability rather than rejecting our HP settings.
+struct StaggerHello {
+    std::uint64_t room{};
+    std::uint8_t guests{};
+
+    auto Encode() const {
+        std::array<std::uint8_t, 12> wire{'B', 'H', 2, guests};
+        for (unsigned i = 0; i < 8; ++i)
+            wire[4 + i] = static_cast<std::uint8_t>(room >> (8 * i));
+        return wire;
+    }
+
+    static StaggerHello Decode(const std::uint8_t* data, std::size_t size) {
+        if (!data || size != 12 || data[0] != 'B' || data[1] != 'H' || data[2] != 2 ||
+            data[3] < 1 || data[3] > 2)
+            return {};
+        StaggerHello h{0, data[3]};
+        for (unsigned i = 0; i < 8; ++i)
+            h.room |= std::uint64_t{data[4 + i]} << (8 * i);
+        return h;
+    }
+
+    bool Matches(std::uint64_t id, std::size_t count, std::int64_t received,
+                 std::int64_t since, std::int64_t now) const {
+        return room && room == id && guests == count && received >= since &&
+               received <= now && now - received < 3'000'000'000;
+    }
+};
+
+inline unsigned StaggerGuests(const HpPolicy* policy, std::size_t guests, int confirmed) {
+    if (!policy || (!policy->boss && !policy->enemy) || guests < 1 || guests > 2 ||
+        confirmed != static_cast<int>(guests))
+        return 0;
+    return static_cast<unsigned>(guests);
+}
+
+// BH4 defines the exact PolicyFor table. Change its version when changing those
+// numbers. BH1 remains the owner's legacy policy throughout negotiation.
+enum class DifficultyStep : std::uint8_t { Propose, Accept, Confirm };
+struct DifficultyHello {
+    // BH3 used shorter revive waits and variable cuts per vial.
+    // BH4 had Normal 44/66, Hard 55/85 and Nightmare 75/110 health (12-18: a notch harder).
+    // BH5 adjusted only Gascoigne's steering and had no damage reports.
+    // BH6 used lower boss stagger bonuses (25/40/55 percent per guest).
+    // BH7 used 30/45/60 percent boss stagger resistance per guest.
+    static constexpr std::uint8_t Version = 8;
+    std::uint64_t room{};
+    std::uint8_t guests{};
+    Difficulty preset{};
+    DifficultyStep step{};
+    std::uint8_t seq{};
+
+    auto Encode() const {
+        std::array<std::uint8_t, 15> b{'B', 'H', Version, guests};
+        for (unsigned i = 0; i < 8; ++i)
+            b[4 + i] = static_cast<std::uint8_t>(room >> (8 * i));
+        b[12] = static_cast<std::uint8_t>(preset);
+        b[13] = static_cast<std::uint8_t>(step);
+        b[14] = seq;
+        return b;
+    }
+    static DifficultyHello Decode(const std::uint8_t* b, std::size_t size) {
+        if (!b || size != 15 || b[0] != 'B' || b[1] != 'H' || b[2] != Version ||
+            b[3] < 1 || b[3] > 2 || !b[12] || b[12] > 3 || b[13] > 2)
+            return {};
+        DifficultyHello h{0, b[3], ParseDifficulty(b[12]), static_cast<DifficultyStep>(b[13]), b[14]};
+        for (unsigned i = 0; i < 8; ++i)
+            h.room |= std::uint64_t{b[4 + i]} << (8 * i);
+        return h;
+    }
+    bool Matches(std::uint64_t id, std::size_t count, std::int64_t received,
+                 std::int64_t since, std::int64_t now) const {
+        return room && room == id && guests == count && received >= since &&
+               received <= now && now - received < 3'000'000'000;
+    }
+};
+
+struct DifficultyVotes {
+    DifficultyHello host{};
+    std::array<unsigned, 4> accepts{};
+    void Note(const DifficultyHello& h, bool from_owner) {
+        if (from_owner && h.step != DifficultyStep::Accept)
+            host = h;
+        else if (!from_owner && h.step == DifficultyStep::Accept)
+            ++accepts[static_cast<unsigned>(h.preset)];
+    }
+
+    // Every guest echoes the owner's proposal. Only the matching owner can
+    // confirm it, after receiving matching echoes from its whole roster.
+    DifficultyHello Reply(std::uint64_t room, std::size_t count, bool owner, bool ready,
+                          Difficulty local, bool damage_hook, std::uint8_t seq) const {
+        const auto preset = owner ? local : host.preset;
+        if (!ready || !room || count < 1 || count > 2 || preset == Difficulty::Custom ||
+            (!owner && (host.room != room || host.guests != count)) ||
+            (!damage_hook && preset != Difficulty::Normal))
+            return {};
+        const auto step = !owner ? DifficultyStep::Accept :
+                          accepts[static_cast<unsigned>(preset)] == count ? DifficultyStep::Confirm :
+                                                                            DifficultyStep::Propose;
+        return {room, static_cast<std::uint8_t>(count), preset, step, seq};
+    }
+    DifficultyPolicy Agreed(const DifficultyHello& sent) const {
+        if (sent.room && (sent.step == DifficultyStep::Confirm ||
+            (sent.step == DifficultyStep::Accept && host.step == DifficultyStep::Confirm &&
+             host.preset == sent.preset && host.room == sent.room && host.guests == sent.guests)))
+            return PolicyFor(sent.preset, sent.guests);
+        return {};
+    }
+};
+
+// Arcade mode in co-op (the user, 2026-12-21: "in multiplayer, the host decides if it's arcade
+// mode or truthful soulslike"): the room's host says his mode twice a second; a guest plays by it
+// for as long as it is his room's current host's word. GuestMode keeps it through a load or
+// rejoin for ModeHoldNs, until the new host speaks or the hunter has left the visit. Every
+// switch moves the guest's max HP (and a lower max cuts his health), so the mode never flickers. A packet of its own: older builds drop it unread and each plays by his own
+// mode (core/vr/assist_settings.h).
+inline constexpr std::int64_t ModeHoldNs = 60'000'000'000;
+struct ModeHello {
+    static constexpr std::uint8_t Version = 1;
+    std::uint64_t room{};
+    bool arcade{};
+
+    auto Encode() const {
+        std::array<std::uint8_t, 12> b{'B', 'A', Version, static_cast<std::uint8_t>(arcade ? 1 : 0)};
+        for (unsigned i = 0; i < 8; ++i)
+            b[4 + i] = static_cast<std::uint8_t>(room >> (8 * i));
+        return b;
+    }
+    static ModeHello Decode(const std::uint8_t* b, std::size_t size) {
+        if (!b || size != 12 || b[0] != 'B' || b[1] != 'A' || b[2] != Version || b[3] > 1)
+            return {};
+        ModeHello h{0, b[3] != 0};
+        for (unsigned i = 0; i < 8; ++i)
+            h.room |= std::uint64_t{b[4 + i]} << (8 * i);
+        return h;
+    }
+};
+// The mode a player plays by: -1 his own; else the host's (0 Truthful, 1 Arcade). `owner`: he
+// hosts the room he is in; `current`: `heard` (the last host word, `heard_ns` when; it may be a
+// moment newer than `now`, another thread stamps it) is from his room's current owner, for it.
+constexpr int HostMode(bool owner, bool current, const ModeHello& heard, std::int64_t heard_ns,
+                       std::int64_t now) {
+    if (owner || !heard.room || heard_ns <= 0)
+        return -1;
+    if (current || now - heard_ns < ModeHoldNs)
+        return heard.arcade ? 1 : 0;
+    return -1;
 }
 
 // Seamless co-op (the user, 2026-12-11): "this game keeps the session through a boss kill". A
@@ -658,6 +907,22 @@ constexpr std::uint32_t BlockGroupKey(std::uint32_t map, std::size_t index) {
     }
     return kinds[index / 10] * 10'000 + area * 100 + block * 10 + static_cast<std::uint32_t>(index % 10);
 }
+// The last world packet has six groups. Older peers leave the top two bits
+// clear and ignore them on receipt. Only mirror an unambiguous sky, never
+// neighbouring global flags (quests, inventory, etc.).
+static_assert(BlockGroups % ChunkGroups == 6);
+constexpr std::uint8_t SkyCode(std::uint8_t flags) {
+    switch (flags & 0xe0) { // 9800, 9801, 9802 (group 9, byte 100, MSB first)
+    case 0x80: return 1;
+    case 0x40: return 2;
+    case 0x20: return 3;
+    default: return 0;
+    }
+}
+constexpr std::uint8_t WithSky(std::uint8_t flags, std::uint8_t sky) {
+    return sky >= 1 && sky <= 3 ? (flags & 0x1f) | (0x100u >> sky) : flags;
+}
+
 struct WorldChunk {
     std::uint32_t map{};
     std::uint16_t snap{};
@@ -665,9 +930,14 @@ struct WorldChunk {
     std::array<std::array<std::uint8_t, FlagGroupBytes>, ChunkGroups> groups{};
     std::uint32_t room{};
 };
+// The receiver tracks one bit per chunk, so a short chunk must never count as complete.
+constexpr bool CompleteWorldChunk(const WorldChunk& c) {
+    return c.first < BlockGroups && c.first % ChunkGroups == 0 &&
+           c.count == std::min(ChunkGroups, BlockGroups - c.first);
+}
 inline std::size_t EncodeWorld(const WorldChunk& c, std::uint8_t* out, std::size_t cap) {
     const std::size_t size = WorldHeader + c.count * FlagGroupBytes;
-    if (c.count == 0 || c.count > ChunkGroups || c.first + c.count > BlockGroups || cap < size) {
+    if (!out || !CompleteWorldChunk(c) || cap < size) {
         return 0;
     }
     out[0] = 'B';
@@ -695,8 +965,7 @@ inline bool DecodeWorld(const std::uint8_t* b, std::size_t size, WorldChunk& c) 
     out.count = b[10];
     out.present = b[11];
     std::memcpy(&out.room, b + 12, 4);
-    if (out.count == 0 || out.count > ChunkGroups || out.first % ChunkGroups != 0 ||
-        out.first + out.count > BlockGroups || size != WorldHeader + out.count * FlagGroupBytes ||
+    if (!CompleteWorldChunk(out) || size != WorldHeader + out.count * FlagGroupBytes ||
         BlockGroupKey(out.map, 0) == 0 || (out.map & 0xFFFF) != 0) {
         return false;
     }

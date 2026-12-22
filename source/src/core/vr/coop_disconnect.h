@@ -2,11 +2,93 @@
 // SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 #pragma once
 
+#include <atomic>
+
 #include "core/libraries/np/friends/friends_coop.h"
 #include "core/libraries/np/np_matching2/room_authority.h"
 #include "core/vr/coop_pose.h"
 
 namespace VR::Coop {
+
+// Only a complete host block advances the phase. Snap numbers are shared by
+// all blocks. A delayed block must not change night back to evening.
+inline constexpr s64 WorldHistoryNs = 120'000'000'000;
+struct HostSky {
+    static constexpr s64 Fresh = 5'000'000'000;
+    u32 room{};
+    u16 snap{};
+    u8 sky{};
+    s64 at{};
+    u8 baseline{};
+
+    bool Observe(u32 source, u16 seq, u8 phase, s64 now) {
+        const bool expired = room != source || now - at > Fresh;
+        // A load can outlast freshness. Keep ordering until block history expires too.
+        if (room == source && now - at <= WorldHistoryNs && !NewerSnap(seq, snap))
+            return false;
+        const bool changed = expired || phase != sky;
+        // Joining an existing world is not a transition. Zero also comes from old clients.
+        const bool same = source == room && now - at <= WorldHistoryNs;
+        *this = {source, seq, phase, now, same && baseline ? baseline : phase};
+        return changed && phase == 2; // only nightfall changes in a live map
+    }
+
+    // Only after applying a complete, fresh snapshot to the guest's live world.
+    bool TakeRise() {
+        if (!baseline || sky <= baseline)
+            return false;
+        baseline = sky;
+        return true;
+    }
+
+    u8 ForRoom(u32 current, s64 now) const {
+        return current && current == room && now - at <= Fresh ? sky : 0;
+    }
+};
+
+// Host movement and Dream notifications share a sequence number. The receive
+// thread updates these under g_seen_mutex. Only TakeDream runs without it.
+struct HostTravel {
+    Follow last{};
+    s64 at{};
+    u64 room{};
+    std::atomic<u64> dream_room{};
+
+    bool Known(u64 current) const { return current && room == current; }
+
+    // A third hunter timed out, but our host is still here. Only a fresh
+    // position from the same room and completed trip can cancel a return.
+    bool StillTogether(u64 current, u32 map, u8 trip, s64 now) const {
+        return Known(current) && map && map != UINT32_MAX && last.map == map && last.loads == trip &&
+               at && now >= at && now - at < SeamlessSilenceNs &&
+               dream_room.load(std::memory_order_relaxed) != current;
+    }
+
+    void Observe(u64 source, const Follow& f, s64 now) {
+        const bool same = Known(source);
+        if (f.dream) {
+            if (same && Newer(f.seq, last.seq))
+                dream_room.store(source, std::memory_order_relaxed);
+        } else if (!same || Newer(f.seq, last.seq) || now - at > 5'000'000'000) {
+            last = f;
+            at = now;
+            room = source;
+        }
+    }
+
+    bool TakeDream(u64 current) {
+        if (!dream_room.load(std::memory_order_relaxed))
+            return false;
+        return dream_room.exchange(0, std::memory_order_relaxed) == current && current != 0;
+    }
+
+    void Clear() {
+        last = {};
+        at = 0;
+        room = 0;
+        dream_room.store(0, std::memory_order_relaxed);
+    }
+};
 
 // If the host starts loading during the guest's three-second wipe confirmation,
 // allow time for his lamp update. Silence alone never establishes a wipe.
@@ -16,10 +98,55 @@ inline bool WithinDeathGrace(s64 unseen_ns, bool waiting_for_lamp, bool confirmi
     return waiting_for_lamp || unseen_ns < (confirming_wipe ? WipeWaitNs : 45'000'000'000);
 }
 
+// Supplement the unchanged BF2 stream. Old clients simply ignore this
+// announcement. A packet alone can never start a reload or a transfer.
+struct LampTrip {
+    u64 room{};
+    u32 map{};
+    u8 load{};
+    using Wire = std::array<u8, 17>;
+    Wire Encode() const {
+        Wire b{'B', 'F', 3, 'L', load};
+        std::memcpy(b.data() + 5, &room, 8);
+        std::memcpy(b.data() + 13, &map, 4);
+        return b;
+    }
+    static LampTrip Decode(const u8* b, size_t size, u64 current) {
+        if (!b || size != Wire{}.size() || std::memcmp(b, "BF\3L", 4))
+            return {};
+        LampTrip t{};
+        t.load = b[4];
+        std::memcpy(&t.room, b + 5, 8);
+        std::memcpy(&t.map, b + 13, 4);
+        return t.room == current && t.map && t.map != UINT32_MAX ? t : LampTrip{};
+    }
+    bool Matches(u64 current, u32 destination, u8 trip) const {
+        return room && room == current && map && map != UINT32_MAX && map == destination &&
+               load == trip;
+    }
+};
+
+constexpr bool InvalidHostReturn(s32 session, bool home, u32 forced_map) {
+    return session == 3 && home && forced_map == UINT32_MAX;
+}
+
+// StageTransition also runs during teardown, when there is no destination.
+// A recently disconnected hunter may still have a reserved seat then.
+constexpr bool KeepTravel(u32 destination, u32 current) {
+    const u32 area = destination >> 24;
+    return area != 0 && area != 0xff && area != 21 && (area != 29 || (current >> 24) == 29);
+}
+
 // A wipe or a host's Rest must reload the world even in the current map. Only
 // settle the host's trip after that reload and the usual position check.
 struct GuestFollow {
     static constexpr s64 Second = 1'000'000'000;
+    // The page is the sole producer. Ignored taps must not extend either
+    // the debounce window or the lifetime of an outstanding request.
+    static constexpr bool CanRequestRegroup(s64 now, s64 last, bool pending) {
+        return !pending && (!last || now - last >= Second);
+    }
+
     s64 next_try{};
     s64 requested_at{};
     u32 loading_map{}; // nonzero only while a load is outstanding
@@ -29,6 +156,7 @@ struct GuestFollow {
     bool have_base{};
     bool needs_reload{};
     bool exhausted{};
+    bool rejoining{}; // the summon loaded our sign, possibly far from the host
     // The host load count our last arrived load was for (Next's reload_always: one load per host
     // load, then the usual position check, never a second load for the same one).
     u8 loaded{};
@@ -51,9 +179,25 @@ struct GuestFollow {
         }
     }
 
+    static constexpr u8 MaxTries = 3;
+    // The attempt about to be made is the last one before Exhausted. A
+    // landing that only fails for want of a clear spot then uses the host's own.
+    bool LastTry() const { return tries + 1 >= MaxTries; }
+
     bool Due(u8 current, s64 now) const {
-        return current != followed && !loading_map && now >= next_try &&
+        return (current != followed || rejoining) && !loading_map && now >= next_try &&
                (!exhausted || current != trip);
+    }
+
+    // Regroup may re-arm only this failed trip. Preserve the arrival proof so
+    // a retry of placement never repeats a Rest, refill or world reload.
+    bool Retry(u8 current) {
+        if (!have_base || !exhausted || loading_map || current != trip)
+            return false;
+        exhausted = false;
+        tries = 0;
+        next_try = 0;
+        return true;
     }
 
     // Called only while standing, with a fresh host update and no load in flight.
@@ -71,26 +215,44 @@ struct GuestFollow {
             tries = 0;
             exhausted = false;
         }
-        if (tries >= 3) {
+        if (tries >= MaxTries) {
             exhausted = true;
             return Action::Exhausted;
         }
         // Before the loading flag rises, the old hunter is still standing in the
         // destination map. Require the same fresh load end as a wipe in that case.
-        if (reload_always && same_map && !(loaded_valid && loaded == current)) {
+        if (reload_always && same_map && current != followed && !(loaded_valid && loaded == current)) {
             needs_reload = true;
         }
         return needs_reload || !same_map ? Action::Load : Action::Position;
     }
 
-    void PositionResult(bool placed, s64 now) {
+    void PositionResult(bool placed, s64 now, bool unstreamed = false) {
         if (placed) {
+            rejoining = false;
             followed = trip;
             tries = 0;
         } else {
+            // A distant sign can be on the right map without the host's
+            // collision. Stream it once, never repeat a confirmed arrival.
+            if (unstreamed && rejoining && trip == followed && !(loaded_valid && loaded == trip))
+                needs_reload = true;
             ++tries;
             next_try = now + 2 * Second;
         }
+    }
+
+    // Only after CheckArrival returned Ready. A fresh announcement is
+    // required in addition to the regular follow and a real local reload.
+    bool AtHostLamp(const LampTrip& lamp, s64 received, u64 room, const Follow& host,
+                    u32 destination, s64 now, s64 load_end) const {
+        return have_base && loaded_valid && !loading_map && requested_at > 0 &&
+               !(rejoining && loaded == followed) &&
+               load_end > requested_at && load_end <= now && received > 0 &&
+               received <= now && now - received < 90 * Second &&
+               received >= requested_at - 3 * Second && !host.dream &&
+               host.map == destination && host.loads == loaded &&
+               lamp.Matches(room, destination, loaded);
     }
 
     enum class Arrival { Waiting, Retry, Ready };
@@ -161,12 +323,60 @@ struct RejoinHunter {
     }
 };
 
+// A missing room alone is normal during a load. Only a confirmed return home
+// outside recovery, or a change of hunter, ends the host's override early.
+struct ModeVisit {
+    int slot = -1;
+    u32 login{};
+    bool title{};
+    bool home{};
+    bool recovering{};
+};
+
+struct GuestMode {
+    RejoinHunter hunter;
+    ModeHello heard{};
+    s64 received{};
+    u32 addr{};
+    u16 port{};
+
+    using Roster = Libraries::Np::NpMatching2::RoomRoster;
+
+    bool Begin(const Roster& room, ModeVisit visit, s64 now) {
+        if (hunter.Changed(visit.slot, visit.login, visit.title) ||
+            (!visit.recovering && (room.local_owner || (!room.room && visit.home)))) {
+            heard = {};
+            received = now; // reject cached packets even if the same endpoint is reused
+            return false;
+        }
+        return room.room && !room.local_owner;
+    }
+
+    void Observe(const Roster& room, u32 from, u16 source_port, ModeHello mode, s64 stamp) {
+        if (stamp > received && mode.room == room.room && from == room.addr &&
+            source_port == room.port && stamp >= room.local_since &&
+            room.AcceptsHello(from, source_port, stamp)) {
+            heard = mode;
+            received = stamp;
+            addr = from;
+            port = source_port;
+        }
+    }
+
+    int Effective(const Roster& room, s64 now) const {
+        const bool current = room.room && heard.room == room.room && addr == room.addr &&
+                             port == room.port && received >= room.local_since;
+        return HostMode(room.room && room.local_owner, current, heard, received, now);
+    }
+};
+
 // Checked twice per second only while the host is recovering a disconnected party.
 struct HostRejoinWait {
     static constexpr s64 WindowNs = 300'000'000'000;
     s64 deadline{}, stable_since{};
     u64 stable_room{};
     u32 live{};
+    s64 retained_since{}; // Only a host still playing with another guest can reuse its room.
 
     bool Observe(s64 now, s64 started, u64 room, u32 present, bool complete) {
         if (started && (live & ~present)) {
@@ -225,6 +435,7 @@ struct SeamlessParty {
     struct Decision {
         bool active; // fresh agreement for boss clears and deaths
         bool keep;   // may continue an already negotiated session through a load
+        bool death_pair{}; // a live host/guest pair while the third seat is reserved
     };
     Decision Check(s64 now, std::span<const SeamlessMember> live,
                    std::span<const SeamlessSeen> seen) {
@@ -249,17 +460,91 @@ struct SeamlessParty {
             Confirmed(now, seen, SeamlessSilenceNs)) {
             return {true, true};
         }
-        return {false, Confirmed(now, seen, LoadGraceNs)};
+        const bool keep = Confirmed(now, seen, LoadGraceNs);
+        // A crashed third hunter keeps a seat for up to two minutes. The
+        // remaining guest must not be sent home on the host's death while
+        // the host is already suppressing that same death's world reload.
+        // Require every admission to have opted in, and a fresh report
+        // from the surviving link (specifically the host on a guest).
+        if (keep && roster.room && roster.partner_count == 2) {
+            for (const auto& m : live) {
+                if ((roster.local_owner || (m.addr == roster.addr && m.port == roster.port)) &&
+                    AllSeamless(now, {&m, 1}, seen))
+                    return {false, true, true};
+            }
+        }
+        return {false, keep};
     }
 };
 
-// Game-thread state. Judge the direct link at the first room/session teardown. The
+// Only sent while an admitted guest has gone quiet. A one-way outage can
+// leave the guest receiving every host heartbeat right up to teardown.
+// Older peers ignore the distinct BS message and keep their normal heartbeat.
+struct MissingGuest {
+    u64 room{};
+    u16 member{};
+    using Wire = std::array<u8, 12>;
+    Wire Encode() const {
+        Wire out{'B', 'S', 3, static_cast<u8>(member)};
+        for (unsigned i = 0; i < 8; ++i)
+            out[4 + i] = static_cast<u8>(room >> (8 * i));
+        return out;
+    }
+    static MissingGuest Decode(const u8* data, size_t size) {
+        if (!data || size != Wire{}.size() || data[0] != 'B' || data[1] != 'S' ||
+            data[2] != 3 || data[3] < 2 || data[3] > 32)
+            return {};
+        MissingGuest result{0, data[3]};
+        for (unsigned i = 0; i < 8; ++i)
+            result.room |= static_cast<u64>(data[4 + i]) << (8 * i);
+        return result;
+    }
+};
+
+// Judge the direct link at the first room/session teardown. The
 // game may take several more seconds to finish removing the characters.
 struct DisconnectWatch {
     using Roster = Libraries::Np::NpMatching2::RoomRoster;
     Roster party{};
     bool ended{}, lost{};
     s64 departed_loss_at{};
+    s64 missing_at{};
+    s64 warned_at{};
+    size_t next_warning{};
+
+    bool RecoverInPlace(u64 room, s64 now) const {
+        return !ended && party.local_owner && room && party.room == room && warned_at &&
+               now >= warned_at && now - warned_at < 45'000'000'000;
+    }
+
+    // A warning is evidence for teardown, never a request to end a live session.
+    void NoteMissing(MissingGuest notice, u32 addr, u16 port, s64 now) {
+        if (!ended && !party.local_owner && notice.room && notice.room == party.room &&
+            notice.member == party.local_member && addr == party.addr && port == party.port &&
+            party.AcceptsHello(addr, port, now))
+            missing_at = now;
+    }
+
+    MissingGuest Warn(const std::array<u16, 8>& ids, std::span<const SeamlessSeen> seen,
+                      s64 now) {
+        if (!party.local_owner || ended || party.partner_count > ids.size())
+            return {};
+        for (size_t j = 0; j < party.partner_count; ++j) {
+            const auto i = (next_warning + j) % party.partner_count;
+            const auto& p = party.partners[i];
+            if (ids[i] < 2 || ids[i] > 32 || !p.addr || !p.port)
+                continue;
+            for (const auto& s : seen) {
+                if (s.on && s.addr == p.addr && s.port == p.port && s.at_ns >= p.since_ns &&
+                    now - s.at_ns >= 2 * SeamlessSilenceNs && now - s.at_ns < 45'000'000'000) {
+                    warned_at = now;
+                    next_warning = i + 1; // Both guests may lose outbound traffic together.
+                    return {party.room, ids[i]};
+                }
+            }
+        }
+        return {};
+    }
 
     bool Silent(const Libraries::Np::NpMatching2::RoomPartner& peer,
                 std::span<const SeamlessSeen> seen, s64 now) const {
@@ -282,7 +567,8 @@ struct DisconnectWatch {
             return;
         }
         ended = true;
-        lost = departed_loss_at != 0 && now - departed_loss_at <= SeamlessSilenceNs;
+        lost = (departed_loss_at != 0 && now - departed_loss_at <= SeamlessSilenceNs) ||
+               (missing_at != 0 && now >= missing_at && now - missing_at <= SeamlessSilenceNs);
         for (std::size_t i = 0; i < party.partner_count && !lost; ++i) {
             lost = Silent(party.partners[i], seen, now);
         }
@@ -294,7 +580,9 @@ struct DisconnectWatch {
             End(seen, now);
             return;
         }
-        if (next.room != party.room) {
+        if (next.room != party.room || next.local_since != party.local_since ||
+            next.local_member != party.local_member || next.owner_member != party.owner_member ||
+            next.local_owner != party.local_owner || next.addr != party.addr || next.port != party.port) {
             *this = {};
         } else if (!ended && next.revision == party.revision) {
             return;

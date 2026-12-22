@@ -18,6 +18,8 @@
 namespace VR::Quick {
 
 inline constexpr int MolotovBurstBullet = 701;
+// Degrees added to molotov_burst_deg for another player's bottle in co-op (our copy trails).
+inline constexpr float PartnerBottleExtraDeg = 4.0f;
 
 struct QuickSettings {
     // Game side: the quick-item slots are read every update, and selecting, using and throwing
@@ -368,10 +370,13 @@ struct QuickSettings {
     // within molotov_burst_deg of the barrel's ray; no hit test), and with molotov_burst_ground
     // the bottle then drops straight down and lights the ground below as well. An enemy's bottle
     // too (the user, 2026-11-30: "easier to swat/shoot"): shot, it is yours (its burst and fire
-    // hurt your enemies). 16 degrees since then (12 before; "strengthen that a bit").
+    // hurt your enemies). 16 degrees since then (12 before; "strengthen that a bit"), 19 since
+    // 2026-12-18 ("a tiny bit easier? (Especially in coop)"). Another player's bottle in co-op gets
+    // PartnerBottleExtraDeg more: our copy of it trails the real one by the trip over the network.
     bool molotov_burst{true};
-    float molotov_burst_deg{16.0f};
-    bool molotov_wide_seen{false}; // the saved 12 degrees become 16 once
+    float molotov_burst_deg{19.0f};
+    bool molotov_wide_seen{false};   // the saved 12 degrees become 16 once
+    bool molotov_wide19_seen{false}; // the saved 16 degrees become 19 once
     // The air burst's bullet: 701 = the Cannon shell's explosion (its effect, sound and damage;
     // BehaviorParam 101500800 -> bullet 700 -> HitBulletID 701), <= 0 = the Molotov's own burst.
     int molotov_burst_bullet{MolotovBurstBullet};

@@ -16,6 +16,7 @@
 #include "shader_recompiler/frontend/fetch_shader.h"
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/amdgpu/regs.h"
+#include "video_core/buffer_cache/vertex_ranges.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_prepared_bindings.h"
@@ -464,7 +465,7 @@ bool PrepareVertexBlob(const PreparedDraw& draw, const AmdGpu::Regs& regs,
     if (count && (!vs || vs->register_reads.size() != count))
         return false;
     s.inputs.clear();
-    s.ranges.clear();
+    VideoCore::VertexRangeBuilder ranges{s.ranges};
     u64 hash = 14695981039346656037ull;
     for (size_t i = 0; i < count; ++i) {
         const auto& attrib = fetch->attributes[i];
@@ -491,19 +492,9 @@ bool PrepareVertexBlob(const PreparedDraw& draw, const AmdGpu::Regs& regs,
         // Always hashed; Stage A keeps it only when its pipeline has object motion.
         for (const auto byte : std::as_bytes(std::span(&buffer, 1)))
             hash = (hash ^ std::to_integer<u8>(byte)) * 1099511628211ull;
-        if (buffer.base_address && buffer.GetSize())
-            s.ranges.push_back({buffer.base_address, buffer.base_address + buffer.GetSize()});
+        ranges.Add(buffer.base_address, buffer.GetSize());
     }
-    std::ranges::sort(s.ranges, {}, &VertexPreparation::Range::base_address);
-    size_t merged = 0;
-    for (const auto range : s.ranges) {
-        if (!merged || s.ranges[merged - 1].end_address < range.base_address)
-            s.ranges[merged++] = range;
-        else
-            s.ranges[merged - 1].end_address =
-                std::max<VAddr>(s.ranges[merged - 1].end_address, range.end_address);
-    }
-    s.ranges.resize(merged);
+    ranges.Finish();
     // Appended after the header (and anything before it), 8-byte aligned throughout.
     const size_t start = s.blob.size();
     const size_t fetch_bytes = PreparedPacket::FetchBytes(static_cast<u32>(count));
@@ -688,6 +679,10 @@ private:
         std::unique_ptr<AmdGpu::Regs> regs = std::make_unique<AmdGpu::Regs>();
         u64 seq{}, epoch{};
     };
+    // Diagnostics only. A submission has at most num_draws (u32) attempts on one worker.
+    struct DrawCounts {
+        u32 prepared{}, unavailable{}, vertex{}, resources{}, partial{}, bindings{};
+    };
     static constexpr u64 NoRebase = ~u64{0};
     static constexpr u64 MaxScanLag = 64;   // BBV vk_draw_prep.cpp:268
     static constexpr u32 SnapshotEvery = 16; // scanner restart points for the workers
@@ -697,7 +692,7 @@ private:
     void WorkerLoop(std::stop_token stop, u32 index);
     void Prepare(GraphicsSubmission& target, PreparedDraw& draw, const AmdGpu::Regs& regs,
                  u64 checksum, u32 view_mask, PrepGraphicsContext& context,
-                 std::vector<u32>& scratch, PacketScratch& packet_scratch);
+                 std::vector<u32>& scratch, PacketScratch& packet_scratch, DrawCounts& counts);
     bool Pop(std::shared_ptr<GraphicsSubmission>& value);
     std::shared_ptr<GraphicsSubmission> Claimable() const; // helpers_mutex held
     void Prune();                                          // helpers_mutex held
@@ -1048,6 +1043,7 @@ void GraphicsPreparation::WorkerLoop(std::stop_token stop, u32 index) {
             for (size_t i = start; i < t; ++i)
                 path.push_back(ready[i]);
         }
+        DrawCounts counts;
         try {
             if (restart) {
                 *regs = *restart;
@@ -1087,7 +1083,7 @@ void GraphicsPreparation::WorkerLoop(std::stop_token stop, u32 index) {
                         const u64 checksum =
                             deltas->Checksum(regs->reg_array, ScratchDraw::HashRegisterWords);
                         Prepare(*target, draw, *regs, checksum, view_mask, *context, scratch,
-                                *packet_scratch);
+                                *packet_scratch, counts);
                     }
                 }
                 offset += words;
@@ -1100,15 +1096,28 @@ void GraphicsPreparation::WorkerLoop(std::stop_token stop, u32 index) {
             ++failures;
             valid = false;
         }
+        // Publish totals once per command buffer, including partial work after a failed replay.
+        // Only draw.state publishes the prepared data to Stage A.
+        const auto add = [](std::atomic<u64>& total, u32 delta) {
+            if (delta != 0) {
+                total.fetch_add(delta, std::memory_order_relaxed);
+            }
+        };
+        add(prepared, counts.prepared);
+        add(unavailable, counts.unavailable);
+        add(packet_vertex, counts.vertex);
+        add(packet_resources, counts.resources);
+        add(packet_partial, counts.partial);
+        add(packet_bindings, counts.bindings);
     }
 }
 
 void GraphicsPreparation::Prepare(GraphicsSubmission& target, PreparedDraw& draw,
                                   const AmdGpu::Regs& regs, u64 checksum, u32 view_mask,
                                   PrepGraphicsContext& context, std::vector<u32>& scratch,
-                                  PacketScratch& packet_scratch) {
+                                  PacketScratch& packet_scratch, DrawCounts& counts) {
     const auto unavailable_draw = [&] {
-        ++unavailable;
+        ++counts.unavailable;
         draw.state.store(PreparedDraw::Unavailable, std::memory_order_release);
     };
     if (!cache.PrepareGraphicsDraw(context, regs, target.camera, view_mask))
@@ -1158,19 +1167,19 @@ void GraphicsPreparation::Prepare(GraphicsSubmission& target, PreparedDraw& draw
         blob.assign(sizeof(PreparedPacket), std::byte{});
         if (PrepareVertexBlob(draw, regs, context, packet, packet_scratch)) {
             packet.parts |= PreparedPacket::Vertex;
-            ++packet_vertex;
+            ++counts.vertex;
         }
         // NativeStereo::Enabled() is the worker's view mask before FAST_CPU_VIEW_PREDICT
         // (draw.native; Stage A checks both).
         if (PrepareResourcesBlob(draw, context, draw.native, packet, packet_scratch)) {
             packet.parts |= PreparedPacket::Resources;
-            ++packet_resources;
+            ++counts.resources;
         }
         // Bit 58 (read here only, like bit 32): Stage A ignores the record while it is off.
         if (FastRender::On(WorkerBindingsBit) &&
             PrepareBindingsBlob(draw, context, packet, packet_scratch)) {
             packet.parts |= PreparedPacket::Bindings;
-            ++packet_bindings;
+            ++counts.bindings;
         }
         if (packet.parts) {
             std::memcpy(blob.data(), &packet, sizeof(packet));
@@ -1178,9 +1187,9 @@ void GraphicsPreparation::Prepare(GraphicsSubmission& target, PreparedDraw& draw
         }
         if ((packet.parts & (PreparedPacket::Vertex | PreparedPacket::Resources)) !=
             (PreparedPacket::Vertex | PreparedPacket::Resources))
-            ++packet_partial;
+            ++counts.partial;
     }
-    ++prepared;
+    ++counts.prepared;
     draw.state.store(PreparedDraw::Ready, std::memory_order_release);
     // Bit 40: Stage A has not reached this draw; when its pipeline does not exist yet, start
     // compiling it now (lock-free hand-over, vk_pipeline_async.cpp).

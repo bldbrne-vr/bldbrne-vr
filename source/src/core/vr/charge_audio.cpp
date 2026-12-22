@@ -8,11 +8,14 @@ namespace {
 SeqLock<ClipAudio::Frame> ready;
 } // namespace
 
-void Play(std::int64_t now) {
+void Play(std::int64_t now, Cue cue) {
     static ClipAudio::Frame frame{}; // the presenter's frame thread is the only writer
     ++frame.id;
     frame.ns = now;
     frame.state = ClipAudio::PlayOut;
+    // A shorter, higher chime for the claw's much earlier heavy threshold.
+    frame.pitch = cue == Cue::ClawHeavy ? 1.45f : 1.0f;
+    frame.volume = cue == Cue::ClawHeavy ? 0.85f : 1.0f;
     ready.Store(frame);
 }
 

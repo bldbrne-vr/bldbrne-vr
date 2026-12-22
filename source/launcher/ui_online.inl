@@ -22,10 +22,10 @@
             ImGui::TextColored(gold, "Play with friends");
             ImGui::TextWrapped("1. Use the same mod version and turn on Co-op with friends.");
             ImGui::TextWrapped("2. One player selects Generate and shares the password privately. Everyone enters it and saves settings.");
-            ImGui::TextWrapped("3. Meet in the same area. The host rings the Beckoning Bell. Guests ring the Small Resonant Bell.");
+            ImGui::TextWrapped("3. Ring from anywhere. The host rings the Beckoning Bell, guests ring the Small Resonant Bell, and guests join the host wherever they are. In a Chalice Dungeon, both must be in the same dungeon.");
         }
         const auto set_password = [&](const std::string &text) {
-            Edit("friends_password", text.empty() ? std::nullopt : std::optional<std::string>(text));
+            Edit("friends_password", text);
         };
         if (Finds(nullptr, "online server co-op coop multiplayer summon bell friend friends password "
                            "play together"))
@@ -49,11 +49,11 @@
             Row("Password",
                 friends_on && password.empty()
                     ? "Type a new password or select Generate, then share it with your friends."
-                    : "Your friends type the same words. Capitals and extra spaces do not matter.",
-                "Saved in vr.ini as plain text, so never use a password from anything else. It never "
-                "leaves this PC: it locks the notes and names your meeting place.",
+                    : "Use up to 8 letters or digits to sync with Password Matching in the game.",
+                "Use a dedicated group code. It is saved in vr.ini as plain text and can appear in "
+                "the game's Network settings. Longer phrases stay in the launcher and VR page.",
                 [&] {
-                    if (TextField("##friends-password", password, "Same words as your friends"))
+                    if (TextField("##friends-password", password, "Same code as your friends"))
                         set_password(password);
                 },
                 [&] {
@@ -126,11 +126,11 @@
         }
         // Seamless co-op (the user, 2026-12-11: "2 people truly playing long form together"; the game:
         // core/vr/bloodborne_seamless.cpp, vr.ini coop_seamless, on unless "0").
+        const std::string seamless_value = Value("coop_seamless").value_or("1");
+        const bool seamless = !(seamless_value == "0" || seamless_value == "false" ||
+                                seamless_value == "off" || seamless_value == "no"); // (as the game reads it)
         if (Finds(nullptr, "online co-op coop seamless stay together partner boss death die lamp travel dream "
                            "play together bell chalice dungeon disconnect connection")) {
-            const std::string seamless_value = Value("coop_seamless").value_or("1");
-            const bool seamless = !(seamless_value == "0" || seamless_value == "false" ||
-                                    seamless_value == "off" || seamless_value == "no"); // (as the game reads it)
             Row("Seamless co-op", "Co-op lasts through boss kills, deaths and the Hunter's Dream.",
                 "Every player in the group needs it on. A boss kill keeps your partner. If one of you "
                 "dies, they get back up beside the other (in a boss fight, once the boss is down); if "
@@ -176,34 +176,63 @@
                         Edit("coop_allow_joins", "1");
                 });
         }
-        const auto health = [&](const char *label, const char *help, const char *key, int fallback,
-                                const char *words) {
-            if (!Finds(nullptr, words))
-                return;
-            const auto value = Value(key);
-            int shown = fallback;
-            if (value) {
-                try {
-                    shown = std::clamp(std::stoi(*value), 0, 150);
-                } catch (...) {
-                }
-            }
-            std::string text = shown == 0 ? std::string("Off") : "+" + std::to_string(shown) + " %";
-            if (!value)
-                text += "  (default)";
-            Row(label, help,
-                "Your group uses the host's percentages once every player confirms support. "
-                "Set this to Off to use the game's usual health when you host.", [&] {
-                    int slider = shown;
-                    if (StepSlider(slider, 0, 150, 2, text))
-                        Edit(key, std::to_string(slider), std::to_string(fallback));
-                    if (ImGui::IsItemClicked(ImGuiMouseButton_Right))
-                        Edit(key, std::nullopt);
-                    Details("Right-click to restore the default.");
+        const auto difficulty = Value("coop_difficulty").value_or("1");
+        const int preset = difficulty == "0" ? 0 : difficulty == "2" ? 2 : difficulty == "3" ? 3 : 1;
+        if (Finds(nullptr, "co-op coop difficulty host classic normal hard nightmare health hp stagger boss "
+                           "enemy partner damage revive online aggression turning targeting")) {
+            constexpr const char* labels[] = {"Classic", "Normal (default)", "Hard", "Nightmare"};
+            Row("Co-op difficulty", "Choose how the hunt scales when you host.",
+                "Classic is the game's own co-op difficulty. Normal adds more enemy health and "
+                "stagger resistance for each guest. Hard and Nightmare add more of both, stronger "
+                "hits and longer revive waits. Higher presets also make bosses turn faster, pause less "
+                "and favor hunters who deal the most damage. Everyone needs this version, or the group plays "
+                "Classic. Solo play is unchanged.", [&] {
+                    const int pick = Combo(labels[preset], {
+                        {labels[0], preset == 0, true, "The game's own co-op health. 20 s to revive. Each vial saves up to 10 s."},
+                        {labels[1], preset == 1, true, "Tougher enemies with each guest. Mild boss pressure. 20 s to revive. Each vial saves up to 10 s."},
+                        {labels[2], preset == 2, true, "15% more enemy damage. Faster turns and shorter boss pauses. 30 s to revive. Each vial saves up to 10 s."},
+                        {labels[3], preset == 3, true, "25% more enemy damage. Strongest boss pressure and pursuit. 45 s to revive. Each vial saves up to 10 s."}});
+                    if (pick >= 0)
+                        Edit("coop_difficulty", std::to_string(pick), "1");
                 });
+        }
+        const auto loot_on = [&](const char* key) {
+            const auto value = Value(key).value_or("1");
+            return value == "1" || value == "true" || value == "on" || value == "yes";
         };
-        health("Boss health with a partner", "Bosses have this much more health when you host a compatible co-op group.",
-               "coop_boss_hp_pct", 66, "boss health hp co-op coop partner difficulty online harder");
-        health("Enemy health with a partner", "Other enemies have this much more health when you host a compatible co-op group.",
-               "coop_enemy_hp_pct", 44, "enemy enemies health hp co-op coop partner difficulty online harder");
+        const auto loot_toggle = [&](const char* key, const char* label, bool available) {
+            bool on = loot_on(key);
+            ImGui::BeginDisabled(!available);
+            if (Checkbox(label, &on))
+                Edit(key, on ? "1" : "0", "1");
+            ImGui::EndDisabled();
+        };
+        if (Finds(nullptr, "co-op coop online seamless independent enemy drops personal loot")) {
+            Row("Independent enemy drops",
+                seamless ? "Roll your own enemy loot as a guest." : "Requires Seamless co-op.",
+                "Each hunter can find different supplies, materials and Blood Gems. Scripted "
+                "rewards stay with the host. Requires CUSA03173 1.09. Restart to apply.", [&] {
+                    loot_toggle("coop_independent_drops", "Enable##coop_independent_drops", seamless);
+                });
+        }
+        const bool can_collect = seamless && loot_on("coop_independent_drops");
+        if (Finds(nullptr, "co-op coop personal treasures world loot chests online seamless backups")) {
+            Row("Personal treasures",
+                can_collect ? "Collect your own loot in a friend's world."
+                            : "Requires Seamless co-op and Independent enemy drops.",
+                "Each hunter collects supported treasures and chest contents separately. "
+                "What you take also counts in your own world. Requires a verified launcher "
+                "backup. If verification fails, personal treasures stay off. Restart to apply.", [&] {
+                    loot_toggle("coop_personal_treasures", "Enable##coop_personal_treasures", can_collect);
+                });
+        }
+        if (Finds(nullptr, "co-op coop guest boss rewards sword hunter badge cleric beast online seamless")) {
+            const bool rewards = can_collect && loot_on("coop_personal_treasures");
+            Row("Guest boss rewards",
+                rewards ? "Earn the Sword Hunter Badge together." : "Requires Personal treasures.",
+                "Defeat Cleric Beast together to earn the badge once. Your own boss stays alive. "
+                "Campaign keys and quest rewards stay with the host. Restart to apply.", [&] {
+                    loot_toggle("coop_shared_boss_progression", "Sword Hunter Badge", rewards);
+                });
+        }
     }

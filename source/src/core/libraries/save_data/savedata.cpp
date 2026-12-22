@@ -502,7 +502,10 @@ static Error Umount(const OrbisSaveDataMountPoint* mountPoint, bool call_backup 
             const auto& slot_name = instance->GetMountPoint();
             if (slot_name == mount_point_str) {
                 // TODO: check if is busy
-                instance->Umount();
+                if (!instance->Umount()) {
+                    instance.reset();
+                    return Error::INTERNAL;
+                }
                 if (call_backup) {
                     Backup::StartThread();
                     Backup::NewRequest(instance->GetUserId(), instance->GetTitleId(),
@@ -832,16 +835,18 @@ Error PS4_SYSV_ABI sceSaveDataDirNameSearch(const OrbisSaveDataDirNameSearchCond
         const auto dir_path = SaveInstance::MakeDirSavePath(cond->userId, title_id, dir_name);
         const auto sfo_path = SaveInstance::GetParamSFOPath(dir_path);
         PSF sfo;
-        if (!sfo.Open(sfo_path)) {
+        // Keep the slot discoverable with the same metadata as mount. If neither
+        // copy survived, the getters supply defaults without writing during a search.
+        if (!sfo.Open(sfo_path) && !Backup::Detail::ReadBackupMetadata(dir_path, sfo)) {
             LOG_ERROR(Lib_SaveData, "Failed to read SFO: {}", fmt::UTF(sfo_path.u8string()));
-            ASSERT_MSG(false, "Failed to read SFO");
         }
 
         size_t size = Common::FS::GetDirectorySize(dir_path);
         size_t total = SaveInstance::GetMaxBlockFromSFO(sfo);
 
         map_dir_sfo.emplace(dir_name, std::move(sfo));
-        map_free_size.emplace(dir_name, total - size / OrbisSaveDataBlockSize);
+        const size_t used = size / OrbisSaveDataBlockSize;
+        map_free_size.emplace(dir_name, total > used ? total - used : 0);
         map_max_blocks.emplace(dir_name, total);
     }
 
@@ -977,7 +982,7 @@ Error PS4_SYSV_ABI sceSaveDataGetEventResult(const OrbisSaveDataEventParam*,
     }
 
     event->type = last_event->origin;
-    event->errorCode = 0;
+    event->errorCode = last_event->failed ? static_cast<s32>(Error::INTERNAL) : 0;
     event->userId = last_event->user_id;
     event->titleId.data.FromString(last_event->title_id);
     event->dirName.data.FromString(last_event->dir_name);
@@ -1527,7 +1532,9 @@ Error PS4_SYSV_ABI sceSaveDataSetSaveDataMemory2(const OrbisSaveDataMemorySet2* 
     auto param = setParam->param;
     if (param != nullptr) {
         param->ToSFO(SaveMemory::GetParamSFO(slot_id));
-        SaveMemory::SaveSFO(slot_id);
+        if (!SaveMemory::SaveSFO(slot_id)) {
+            return Error::INTERNAL;
+        }
     }
 
     auto icon = setParam->icon;
@@ -1595,7 +1602,9 @@ Error PS4_SYSV_ABI sceSaveDataSetupSaveDataMemory2(const OrbisSaveDataMemorySetu
                 auto& sfo = SaveMemory::GetParamSFO(slot_id);
                 setupParam->initParam->ToSFO(sfo);
             }
-            SaveMemory::SaveSFO(slot_id);
+            if (!SaveMemory::SaveSFO(slot_id)) {
+                return Error::INTERNAL;
+            }
 
             auto init_icon = setupParam->initIcon;
             if (g_fw_ver >= ElfInfo::FW_450 && init_icon != nullptr) {
@@ -1676,8 +1685,11 @@ Error PS4_SYSV_ABI sceSaveDataTerminate() {
             if (g_fw_ver >= ElfInfo::FW_400) {
                 return Error::BUSY;
             }
-            instance->Umount();
+            const bool ok = instance->Umount();
             instance.reset();
+            if (!ok) {
+                return Error::INTERNAL;
+            }
         }
     }
     g_initialized = false;

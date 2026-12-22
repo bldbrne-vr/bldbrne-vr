@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "core/vr/game_font.h"
+#include "core/vr/thumb_layout.h"
 #include "core/vr/vr_page_art.h"
 #include "core/vr/vr_page_render.h"
 
@@ -425,7 +426,9 @@ inline void Rim(Canvas& c, float cx, float cy, float hw, float hh, float r, Rgb 
 inline void Badge(Canvas& c, const GameText::GameFont* font, const std::string& text, float sx,
                   float sy, bool trigger) {
     const float cx = Canvas::ToX(sx), cy = Canvas::ToY(sy);
-    const float text_px = trigger ? 20.0f : 24.0f; // image px (the mock's)
+    // (PS VR2's ○ □ △ fill more of the em than a letter: drawn smaller, Thumbs::BadgeScale.)
+    const float scale = Thumbs::BadgeScale(text);
+    const float text_px = (trigger ? 20.0f : 24.0f) * scale; // image px (the mock's)
     const float tw =
         font != nullptr ? GameText::LineAdvance(*font, text.c_str(), text_px,
                                                 trigger ? 0.04f * text_px : 0.0f)
@@ -449,13 +452,13 @@ inline void Badge(Canvas& c, const GameText::GameFont* font, const std::string& 
     // the letters (image px -> stage px for DrawText)
     const Rgb ink = trigger ? Rgb{214 / 255.0f, 214 / 255.0f, 218 / 255.0f}
                             : Rgb{222 / 255.0f, 222 / 255.0f, 226 / 255.0f};
-    DrawText(c, font, text, sx, sy + (trigger ? 7.5f : 8.5f) / PageScale, Align::Centre, ink, 1.0f,
+    DrawText(c, font, text, sx, sy + (trigger ? 7.5f : 8.5f) * scale / PageScale, Align::Centre, ink, 1.0f,
              text_px / PageScale, trigger ? 0.04f * text_px / PageScale : 0.0f);
 }
 
 // The width (stage px) a badge takes.
 inline float BadgeWidth(const GameText::GameFont* font, const std::string& text, bool trigger) {
-    const float text_px = trigger ? 20.0f : 24.0f;
+    const float text_px = (trigger ? 20.0f : 24.0f) * Thumbs::BadgeScale(text);
     const float tw = font != nullptr ? GameText::LineAdvance(*font, text.c_str(), text_px,
                                                              trigger ? 0.04f * text_px : 0.0f)
                                      : 0.0f;

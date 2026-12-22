@@ -7,6 +7,25 @@
 #include <cstdint>
 
 namespace VR::FreeCamera {
+// Renewed only by the downed player's boss wait. A stalled tick, travel or
+// lost partner cannot leave the spectator camera in possession of the sticks.
+class Spectator {
+    std::atomic<std::int64_t> last{};
+public:
+    void Update(bool waiting, std::int64_t now) {
+        if (waiting || last.load(std::memory_order_relaxed))
+            last.store(waiting ? now : 0, std::memory_order_relaxed);
+    }
+    template <typename Clock>
+    bool Active(Clock clock) const {
+        const auto stamp = last.load(std::memory_order_relaxed);
+        if (!stamp) return false;
+        const auto now = clock();
+        return now >= stamp && now - stamp < 500'000'000;
+    }
+};
+inline Spectator spectator;
+
 struct Point {
     float x{}, y{}, z{};
 };

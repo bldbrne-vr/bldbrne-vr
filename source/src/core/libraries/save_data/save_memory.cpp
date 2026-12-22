@@ -103,8 +103,11 @@ size_t SetupSaveMemory(Libraries::UserService::OrbisUserServiceUserId user_id, u
 
     const auto save_dir = GetSavePath(user_id, slot_id, game_serial);
 
-    auto& data = g_attached_slots[slot_id];
-    data = SlotData{
+    if (fs::exists(save_dir / Backup::RestoreWork)) {
+        throw fs::filesystem_error("Interrupted restore", save_dir,
+                                   std::make_error_code(std::errc::io_error));
+    }
+    SlotData data{
         .user_id = user_id,
         .game_serial = std::string{game_serial},
         .folder_path = save_dir,
@@ -115,23 +118,23 @@ size_t SetupSaveMemory(Libraries::UserService::OrbisUserServiceUserId user_id, u
 
     SaveInstance::SetupDefaultParamSFO(data.sfo, GetSaveDir(slot_id), std::string{game_serial});
 
-    auto param_sfo_path = SaveInstance::GetParamSFOPath(save_dir);
-    if (!fs::exists(param_sfo_path)) {
-        return 0;
-    }
-
-    if (!data.sfo.Open(param_sfo_path) || fs::exists(save_dir / CorruptFileName)) {
-        if (!Backup::Restore(save_dir)) { // Could not restore the backup
-            return 0;
-        }
-    }
-
+    const auto param_sfo_path = SaveInstance::GetParamSFOPath(save_dir);
     const auto memory = save_dir / FilenameSaveDataMemory;
-    if (fs::exists(memory)) {
-        return fs::file_size(memory);
+    const bool has_sfo = fs::exists(param_sfo_path);
+    const bool valid_sfo = has_sfo && data.sfo.Open(param_sfo_path);
+    if (fs::exists(save_dir / CorruptFileName) || (has_sfo && !valid_sfo && !fs::exists(memory))) {
+        if (!Backup::Restore(save_dir) || !data.sfo.Open(param_sfo_path)) {
+            throw fs::filesystem_error("Could not recover save memory", save_dir,
+                                       std::make_error_code(std::errc::io_error));
+        }
+    } else if (!valid_sfo && fs::exists(memory)) {
+        // Keep memory.dat when only the descriptor is damaged.
+        Backup::Detail::ReadBackupMetadata(save_dir, data.sfo);
     }
 
-    return 0;
+    const auto size = fs::exists(memory) ? fs::file_size(memory) : 0;
+    g_attached_slots.insert_or_assign(slot_id, std::move(data));
+    return size;
 }
 
 void SetIcon(u32 slot_id, void* buf, size_t buf_size) {
@@ -182,17 +185,13 @@ std::vector<u8> GetIcon(u32 slot_id) {
     return ret;
 }
 
-void SaveSFO(u32 slot_id) {
+bool SaveSFO(u32 slot_id) {
     std::lock_guard lck{g_slot_mtx};
     const auto& data = g_attached_slots[slot_id];
     const auto sfo_path = SaveInstance::GetParamSFOPath(data.folder_path);
-    fs::create_directories(sfo_path.parent_path());
-    const bool ok = data.sfo.Encode(sfo_path);
-    if (!ok) {
-        LOG_ERROR(Lib_SaveData, "Failed to encode param.sfo");
-        throw std::filesystem::filesystem_error("Failed to write param.sfo", sfo_path,
-                                                std::make_error_code(std::errc::permission_denied));
-    }
+    std::error_code ec;
+    fs::create_directories(sfo_path.parent_path(), ec);
+    return !ec && data.sfo.Encode(sfo_path);
 }
 
 void ReadMemory(u32 slot_id, void* buf, size_t buf_size, int64_t offset) {

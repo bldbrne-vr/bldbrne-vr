@@ -199,10 +199,15 @@ constexpr Word ShaderBinaryVersion(Scope scope, LampBinary lamp = LampBinary::No
     constexpr Word UnrolledAoBit = Word{1} << (RevisionBits - 2);
     constexpr Word MoonShadowBit = Word{1} << (RevisionBits - 3);
     constexpr Word BounceRevision = 4; // Four nearby donors with receiver-limited luminance.
-    static_assert(VrRevision + static_cast<Word>(LampBinary::FiveLampPass) + BounceRevision < MoonShadowBit,
+    // Only fog composites need the bounded surface-light loop. Eight clears the entire
+    // previous lamp range (5..8, plus up to 4 for bounce). Non-lamps have their own tag.
+    constexpr Word FogFillRevision = 8;
+    static_assert(VrRevision + static_cast<Word>(LampBinary::FiveLampPass) + BounceRevision +
+                      FogFillRevision < MoonShadowBit,
                   "the lamp revisions must fit below the effect bits");
     const Word revision =
-        (VrRevision + static_cast<Word>(lamp) + (stable_bounce ? BounceRevision : 0u)) | (fog_composite ? FogCompositeBit : 0u) |
+        (VrRevision + static_cast<Word>(lamp) + (stable_bounce ? BounceRevision : 0u) +
+         (fog_composite ? FogFillRevision : 0u)) | (fog_composite ? FogCompositeBit : 0u) |
         (unrolled_ao ? UnrolledAoBit : 0u) | (moon_shadow ? MoonShadowBit : 0u);
     return Encode(UpstreamShaderVersion, ScopedRevision(scope), revision) |
            (lamp != LampBinary::None ? Word{1} << 28 : 0u);

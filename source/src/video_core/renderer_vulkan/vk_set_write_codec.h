@@ -95,11 +95,55 @@ inline std::byte* Encode(std::byte* dst, std::span<const vk::WriteDescriptorSet>
         const Entry e{w.dstBinding, w.dstArrayElement, w.descriptorCount, w.descriptorType};
         std::memcpy(entry, &e, sizeof(e));
         entry += sizeof(e);
-        const u32 n = PayloadBytes(w);
-        std::memcpy(tail, Payload(w), n);
-        tail += n;
+        // EncodedBytes already validated the types. A single buffer or image info is
+        // the same fixed-size copy. Texel views are handles and use the array path.
+        static_assert(sizeof(vk::DescriptorBufferInfo) == sizeof(vk::DescriptorImageInfo));
+        const void* src = Payload(w);
+        if (w.descriptorCount == 1 && w.descriptorType != vk::DescriptorType::eUniformTexelBuffer &&
+            w.descriptorType != vk::DescriptorType::eStorageTexelBuffer) {
+            std::memcpy(tail, src, sizeof(vk::DescriptorBufferInfo));
+            tail += sizeof(vk::DescriptorBufferInfo);
+        } else {
+            const u32 n = PayloadBytes(w);
+            std::memcpy(tail, src, n);
+            tail += n;
+        }
     }
     return tail;
+}
+
+/// Decode one entry and return the number of bytes its infos occupy in the packet.
+inline size_t DecodeEntry(const std::byte* entry, const std::byte* tail,
+                          vk::WriteDescriptorSet& w) noexcept {
+    Entry e;
+    std::memcpy(&e, entry, sizeof(e));
+    w = vk::WriteDescriptorSet{
+        .dstBinding = e.binding,
+        .dstArrayElement = e.element,
+        .descriptorCount = e.count,
+        .descriptorType = e.type,
+    };
+    switch (e.type) {
+    case vk::DescriptorType::eUniformBuffer:
+    case vk::DescriptorType::eStorageBuffer:
+    case vk::DescriptorType::eUniformBufferDynamic:
+    case vk::DescriptorType::eStorageBufferDynamic:
+        w.pBufferInfo = reinterpret_cast<const vk::DescriptorBufferInfo*>(tail);
+        return size_t{e.count} * sizeof(*w.pBufferInfo);
+    case vk::DescriptorType::eUniformTexelBuffer:
+    case vk::DescriptorType::eStorageTexelBuffer:
+        w.pTexelBufferView = reinterpret_cast<const vk::BufferView*>(tail);
+        return size_t{e.count} * sizeof(*w.pTexelBufferView);
+    case vk::DescriptorType::eSampler:
+    case vk::DescriptorType::eCombinedImageSampler:
+    case vk::DescriptorType::eSampledImage:
+    case vk::DescriptorType::eStorageImage:
+    case vk::DescriptorType::eInputAttachment:
+        w.pImageInfo = reinterpret_cast<const vk::DescriptorImageInfo*>(tail);
+        return size_t{e.count} * sizeof(*w.pImageInfo);
+    default:
+        return 0;
+    }
 }
 
 /// The `count` writes encoded at `src` (dstSet null), their infos pointing into `src`.
@@ -107,32 +151,8 @@ inline void Decode(const std::byte* src, u32 count, vk::WriteDescriptorSet* out)
     const auto* entry = src;
     const auto* tail = src + size_t{count} * sizeof(Entry);
     for (u32 i = 0; i < count; ++i) {
-        Entry e;
-        std::memcpy(&e, entry, sizeof(e));
-        entry += sizeof(e);
-        auto& w = out[i];
-        w = vk::WriteDescriptorSet{
-            .dstBinding = e.binding,
-            .dstArrayElement = e.element,
-            .descriptorCount = e.count,
-            .descriptorType = e.type,
-        };
-        switch (e.type) {
-        case vk::DescriptorType::eUniformBuffer:
-        case vk::DescriptorType::eStorageBuffer:
-        case vk::DescriptorType::eUniformBufferDynamic:
-        case vk::DescriptorType::eStorageBufferDynamic:
-            w.pBufferInfo = reinterpret_cast<const vk::DescriptorBufferInfo*>(tail);
-            break;
-        case vk::DescriptorType::eUniformTexelBuffer:
-        case vk::DescriptorType::eStorageTexelBuffer:
-            w.pTexelBufferView = reinterpret_cast<const vk::BufferView*>(tail);
-            break;
-        default:
-            w.pImageInfo = reinterpret_cast<const vk::DescriptorImageInfo*>(tail);
-            break;
-        }
-        tail += PayloadBytes(w);
+        tail += DecodeEntry(entry, tail, out[i]);
+        entry += sizeof(Entry);
     }
 }
 

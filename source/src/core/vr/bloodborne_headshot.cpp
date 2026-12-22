@@ -15,6 +15,7 @@
 #include <windows.h>
 #endif
 #include "core/vr/bloodborne_headshot.h"
+#include "core/vr/boss_target.h"
 #include "core/vr/gun_aim.h"
 #include "core/vr/gun_settings.h"
 #include "core/vr/headshot.h"
@@ -44,6 +45,25 @@ bool Copy(std::uint64_t address, void* out, size_t size) {
     return false; // Unknown on hosts without a fault-safe reader; no bonus.
 #endif
 }
+VAddr boss_menu_slot{};
+// Only called on confirmed heads. Unknown ownership keeps the game's damage.
+bool OrdinaryTarget(const u8* target) {
+    if (!boss_menu_slot)
+        return false;
+    std::array<u8, 0x74> actor{};
+    if (!Copy(reinterpret_cast<VAddr>(target), actor.data(), actor.size()))
+        return false;
+    const auto handle = Read<u32>(actor.data() + 8);
+    const auto npc = Read<s32>(actor.data() + 0x70);
+    if (!handle || handle == 0xffffffffu || BossTarget::SpecialBossRow(npc) ||
+        BossTarget::Owner(static_cast<u32>(npc)))
+        return false;
+    VAddr menu{};
+    std::array<u32, 11> bars{};
+    return Copy(boss_menu_slot, &menu, sizeof(menu)) && menu >= 0x10000 &&
+           menu < 0x0000800000000000ULL && Copy(menu + 0x165c, bars.data(), sizeof(bars)) &&
+           bars[0] != handle && bars[5] != handle && bars[10] != handle;
+}
 } // namespace
 bool HeadshotsWanted() {
     return enabled && (trace || Gun::GetGunSettings().headshot_multiplier > 1);
@@ -56,6 +76,7 @@ void InitHeadshots(VAddr base, u64 size) {
     constexpr std::array<u8, 11> DamagePart = {0x49, 0x63, 0x8D, 0xB0, 0x01, 0x00,
                                                0x00, 0x48, 0x8B, 0x72, 0x20};
     const auto* module = reinterpret_cast<const u8*>(base);
+    boss_menu_slot = BossTarget::Verified(module, size) ? base + BossTarget::MenuRva : 0;
     enabled = base != 0 && size >= 0x1A2B9F9 + DamagePart.size() &&
               std::memcmp(module + 0x18612A0, CollisionPart.data(), CollisionPart.size()) == 0 &&
               std::memcmp(module + 0x1A2B9F9, DamagePart.data(), DamagePart.size()) == 0;
@@ -72,7 +93,9 @@ void InitHeadshots(VAddr base, u64 size) {
                      Gun::GetGunSettings().headshot_multiplier, int(dry),
                      static_cast<unsigned long long>(base));
 }
-float GunHeadshotDamage(const u8* result, const u8* target, float damage) {
+float GunHeadshotDamage(const u8* result, const u8* target, float damage,
+                        std::array<char, 64>& bullet_head) {
+    bullet_head[0] = 0;
     const float multiplier = Gun::GetGunSettings().headshot_multiplier;
     if (!enabled || !result || !target || (!trace && multiplier <= 1))
         return damage;
@@ -107,7 +130,11 @@ float GunHeadshotDamage(const u8* result, const u8* target, float damage) {
         return ok;
     };
     const auto part = Headshot::Resolve(reinterpret_cast<std::uint64_t>(target), index, reader);
-    const float after = Headshot::Scale(damage, part.region, multiplier);
+    const bool ordinary_head = part.region == Headshot::Region::Head && OrdinaryTarget(target);
+    const float after = ordinary_head ? Headshot::Scale(damage, part.region, multiplier) : damage;
+    if (!dry && multiplier > 1 && ordinary_head && Gun::CanSeverHead(family)) {
+        bullet_head = part.name;
+    }
     if (report) {
         std::fprintf(
             stderr,

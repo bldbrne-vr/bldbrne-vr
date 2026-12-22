@@ -687,6 +687,7 @@ int main(int argc, char **argv) {
             Check(Profile::Load(profile_paths).refresh_hz == 120,
                   "recommended target survives profile reload");
 
+            saved.follow_headset=false; // (a new profile follows the headset since 0.9.9)
             for(const int hz : {MinGameRefreshHz,90,120,MaxGameRefreshHz}) {
                 saved.refresh_hz=hz; saved.Save(profile_paths);
                 Check(Profile::Load(profile_paths).refresh_hz==hz,"supported cap survives reload");
@@ -694,7 +695,7 @@ int main(int argc, char **argv) {
                       VR::Ini::ValueOf(LaunchIni("",StereoPreset::Native,hz),"refresh_hz")==std::to_string(hz),
                       "all selectable caps are launchable");
             }
-            Check(!Profile::Load(profile_paths).follow_headset,"old fixed-rate profiles remain manual");
+            Check(!Profile::Load(profile_paths).follow_headset,"a fixed rate stays fixed");
             saved.follow_headset=true; saved.refresh_hz=120; saved.Save(profile_paths);
             Check(Profile::Load(profile_paths).follow_headset && Profile::Load(profile_paths).refresh_hz==120,
                   "follow mode persists without losing manual cap");

@@ -17,6 +17,7 @@
 #include <string>
 
 #include "common/logging/log.h"
+#include "core/vr/beast_claw_movement.h"
 #include "core/vr/bloodborne_layout.h"
 #include "core/vr/bloodborne_motion.h"
 #include "core/vr/body_channel.h"
@@ -823,8 +824,13 @@ VR::Vec3 ComfortEye(const EyeTick& tick, const char* reset) {
     const M::Phase phase = StepGate(c, tick.now_ns);
     M::ComfortConfig cfg = CurrentConfig();
     const auto lift_ns=g_jump_lift_ns.load(std::memory_order_acquire);
-    if(lift_ns>0 && tick.now_ns>=lift_ns && tick.now_ns-lift_ns<150*M::Millis)
-        cfg.jump_lift=g_jump_lift.load(std::memory_order_relaxed);
+    if (lift_ns > 0 && tick.now_ns >= lift_ns && tick.now_ns - lift_ns < 150 * M::Millis) {
+        cfg.jump_lift = g_jump_lift.load(std::memory_order_relaxed);
+        if (phase.dodging && phase.dodge.kind == M::Kind::Jump) {
+            cfg.jump_lift = VR::BeastClaw::leap.JumpLift(tick.now_ns - phase.dodge_ns,
+                                                        cfg.jump_lift, cfg.scale);
+        }
+    }
     // A second eye's pair lock as the VR body decided it at this frame's pose copy (it placed the
     // hands for that eye): the camera follows it (core/vr/body_frame.h PairLock).
     M::LockDecision lock{};

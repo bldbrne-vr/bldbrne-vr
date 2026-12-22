@@ -100,9 +100,10 @@ u64 Load(u64& counter) {
 // The read is checked first (a finite y on the stage and a scale of a real clip); anything else
 // leaves the bar where the game puts it, logged once.
 // 686 (to stage y ~254; 780 until 2026-10-18, then 700, 620, 680, 700, 10 px down, 2 more, and 2
-// more on 2026-10-30: the user).
-constexpr double BossRaisePx = 686.0;
-// Half its size (2026-10-18: the bar did not fit the view), kept centred. Its x is in its
+// more on 2026-10-30: the user; 2 px lower again on 2026-12-21: "if we can make it be 2px lower
+// (like when it is up top)").
+constexpr double BossRaisePx = 684.0;
+// Half its size (the user, 2026-10-18: the bar did not fit the view), kept centred. Its x is in its
 // parent's coordinates, and the BossTop list's origin is the stage's middle (the bars sit at a
 // negative x, about half their width): scaled about that origin, x' = x * scale keeps the bar's
 // middle there. (Taking 960 as its middle, a first try put the halved bar's middle ~3/4 of the way
@@ -120,6 +121,12 @@ struct BossClip {
     double xscale{100.0};
     double yscale{100.0};
 };
+// One for each of the HUD's boss bars, by its place there (HudBossTags): a bar the game made again
+// (its HUD laid out anew after a death, a reload or an area load) is a new tag at the same place,
+// its position read anew at once. Until 2026-12-21 a slot was a tag's for good: after three such
+// bars every new one stayed where the game puts it, low in the middle of the view (the user, at
+// Vicar Amelia: "sometimes the boss health is very high up ... and other times it appears near the
+// middle of the screen").
 std::array<BossClip, BossTagCount> g_boss_clips{};
 std::atomic<u64> g_boss_moved{0};
 bool g_boss_refused_logged{false};
@@ -271,14 +278,20 @@ void PS4_SYSV_ABI OnBossTag(u8* tag) {
             rel(iface, value + 8, data);
         }
     };
+    // Its place in the HUD (the stub stored the HUD whose update this is).
     BossClip* clip = nullptr;
-    for (auto& c : g_boss_clips) {
-        if (c.tag == reinterpret_cast<u64>(tag)) {
-            clip = &c;
+    const auto* const hud = reinterpret_cast<const u8*>(Load(g_hud));
+    for (int i = 0; hud != nullptr && i < BossTagCount; ++i) {
+        if (Hook::Read<u64>(hud + HudBossTags + 8 * i) == reinterpret_cast<u64>(tag)) {
+            clip = &g_boss_clips[i];
             break;
         }
     }
     if (clip == nullptr) {
+        release();
+        return;
+    }
+    if (clip->tag != reinterpret_cast<u64>(tag)) {
         alignas(16) u8 info[0xE0]{};
         const auto read = Hook::Read<DisplayInfoFn>(Hook::Read<u8*>(iface) + 0xE0);
         read(iface, data, info);
@@ -301,17 +314,7 @@ void PS4_SYSV_ABI OnBossTag(u8* tag) {
             release();
             return;
         }
-        for (auto& c : g_boss_clips) {
-            if (c.tag == 0) {
-                c = {reinterpret_cast<u64>(tag), x, y, xscale, yscale};
-                clip = &c;
-                break;
-            }
-        }
-        if (clip == nullptr) {
-            release();
-            return;
-        }
+        *clip = {reinterpret_cast<u64>(tag), x, y, xscale, yscale};
     }
     alignas(16) u8 info[0xE0]{};
     const double x = BossCentreX - (BossCentreX - (clip->x - BossShiftLeftPx)) * BossScale;
@@ -384,6 +387,13 @@ bool BossBarUp() {
                         std::chrono::steady_clock::now().time_since_epoch())
                         .count();
     return seen != 0 && now - seen < 500'000'000;
+}
+
+u64 BossBarUpdates() {
+    u64 updates = 0;
+    for (auto& counter : g_boss_shown)
+        updates += Load(counter);
+    return updates;
 }
 
 int BossBarsShown() {

@@ -355,6 +355,8 @@ std::string ValueIn(const Settings &s, const Body::BodySettings &b, const Quick:
         return Bool(s.eye_adaptation);
     } else if (key == "wet_streets") {
         return Bool(s.wet_streets);
+    } else if (key == "stone_detail") {
+        return Bool(s.stone_detail.Load());
     } else if (key == "raised_bricks") {
         return Bool(s.raised_bricks);
     }
@@ -449,17 +451,7 @@ public:
     }
     void Set(const std::string& key, const std::string& value) override {
         if (key.starts_with("friends_")) {
-            // Password and opt-in are independent settings.
-            notice = Libraries::Np::Friends::SetPageValue(key, value);
-            if (key == "friends_password" && !value.empty()) {
-                // Rejoin under the same ID after a restart. Leave the launcher's
-                // chosen name untouched. Changing it makes the marker obsolete.
-                const auto base = Libraries::Np::Friends::ProfileNameBase();
-                if (!base.empty()) {
-                    SaveSetting("friends_profile_name", base);
-                }
-            }
-            SaveSetting(key, value);
+            notice = VR::Bloodborne::SetFriendsSetting(key, value);
             return;
         }
         if (ApplySetting(key, value)) {
@@ -1117,7 +1109,7 @@ struct Runtime::Impl {
 
     // ---- The headset keyboard ----
 
-    // Opens the keys: for the game's glyph box (`serial`), or the selected text row (0).
+    // Opens the keys: for the game's text boxes (`serial`), or the selected text row (0).
     void OpenKeyboard(Keyboard::Purpose purpose, const std::string& text, int max_len, u64 serial) {
         keyboard.emplace();
         keyboard->Open(purpose, text, max_len);
@@ -1134,7 +1126,6 @@ struct Runtime::Impl {
             return;
         }
         const std::string text = keyboard->Text();
-        const Keyboard::Purpose purpose = keyboard->GetPurpose();
         if (keyboard_serial != 0) {
             Keyboard::Mailbox().Reply(keyboard_serial, ok, ok ? text : std::string{});
         } else if (ok) {
@@ -1146,9 +1137,7 @@ struct Runtime::Impl {
                 }
             }
         }
-        LOG_INFO(Core, "VR keyboard: {} ({}){}", ok ? "Done" : "closed", why,
-                 ok && purpose == Keyboard::Purpose::Glyph ? fmt::format(": \"{}\"", text)
-                                                           : std::string{});
+        LOG_INFO(Core, "VR keyboard: {} ({})", ok ? "Done" : "closed", why);
         keyboard.reset();
         keyboard_serial = 0;
         keyboard_view.reset();
@@ -1460,7 +1449,8 @@ bool Runtime::PollOpen(bool layer_failed) {
             Close("VR menu replaces rejoin notice");
     }
     if (impl->Open()) {
-        if (previous == PageMode::Countdown) {
+        if (previous == PageMode::Countdown ||
+            (previous == PageMode::Passive && status != impl->notice)) {
             auto text = CoopDown::Text(CoopDown::Now(), status);
             if (status != impl->notice || text != impl->down_text) {
                 impl->notice = status;
@@ -1540,7 +1530,7 @@ bool Runtime::Visible() const {
 }
 
 bool Runtime::CoversMenu() const {
-    return impl->notice != CoopDown::Kind::Rejoin && Visible();
+    return !CoopDown::Passive(impl->notice) && Visible();
 }
 
 bool Runtime::Compact() const {
@@ -1751,6 +1741,13 @@ Event Runtime::HandleInput(const Input& in) {
         }
     }
     switch (action) {
+    case Action::Regroup:
+        if (const char* status = VR::Bloodborne::RequestRegroup()) {
+            m.SetNotice(status);
+            impl->Redraw();
+            return Event::Clicked;
+        }
+        return Event::None;
     case Action::SoftSave:
         if (SoftSave::Mailbox().Save()) m.SetNotice("Saving...");
         else m.SetNotice(SoftSave::Mailbox().Status());
@@ -1824,10 +1821,14 @@ void Runtime::SetNotice(const std::string& text) {
 
 void Runtime::Tick(float dt) {
     if (impl->death && !SoftSave::Mailbox().Active(impl->death)) Close("soft save context ended");
-    if (impl->Open() && !Compact() && !impl->death && !impl->lamp &&
-        std::string_view(impl->model.CurrentTab().name) == "Save") {
-        const auto status = SoftSave::Mailbox().Status();
-        if (impl->model.GetState().notice != status) SetNotice(status);
+    if (impl->Open() && !Compact() && !impl->death && !impl->lamp) {
+        const std::string_view tab = impl->model.CurrentTab().name;
+        if (tab == "Co-op") {
+            if (const char* status = VR::Bloodborne::TakeRegroupNotice()) SetNotice(status);
+        } else if (tab == "Save") {
+            const auto status = SoftSave::Mailbox().Status();
+            if (impl->model.GetState().notice != status) SetNotice(status);
+        }
     }
     if (impl->lamp) {
         if (!Lamps::Mailbox().Active(impl->lamp->offer.serial))

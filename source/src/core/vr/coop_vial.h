@@ -81,6 +81,141 @@ inline bool Decode(const u8* b, size_t size, Gift& out) {
     return out.room && out.sender && out.recipient && out.sender != out.recipient;
 }
 
+// Confirm an applied heal, a positive countdown cut, or an explicit refusal.
+// Different magic and size so old clients cannot mistake it for a gift or arm pose.
+using ReceiptWire = std::array<u8, 22>;
+// Out of range for a countdown cut. Older peers ignore this receipt.
+inline constexpr u16 Rejected = 0xffff;
+inline ReceiptWire EncodeReceipt(const Peer& to, u32 seq, u16 removed_ms,
+                                 bool rejected_down = false) {
+    ReceiptWire out{};
+    const auto gift = Encode(to, seq, removed_ms == Rejected ? rejected_down : removed_ms != 0);
+    std::memcpy(out.data(), gift.data(), gift.size());
+    out[1] = 'G';
+    std::memcpy(out.data() + gift.size(), &removed_ms, sizeof(removed_ms));
+    return out;
+}
+inline bool DecodeReceipt(const u8* b, size_t size, Gift& gift, u16& removed_ms) {
+    if (!b || size != ReceiptWire{}.size() || b[0] != 'B' || b[1] != 'G')
+        return false;
+    Wire wire{};
+    std::memcpy(wire.data(), b, wire.size());
+    wire[1] = 'V';
+    std::memcpy(&removed_ms, b + wire.size(), sizeof(removed_ms));
+    return Decode(wire.data(), wire.size(), gift) &&
+           (removed_ms == Rejected || (removed_ms <= 10000 && gift.down == (removed_ms != 0)));
+}
+
+struct Pulse {
+    s64 until{};
+    static constexpr s64 Duration = 650'000'000;
+    static constexpr s64 Step = 80'000'000;
+    void Start(s64 now) { until = now + Duration; }
+    // Stagger the native emitters and retire them in reverse order. Each slot
+    // stays alive continuously, including across skipped display frames.
+    int Layers(s64 now) const {
+        if (now >= until || now < until - Duration)
+            return 0;
+        const s64 left = until - now;
+        const s64 age = Duration - left;
+        return 1 + (age >= Step && left > Step) + (age >= 2 * Step && left > 2 * Step);
+    }
+};
+
+// Local proof of one spent vial. No guest pointer survives the round trip.
+// The peer cannot supply an item, quantity, character or inventory address.
+struct Debit {
+    u32 actor{};
+    s32 slot{-1};
+    u32 login{};
+    bool Valid() const { return actor && actor != 0xffffffff && slot >= 0 && slot < 10; }
+    bool Matches(const Debit& current) const {
+        return Valid() && actor == current.actor && slot == current.slot && login == current.login;
+    }
+};
+struct Sent {
+    Peer peer{};
+    u32 seq{}, hunter{};
+    s64 route_since{}, at{};
+    bool down{};
+    Debit debit{};
+    s64 rejected_at{};
+    bool CanReturn(const Peer& current, const Debit& owner) const {
+        return rejected_at && peer == current && debit.Matches(owner);
+    }
+    bool Matches(const Gift& reply, s64 now) const {
+        return !rejected_at && reply.ForUs(peer) && seq == reply.seq && down == reply.down &&
+               now >= at && now - at <= 16'000'000'000;
+    }
+    // Only a delayed, confirmed countdown cut merits a second, lighter pulse.
+    bool DelayedCut(s64 received, int removed_ms) const {
+        return down && removed_ms > 0 && removed_ms != Rejected &&
+               received >= at && received - at >= 450'000'000;
+    }
+};
+class Receipts {
+public:
+    void Remember(Sent sent) {
+        std::lock_guard lock(mutex);
+        pending[sent.seq % pending.size()] = sent;
+    }
+    Sent Take(const Peer& from, const Gift& reply, s64 now) {
+        std::lock_guard lock(mutex);
+        auto& sent = pending[reply.seq % pending.size()];
+        if (sent.peer != from || !sent.Matches(reply, now))
+            return {};
+        const Sent result = sent;
+        sent = {};
+        return result;
+    }
+    // Record the arrival time even if the game thread is stopped for a load.
+    // The sender can only mark a matching debit, never create one. The game
+    // rechecks the live admission and paying hunter before touching inventory.
+    void Reject(u64 endpoint, const Gift& reply, s64 now) {
+        std::lock_guard lock(mutex);
+        auto& sent = pending[reply.seq % pending.size()];
+        if (endpoint && sent.peer.endpoint == endpoint && sent.Matches(reply, now) &&
+            sent.debit.Valid()) {
+            sent.rejected_at = now;
+            rejected.store(true, std::memory_order_release);
+        }
+    }
+    bool RefundReady() const { return rejected.load(std::memory_order_acquire); }
+    // Full inventory is a definitive pre-insertion refusal. Leave the debit
+    // in place, with its original expiry and ownership, until space opens.
+    Sent TakeRefund(s64 now, bool full = false) {
+        std::lock_guard lock(mutex);
+        Sent result{};
+        bool more = false;
+        for (auto& sent : pending) {
+            if (!sent.rejected_at)
+                continue;
+            if (now - sent.rejected_at > 120'000'000'000) {
+                sent = {};
+                continue;
+            }
+            if (full || now < sent.rejected_at || result.rejected_at) {
+                more = true;
+                continue;
+            }
+            result = sent;
+            sent = {};
+        }
+        rejected.store(more, std::memory_order_release);
+        return result;
+    }
+    void Clear() {
+        std::lock_guard lock(mutex);
+        pending = {};
+        rejected.store(false, std::memory_order_release);
+    }
+
+private:
+    std::mutex mutex;
+    std::array<Sent, 8> pending{};
+    std::atomic<bool> rejected{};
+};
+
 // Unsigned serial arithmetic. Accept a late first copy within the last 64
 // injections, never a second copy, including across the sequence wrap.
 struct History {
@@ -133,11 +268,11 @@ struct Inbox {
 template <typename T, size_t N>
 class Queue {
 public:
-    bool Push(const T& value) {
+    bool Push(const T& value, bool drop_expired = true) {
         std::lock_guard lock(mutex);
         // A long item animation may have kept the player busy. Expired
         // entries must not take the last place away from a fresh vial.
-        while (count && value.at - entries[first].at > LifetimeNs) {
+        while (drop_expired && count && value.at - entries[first].at > LifetimeNs) {
             DropFirst();
         }
         if (count == N) {
@@ -187,9 +322,12 @@ struct Heal {
     s64 at{};
     const u8* player{};
     u32 handle{};
+    u32 seq{};
+    bool BelongsTo(const Peer& peer, const u8* main, u32 id) const {
+        return main == player && handle == id && peer.room && from == peer;
+    }
     bool Current(const Peer& peer, const u8* main, u32 id, s64 now) const {
-        return now >= at && now - at <= LifetimeNs && main == player && handle == id &&
-               peer.room && from == peer;
+        return now >= at && now - at <= LifetimeNs && BelongsTo(peer, main, id);
     }
 };
 

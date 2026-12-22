@@ -24,8 +24,9 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
+            VALUE "Comments", "First-person VR launcher for the shadPS4 emulator"
             VALUE "CompanyName", "Bldbrne-VR"
-            VALUE "FileDescription", "Bldbrne-VR"
+            VALUE "FileDescription", "Bldbrne-VR VR Launcher"
             VALUE "FileVersion", BBVR_VERSION_TEXT
             VALUE "InternalName", "Bldbrne-VR"
             VALUE "LegalCopyright", "Copyright (C) 2026 BB-VR contributors"

@@ -93,7 +93,7 @@ struct Stats {
     std::atomic<u64> malformed{}, unbound{}, stalled{}, stalled_ms{};
 
     // Time between poll iterations includes OS scheduling and packet handlers.
-    // The normal idle sleep is 2 ms.
+    // The normal idle wait is at most 8 ms before OS scheduling delays.
     void Gap(s64 ms) {
         if (ms >= 50) {
             ++stalled;

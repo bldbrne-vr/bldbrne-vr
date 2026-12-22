@@ -143,11 +143,57 @@ struct PadHold {
 
     std::uint32_t held{};  // the presenter's buttons at the last read with the menu open
     std::uint32_t muted{}; // an item button down in the quiet reads: hidden until let go
+    std::uint32_t cursor{}; // suppressed menu D-pad pulse still held across reads
     std::uint32_t prev{};  // the presenter's buttons at the last read
     int quiet{};           // quiet reads left
     int since{-1};         // reads since the last closing press in this menu (-1: none)
     int after{};           // reads left after a close in which a new item or D-pad press is hidden
     bool open_was{};
+
+    // One live Step per read, even when the game drains a batch. An older report
+    // can contain a menu press already released by the presenter. Never replay it
+    // in gameplay or hide the physical pad's own press from that same report.
+    struct Reports {
+        std::uint32_t drop{};
+        std::uint32_t stale{};
+
+        constexpr std::uint32_t Filter(std::uint32_t menu, std::uint32_t physical) const {
+            return (drop | (menu & stale)) & ~physical;
+        }
+    };
+
+    // A quick Back may have been released before the game read the batch.
+    // Protect that batch without advancing the timers once per queued sample.
+    template <typename Samples>
+    constexpr Reports BeginRead(bool open, std::uint32_t injected, std::uint32_t physical,
+                                const Samples& samples, int count) {
+        bool closing = false;
+        const auto tail = cursor;
+        if (open) {
+            auto previous = prev;
+            for (int i = 0; i < count; ++i) {
+                const auto buttons = samples[i].sources.menu;
+                cursor &= buttons;
+                if ((buttons & ~previous & Closers) != 0) {
+                    closing = true;
+                    break;
+                }
+                previous = buttons;
+            }
+        }
+        const auto drop = Step(open, injected) & ~physical;
+        // A cursor pulse can outlast the closing read. Follow the queued
+        // menu reports, not the live physical pad, until that pulse ends.
+        if (!open) {
+            cursor = 0;
+        } else if (closing) {
+            cursor = samples[count - 1].sources.menu & DPad;
+        } else if (count == 0) {
+            cursor &= injected;
+        }
+        const auto stale = !open || closing ? Items | DPad : quiet ? Items : 0u;
+        return {drop, stale | tail};
+    }
 
     // `menu_open`: the game's menu state at this read. `injected`: the buttons the presenter
     // holds now. Returns the buttons to keep from the game on this read.

@@ -160,6 +160,7 @@ IOFile::~IOFile() {
 }
 
 IOFile::IOFile(IOFile&& other) noexcept {
+    std::swap(write_failed, other.write_failed);
     std::swap(file_path, other.file_path);
     std::swap(file_access_mode, other.file_access_mode);
     std::swap(file_type, other.file_type);
@@ -167,6 +168,7 @@ IOFile::IOFile(IOFile&& other) noexcept {
 }
 
 IOFile& IOFile::operator=(IOFile&& other) noexcept {
+    std::swap(write_failed, other.write_failed);
     std::swap(file_path, other.file_path);
     std::swap(file_access_mode, other.file_access_mode);
     std::swap(file_type, other.file_type);
@@ -176,6 +178,7 @@ IOFile& IOFile::operator=(IOFile&& other) noexcept {
 
 int IOFile::Open(const fs::path& path, FileAccessMode mode, FileType type, FileShareFlag flag) {
     Close();
+    write_failed = false;
 
     file_path = path;
     file_access_mode = mode;
@@ -297,13 +300,10 @@ bool IOFile::Flush() const {
 
     errno = 0;
 
-#ifdef _WIN32
     const auto flush_result = std::fflush(file) == 0;
-#else
-    const auto flush_result = std::fflush(file) == 0;
-#endif
 
     if (!flush_result) {
+        write_failed = true;
         const auto ec = std::error_code{errno, std::generic_category()};
         LOG_ERROR(Common_Filesystem, "Failed to flush the file at path={}, ec_message={}",
                   PathToUTF8String(file_path), ec.message());
@@ -313,7 +313,7 @@ bool IOFile::Flush() const {
 }
 
 bool IOFile::Commit() const {
-    if (!IsOpen()) {
+    if (!IsOpen() || write_failed) {
         return false;
     }
 

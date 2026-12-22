@@ -4,6 +4,7 @@
 
 #include <array>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "common/types.h"
@@ -40,6 +41,8 @@ void Start();
 // The in-game VR page's Co-op tab (core/vr/vr_page_runtime.cpp): friends_coop and
 // friends_password as vr.ini has them, with the page's changes this run.
 [[nodiscard]] std::string PageValue(const std::string& key);
+// Distinguish a deliberate clear from a missing setting. Never mirror a test override.
+std::optional<std::string> SavedPassword();
 // Name that needs its profile tag again when a live password is saved.
 [[nodiscard]] std::string ProfileNameBase();
 // The page's change (the page saves it to vr.ini). A new password moves this run to its room at
@@ -87,7 +90,8 @@ struct RejoinPresence {
     u32 live{}; // one stable bit per original guest
     bool complete{};
 };
-[[nodiscard]] RejoinPresence DisconnectPresence(u64 origin, const RejoinLinks& links);
+[[nodiscard]] RejoinPresence DisconnectPresence(u64 origin, const RejoinLinks& links,
+                                                s64 retained_since = 0);
 void StartRouterMapping();
 void SignIn(const std::shared_ptr<ShadNet::ShadNetClient>& client);
 void SignOut(const std::shared_ptr<ShadNet::ShadNetClient>& client);

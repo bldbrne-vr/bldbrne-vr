@@ -246,6 +246,8 @@ bool ParseQuickSetting(const std::string& key, const std::string& value) {
         s.molotov_burst_deg = std::clamp(f(), 1.0f, 45.0f);
     } else if (key == "molotov_wide_seen") {
         s.molotov_wide_seen = Flag(value);
+    } else if (key == "molotov_wide19_seen") {
+        s.molotov_wide19_seen = Flag(value);
     } else if (key == "molotov_burst_bullet") {
         s.molotov_burst_bullet = static_cast<int>(std::lround(f()));
     } else if (key == "molotov_burst_radius_m") {
@@ -582,6 +584,7 @@ void WriteQuickDefaults(std::ostream& out) {
         << "molotov_burst=" << (d.molotov_burst ? 1 : 0) << "\n"
         << "molotov_burst_deg=" << d.molotov_burst_deg << "\n"
         << "molotov_wide_seen=1\n"
+        << "molotov_wide19_seen=1\n"
         << "molotov_burst_bullet=" << d.molotov_burst_bullet << "\n"
         << "molotov_burst_radius_m=" << d.molotov_burst_radius_m << "\n"
         << "# a Molotov's own burst and fire where it lands or hits: this many times its radius "

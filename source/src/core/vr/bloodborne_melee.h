@@ -56,6 +56,8 @@ namespace VR::Solid { struct Shape; }
 // Every site is signature-checked at install; a mismatch keeps melee vanilla and is logged.
 namespace VR::Bloodborne {
 
+void SeverGunHeadshot(const u8* result, u8* target, float damage, const std::array<char, 64>& head);
+
 // OnEbootLoaded (VR enabled): checks the sites, installs the map-hit detour. Logs one line.
 void InstallMelee(VAddr base, u64 size);
 
@@ -175,6 +177,9 @@ void SpearShotFired(u8* player, s64 charge, s64 now);
 // True for the shot's pellet that struck the pinned enemy (its damage tripled here): a kill by it
 // goes limp and is blasted away (bloodborne_ragdoll.h RagdollOnPlayerHit).
 bool SpearShotDamage(u8* target, s32 bid, float& damage);
+// A Saw Spear pin's enemy hit by the hunter (anything but a kill): its flinch and knock-back off,
+// so it stays on the point. The final-damage detour, Game:Main.
+void SteadyPinnedHit(u8* res, u8* target, float damage);
 
 // The main player's update (core/vr/bloodborne_heal.cpp site A): a new telegraph's AI notices,
 // and the visceral try for a new window (VR_MELEE_AI_LOG: the AIs' side, also with
@@ -196,6 +201,7 @@ struct MeleeHitInfo {
     bool two_handed{false};
     bool swing{false};      // a physical swing's hit (else swing's fields below are not set)
     u32 serial{0};          // its window
+    float knockdown_scale{1.f}; // hammer odds only, never shove distance or launch velocity
     const char* kind{""};   // "light", "heavy", "charged" ...
     bool transform{false};  // a flick's transform attack
     bool charged{false};    // a charged attack (the trigger held to full; not a transform's, nor
@@ -271,6 +277,10 @@ bool MeleeBladeReach(float& base, float& tip);
 bool MeleeFittedShape(VR::WeaponFit::Fit& out, bool left = false);
 
 s32 MeleePartLine(int hand, VR::Body::Vec3& base, VR::Body::Vec3& tip, bool& seen);
+
+// Game:Main, live right slot and style, including the frame of a weapon switch.
+[[nodiscard]] bool TransformedBeastClaw(const u8* chr);
+[[nodiscard]] bool TransformedBurialBlade(const u8* chr);
 
 // Game:Main, owned left hand only: current transformed Beast Claw finger pose,
 // in dummy 340's frame. Fixed storage; false keeps the existing single line.

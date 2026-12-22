@@ -15,6 +15,10 @@
 
 namespace VR::Headshot {
 enum class Region { Unknown, Other, Head };
+// Native damage drops the fractional part. A corpse or an unreadable HP value is never a kill.
+inline bool Lethal(float damage, int hp) {
+    return hp > 0 && std::isfinite(damage) && double(damage) >= hp;
+}
 struct Part {
     Region region{Region::Unknown};
     std::array<char, 64> name{};

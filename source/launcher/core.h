@@ -137,7 +137,9 @@ struct Profile {
     StereoChoice stereo = StereoChoice::Auto;
     NativeViews native_views = NativeViews::Auto;
     int refresh_hz=90; // Saved manual cap, or resolved cap in a private launch copy.
-    bool follow_headset=false; // Preserve existing fixed-rate profiles until explicitly selected.
+    // The headset's own refresh rate, 90 when it cannot be read (the user, 2026-12-21: "by default we
+    // want to follow the headset's framerate, and if it's unavailable then it's 90fps").
+    bool follow_headset=true;
     bool intel_sfx_workaround = true;
     bool non_aggro = false;
     // Play on the flat screen (no headset): the game's own third-person view at 16:9 with the VR
@@ -215,6 +217,7 @@ std::vector<std::string> ResetAlsoRemoves(std::string_view key,
 std::optional<std::string> ChoiceOverride(std::string_view key, std::optional<std::string> value);
 std::optional<std::string> CardDefault(std::string_view key, uint64_t dedicated_bytes);
 bool FogEnabled(const std::optional<std::string> &choice, uint64_t dedicated_bytes);
+bool ParallaxEnabled(const std::optional<std::string> &choice);
 // Whether every word of `needle` (lower case, split at spaces) is in `text` (lower case).
 bool SearchFinds(const std::string &needle, const std::string &text);
 // The eye size the headset asked for at the game's last start (user/log/headset.json, written by
@@ -271,7 +274,7 @@ bool SameValue(const std::string &a, const std::string &b);
 // a private weapon_weight= above 0 take over (vr_session.h WeaponWeightStrength).
 std::optional<std::string> ResetValue(const std::string &key);
 // Co-op with friends (the Online tab; the game reads the keys in
-// core/libraries/np/friends/friends_coop.cpp): a fresh password of three words and four digits,
+// core/libraries/np/friends/friends_coop.cpp): a fresh eight-character password,
 // easy to read out to a friend; and the name partners see, as the game takes it (letters, digits,
 // - and _, at most 16).
 std::string FriendsPassword();

@@ -138,7 +138,8 @@
                         ImGui::TextDisabled("(renders %u x %u)", render.width, render.height);
                     }
                     if (high)
-                        ImGui::TextColored(high_red, "High resolution. Scale it down if it's too slow.");
+                        ImGui::TextColored(high_red, "High: both eyes are drawn every frame. Scale "
+                                                     "it down if it's too slow.");
                     // The headset's own panel, the suggested size: the runtime's request includes
                     // its supersampling.
                     HeadsetCombo(*h);

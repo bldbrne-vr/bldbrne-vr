@@ -7,13 +7,16 @@
 #include <atomic>
 #include <cstdint>
 #include <iterator>
+#include <mutex>
 #include <random>
+#include <utility>
 
 #include "core/vr/controls_view.h"
+#include "core/vr/game_area.h"
 
 namespace VR::LoadingTips {
 
-enum class Page : std::uint8_t { Switching, Vials, Visceral, TwoHand, Tricks, BossLock, Original };
+enum class Page : std::uint8_t { Switching, Vials, Visceral, TwoHand, Tricks, BossLock, Dream, Revive, FlatRevive, Regroup, Original };
 struct Tip {
     const char16_t* title{};
     const char16_t* body{};
@@ -24,11 +27,35 @@ struct Tip {
 struct Controls {
     std::uint8_t shoulder : 1, thrust : 1, pull : 1, motion : 1, shared_grip : 1,
                  trigger_attach : 1, vial_pouch : 1, vial_shoulder : 1;
+    std::uint8_t stab : 1 = 0, enabled : 1 = 1;
 };
 inline std::atomic<Controls> controls{};
 inline std::atomic<ControlsView::Family> family{ControlsView::Family::Simple};
+// The controllers that come with the headset (ControlsView::HeadsetFamily), stored once by the
+// presenter from the runtime's system name; Simple when the name does not say. Kept apart from
+// `family`, which goes back to Simple while a controller sleeps and keeps the tips' words generic.
+inline std::atomic<ControlsView::Family> headset_family{ControlsView::Family::Simple};
+// For the button badges: the bound controllers when both hands agree, else the headset's own.
+inline ControlsView::Family ButtonFamily() {
+    const auto bound = family.load(std::memory_order_relaxed);
+    return bound != ControlsView::Family::Simple ? bound
+                                                 : headset_family.load(std::memory_order_relaxed);
+}
 static_assert(std::atomic<Controls>::is_always_lock_free);
 void PublishControls();
+inline std::atomic<bool> actions_ready{false};
+
+// The quick-item renderer publishes the in-hand needle against the driven body.
+// X can arm it even without a pouch, shoulder slot or quick-item fan.
+constexpr bool StabConfigured(const auto& settings, const auto& quick, bool body) {
+    return settings.inject && body && settings.first_person != 0 && settings.vial_visual &&
+           settings.vial_in_hand_game && settings.vial_inject_drain && quick.quick_items && quick.inframe;
+}
+
+struct Player {
+    bool flat{};
+    bool vial_ready{};
+};
 
 namespace Detail {
 inline constexpr char16_t Grip[] =
@@ -137,6 +164,26 @@ constexpr Tip Text(Page page, Controls c, ControlsView::Family buttons, bool mir
         return {u"Trick Weapons", Trick};
     case Page::BossLock:
         return {u"Locking On", LockOn};
+    case Page::Dream:
+        return {u"The Hunter's Dream",
+                u"During co-op, each hunter visits the Hunter's Dream separately. "
+                u"When the host returns to the hunt, your bells will try to bring you together again.\n\n"
+                u"For a Chalice Dungeon, enter the same dungeon from your own altar."};
+    case Page::Revive:
+        return {u"Reviving a Hunter",
+                u"Jab a Blood Vial into a fallen hunter to shorten their revival countdown.\n\n"
+                u"Blood Vials cannot speed up revival during a boss fight."};
+    case Page::FlatRevive:
+        return {u"Reviving a Hunter",
+                u"Stand still within 2 metres of a fallen hunter. Hold Triangle for 1.25 seconds "
+                u"to use a Blood Vial and shorten their revival countdown.\n\n"
+                u"Blood Vials cannot speed up revival during a boss fight."};
+    case Page::Regroup:
+        return {u"A Hunter Apart",
+                u"Lost sight of your companion? Open Co-op in the VR menu and choose "
+                u"\"Regroup with host\".\n\n"
+                u"You must be in the same area. Both hunters need firm ground, far from combat "
+                u"and other characters."};
     case Page::Original:
         return {};
     }
@@ -172,5 +219,84 @@ private:
     std::uint8_t opening_pages_left_{3};
     Page last_{Page::Original};
 };
+
+// Stage entry, party teardown and the native page filler can run on different
+// threads. Serialize only the selection, never a call into the game.
+class Pages {
+public:
+    void Reset(std::uint32_t seed) {
+        std::scoped_lock lock{mutex_};
+        rotation_ = Rotation{seed};
+        pending_ = Trip::Solo;
+        skip_ = regroup_skip_ = 0;
+        guest_travel_ = false;
+    }
+
+    // The guest's own lamp travel follows the party's teardown. A rejoin
+    // alone is not proof of this trip and can remain armed for 30 minutes.
+    void ExpectGuestDream() {
+        std::scoped_lock lock{mutex_};
+        guest_travel_ = true;
+    }
+
+    void Begin(std::uint32_t destination, bool party_dream, bool kept, bool visiting = false) {
+        std::scoped_lock lock{mutex_};
+        const bool guest = std::exchange(guest_travel_, false);
+        if (GameArea::IsHuntersDream(destination) && (party_dream || guest))
+            pending_ = Trip::Dream;
+        else if (destination && kept && !GameArea::IsHuntersDream(destination))
+            pending_ = visiting && destination >> 24 != 29 && destination >> 24 != 21
+                           ? Trip::Visiting : Trip::Together;
+        else
+            pending_ = Trip::Solo;
+        if (pending_ != Trip::Together && pending_ != Trip::Visiting)
+            skip_ = regroup_skip_ = 0;
+    }
+
+    void EndSession() {
+        std::scoped_lock lock{mutex_};
+        skip_ = regroup_skip_ = 0;
+        guest_travel_ = false;
+        // A Dream trip intentionally ends the shared session before its page.
+        if (pending_ != Trip::Dream)
+            pending_ = Trip::Solo;
+    }
+
+    Page Next(Controls c, Player player) {
+        std::scoped_lock lock{mutex_};
+        const auto trip = std::exchange(pending_, Trip::Solo);
+        if (!c.enabled)
+            return Page::Original;
+        if (trip == Trip::Dream)
+            return Page::Dream;
+        if ((trip == Trip::Together || trip == Trip::Visiting) &&
+            player.vial_ready && (player.flat || (c.motion && c.stab))) {
+            // Count only pages the player could see, once per trip.
+            if (!skip_) {
+                skip_ = 2;
+                return player.flat ? Page::FlatRevive : Page::Revive;
+            }
+            --skip_;
+        }
+        if (trip == Trip::Visiting && !player.flat) {
+            if (!regroup_skip_) {
+                regroup_skip_ = 2;
+                return Page::Regroup;
+            }
+            --regroup_skip_;
+        }
+        return player.flat ? Page::Original : rotation_.Next();
+    }
+
+private:
+    enum class Trip { Solo, Together, Visiting, Dream };
+    std::mutex mutex_;
+    Rotation rotation_{1};
+    Trip pending_{Trip::Solo};
+    unsigned skip_{};
+    unsigned regroup_skip_{};
+    bool guest_travel_{};
+};
+inline Pages pages;
 
 } // namespace VR::LoadingTips

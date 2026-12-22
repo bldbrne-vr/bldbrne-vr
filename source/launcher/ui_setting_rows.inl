@@ -150,7 +150,8 @@
         const bool style_locked = LockedByPlayStyle(row);
         const bool fog_locked = key == "moon_shafts" && FogEnabled(Value("fog_banks"), vram);
         const bool turn_locked = key == "native_turn_warp" && SnapTurningChosen();
-        bool locked = style_locked || fog_locked || turn_locked;
+        const bool stone_locked = key == "stone_detail" && !ParallaxEnabled(Value("raised_bricks"));
+        bool locked = style_locked || fog_locked || turn_locked || stone_locked;
         if (!locked && (key == "aa_mode" || key == "upscale_focus")) {
             const auto graphics = PendingGraphics();
             const auto stereo = profile.SelectedStereo(system);
@@ -172,6 +173,7 @@
             const int pick = Combo(fog_locked     ? VR::CardTier::MoonGlowRequired
                                    : style_locked ? PlayStyleLockedText
                                    : turn_locked  ? NeedsSmoothTurningText
+                                   : stone_locked ? "Needs Parallax"
                                    : selected < 0 ? custom.c_str()
                                    : selected == 0
                                        ? game_default.c_str()
@@ -182,6 +184,8 @@
                 Details("The gamepad play style sets this while it plays.");
             else if (turn_locked)
                 Details("Choose a Smooth speed under Turning to use it. Your choice here is kept.");
+            else if (stone_locked)
+                Details("Enable Parallax under Film look to use Stone detail. Your choice here is kept.");
             else if (style_partly)
                 Details("Third person with a gamepad always turns smoothly. The speed is still yours "
                         "to set.");
@@ -214,6 +218,11 @@
         if (name == "Online") { // (its rows are the tab's own: ui_online.inl)
             Edit("coop_boss_hp_pct", std::nullopt);
             Edit("coop_enemy_hp_pct", std::nullopt);
+            Edit("coop_difficulty", std::nullopt);
+            Edit("coop_shared_items", std::nullopt);
+            Edit("coop_independent_drops", std::nullopt);
+            Edit("coop_personal_treasures", std::nullopt);
+            Edit("coop_shared_boss_progression", std::nullopt);
             Edit("coop_seamless", std::nullopt);
             Edit("friends_glyphs", std::nullopt);
             Edit("friends_port_mapping", std::nullopt);

@@ -25,6 +25,7 @@
 #include "core/vr/bloodborne_heal.h"
 #include "core/vr/bloodborne_seamless.h"
 #include "core/vr/coop_down.h"
+#include "core/vr/coop_flat_assist.h"
 #include "core/vr/game_area.h"
 #include "core/vr/bloodborne_held.h"
 #include "core/vr/bloodborne_iframes.h"
@@ -793,12 +794,12 @@ void TestHurt(u8* player) {
 }
 
 // One Blood Vial out of the inventory for a co-op partner, no heal of ours (ConsumeBlockSig).
-VR::InjectResult GiveVial(u8* player, u64 token) {
+VR::InjectResult GiveVial(u8* player, u64 token, u8* base, bool flat) {
     if (g_disabled) {
         return VR::InjectResult::Disabled;
     }
     u8* const vtable = Read<u8*>(player);
-    if ((vtable != g_base + PlayerVtableRva && vtable != g_base + PlayerVtableRva2)) {
+    if ((vtable != base + PlayerVtableRva && vtable != base + PlayerVtableRva2)) {
         return Deny(VR::InjectResult::Blocked, "give: unexpected player vtable", 0, 0, 0);
     }
     u8* const module = DataModule(player);
@@ -808,7 +809,8 @@ VR::InjectResult GiveVial(u8* player, u64 token) {
     }
     const s32 hp = Read<s32>(module + OffsetHp);
     const s32 max_hp = Read<s32>(module + OffsetMaxHp);
-    const s32 vials = g_vial_count(player);
+    const auto vial_count = reinterpret_cast<VialCountFn>(base + VialCountRva);
+    const s32 vials = vial_count(player);
     if (hp <= 0) {
         return Deny(VR::InjectResult::Dead, "give: dead", hp, max_hp, vials);
     }
@@ -818,12 +820,15 @@ VR::InjectResult GiveVial(u8* player, u64 token) {
     if (Read<s32>(player + OffsetItemUseState) != 0) {
         return Deny(VR::InjectResult::Busy, "give: busy", hp, max_hp, vials);
     }
-    if (std::memcmp(g_base + ConsumeBlockRva, ConsumeBlockSig.data(), ConsumeBlockSig.size()) != 0) {
+    if (flat && HasStateInfo(player, StateInfoNoVial)) {
+        return Deny(VR::InjectResult::Blocked, "give: state154", hp, max_hp, vials);
+    }
+    if (std::memcmp(base + ConsumeBlockRva, ConsumeBlockSig.data(), ConsumeBlockSig.size()) != 0) {
         return Deny(VR::InjectResult::Blocked, "give: the consume block does not match", hp, max_hp, vials);
     }
     // (His state as the co-op tick last read it: no character list walked from this thread.)
     VR::CoopDown::PartnerBody target{};
-    if (!SeamlessGiveTarget(token, target)) {
+    if (!SeamlessGiveTarget(token, target) || (flat && !target.down)) {
         return Deny(VR::InjectResult::NoPlayer, "give: no partner near", hp, max_hp, vials);
     }
     const bool down = target.down;
@@ -841,49 +846,51 @@ VR::InjectResult GiveVial(u8* player, u64 token) {
     if (!Plausible(pgd)) {
         return Deny(VR::InjectResult::NoPlayer, "give: no game data", hp, max_hp, vials);
     }
-    s32 entry = reinterpret_cast<QuickFindFn>(g_base + QuickSlotFindRva)(pgd + 0x3D0, BloodVialGoodsId);
+    s32 entry = reinterpret_cast<QuickFindFn>(base + QuickSlotFindRva)(pgd + 0x3D0, BloodVialGoodsId);
     if (entry < 0) {
         const u32 item = BloodVialItemId;
-        entry = reinterpret_cast<InventoryFindFn>(g_base + InventoryFindRva)(pgd + 0x328, &item);
+        entry = reinterpret_cast<InventoryFindFn>(base + InventoryFindRva)(pgd + 0x328, &item);
     }
     if (entry < 0) {
         return Deny(VR::InjectResult::NoVials, "give: no vial entry", hp, max_hp, vials); // (never free)
     }
     bool empty = false;
-    if ((Read<u16>(module + OffsetDebugFlags) & FlagNoGoodsConsume) == 0) {
-        empty = reinterpret_cast<ChangeFn>(g_base + ChangeQuantityRva)(pgd + 0x1D0, entry, -1, 0, 0, 0) <= 0;
+    const bool consume = (Read<u16>(module + OffsetDebugFlags) & FlagNoGoodsConsume) == 0;
+    if (consume) {
+        empty = reinterpret_cast<ChangeFn>(base + ChangeQuantityRva)(pgd + 0x1D0, entry, -1, 0, 0, 0) <= 0;
     }
     Write<s32>(pgd + 0x458, -1);
-    if (u8* const hud = Read<u8*>(g_base + HudRefreshPtrRva); Plausible(hud)) {
+    if (u8* const hud = Read<u8*>(base + HudRefreshPtrRva); Plausible(hud)) {
         Write<s32>(hud + 0x1C0, 0);
     }
-    g_base[HudEmptyRva] = empty ? 1 : 0;
-    g_base[HudDirtyRva] = 1;
-    g_base[HudDirty2Rva] = 1;
-    const s32 after = g_vial_count(player);
+    base[HudEmptyRva] = empty ? 1 : 0;
+    base[HudDirtyRva] = 1;
+    base[HudDirty2Rva] = 1;
+    const s32 after = vial_count(player);
     LOG_INFO(Core, "VR heal: a Blood Vial given to the partner ({}): vials {} -> {} (entry {})",
-             down ? "down: 5 s off his countdown" : "his heal", vials, after, entry);
-    SeamlessSendVial(target);
-    QueueQuickUseSound(BloodVialGoodsId, 26);
+             down ? "down: revive assist" : "his heal", vials, after, entry);
+    SeamlessSendVial(target, consume && after == vials - 1 ? Read<u32>(player + 8) : 0);
+    if (!flat) {
+        QueueQuickUseSound(BloodVialGoodsId, 26);
+    }
     return VR::InjectResult::Healed;
 }
 
 // A vial our partner gave us: the vial's own heal (UseGoods 1000) with the no-consume flag up for
 // the call, so nothing of ours is taken (UseGoods skips its consume half under that flag, 0x18F9824).
 // SeamlessTakeHeal keeps the vial queued while an item is in use.
-bool HealFromPartner(u8* player) {
+bool HealFromPartner(u8* player, const CoopVial::Heal& heal) {
     u8* const module = DataModule(player);
     if (module == nullptr || g_use_goods_any == nullptr) {
-        return true; // (dropped)
-    }
-    const s32 hp = Read<s32>(module + OffsetHp);
-    if (hp <= 0) {
+        SeamlessVialRejected(heal, false);
         return true;
     }
-    if (Read<s32>(player + OffsetItemUseState) != 0) {
-        return false;
-    }
+    const s32 hp = Read<s32>(module + OffsetHp);
     const s32 max_hp = Read<s32>(module + OffsetMaxHp);
+    if (hp <= 0 || hp >= max_hp || Read<s32>(player + OffsetItemUseState) != 0) {
+        SeamlessVialRejected(heal, false);
+        return true;
+    }
     const u16 flags = Read<u16>(module + OffsetDebugFlags);
     Write<u16>(module + OffsetDebugFlags, static_cast<u16>(flags | FlagNoGoodsConsume));
     const bool used = g_use_goods_any(player, BloodVialGoodsId, -1) != 0;
@@ -892,7 +899,10 @@ bool HealFromPartner(u8* player) {
     LOG_INFO(Core, "VR heal: a Blood Vial from the partner: {} (hp {}/{}, expected +{}, nothing of ours used)",
              used ? "healed" : "refused", hp, max_hp, ExpectedHeal(max_hp, RecoverRate(player)));
     if (used) {
+        SeamlessVialApplied(heal);
         QueueQuickUseSound(BloodVialGoodsId, 26);
+    } else {
+        SeamlessVialRejected(heal, false);
     }
     return true;
 }
@@ -960,15 +970,17 @@ void OnMainPlayerUpdate(u8* player) {
                 LOG_INFO(Core, "VR heal: DENY expired (request older than the time-out)");
             }
             const auto result = expired ? VR::InjectResult::Expired
-                                : partner_token ? GiveVial(player, partner_token)
+                                : partner_token ? GiveVial(player, partner_token, g_base, false)
                                                 : TryInject(player);
             VR::FinishInjectRequest(result);
             injected = true;
         }
     }
     // A vial our partner gave us (one UseGoods per update: after the injection's).
-    if (!injected && SeamlessTakeHeal(player)) {
-        injected = HealFromPartner(player);
+    if (!injected) {
+        if (const auto heal = SeamlessTakeHeal(player)) {
+            injected = HealFromPartner(player, *heal);
+        }
     }
     GiveKitSiteA(g_base, player);       // TEST/DEBUG kit (vr.ini give_kit, off by default)
     QuickItemsSiteA(player, !injected); // the quick-item slots and the arc's requests
@@ -1125,6 +1137,47 @@ void InstallPlayerHook(VAddr base, u64 size) {
              "dodge signals {}, menu detection {})",
              PlayerUpdateRva, heal_ok ? "on" : "off", cinematic_ok ? "on" : "off",
              motion_ok ? "on" : "off", menu_ok ? "on" : "off");
+}
+
+bool RefundPartnerVial(u8* base, u8* player) {
+    if (!Plausible(base) || !Plausible(player) ||
+        std::memcmp(base + VialCountRva, VialCountSig.data(), VialCountSig.size()) != 0)
+        return false;
+    const auto vt = Read<u8*>(player);
+    if ((vt != base + PlayerVtableRva && vt != base + PlayerVtableRva2) ||
+        Read<s32>(player + OffsetItemUseState) != 0)
+        return false;
+    u8* const pgd = Read<u8*>(player + OffsetPlayerGameData);
+    u8* const data = Read<u8*>(base + GameDataManRva);
+    u8* const module = DataModule(player);
+    if (!Plausible(pgd) || !Plausible(data) || Read<u8*>(data + 8) != pgd ||
+        !module || Read<s32>(module + OffsetHp) <= 0)
+        return false;
+    const auto count = reinterpret_cast<VialCountFn>(base + VialCountRva);
+    const s32 before = count(player);
+    return before >= 0 && before < 999 && RestoreSpentVial(base, pgd + 0x1D0) &&
+           count(player) == before + 1;
+}
+
+bool VialGiftSupported(const u8* base, u64 size) {
+    return size >= MaxVialsRva + sizeof(s32) &&
+           std::memcmp(base + VialCountRva, VialCountSig.data(), VialCountSig.size()) == 0 &&
+           std::memcmp(base + UseGoodsRva, UseGoodsSig.data(), UseGoodsSig.size()) == 0 &&
+           std::memcmp(base + ConsumeBlockRva, ConsumeBlockSig.data(), ConsumeBlockSig.size()) == 0;
+}
+
+FlatAssist::Result GiveFlatVial(u8* base, u8* player, u64 token) {
+    if (VR::IsEnabled() || !Plausible(player) || !FlatGameplayMenuClosed()) {
+        return FlatAssist::Result::Denied;
+    }
+    switch (GiveVial(player, token, base, true)) {
+    case VR::InjectResult::Healed:
+        return FlatAssist::Result::Sent;
+    case VR::InjectResult::NoVials:
+        return FlatAssist::Result::Empty;
+    default:
+        return FlatAssist::Result::Denied;
+    }
 }
 
 bool IsHealInstalled() {

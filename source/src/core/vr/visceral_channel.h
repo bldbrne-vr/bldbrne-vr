@@ -25,6 +25,7 @@ struct ThrustState {
     std::uint32_t verdict_window{0}; // the newest window judged
     std::uint8_t verdict{0};         // its VR::Melee::Thrust::Verdict
     const char* why{""};             // ... and what decided it (a string literal)
+    bool repeat{false};              // ... a swing only for coming right after a thrust: a stab
     bool enabled{false};             // visceral_thrust on, physical melee
     std::uint32_t motion{};          // live detector motion, separate from the attack window
     std::uint8_t motion_verdict{};   // live verdict; a finished thrust must not keep retrying

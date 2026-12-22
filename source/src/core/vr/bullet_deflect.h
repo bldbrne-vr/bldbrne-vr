@@ -60,6 +60,41 @@ constexpr std::int64_t GuardRegenNs = 350'000'000;
 // Active swings get tracking assistance across their sweep. For a guard, the shot's
 // centre must cross the current weapon outline, allowing its core and a small tracking margin.
 constexpr float SwingAssistM = .045f;
+constexpr float ArrowAssistM = .055f;
+constexpr float GunshotAssistM = .0575f;
+
+// Arrows get the wider active sweep only. Keep firearm reflexes and return odds separate.
+constexpr bool IsArrowOrBolt(std::int32_t effect, std::int32_t bullet) {
+    switch (effect) {
+    case 5001: // also used by test ballista barrages
+        return bullet == 25000 || bullet == 28000 || bullet == 29000;
+    case 6001: // also used by oil ignition and bullet impacts
+        return bullet == 25500 || bullet == 25600;
+    case 6021: case 15320: case 610401: case 628000: case 628100: // arrows
+    case 252090: case 252091: case 252092: // Bowblade
+    case 610801: case 630542: // crossbow bolts
+    case 929205: // dungeon fire arrows
+        return true;
+    default:
+        return false;
+    }
+}
+
+// BulletParam also contains arrows, spells, shells and impact effects. Match only
+// firearm flight effects from 1.09, plus the point-blank pellets with no effect.
+constexpr bool IsGunshot(std::int32_t effect, std::int32_t bullet) {
+    switch (effect) {
+    case 6000: case 6100: case 6105: case 6120: case 6125: // huntsmen and pistols
+    case 6300: case 6305: case 6600: case 6605: case 6800: case 6805: // long guns
+    case 626201: case 626216: case 627006: // rifle, Gatling, church gun
+    case 645211: case 680501: case 680511: case 934211: // Maria, Gehrman, gun traps
+        return true;
+    case -1:
+        return bullet == 600 || bullet == 610 || bullet == 620 || bullet == 630 || bullet == 800;
+    default:
+        return false;
+    }
+}
 // (The radius 3.8 cm since 2026-12-07, the user: "make the bullet/projectile block a tiny tiny
 // bit (tiny) harder to trigger", then "use 3.8 and 1.0": 4 cm before, the tolerance as it was.)
 constexpr float GuardCoreRadiusM = .038f;
@@ -422,18 +457,23 @@ inline Vec3 AimFor(Vec3 from, Vec3 target, float speed, float gravity) {
 // angle. The remaining values are spaced evenly out to the edge of the return window.
 constexpr std::array<float, 6> ReturnOdds{0.91f, 0.73f, 0.63f, 0.46f, 0.18f, 0.0f};
 
-inline float ReturnChance(float off_deg, float snap_deg, float window_deg) {
+// A small bump for manual gunshot returns only. Keep the same cutoff and
+// interpolation so custom angles and disabled returns behave as before.
+constexpr std::array<float, 6> GunshotReturnOdds{0.94f, 0.77f, 0.67f, 0.50f, 0.22f, 0.0f};
+
+inline float ReturnChance(float off_deg, float snap_deg, float window_deg, bool gunshot = false) {
+    const auto& odds = gunshot ? GunshotReturnOdds : ReturnOdds;
     if (!std::isfinite(off_deg) || !(window_deg > 0.0f) || off_deg > window_deg) {
         return 0.0f;
     }
     if (off_deg <= snap_deg) {
-        return ReturnOdds[0];
+        return odds[0];
     }
     const float x = (off_deg - snap_deg) / (window_deg - snap_deg) * 5.0f; // off > snap here
     const int i = std::clamp(static_cast<int>(x), 0, 4);
     const float f = std::clamp(x - static_cast<float>(i), 0.0f, 1.0f);
     const auto at = static_cast<std::size_t>(i);
-    return ReturnOdds[at] + (ReturnOdds[at + 1] - ReturnOdds[at]) * f;
+    return odds[at] + (odds[at + 1] - odds[at]) * f;
 }
 
 // A bullet sent back keeps heading at its shooter: its line `dir` (unit) turned toward `want`

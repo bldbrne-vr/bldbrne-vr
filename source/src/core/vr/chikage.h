@@ -280,6 +280,53 @@ inline Tandem TandemPose(const Body::QsTransform& sword, const Body::QsTransform
     return out;
 }
 
+// The point on the curved blade passing through the opening, in sword space.
+inline Vec3 RimPivot(float depth, float scale) {
+    const float u = BladeM - std::clamp(depth, 0.0f, BladeM);
+    return Vec3{Bend(u), -(SeatY + u), 0} * scale;
+}
+
+// The left arm has already moved the case. Pivot at the actual opening. On
+// withdrawal the fading wrist angle can lever the hand far from its grip,
+// so aim the blade back through the rim for corrections beyond 1 cm.
+inline void PinToMouth(Body::QsTransform& sword, const Body::QsTransform& held,
+                       float depth, float scale) {
+    const Vec3 mouth = held.t + Body::Rotate(held.q, {0, -SeatY * scale, 0});
+    const Vec3 pivot = RimPivot(depth, scale);
+    Vec3 lever = Body::Rotate(sword.q, pivot);
+    const Vec3 error = mouth - sword.t - lever;
+    const float gap_sq = Body::LengthSq(error);
+    const float slack = 0.01f * scale;
+    if (gap_sq > slack * slack) {
+        const Vec3 aim = mouth - sword.t - error * (slack / std::sqrt(gap_sq));
+        if (Body::Dot(lever, aim) > 0.0f) {
+            sword.q = Body::Normalize(Body::FromTo(lever, aim) * sword.q);
+            lever = Body::Rotate(sword.q, pivot);
+        }
+    }
+    sword.t = mouth - lever;
+}
+
+// If the arm cannot reach the fitted hilt, let the steel slide through the
+// opening instead of rotating it away from the rim with the fallback grip.
+// All vectors are in wrist space. Only turn the wrist, never stretch the arm.
+inline Body::Quat RimTurn(const Body::QsTransform& blade, Vec3 to_mouth, float depth, float scale) {
+    const float radius = Body::Length(to_mouth);
+    float u = std::clamp(BladeM - depth, 0.0f, BladeM);
+    const auto point = [&](float at) {
+        return blade.t + Body::Rotate(blade.q, Vec3{Bend(at), -(SeatY + at), 0} * scale);
+    };
+    Vec3 lever = point(u);
+    // Match the distance to the rim along the curved steel. Two short
+    // refinements suffice because the curve is shallow.
+    for (int i = 0; i < 2; ++i) {
+        u = std::clamp(u + (radius - Body::Length(lever)) / scale, 0.0f, BladeM);
+        lever = point(u);
+    }
+    if (!(Body::Dot(lever, to_mouth) > 0.0f)) return {};
+    return Body::FromTo(lever, to_mouth);
+}
+
 // The guide's capture and release (s).
 inline constexpr float GuideEaseS = 0.12f;
 
@@ -313,8 +360,7 @@ struct HeldSwordGuide {
             } else {
                 // Guide the point on the steel that belongs at the rim. Blending the hilt
                 // positions instead sweeps that point through an arc, away from the opening.
-                const float u = BladeM - std::clamp(depth, 0.0f, BladeM);
-                const Vec3 pivot = Vec3{Bend(u), -(SeatY + u), 0} * scale;
+                const Vec3 pivot = RimPivot(depth, scale);
                 const Vec3 lever = Body::Rotate(tracked.q, pivot);
                 const Vec3 contact = Body::Lerp(tracked.t + lever,
                     fitted.t + Body::Rotate(fitted.q, pivot), capture);

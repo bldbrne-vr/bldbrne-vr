@@ -22,6 +22,7 @@ void CoopTick(u8* chr);
 // camera stays).
 [[nodiscard]] bool CoopInSession();
 Coop::HunterRoutes CoopHunterRoutes(s64 now);
+void CoopVialGlow(u32 hunter, u64 endpoint, s64 route_since, s64 now, bool delayed_cut);
 
 // A throw as the VR player threw it (bloodborne_quickitems.cpp). The game's netcode has the
 // other players' games make the projectile again from the thrower's hunter, with the game's own
@@ -43,6 +44,7 @@ void CoopSetOurHandle(u32 handle);
 struct CoopHeldItem {
     u8* chr;
     s32 goods;
+    u8 peer_slot; // stable even when another player puts an item away
 };
 int CoopRemoteHeld(CoopHeldItem* out, int max);
 // One of our features wrote an enemy's health down itself (the Amygdalan Arm's latch): the other

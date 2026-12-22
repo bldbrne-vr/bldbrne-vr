@@ -8,6 +8,9 @@
 
 #pragma once
 
+#include <cstddef>
+#include <optional>
+
 #include "common/types.h"
 
 // Bloodborne (v1.09 eboot) instant item pickups in VR (vr.ini pickup_instant, default 1; env
@@ -37,8 +40,29 @@
 // own lists, read on its thread) when they change, to find items to test with.
 namespace VR::Bloodborne {
 
-// OnEbootLoaded (VR enabled; before guest threads exist): checks and patches. Logs one line.
+// OnEbootLoaded (VR, or opt-in shared items on flat): checks and patches.
 void InstallPickup(VAddr base, u64 size);
+
+// Receive thread queues a bounded notice. Only the native item checker can act on it.
+bool SharedPickupPacket(u32 addr, u16 port, const u8* data, std::size_t size);
+
+// Private copied-save trial. Initialize after native/soft-save recovery.
+bool PickupTrialActive();
+
+// Read-only seamless state for the item checker and the main-thread boss trial.
+enum class PickupWorld { Unknown, Host, Guest, Home };
+PickupWorld SharedPickupWorld(u64 room, bool personal_treasure = false);
+struct KeyFight {
+    u64 clears{};
+    bool fighting{}, defeated{};
+    u32 event{};
+};
+std::optional<KeyFight> GuestKeyFight(u64 room, u32 watching);
+u8* GuestTreasureBlock(u32 flag);
+bool ReturningToTitle();
+std::optional<bool> SharedPickupFlag(u32 flag);
+std::optional<bool> EquipmentPickupFlag(u32 map, u32 flag);
+const u8* SharedPickupBlock(u32 flag);
 
 // Pickups granted without the animation this session (logs, tests).
 [[nodiscard]] u32 InstantPickups();

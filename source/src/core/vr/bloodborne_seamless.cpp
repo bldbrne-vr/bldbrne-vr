@@ -58,15 +58,31 @@
 #include "core/libraries/network/sockets.h"
 #include "core/libraries/np/friends/friends_coop.h"
 #include "core/libraries/np/np_matching2/room_authority.h"
+#include "core/memory.h"
+#include "core/vr/coop_boss_ai.h"
 #include "core/vr/coop_disconnect.h"
 #include "core/vr/coop_down.h"
+#include "core/vr/coop_guest_return.h"
+#include "core/vr/coop_landing.h"
+#include "core/vr/coop_flat_assist.h"
+#include "core/vr/free_camera.h"
+#include "core/vr/loading_tips.h"
 #include "core/vr/coop_walls.h"
 #include "core/vr/coop_early_hello.h"
 #include "core/vr/bloodborne_evasion.h"
+#include "core/vr/bloodborne_givekit.h"
 #include "core/vr/bloodborne_heal.h"
+#include "core/vr/bloodborne_menu.h"
+#include "core/vr/bloodborne_vrtile.h"
+#include "core/vr/bloodborne_pickup.h"
+#include "core/vr/coop_cleric.h"
+#include "core/vr/coop_loot.h"
+#include "core/vr/coop_pickup.h"
 #include "core/vr/bloodborne_coop.h"
 #include "core/vr/visceral_clearance.h"
+#include "core/vr/coop_password.h"
 #include "core/vr/hook_util.h"
+#include "core/vr/bloodborne_lamps.h"
 #include "core/vr/lamp_travel.h"
 #include "core/vr/near_code.h"
 #include "core/vr/vr_session.h"
@@ -110,9 +126,7 @@ constexpr s64 KeptLatchNs = 60 * Second; // BlockClear2_1 to its last step: a fe
 // (up from 15)"); never sooner than ReviveAfterStepNs after the death step (its
 // body must have run on a dead player). Up with 30% of his HP ("when we get up, we should have 30%
 // of health"); after everyone fell, at the host's lamp, all of it (as the game's own death).
-constexpr s64 DownForNs = 16 * Second;
 constexpr s32 UpHpPercent = 30;
-constexpr s64 VialCutNs = 5 * Second; // a partner's Blood Vial into a downed hunter: up this much sooner
 constexpr s64 ReviveAfterStepNs = 1 * Second;
 constexpr s64 RepeatDeathNs = 3'500'000'000; // a death with no step of its own (same load)
 // Everyone down (the user, 2026-12-14: "If all players die, respawn back at the lamp and world and
@@ -128,6 +142,7 @@ enum Tag : int {
     StopStage, StopHelper, StopUpdate, StopFlow, StopTaskDtor, StopMatch, // CSMultiPlayMan::Stop
     CleanStage, CleanHelper, CleanUpdate, CleanMatch, DropTasks, // their cleanups
     EventText, // the game's multiplayer notes on screen (0x1BFFE80: text id, 0)
+    ReturnHome, // restore the visiting hunter's placement and character type
     TagCount
 };
 enum class Kind { Entry, Call, Jmp }; // Jmp: a tail call (a skip returns from its function)
@@ -167,6 +182,7 @@ constexpr std::array<Site, TagCount> Sites{{
     {0x13809E8, Kind::Jmp, {0xE9, 0x23, 0xE3, 0x23, 0x00}, 0x15BED10, "OnMatchingCheck: cleanup"},
     {0x1947207, Kind::Call, {0xE8, 0x24, 0xD6, 0x50, 0x00}, 0x1E54830, "stage task end: member tasks"},
     {0x1BFFE80, Kind::Entry, {0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48}, 0, "event text"},
+    {0x138A4A0, Kind::Entry, {0x55, 0x48, 0x89, 0xE5, 0x53, 0x50, 0x48, 0x8D, 0x05, 0x1B, 0x0C, 0x1B, 0x04, 0x48}, 0, "return to own world"},
 }};
 constexpr std::size_t Replayed = 6;
 
@@ -200,7 +216,10 @@ struct Death {
     bool step{};      // its death step ran (the reload's destination is picked)
     bool boss{};      // a boss fight when he died
     bool fall{};
-    s64 since{}, revive_at{}, wipe_since{};
+    bool unsupported{}; // failed footing check without a native fall flag
+    bool placed{}; // still down, waiting for the game to process the move off the death plane
+    CoopDown::ReviveTimer timer{};
+    s64 wipe_since{};
     s64 apart_since{}; // no living partner in this world to get up beside (his load, or gone)
     int tries{};
     bool told_wait{};
@@ -217,11 +236,13 @@ struct Spot {
     std::array<float, 4> pos{}, rot{};
 };
 Spot g_alive_spot{}, g_death_spot{};
-void ResetVials();
+void ResetVials(bool keep_receipts = false);
+void DeclineHeals();
+void DeclineEarlyVials();
 CoopVial::Queue<CoopVial::Heal, 3> g_heals;
-int TakeEarlyVials(s64 now);
+void ApplyEarlyVials(s64 now, bool reject = false);
 // Blood Vials given to us while down before our countdown began (the death step comes a few
-// seconds after 0 HP: mock vial1 12-14, a vial in that gap was lost): 5 s off each once it runs.
+// seconds after 0 HP: mock vial1 12-14, a vial in that gap was lost): apply once the countdown starts.
 int g_early_vials = 0;
 // Down, we saw everyone else down too (their words), at any moment since we fell: a trip of the
 // host's then is his reload after the wipe (up with all our HP), not a lamp of his (30%).
@@ -239,6 +260,7 @@ bool g_kick_told = false;
 VR::Coop::SeamlessParty g_party;
 bool g_session = false;
 bool g_latched = false;
+bool g_death_pair = false; // surviving pair, never enough to authorize boss clears
 bool g_no_latch = false; // a guest whose host left for his Dream: that session ends as in the game
 s64 g_unlatch_since = 0;
 bool g_keep_crossing = false; // paired stage update calls on the game thread
@@ -250,7 +272,8 @@ s64 g_load_end_ns = 0;
 // A lamp of the same map (the VR lamp menu's travel, Central Yharnam to the Great Bridge, run
 // 2026-12-13) is a load the loading flag is never seen up for: it was never counted, and the guest
 // never followed.
-u8* g_load_from = nullptr;
+// The player update also checks this marker before returning a declined vial.
+std::atomic<u8*> g_load_from{nullptr};
 s64 g_load_from_at = 0;
 bool g_reinsert_pending = false;
 s64 g_alive_since = 0;
@@ -258,9 +281,11 @@ u8 g_loads = 0;               // loads finished in this session (the host's coun
 std::atomic<bool> g_kept_flag{false}; // SeamlessKept(), any thread
 s64 g_keep_until = 0;                 // a kept load's tail (its Stop sites may come late)
 // The host's last word (receive thread writes under g_seen_mutex).
-VR::Coop::Follow g_host{};
-s64 g_host_at = 0;
-bool g_host_known = false;
+VR::Coop::HostTravel g_host;
+// Only a successful lamp action can tag the next kept stage transition.
+// The pending action and received announcement are under g_seen_mutex.
+VR::Coop::LampTrip g_lamp_pending{}, g_lamp_sent{}, g_lamp_received{};
+s64 g_lamp_at{}, g_lamp_sent_at{}, g_lamp_received_at{};
 // The guest's following.
 VR::Coop::GuestFollow g_follow{};
 // The room's host while we are a guest in his room, (addr << 16) | port in network order, from
@@ -273,6 +298,11 @@ std::atomic<u8> g_follow_seq{0};
 // Our room (the game's room authority, game thread, twice a second; 0 when in none): the host's
 // words carry it, a guest takes only those of the room he is in.
 std::atomic<u64> g_room_id{0};
+s64 g_last_regroup = 0;
+std::atomic<u64> g_regroup_room{0};
+std::atomic<s64> g_regroup_time{0};
+std::atomic<const char*> g_regroup_notice{nullptr};
+std::atomic<u64> g_guest_clears{};
 // A host's Dream trip: how many players we were (ours too), so his bell rings until all are back.
 int g_rejoin_party = 2;
 u64 g_rejoin_origin = 0; // lost Friends room, zero for a Dream trip
@@ -415,7 +445,6 @@ bool ReadTransform(u8* chr, Transform& t) {
     return !zero;
 }
 
-// A living partner's hunter in this world (a co-operator or the host, not an invader).
 // Us and our co-op partners here (hosts and guests, not invaders): a Dream trip's party.
 int CoopPlayers() {
     int players = 0;
@@ -426,18 +455,35 @@ int CoopPlayers() {
     return players;
 }
 
-u8* LivingPartner() {
+// Snapshot at most two live allies only when a placement is due. Don't keep
+// character pointers across a load or the two steps of a fall revival.
+struct Partners {
+    std::array<Transform, 2> hunters{};
+    unsigned count{};
+    bool host{};
+};
+
+Partners LivingPartners() {
+    Partners out{};
     u8* const main = MainPlayer();
-    u8* found = nullptr;
     ForEachPlayer([&](u8* chr) {
+        if (chr == main || out.count == out.hunters.size())
+            return;
         const s32 type = Read<s32>(chr + 0x78);
+        if (type != 0 && type != 1)
+            return;
         u8* const control = Read<u8*>(chr + 0x58);
-        if (found == nullptr && chr != main && (type == 0 || type == 1) && ChrHp(chr) > 0 &&
-            Plausible(control) && (Read<u16>(control + 0x114) & 1) == 0) {
-            found = chr;
+        if (!Plausible(control) || (Read<u16>(control + 0x114) & 1) || ChrHp(chr) <= 0 ||
+            !ReadTransform(chr, out.hunters[out.count]))
+            return;
+        if (type == 0) {
+            out.host = true;
+            if (out.count)
+                std::swap(out.hunters[0], out.hunters[out.count]);
         }
+        ++out.count;
     });
-    return found;
+    return out;
 }
 
 void StashSnapshot() {
@@ -502,64 +548,35 @@ void WarpTo(u8* g, u8* chr, u64 warp, const Transform& at) {
     chr[0x1E1] |= 2; // (the warp's own "warped" bit, as every other warp of ours)
 }
 
-// After a far warp his game has no floor loaded there yet (soak xlamp3: he fell and died at
-// once): held at the host's spot, warped there again every tick, until this time.
-s64 g_pin_until = 0;
-constexpr s64 PinNs = 3'000'000'000;
-
-// After a rejoin summon the guest stands where his own sign was (his nearest lit lamp, maybe far
-// from the host's): beside the host, as a death's revive puts him. Returns how far apart they
-// were (-1: unknown).
-u32 CurrentMap();
-float JoinPartner(bool warp_far, bool& warped) {
-    warped = false;
-    u8* const g = GameMan();
-    u8* const chr = MainPlayer();
-    Transform me{}, them{};
-    if (!Plausible(g) || g[0x08] != 0 || !ReadTransform(chr, me) || !ReadTransform(LivingPartner(), them)) {
-        return -1.0f;
+bool LandingFloor(float x, float y, float z, float& ground) {
+    Body::Vec3 normal{};
+    float t{};
+    constexpr float radius = 0.08f;
+    if (SweepMapSphere({x, y + 0.7f, z}, {x, y - 0.7f, z}, radius, normal, t) !=
+            MapSweep::Hit || t <= 0 || normal.y < 0.8f) {
+        return false;
     }
-    const float dx = me.pos[0] - them.pos[0], dy = me.pos[1] - them.pos[1], dz = me.pos[2] - them.pos[2];
-    const float apart = std::sqrt(dx * dx + dy * dy + dz * dz);
-    u8* const vtable = Read<u8*>(chr);
-    const u64 warp = Plausible(vtable) ? Read<u64>(vtable + 0x5F8) : 0;
-    // (Only within our loaded map: another map is FollowTick's load.)
-    bool same_map = false;
-    {
-        std::lock_guard lock(g_seen_mutex);
-        same_map = g_host_known && g_host.map == CurrentMap();
-    }
-    if (warp_far && same_map && apart > 30.0f && warp > reinterpret_cast<u64>(g_base) &&
-        warp - reinterpret_cast<u64>(g_base) < 0x5700000) {
-        WarpTo(g, chr, warp, them);
-        g_pin_until = NowNs() + PinNs;
-        warped = true;
-    }
-    return apart;
+    ground = y + 0.7f - 1.4f * t - radius;
+    return true;
 }
 
-void PinTick(s64 now) {
-    if (g_pin_until == 0) {
-        return;
-    }
-    u8* const g = GameMan();
-    u8* const chr = MainPlayer();
-    Transform them{};
-    u8* const vtable = Plausible(chr) ? Read<u8*>(chr) : nullptr;
-    const u64 warp = Plausible(vtable) ? Read<u64>(vtable + 0x5F8) : 0;
-    if (now >= g_pin_until || !Plausible(g) || g[0x08] != 0 || !MainAlive() ||
-        !ReadTransform(LivingPartner(), them) || warp <= reinterpret_cast<u64>(g_base) ||
-        warp - reinterpret_cast<u64>(g_base) >= 0x5700000) {
-        g_pin_until = 0;
-        LOG_INFO(Core, "VR seamless: the hold at the host's spot ends");
-        return;
-    }
-    WarpTo(g, chr, warp, them);
+template <bool Travel = false>
+bool LandingNear(CoopLanding::Position& pos, const CoopLanding::Position* occupied = nullptr) {
+    const Body::Vec3 partner{pos[0], pos[1] + 0.9f, pos[2]};
+    const auto clear = [&](float x, float y, float z) {
+        return MapSpherePathClear(partner, {x, y + 0.9f, z}, 0.28f) &&
+               MapSpherePathClear({x, y + 0.36f, z}, {x, y + 1.55f, z}, 0.28f);
+    };
+    // Prefer opposite sides when both guests arrive together, even before
+    // the other guest's position has reached this client.
+    return CoopLanding::Find(pos, LandingFloor, clear, occupied,
+                             (g_party.roster.local_member & 1) != 0, Travel);
 }
 
 // The local-player steps of the game's event revive 0x13CBAD0 without its Stop (BBSC
 // BbscRespawnInPlace, its order and fields), beside a living partner (or where he lies).
-bool Revive(const char* why, s32 hp_percent = UpHpPercent) {
+bool Revive(const char* why, const Partners& partners,
+            const CoopLanding::Position* destination = nullptr) {
     u8* const g = GameMan();
     if (!Plausible(g) || g[0x08] != 0 || !Plausible(Read<u8*>(g_base + LuaEventManRva))) {
         return false; // a load or the title under way
@@ -572,16 +589,41 @@ bool Revive(const char* why, s32 hp_percent = UpHpPercent) {
         (Read<u64>(control + 0x280) == 0 && Read<u64>(control + 0x80) == 0)) {
         return false; // not a physical character (the revive's own guard)
     }
+    // The Great Bridge death plane leaves GameMan +0x1523 clear. Reusing the
+    // last living transform there revives the guest inside the kill volume.
+    if (!g_death.placed || g_death.wipe) {
+        const bool native_fall = g_death.fall && !g_death.unsupported;
+        g_death.fall = CoopLanding::NeedsPartner(g_death.wipe, native_fall, g_death_spot.valid,
+                                                 g_death_spot.pos, LandingFloor);
+        g_death.unsupported = g_death.fall && !native_fall;
+    }
     Transform at{};
     const char* where = "beside his partner";
-    if (!g_death.fall && g_death_spot.valid) {
-        at.pos = g_death_spot.pos; // where he died (his last place standing alive)
+    if (destination) {
+        // The native selector has already prepared the warp for the new map.
+        at.pos = *destination;
+        where = "loading beside the host";
+    } else if (g_death.fall) {
+        if (!CoopLanding::BesidePartner(at, partners.hunters, partners.count, LandingNear<true>)) {
+            // An airborne last sample is not itself a landing. Only use nearby
+            // verified footing, never the unsupported point or an explicit fall.
+            if (!g_death.unsupported || !g_death_spot.valid)
+                return false;
+            at.pos = g_death_spot.pos;
+            at.rot = g_death_spot.rot;
+            if (!LandingNear<true>(at.pos))
+                return false;
+            where = "on checked ground near his last position";
+        }
+    } else if (g_death_spot.valid) {
+        at.pos = g_death_spot.pos;
         at.rot = g_death_spot.rot;
         where = "where he died";
-    } else if (!ReadTransform(LivingPartner(), at)) {
-        if (g_death.fall || !ReadTransform(chr, at)) {
-            return false; // (a fall: no floor where he lies)
-        }
+    } else if (partners.count) {
+        at = partners.hunters[0];
+    } else {
+        if (!ReadTransform(chr, at))
+            return false;
         where = "where he fell";
     }
     u8* const vtable = Read<u8*>(chr);
@@ -590,9 +632,28 @@ bool Revive(const char* why, s32 hp_percent = UpHpPercent) {
     if (!InEboot(warp) || !InEboot(reset)) {
         return false;
     }
+    if (g_death.fall) {
+        if (!g_death.placed) {
+            // The game can still kill a hunter on the first update after leaving
+            // the death plane. Move while down, then recheck before restoring HP.
+            WarpTo(g, chr, warp, at);
+            g_death.placed = true;
+            return false;
+        }
+        Transform landed{};
+        if (!ReadTransform(chr, landed) || !(std::abs(landed.pos[1] - at.pos[1]) < 1.5f) ||
+            !(std::abs(landed.pos[0] - at.pos[0]) < 1.5f) ||
+            !(std::abs(landed.pos[2] - at.pos[2]) < 1.5f)) {
+            // The move has not taken or the partner has left this level.
+            // Keep the hunter down and use the existing bounded retry.
+            g_death.placed = false;
+            return false;
+        }
+    }
     // 1. opacity and scale back; 2. the warp.
     Write<u64>(chr + 0x208, 0x3F8000003F800000ull);
-    WarpTo(g, chr, warp, at);
+    if (!destination)
+        WarpTo(g, chr, warp, at);
     // 3. out of the death animation.
     u8* const behaviour = Read<u8*>(mods + 0x30);
     if (Plausible(behaviour) && behaviour[0x384] != 0) {
@@ -602,9 +663,14 @@ bool Revive(const char* why, s32 hp_percent = UpHpPercent) {
     // 4. the state reset, full HP, the death flags, drawn again.
     using Reset = void(PS4_SYSV_ABI*)(u8*);
     reinterpret_cast<Reset>(reset)(chr);
+    // A death volume can leave gravity disabled until the next map load.
+    // Restore it once on the local hunter, after landing and before HP.
+    if (g_death.fall)
+        chr[0x1E1] = CoopLanding::AfterRevive(chr[0x1E1], true);
     if (u8* const data = ChrData(chr); Plausible(data)) {
         using SetHp = void(PS4_SYSV_ABI*)(u8*, s32);
         const s32 max_hp = Read<s32>(data + 0xFC);
+        const s32 hp_percent = destination && g_death.wipe_all ? 100 : UpHpPercent;
         reinterpret_cast<SetHp>(g_base + SetHpRva)(chr, std::max(1, max_hp * hp_percent / 100));
     }
     if (u8* const flags = Read<u8*>(control + 0x38); Plausible(flags)) {
@@ -618,7 +684,8 @@ bool Revive(const char* why, s32 hp_percent = UpHpPercent) {
     Write<u16>(control + 0x114, static_cast<u16>(Read<u16>(control + 0x114) & 0xFFFE));
     // 5. what the skipped reload resets: the death globals, the event state, the request 4
     //    (every later map change waits on it), flag 4000 (the death script's own "done" mark).
-    g[0x1520] = 0;
+    if (!destination)
+        g[0x1520] = 0;
     g[0x1522] = 0;
     g[0x1523] = 0;
     g[0x1524] = 0;
@@ -749,14 +816,39 @@ void PutTypeBack() {
     g_saved_type = -1;
 }
 
+VR::CoopDown::Transition g_transition;
+bool g_to_nightmare = false;
+
+void ApplyWorld(const char* why, u32 destination = 0);
+
 // The guest's load into the host's map at his place (BBSC RequestBbscSessionWarp): the forced
 // placement block, its setters, the selector, the summon reload phase 3, the load.
-bool FollowLoad(const VR::Coop::Follow& to) {
+bool FollowLoad(const VR::Coop::Follow& to, bool last_try, bool revive = false) {
     u8* const g = GameMan();
     if (!Plausible(g)) {
         return false;
     }
-    const std::array<float, 4> pos{to.x, to.y, to.z, 1.0f};
+    std::array<float, 4> pos{to.x, to.y, to.z, 1.0f};
+    // Use a checked offset when the destination is already streamed. On a
+    // different map only the native load can bring in the collision mesh.
+    if (CurrentMap() == to.map) {
+        const auto partners = LivingPartners();
+        const auto* other = partners.host && partners.count == 2 ? &partners.hunters[1].pos : nullptr;
+        if (!LandingNear<true>(pos, other)) {
+            // A streamed but obstructed destination is unsafe. Give the host
+            // time to move. For an unstreamed area the native load comes first.
+            Transform own{};
+            if (!ReadTransform(MainPlayer(), own))
+                return false;
+            const float dx = own.pos[0] - to.x, dy = own.pos[1] - to.y, dz = own.pos[2] - to.z;
+            const bool distant = dx * dx + dy * dy + dz * dz > 30.f * 30.f;
+            const auto fallback = CoopLanding::TravelFallback(pos, distant, last_try, LandingFloor);
+            if (fallback == CoopLanding::Fallback::Wait)
+                return false;
+            if (fallback == CoopLanding::Fallback::Host)
+                LOG_INFO(Core, "VR seamless: no clear ground beside the host: last try, his own spot");
+        }
+    }
     const std::array<float, 4> rot{0.0f, to.heading, 0.0f, 0.0f};
     Write<u32>(g + 0x14C4, to.map);
     std::memcpy(g + 0x14D0, pos.data(), 16);
@@ -768,6 +860,10 @@ bool FollowLoad(const VR::Coop::Follow& to) {
     reinterpret_cast<Setter>(g_base + SetPlaceMapRva)(g + 0x14C4);
     reinterpret_cast<Raise>(g_base + SetPlaceWarpRva)();
     using Select = bool(PS4_SYSV_ABI*)(u64, s32);
+    // The selector replaces the death step's choice. On timeout, let the
+    // game choose its normal respawn again.
+    if (revive)
+        g_death.step = false;
     const bool selected = reinterpret_cast<Select>(g_base + PickRespawnRva)(0, -1);
     if (!selected || Read<u32>(g + 0x0C) != to.map) {
         g[0x1520] = 0; // (no load follows: a leftover would send the next one there)
@@ -775,12 +871,25 @@ bool FollowLoad(const VR::Coop::Follow& to) {
                     Read<u32>(g + 0x0C), to.map);
         return false;
     }
+    // Never stand a guest back up in a death volume while waiting for a
+    // safe load. Only apply the host's world once the destination is accepted.
+    if (revive && !Revive(g_death.wipe_all ? "everyone was down" : "host travelled while down",
+                          {}, &pos)) {
+        g[0x1520] = 0;
+        return false;
+    }
+    ApplyWorld("before the follow load", to.map);
     if (u8* const rules = Read<u8*>(g_base + RulesRva); Plausible(rules)) {
         Write<s32>(rules + 0x84, 3);
     }
+    g_to_nightmare = (CurrentMap() >> 24) == 24 && (to.map >> 24) == 34;
+    if (g_latched && SessionState() == 6 && LocalType() == 1 && !g[0x1592])
+        GuestReturn::Arm({Read<u32>(g + 0x1490), to.map, Read<u32>(g + 0x1528)});
+    else
+        GuestReturn::Arm();
     KeepGuestType();
     LOG_INFO(Core, "VR seamless: following the host into map {:#x} at ({:.1f}, {:.1f}, {:.1f})",
-             to.map, to.x, to.y, to.z);
+             to.map, pos[0], pos[1], pos[2]);
     using Reload = void(PS4_SYSV_ABI*)();
     reinterpret_cast<Reload>(g_base + ReloadRva)();
     return true;
@@ -862,7 +971,7 @@ bool SharedArea(u32 map) {
     return area != 21 && area != 29; // (the Dream is each player's own; Chalice maps are shared ids)
 }
 
-void SendBlock(u32 map, u16 snap) {
+void SendBlock(u32 map, u16 snap, u8 sky) {
     std::array<u8, VR::Coop::WorldHeader + VR::Coop::ChunkGroups * VR::Coop::FlagGroupBytes> wire{};
     for (std::size_t first = 0; first < VR::Coop::BlockGroups; first += VR::Coop::ChunkGroups) {
         VR::Coop::WorldChunk c{map, snap, static_cast<u8>(first),
@@ -873,6 +982,9 @@ void SendBlock(u32 map, u16 snap) {
                 std::memcpy(c.groups[i].data(), g, VR::Coop::FlagGroupBytes);
                 c.present |= static_cast<u8>(1u << i);
             }
+        }
+        if (first + c.count == VR::Coop::BlockGroups) {
+            c.present |= static_cast<u8>(sky << 6);
         }
         if (const std::size_t n = VR::Coop::EncodeWorld(c, wire.data(), wire.size()); n != 0) {
             Libraries::Net::P2PSideSend(wire.data(), static_cast<u32>(n));
@@ -915,12 +1027,14 @@ void WorldSendTick(s64 now, int partners) {
         burst_until = now + 20 * Second; // a new partner needs every block before his next load
     }
     partners_seen = partners;
+    const u8* const global = map && SharedArea(map) ? FlagGroup(9) : nullptr;
+    const u8 sky = global ? VR::Coop::SkyCode(global[100]) : 0;
     const std::size_t per = std::min<std::size_t>(now < burst_until ? 4 : 1, blocks.size());
     for (std::size_t k = 0; k < per; ++k) {
-        SendBlock(blocks[next++ % blocks.size()], ++snap);
+        SendBlock(blocks[next++ % blocks.size()], ++snap, sky);
     }
     if (SharedArea(map)) {
-        SendBlock(map, ++snap);
+        SendBlock(map, ++snap, sky);
     }
     static u32 told = 0;
     if (told != map) {
@@ -935,6 +1049,7 @@ struct BlockSnap {
     u32 room{}; // (the host's room it came from: a snapshot never mixes chunks of two rooms)
     u16 snap{};
     u8 chunks{};
+    u8 sky{};
     u32 present{};
     std::array<std::array<u8, VR::Coop::FlagGroupBytes>, VR::Coop::BlockGroups> groups{};
     s64 at{};
@@ -942,17 +1057,25 @@ struct BlockSnap {
 std::mutex g_world_mutex;
 std::map<u32, BlockSnap> g_world_assembling, g_world_ready;
 
-void WorldChunkIn(const VR::Coop::WorldChunk& c, s64 now) {
+// Only the network thread publishes. Consume on the game thread, never in
+// the packet handler. A follow load also checks the latest complete snapshot.
+VR::Coop::HostSky g_sky;
+std::atomic<bool> g_sky_pending{false};
+
+void WorldChunkIn(const VR::Coop::WorldChunk& c, s64 now, u64 from, u64 room) {
     std::lock_guard lock(g_world_mutex);
+    // ForgetSession may have cleared the tables while we waited for the lock.
+    if (from != g_host_ep.load() || room != g_room_id.load() || !SharedArea(c.map))
+        return;
     // (A late chunk of an older snapshot neither replaces a newer whole one nor breaks the one
     // being put together. A whole one past ApplyWorld's 120 s no longer counts: the 16-bit
     // number may have wrapped since.)
     if (const auto ready = g_world_ready.find(c.map); ready != g_world_ready.end() && ready->second.room == c.room &&
-        now - ready->second.at <= 120 * Second && !VR::Coop::NewerSnap(c.snap, ready->second.snap)) {
+        now - ready->second.at <= VR::Coop::WorldHistoryNs && !VR::Coop::NewerSnap(c.snap, ready->second.snap)) {
         return;
     }
     BlockSnap& a = g_world_assembling[c.map];
-    const bool stale = now - a.at > 120 * Second || a.room != c.room; // (long unfinished, or another room's)
+    const bool stale = now - a.at > VR::Coop::WorldHistoryNs || a.room != c.room;
     if (a.chunks != 0 && !stale && a.snap != c.snap && !VR::Coop::NewerSnap(c.snap, a.snap)) {
         return;
     }
@@ -968,15 +1091,52 @@ void WorldChunkIn(const VR::Coop::WorldChunk& c, s64 now) {
             a.present |= 1u << (c.first + i);
         }
     }
+    if (c.first + c.count == VR::Coop::BlockGroups && c.count == 6) {
+        a.sky = c.present >> 6;
+    }
     a.chunks |= static_cast<u8>(1u << (c.first / VR::Coop::ChunkGroups));
     if (a.chunks == (1u << VR::Coop::BlockChunks) - 1) {
         a.at = now;
+        if (g_sky.Observe(a.room, a.snap, a.sky, now))
+            g_sky_pending.store(true, std::memory_order_release);
         g_world_ready[c.map] = a;
         g_world_assembling.erase(c.map);
     }
 }
 
-void ApplyWorld(const char* why) {
+// Under g_world_mutex. The live flag table belongs to the host only
+// while GameMan holds our own world's separate save snapshot.
+void ApplySky(s64 now, u32 room) {
+    if (const u8 sky = g_sky.ForRoom(room, now)) {
+        if (u8* const global = FlagGroup(9)) {
+            global[100] = VR::Coop::WithSky(global[100], sky);
+            if (g_sky.TakeRise())
+                g_transition.Queue(sky == 2 ? VR::CoopDown::Kind::Nightfall
+                                           : VR::CoopDown::Kind::BloodMoon, now);
+        }
+    }
+}
+
+void SkyTick(s64 now) {
+    if (!g_sky_pending.load(std::memory_order_acquire) ||
+        SessionState() != 6 || LocalType() != 1 || Loading() || !MainAlive() ||
+        ReturningToTitle())
+        return;
+    const u32 map = CurrentMap();
+    if (!map || !SharedArea(map))
+        return;
+    u8* const gm = GameMan();
+    if (!Plausible(gm) || gm[0x1592] != 0)
+        return;
+    std::lock_guard lock(g_world_mutex);
+    g_sky_pending.store(false, std::memory_order_relaxed);
+    // Amelia's night event watches these flags while the map is running.
+    // Leave the Blood Moon to the next load, after Rom's cinematic.
+    if (g_sky.sky == 2)
+        ApplySky(now, static_cast<u32>(g_room_id.load()));
+}
+
+void ApplyWorld(const char* why, u32 destination) {
     // (Only in the host's world: GameMan +0x1592 is 0 there, as StashSnapshot reads it. In his own
     // world these flags would go into his own save.)
     u8* const gm = GameMan();
@@ -988,7 +1148,7 @@ void ApplyWorld(const char* why) {
     std::lock_guard lock(g_world_mutex);
     const u32 room = static_cast<u32>(g_room_id.load(std::memory_order_relaxed));
     for (const auto& [map, s] : g_world_ready) {
-        if (now - s.at > 120 * Second || !SharedArea(map) || s.room != room) {
+        if (now - s.at > VR::Coop::WorldHistoryNs || !SharedArea(map) || s.room != room) {
             continue; // (old, the Dream's or a Chalice's, or of a room before this one)
         }
         ++blocks;
@@ -1004,6 +1164,12 @@ void ApplyWorld(const char* why) {
             }
         }
     }
+    // Yahar'gul checks the Blood Moon once when its door events start.
+    // At character creation the current hunter may not have a map yet.
+    if (!destination)
+        destination = Read<u32>(gm + 0x0C);
+    if (destination && SharedArea(destination))
+        ApplySky(now, room);
     LOG_INFO(Core, "VR seamless: the host's world state written here ({}): {} blocks, {} flag groups, "
                    "{} of them different from ours",
              why, blocks, groups, changed);
@@ -1033,7 +1199,7 @@ void GuardHeadCount(s32 type) {
                 coop, guests, guests);
 }
 
-bool Together();
+bool Together(bool death_pair = false);
 bool CanKeepSession(s64 now);
 
 // The death step began: keep this death if a partner is up in this world. (Not the side channel
@@ -1054,10 +1220,12 @@ void OnDeathStep(bool ghost, s64 now) {
     u8* const g = GameMan();
     g_death.kept = true;
     g_death.step = true;
-    g_death.since = g_death.since != 0 ? g_death.since : now;
     g_death.boss = now - g_bar_seen_ns < 10 * Second || now - g_boss_failed_ns < 10 * Second;
+    g_death.unsupported = false;
     g_death.fall = Plausible(g) && g[0x1523] != 0;
-    g_death.revive_at = std::max(now + ReviveAfterStepNs, (g_dead_since != 0 ? g_dead_since : now) + DownForNs);
+    if (!g_death.wipe)
+        g_death.timer.Start(g_dead_since != 0 ? g_dead_since : now);
+    g_death.timer.Defer(now + ReviveAfterStepNs);
     g_kept_this_load = true;
     if (ghost) {
         StashSnapshot();
@@ -1070,9 +1238,11 @@ void OnDeathStep(bool ghost, s64 now) {
     LOG_INFO(Core, "VR seamless: death kept ({}{}{}): no reload, up again {}",
              ghost ? "guest" : "host", g_death.boss ? ", a boss fight: after the boss" : "",
              g_death.fall ? ", a fall" : "", g_death.fall ? "beside the partner" : "where he died");
-    Common::RenderDiagnostic::WriteCoop(g_death.boss ? "we died in a boss fight: down until the boss falls"
-                                        : g_death.fall ? "we fell to our death: up beside our partner in 16 s"
-                                                       : "we died: up where we fell in 16 s");
+    if (!g_death.wipe) {
+        Common::RenderDiagnostic::WriteCoop(g_death.boss ? "we died in a boss fight: down until the boss falls"
+            : fmt::format("death step: up {} in {:.1f} s", g_death.fall ? "beside our partner" : "where we fell",
+                          std::max<s64>(g_death.timer.until - now, 0) / 1e9));
+    }
 }
 
 // ---- Each player's own Hunter's Dream, and back together (step 3c) ----------------------------
@@ -1090,7 +1260,6 @@ constexpr s32 HostBell = 9000, GuestBell = 9005;
 constexpr u64 RemoveEffectRva = 0x17E1D90;
 constexpr std::array<u8, 14> RemoveEffectSig{0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x50};
 constexpr u64 GetEventFlagRva = 0x1399BF0; // (unused, flag) -> bool
-std::atomic<bool> g_host_to_dream{false}; // (receive thread: the host's dream word)
 bool g_rejoin = false, g_rejoin_host = false; // we left a kept session for the Dream
 // After a rejoin with no summon: until then, the next Dream exit may still bring us together.
 s64 g_rejoin_until = 0;
@@ -1464,11 +1633,12 @@ int LampLit(u32 lamp) {
 }
 
 // Together: a session of the game's own, every player of ours, and his hunter in our world.
-bool Together() {
+bool Together(bool death_pair) {
     const s32 state = SessionState();
     int players = 0;
     ForEachPlayer([&](u8*) { ++players; });
-    return (state == 3 || state == 6) && players >= 2 && g_active.load(std::memory_order_relaxed);
+    return (state == 3 || state == 6) && players >= 2 &&
+           (g_active.load(std::memory_order_relaxed) || death_pair);
 }
 
 void LampTravel(u32 lamp) {
@@ -1476,16 +1646,31 @@ void LampTravel(u32 lamp) {
     reinterpret_cast<Warp>(g_base + 0x13CDF30)(lamp);
 }
 
+namespace BossCombat {
+void Stop();
+}
+
 // A session over (or dropped for the host's Dream trip): what the next summon starts afresh. (The
 // Dream path once kept the old follow base: after the rejoin the guest never followed the host
 // into his other map, soak xlamp5.)
 void ForgetSession() {
+    BossCombat::Stop();
+    GuestReturn::Arm();
+    g_transition = {};
+    g_to_nightmare = false;
+    LoadingTips::pages.EndSession();
     ResetVials();
     g_party = {};
-    g_session = g_latched = false;
+    VR::CoopDown::SetTravel(false, false);
+    g_last_regroup = 0;
+    g_regroup_room.store(0);
+    g_regroup_time.store(0);
+    g_regroup_notice.store(nullptr);
+    g_session = g_latched = g_death_pair = false;
     g_kept_flag.store(false, std::memory_order_relaxed);
-    g_disconnect = {};
     g_expected_end = false;
+    g_lamp_sent_at = 0;
+    g_lamp_sent = {};
     g_follow = {};
     g_loads = 0;
     g_load_from = nullptr;
@@ -1496,9 +1681,15 @@ void ForgetSession() {
     g_room_id.store(0, std::memory_order_relaxed);
     {
         std::lock_guard lock(g_seen_mutex); // (the receive thread writes the host's word under it)
-        g_host_known = false;
+        g_disconnect = {};
+        g_lamp_received = {};
+        g_lamp_at = 0;
+        g_lamp_received_at = 0;
+        g_host.Clear();
     }
     std::lock_guard lock(g_world_mutex);
+    g_sky = {};
+    g_sky_pending.store(false);
     g_world_ready.clear();
     g_world_assembling.clear();
 }
@@ -1513,10 +1704,7 @@ bool LeftRejoinHunter() {
     }
     const auto* game = GameMan();
     const int slot = Plausible(game) ? Read<s32>(game + 0x1490) : -1;
-    const auto* event = Read<u8*>(g_base + EventManRva);
-    const auto* request = Plausible(event) ? Read<u8*>(event + 0x10) : nullptr;
-    // The game's return-to-title routine at 0x138BAF0 writes request 2. Death uses 4.
-    const bool to_title = Plausible(request) && Read<s32>(request + 8) == 2;
+    const bool to_title = ReturningToTitle();
     const auto login = Libraries::Np::Friends::LogoutCount();
     const bool signed_out = owner.known && owner.login != login;
     const bool same_hunter = owner.slot >= 0 && owner.slot == slot && !signed_out;
@@ -1524,14 +1712,13 @@ bool LeftRejoinHunter() {
         return false;
     }
     // The next DreamTick may be on another character, long after the title appears.
-    VR::CoopDown::SetRejoin(false);
+    LoadingTips::pages.Begin(0, false, false);
     ForgetSession();
     g_ring = 0;
     g_rejoin = g_rejoin_met = g_guest_to_dream = false;
     g_rejoin_origin = 0;
     g_exit_lamp = 0;
     g_ring_since = g_ring_next = 0;
-    g_host_to_dream.store(false);
     g_host_wait = {};
     g_no_latch = true;
     g_reinsert_pending = false;
@@ -1575,7 +1762,7 @@ void DreamTick(s64 now) {
     Libraries::Np::Friends::SetSeamlessRejoin(g_ring != 0, g_ring != 0 && CurrentMap() >> 24 == ChaliceArea,
                                           g_rejoin_origin);
     // A guest whose host went to his Dream: the session ends as in the game, then our own Dream.
-    if (g_host_to_dream.exchange(false) && state == 6 && Libraries::Np::Friends::Enabled()) {
+    if (g_host.TakeDream(g_party.roster.room) && state == 6 && Libraries::Np::Friends::Enabled()) {
         ForgetSession();   // (the game's own end goes through now)
         g_no_latch = true; // (not again until this session is over)
         g_rejoin = true;
@@ -1590,6 +1777,7 @@ void DreamTick(s64 now) {
         g_guest_to_dream = false;
         if (CurrentMap() >> 24 != 21) {
             LOG_INFO(Core, "VR seamless: home: on to our own Hunter's Dream");
+            LoadingTips::pages.ExpectGuestDream();
             LampTravel(DreamLamp);
             return;
         }
@@ -1599,18 +1787,27 @@ void DreamTick(s64 now) {
     while (Libraries::Np::Friends::TakeSeamlessNote(event, value)) {
         if (event == "drop") {
             // A partner saw our last session end as a drop: ring too, in our role in it.
-            if (value != 0 && static_cast<u64>(value) == g_last_room && now - g_last_end_at < DropNoteWindowNs &&
-                g_ring == 0 && !g_session && CurrentMap() >> 24 != 21 && Libraries::Np::Friends::Enabled()) {
+            const u64 room = static_cast<u64>(value);
+            const bool retained = g_session && !g_unlatch_since && !g_expected_end &&
+                                  g_disconnect.RecoverInPlace(room, now);
+            const bool ended = !g_session && room && room == g_last_room &&
+                               now - g_last_end_at < DropNoteWindowNs;
+            if ((retained || ended) && !g_ring && CurrentMap() >> 24 != 21 && Libraries::Np::Friends::Enabled()) {
+                const bool host = retained || g_last_host;
+                const int players = Libraries::Np::Friends::DisconnectPartySize(room, host);
+                if (players < 2)
+                    continue;
                 g_rejoin = true;
                 g_confirm_guests_at = 0;
                 g_host_wait = {};
-                g_rejoin_origin = g_last_room;
-                g_rejoin_host = g_last_host;
+                g_host_wait.retained_since = retained ? now : 0;
+                g_rejoin_origin = room;
+                g_rejoin_host = host;
                 g_rejoin_until = 0;
                 g_rejoin_since = now;
-                g_rejoin_party = std::max(Libraries::Np::Friends::DisconnectPartySize(g_last_room, g_last_host), 2);
-                g_rejoin_met = false;
-                g_ring = g_last_host ? HostBell : GuestBell;
+                g_rejoin_party = players;
+                g_rejoin_met = retained;
+                g_ring = host ? HostBell : GuestBell;
                 g_ring_since = 0;
                 LOG_INFO(Core, "VR seamless: our partner saw the link drop: we ring too");
                 Common::RenderDiagnostic::WriteCoop("our partner saw the co-op link drop: our bell rings too");
@@ -1692,16 +1889,18 @@ void DreamTick(s64 now) {
         if (recovering_host && now >= g_confirm_guests_at) {
             g_confirm_guests_at = now + Second / 2;
             const auto links = DirectRejoinLinks(now);
-            const auto presence = Libraries::Np::Friends::DisconnectPresence(g_rejoin_origin, links);
+            const auto presence = Libraries::Np::Friends::DisconnectPresence(g_rejoin_origin, links,
+                                                                             g_host_wait.retained_since);
             confirmed = g_host_wait.Observe(now, g_ring_since, links.room, presence.live,
                                             together && presence.complete);
         }
         if (together) {
             if (!g_rejoin_met) {
-                bool warped = false;
-                const float apart = JoinPartner(g_ring == GuestBell, warped);
-                LOG_INFO(Core, "VR seamless: together again ({:.1f} m apart{})", apart,
-                         warped ? ": we warp beside the host" : "");
+                // Wait for a fresh host update and settled collision data.
+                // The usual bounded follow handles both same- and cross-map rejoins.
+                if (g_ring == GuestBell)
+                    g_follow.rejoining = true;
+                LOG_INFO(Core, "VR seamless: together again");
                 Common::RenderDiagnostic::WriteCoop(g_rejoin_origin ? "together again after the drop"
                                                                     : "together again after the Hunter's Dream");
                 g_rejoin_met = true;
@@ -1728,6 +1927,10 @@ void DreamTick(s64 now) {
         if (g_ring_since == 0) {
             g_ring_since = now;
             g_ring_next = 0;
+            // The guest's first drop notice may itself have been lost during
+            // the outage. Repeat it once at the actual start of the search.
+            if (g_ring == GuestBell && g_rejoin_origin && !g_session)
+                Libraries::Np::Friends::SendSeamlessNote("drop", static_cast<s64>(g_rejoin_origin));
             LOG_INFO(Core, "VR seamless: our {} rings by itself", g_ring == HostBell ? "Beckoning Bell" : "Small Resonant Bell");
             Common::RenderDiagnostic::WriteCoop(fmt::format("our {} rings by itself every 10 s for up to 10 minutes",
                                                             g_ring == HostBell ? "Beckoning Bell" : "Small Resonant Bell"));
@@ -1792,6 +1995,9 @@ void PS4_SYSV_ABI Decide(int tag, u64 arg) {
             }
             return;
         }
+        if (type == 1 && (CoopPickup::trial.Armed() || CoopPickup::trial.LauncherBacked()) &&
+            VR::GetSettings().coop_shared_boss_progression)
+            g_guest_clears.fetch_add(1);
         g_kept_until = now + KeptLatchNs;
         g_unlock_until = now + UnlockNs;
         g_unlock_guest = type == 1;
@@ -1856,6 +2062,23 @@ void PS4_SYSV_ABI Decide(int tag, u64 arg) {
         return;
     case ReloadSolo:
     case ReloadGhost:
+        // Common event 9421 selects the prison before the host's death reload.
+        // Let that exact native trip proceed, preserving the session as on a wipe.
+        if (tag == ReloadSolo && g_death.kept && active && type == 0 && !g_death.boss &&
+            !g_death.fall && SessionState() == 3 && (CurrentMap() >> 24) != 28) {
+            u8* const gm = GameMan();
+            const u8* const flags = FlagGroup(9);
+            if (Plausible(gm) && Read<u32>(gm + 0x1528) == 2802959 &&
+                Read<u32>(gm + 0x0C) == 0x1c000000 && flags && !(flags[52] & 1) &&
+                !(flags[100] & 0x20)) {
+                g_death = {};
+                g_dead_since = now + 3600 * Second;
+                VR::CoopDown::Clear();
+                g_vanilla_reload = false;
+                LOG_INFO(Core, "VR seamless: following the host's native prison trip");
+                return;
+            }
+        }
         if (g_death.kept) {
             g_skip[tag] = 1;
             LOG_INFO(Core, "VR seamless: the death step's reload skipped");
@@ -1868,7 +2091,8 @@ void PS4_SYSV_ABI Decide(int tag, u64 arg) {
     case HostDead:
     case HostDead1:
         // (Down ourselves, kept: everyone down, and the host's reload takes us along.)
-        if (active && type == 1 && (MainAlive() || g_death.kept || g_dead_since != 0)) {
+        if ((active || (g_latched && g_death_pair)) && type == 1 &&
+            (MainAlive() || g_death.kept || g_dead_since != 0)) {
             g_skip[tag] = 1;
             ArmDeathUnlock(now); // (the host's death marked our slots leaving)
             if (!g_host_dead_told) {
@@ -1885,7 +2109,7 @@ void PS4_SYSV_ABI Decide(int tag, u64 arg) {
     case KickTwin:
     case KickLeaving:
         // (Nobody else up too: the wipe keeps the session, DeathTick.)
-        if (active && Together()) {
+        if (Together(g_latched && g_death_pair)) {
             g_skip[tag] = 1;
             if (!g_kick_told) {
                 g_kick_told = true;
@@ -1893,10 +2117,32 @@ void PS4_SYSV_ABI Decide(int tag, u64 arg) {
             }
         }
         return;
+    case ReturnHome: {
+        // A guest timing out after lamp travel can send BOTH survivors through
+        // the visitor's return routine. It arms forced placement (+0x1520)
+        // before picking the map, then restores the visiting hunter's old type.
+        if (!g_latched || g_expected_end || g_unlatch_since || ReturningToTitle())
+            return;
+        const auto* g = GameMan();
+        if (!Plausible(g))
+            return;
+        const auto state = SessionState();
+        if (type == 0 && VR::Coop::InvalidHostReturn(state, g[0x1592] != 0, Read<u32>(g + 0x14F0))) {
+            g_skip[tag] = 1;
+            LOG_INFO(Core, "VR seamless: ignored a guest return without a destination on the host");
+        } else if (type == 1 && state == 6 && !g[0x1592] && g_death_pair && !g_vanilla_reload &&
+                   g_follow.have_base && !g_follow.loading_map && !Loading() && CanKeepSession(now) &&
+                   g_party.roster.partner_count == 2 && !g_party.roster.local_owner) {
+            const auto map = CurrentMap();
+            std::lock_guard lock(g_seen_mutex);
+            if (g_host.StillTogether(g_party.roster.room, map, g_follow.followed, now))
+                g_skip[tag] = 1;
+        }
+        return;
+    }
     case StageEntry: {
-        // Hide the line during loads even if player updates stop here. Keep the bell.
-        VR::CoopDown::SetRejoin(false);
-        ResetVials();
+        // Clear passive notices before a load can suspend the player updates.
+        VR::CoopDown::SetTravel(false, false);
         if (Libraries::Np::Friends::Enabled() && LeftRejoinHunter()) {
             return;
         }
@@ -1909,8 +2155,22 @@ void PS4_SYSV_ABI Decide(int tag, u64 arg) {
         g_vanilla_reload = false;
         // (A Chalice Dungeon's layer to the next keeps it too: the same dungeon of the same glyph.)
         const bool keep = CanKeepSession(now);
-        g_keep_load = keep && !vanilla && area != 21 &&
-                      (area != ChaliceArea || CurrentMap() >> 24 == ChaliceArea);
+        g_keep_load = keep && !vanilla && VR::Coop::KeepTravel(to, CurrentMap());
+        if (!g_keep_load || type != 1)
+            GuestReturn::Arm();
+        {
+            std::lock_guard lock(g_seen_mutex);
+            g_lamp_sent = {};
+            g_lamp_sent_at = 0;
+            if (g_keep_load && type == 0 && g_lamp_at && now >= g_lamp_at &&
+                now - g_lamp_at <= 30 * Second &&
+                g_lamp_pending.Matches(g_room_id.load(), to & 0xffff0000u, 0)) {
+                g_lamp_sent = g_lamp_pending;
+                g_lamp_sent.load = static_cast<u8>(g_loads + 1);
+            }
+            g_lamp_at = 0;
+        }
+        ResetVials(g_keep_load);
         // From our own Dream into a Chalice Dungeon while a rejoin is on: our bell rings there, and
         // the partner's when he enters the same one (option A, the user 2026-12-12).
         if (!g_session && area == ChaliceArea && CurrentMap() >> 24 == 21 && Rejoining(now) && g_ring == 0) {
@@ -1931,7 +2191,13 @@ void PS4_SYSV_ABI Decide(int tag, u64 arg) {
         // (The automatic parts, the guest's own Dream and the bells that bring the two back, are
         // co-op with friends only, the user 2026-12-12: with the game's own online the session
         // ends as in the game.)
-        if (keep && area == 21 && SessionState() == 3 && type == 0 && Libraries::Np::Friends::Enabled()) {
+        // Keep the existing area-wide rejoin rule. Only the page selector
+        // distinguishes the Dream from the Workshop within that area.
+        const bool host_trip = keep && area == 21 && SessionState() == 3 && type == 0 &&
+                               Libraries::Np::Friends::Enabled();
+        LoadingTips::pages.Begin(to, host_trip || g_guest_to_dream, g_keep_load && !g_unlatch_since,
+                                 type == 1 && SessionState() == 6);
+        if (host_trip) {
             // The host to his Dream: the guest goes to his own (two words, one may be lost).
             Transform at{};
             ReadTransform(MainPlayer(), at);
@@ -1953,7 +2219,7 @@ void PS4_SYSV_ABI Decide(int tag, u64 arg) {
                      g_keep_load ? "the session is kept"
                      : !keep     ? "the party no longer supports a kept load"
                      : vanilla   ? "our death reload, the session ends as usual"
-                                 : "the Hunter's Dream or a Chalice Dungeon: the session ends");
+                                 : "not a shared destination: the session ends");
         }
         return;
     }
@@ -2122,9 +2388,9 @@ void WipeTick(s64 now, bool active) {
     bool known = false;
     {
         std::lock_guard lock(g_seen_mutex);
-        host = g_host;
-        host_at = g_host_at;
-        known = g_host_known;
+        host = g_host.last;
+        host_at = g_host.at;
+        known = g_host.Known(g_party.roster.room);
     }
     // (active: the party still holds him; while he loads his game has no body here: stress 12-14,
     // the host's reload taken for his leaving.)
@@ -2137,26 +2403,32 @@ void WipeTick(s64 now, bool active) {
     }
     // (His words come twice a second once he stands, the count of his kept loads one up.)
     if (!known || host.loads == g_death.wipe_loads || host.map == 0 || now - host_at > Second ||
-        now < g_death.revive_at) {
+        !g_death.timer.Ready(now)) {
         return;
     }
-    if (!Revive(g_death.wipe_all ? "everyone was down" : "the host made a trip while we were down",
-                g_death.wipe_all ? 100 : UpHpPercent)) {
-        g_death.revive_at = now + Second;
+    const bool last_try = ++g_death.tries >= VR::Coop::GuestFollow::MaxTries;
+    if (!FollowLoad(host, last_try, true)) {
+        g_death.timer.Defer(now + Second);
         return;
     }
-    // Starting a reload does not mean we arrived. Keep the trip outstanding
-    // through a refused load, a timeout, or arrival on the wrong map.
+    // A started load still needs a fresh arrival, even on the same map.
     g_follow.BeginWipe(g_death.wipe_loads, host.loads);
-    ApplyWorld("before the trip to the host's lamp");
-    g_follow.RequestLoad(host.map, now, FollowLoad(host));
-    if (!g_follow.loading_map) {
-        LOG_WARNING(Core, "VR seamless: everyone was down: the load to the host's lamp did not start");
-    } else {
-        LOG_INFO(Core, "VR seamless: everyone was down: up, and to the host at his lamp in {:#x}", host.map);
-    }
+    g_follow.RequestLoad(host.map, now, true);
     g_death = {};
     g_dead_since = 0;
+    g_step_ns = 0;
+    DeclineEarlyVials();
+}
+
+void ApplyReviveVial(s64 now, const CoopVial::Heal& heal) {
+    const s64 cut = g_death.timer.Cut(now);
+    if (cut > 0)
+        SeamlessVialApplied(heal, cut);
+    else
+        SeamlessVialRejected(heal, true);
+    Common::RenderDiagnostic::WriteCoop(fmt::format(
+        "received Blood Vial: {:.3f} s removed, {:.3f} s left", cut / 1e9,
+        std::max<s64>(g_death.timer.until - now, 0) / 1e9));
 }
 
 // Our own death, game thread: the watchdog, the wait, getting up, or the reload after all.
@@ -2169,14 +2441,17 @@ void DeathTick(s64 now) {
     }
     if (Loading()) {
         VR::CoopDown::Clear();
+        g_alive_spot = {};
+        g_death_spot = {};
         g_kept_this_load = false;
+        DeclineEarlyVials();
         g_death = {};
         g_dead_since = 0;
         g_host_dead_told = false;
         return;
     }
     const bool alive = MainAlive();
-    const bool active = g_active.load(std::memory_order_relaxed);
+    const bool active = g_active.load(std::memory_order_relaxed) || (g_latched && g_death_pair);
     // A loading partner has no body here. During a confirmed wipe, WipeTick
     // owns the timeout, but a lost room still ends the wait immediately.
     static s64 unseen_since = 0;
@@ -2187,7 +2462,7 @@ void DeathTick(s64 now) {
     }
     if (alive) {
         VR::CoopDown::Clear();
-        g_early_vials = 0;
+        DeclineEarlyVials();
         if (Transform t{}; ReadTransform(MainPlayer(), t)) {
             g_alive_spot = {true, t.pos, t.rot};
         }
@@ -2203,20 +2478,21 @@ void DeathTick(s64 now) {
         (g_latched && VR::Coop::WithinDeathGrace(now - unseen_since, g_death.wipe, confirming_wipe) &&
          CanKeepSession(now));
     if (g_dead_since == 0) {
-        g_heals.Clear(); // a living hunter's pending heal cannot survive their death
+        DeclineHeals(); // never convert a living heal into a revive
         g_dead_since = now;
         g_death_spot = g_alive_spot; // (his last place standing, before the death throws him)
         g_alive_spot = {};
         g_saw_all_down = false;
         std::lock_guard lock(g_seen_mutex);
-        g_dead_loads = g_host.loads;
+        g_dead_loads = g_host.Known(g_party.roster.room) ? g_host.last.loads : 0;
     }
     if (active && !g_life.any_alive) {
         g_saw_all_down = true;
     }
     if (!g_death.kept) {
         // A second death in this load gets no death step (the script runs once a load).
-        if (!g_kept_this_load || g_step_ns >= g_dead_since - 2 * Second || now - g_dead_since < RepeatDeathNs) {
+        if (!g_kept_this_load || (g_step_ns && g_step_ns >= g_dead_since - 2 * Second) ||
+            now - g_dead_since < RepeatDeathNs) {
             return;
         }
         // (No death step comes for it, so the game makes no reload of its own: with the partner
@@ -2242,11 +2518,11 @@ void DeathTick(s64 now) {
         }
         g_death = {};
         g_death.kept = true;
-        g_death.since = g_dead_since;
         g_death.boss = now - g_bar_seen_ns < 10 * Second || now - g_boss_failed_ns < 10 * Second;
         u8* const g = GameMan();
+        g_death.unsupported = false;
         g_death.fall = Plausible(g) && g[0x1523] != 0;
-        g_death.revive_at = g_dead_since + DownForNs;
+        g_death.timer.Start(g_dead_since);
         LOG_INFO(Core, "VR seamless: a repeat death in this load (no death step): kept, up again "
                        "{}{}", g_death.fall ? "beside the partner" : "where he died", g_death.boss ? " after the boss" : "");
         return;
@@ -2258,14 +2534,15 @@ void DeathTick(s64 now) {
         bool tripped = false;
         {
             std::lock_guard lock(g_seen_mutex);
-            tripped = g_host_known && g_host.loads != g_dead_loads;
+            tripped = g_host.Known(g_party.roster.room) && g_host.last.loads != g_dead_loads;
         }
         if (tripped) {
             g_death.wipe = true;
             g_death.wipe_all = g_saw_all_down;
             g_death.wipe_at = now;
             g_death.wipe_loads = g_dead_loads;
-            g_death.revive_at = 0;
+            g_death.timer.BeginWipe();
+            g_death.tries = 0;
             g_death.fall = false;
             LOG_INFO(Core, "VR seamless: down, and the host made a trip meanwhile: up and after him");
         }
@@ -2299,7 +2576,8 @@ void DeathTick(s64 now) {
             g_death.wipe = true;
             g_death.wipe_all = true;
             g_death.wipe_at = now;
-            g_death.revive_at = 0;
+            g_death.timer.BeginWipe();
+            g_death.tries = 0;
             g_death.fall = false; // (no floor needed where we lie: the load follows at once)
             g_death.wipe_loads = g_dead_loads; // (a trip of his since we fell: his reload already)
             LOG_INFO(Core, "VR seamless: everyone is down: waiting for the host's trip to his lamp "
@@ -2318,28 +2596,27 @@ void DeathTick(s64 now) {
             g_death.told_wait = true;
             LOG_INFO(Core, "VR seamless: down until the boss falls (a partner's bar is up)");
         }
-        g_death.revive_at = std::max(g_death.revive_at, now + 2 * Second);
+        if (g_early_vials)
+            ApplyEarlyVials(now, true);
+        g_death.timer.Defer(now + 2 * Second);
         return;
     }
-    if (const int early = TakeEarlyVials(now); early > 0) {
-        // (Vials given before our countdown began: their 5 s each, now that it runs.)
-        g_death.revive_at = std::max(g_death.revive_at - early * VialCutNs, g_step_ns + ReviveAfterStepNs);
-        LOG_INFO(Core, "VR seamless: {} Blood Vial(s) from our partner before the countdown: {:.1f} s left",
-                 early, std::max<s64>(g_death.revive_at - now, 0) / 1e9);
-    }
-    if (now < g_death.revive_at) {
-        VR::CoopDown::Set(VR::CoopDown::Kind::Up, g_death.revive_at);
+    if (g_early_vials)
+        ApplyEarlyVials(now);
+    // Publish zero even when early vials skipped the entire visible countdown.
+    VR::CoopDown::Set(VR::CoopDown::Kind::Up, g_death.timer.until);
+    if (!g_death.timer.Ready(now))
         return;
-    }
     // Up beside a living partner in this world only. His load: a while to come back. Gone from
     // this world (his own Dream, linked on by the friends relay): the reload, as the game makes.
-    if (LivingPartner() == nullptr) {
+    const auto partners = LivingPartners();
+    if (!partners.count) {
         if (g_death.apart_since == 0) {
             g_death.apart_since = now;
             LOG_INFO(Core, "VR seamless: down, no partner in this world to get up beside: waiting");
         }
         if (now - g_death.apart_since < 20 * Second) {
-            g_death.revive_at = now + Second;
+            g_death.timer.Defer(now + Second);
             return;
         }
         const bool step = g_death.step;
@@ -2349,9 +2626,14 @@ void DeathTick(s64 now) {
         return;
     }
     g_death.apart_since = 0;
-    if (!Revive(g_death.step ? "after the death step" : "after a repeat death")) {
-        g_death.revive_at = now + Second;
-        if (++g_death.tries >= 5) {
+    const bool placed = g_death.placed;
+    if (!Revive(g_death.step ? "after the death step" : "after a repeat death", partners)) {
+        if (!placed && g_death.placed) {
+            g_death.timer.Defer(now + 120'000'000);
+            return;
+        }
+        g_death.timer.Defer(now + Second);
+        if (++g_death.tries >= CoopLanding::ReviveAttempts(g_death.fall)) {
             const bool step = g_death.step;
             g_death = {};
             g_dead_since = now + 3600 * Second;
@@ -2359,8 +2641,12 @@ void DeathTick(s64 now) {
         }
         return;
     }
+    VR::CoopDown::Clear();
     g_death = {};
     g_dead_since = 0;
+    // A vial can get us up just one second after the script. Its timestamp must
+    // not suppress the watchdog if we immediately die again without a load.
+    g_step_ns = 0;
 }
 
 // Step 3 on the game thread: the latch, a load's end, the re-creation after it, the self-heal, the
@@ -2388,9 +2674,10 @@ void LoadsTick(s64 now, bool compatible) {
             const auto room = g_disconnect.party.room;
             const bool host = g_disconnect.party.local_owner;
             const bool dropped = g_disconnect.lost && !g_expected_end;
+            const bool expected = g_expected_end;
             ForgetSession();
             PutTypeBack();
-            g_last_room = room;
+            g_last_room = expected ? 0 : room;
             g_last_host = host;
             g_last_end_at = now;
             // (A rejoin that is not ringing, a lapsed one or a Dream trip's, no longer blocks a new
@@ -2400,7 +2687,7 @@ void LoadsTick(s64 now, bool compatible) {
             if (!dropped || busy || dream || !Libraries::Np::Friends::Enabled()) {
                 Common::RenderDiagnostic::WriteCoop(fmt::format(
                     "the co-op session ended, no rejoin: {}",
-                    !dropped ? (g_expected_end ? "an end of the game's own (boss, death, travel)"
+                    !dropped ? (expected ? "an end of the game's own (boss, death, travel)"
                                                : "the partner was heard until the end")
                     : busy   ? "a rejoin is already ringing"
                     : dream  ? "in the Hunter's Dream"
@@ -2440,10 +2727,11 @@ void LoadsTick(s64 now, bool compatible) {
     // stands where a kept load left the old one, or, should the new one reuse the old one's place
     // in memory, 20 s after a kept load began with nothing loading.
     u8* const main = MainPlayer();
-    const bool remade = g_load_from != nullptr && !loading && main != nullptr &&
-                        (main != g_load_from || now - g_load_from_at > 20 * Second);
+    const auto* load_from = g_load_from.load(std::memory_order_relaxed);
+    const bool remade = load_from && !loading && main &&
+                        (main != load_from || now - g_load_from_at > 20 * Second);
     if (loading != g_was_loading || remade) {
-        ResetVials();
+        ResetVials(g_session && !g_unlatch_since && !g_expected_end);
     }
     if ((g_was_loading && !loading) || remade) {
         g_load_end_ns = now;
@@ -2458,6 +2746,8 @@ void LoadsTick(s64 now, bool compatible) {
         VR::CoopDown::Clear();
         if (g_keep_load) {
             ++g_loads;
+            if (g_lamp_sent.room && g_lamp_sent.load == g_loads)
+                g_lamp_sent_at = now;
             g_keep_until = now + 10 * Second;
             LOG_INFO(Core, "VR seamless: kept load {} of this session is over ({})", g_loads,
                      g_was_loading ? "loading done" : "a new hunter of ours");
@@ -2526,6 +2816,11 @@ void FollowTick(s64 now, int partners) {
             const VR::Coop::Follow f{static_cast<u8>(g_follow_seq.fetch_add(1) + 1), g_loads, false, CurrentMap(),
                                      at.pos[0], at.pos[1], at.pos[2], 0.0f,
                                      static_cast<u32>(g_room_id.load(std::memory_order_relaxed))};
+            if (g_lamp_sent_at && now - g_lamp_sent_at < 90 * Second &&
+                g_lamp_sent.Matches(g_room_id.load(), f.map, f.loads)) {
+                const auto lamp = g_lamp_sent.Encode();
+                Libraries::Net::P2PSideSend(lamp.data(), static_cast<u32>(lamp.size()));
+            }
             const auto wire = VR::Coop::EncodeFollow(f);
             Libraries::Net::P2PSideSend(wire.data(), static_cast<u32>(wire.size()));
         }
@@ -2537,11 +2832,11 @@ void FollowTick(s64 now, int partners) {
     s64 host_at = 0;
     {
         std::lock_guard lock(g_seen_mutex);
-        if (!g_host_known) {
+        if (!g_host.Known(g_party.roster.room)) {
             return;
         }
-        host = g_host;
-        host_at = g_host_at;
+        host = g_host.last;
+        host_at = g_host.at;
     }
     if (now - host_at > 3 * Second) {
         return; // (he loads, or is gone)
@@ -2568,12 +2863,34 @@ void FollowTick(s64 now, int partners) {
     const bool alive = !Loading() && MainAlive();
     if (g_follow.loading_map != 0) {
         const u32 destination = g_follow.loading_map;
+        // The native load places both guests at the host. Separate them on
+        // the first loaded tick, before their remote bodies push one another.
+        // Never probe the old map, move someone already clear or repeat a warp.
+        if (alive && g_load_end_ns == now && now > g_follow.requested_at &&
+            host.loads == g_follow.trip && host.map == destination && CurrentMap() == destination) {
+            Transform own{};
+            CoopLanding::Position target{host.x, host.y, host.z, 1.f};
+            if (ReadTransform(MainPlayer(), own) && CoopLanding::Overlap(own.pos, target) &&
+                LandingNear<true>(target) && WarpTo(target))
+                LOG_INFO(Core, "VR seamless: separated from host on arrival");
+        }
         const bool settled = alive && now - g_alive_since >= 2 * Second;
         const auto arrival =
             g_follow.CheckArrival(now, g_load_end_ns, settled, settled ? CurrentMap() : 0);
         if (arrival == VR::Coop::GuestFollow::Arrival::Retry) {
             LOG_WARNING(Core, "VR seamless: follow: did not arrive in {:#x}: trying again", destination);
         } else if (arrival == VR::Coop::GuestFollow::Arrival::Ready) {
+            if (g_to_nightmare && (destination >> 24) == 34)
+                g_transition.Queue(VR::CoopDown::Kind::Nightmare, now);
+            g_to_nightmare = false;
+            bool lamp = false;
+            {
+                std::lock_guard lock(g_seen_mutex);
+                lamp = g_follow.AtHostLamp(g_lamp_received, g_lamp_received_at, g_room_id.load(),
+                                            host, destination, NowNs(), g_load_end_ns);
+            }
+            if (lamp && !BarUp() && !ReturningToTitle() && SessionState() == 6)
+                RefillGuestAtLamp(MainPlayer());
             LOG_INFO(Core, "VR seamless: followed the host into {:#x}", destination);
         }
         return;
@@ -2593,27 +2910,46 @@ void FollowTick(s64 now, int partners) {
         return;
     case Action::Exhausted:
         LOG_WARNING(Core, "VR seamless: follow: three tries failed, staying");
+        g_transition.Queue(VR::IsEnabled() ? VR::CoopDown::Kind::TravelFailed
+                                           : VR::CoopDown::Kind::TravelFailedFlat, now);
         return;
     case Action::Load:
-        ApplyWorld("before the follow load");
-        g_follow.RequestLoad(host.map, now, FollowLoad(host));
+        if (VR::CoopDown::TravelFailure(g_transition.kind))
+            g_transition = {};
+        g_follow.RequestLoad(host.map, now, FollowLoad(host, g_follow.LastTry()));
         return;
     case Action::Position: {
-        // The same map (a lamp of this one): no load, a warp to him when he is far. Done once we
-        // are near him or warped; our place unread, or the warp refused: again in 2 s.
+        // A different map must load at the native destination before its floor
+        // is available. Correct overlap or a distant sign once we can probe it.
         Transform own{};
         if (!ReadTransform(MainPlayer(), own)) {
             g_follow.PositionResult(false, now);
             return;
         }
         const float dx = own.pos[0] - host.x, dy = own.pos[1] - host.y, dz = own.pos[2] - host.z;
-        const bool distant = dx * dx + dy * dy + dz * dz > 30.0f * 30.0f;
-        if (distant && !WarpTo({host.x, host.y, host.z, 1.0f})) {
-            g_follow.PositionResult(false, now);
-            return;
-        }
-        if (distant) {
-            LOG_INFO(Core, "VR seamless: the host travelled in this map: warped beside him");
+        const float distance_sq = dx * dx + dy * dy + dz * dz;
+        auto allies = LivingPartners();
+        const auto* other = allies.host && allies.count == 2 ? &allies.hunters[1].pos : nullptr;
+        auto target = allies.hunters[0].pos;
+        const bool crowded = distance_sq < 3.f * 3.f && allies.host &&
+            (CoopLanding::Overlap(own.pos, target) || (other && CoopLanding::Overlap(own.pos, *other)));
+        if (distance_sq > 30.f * 30.f || crowded) {
+            if (allies.host && LandingNear<true>(target, other) && WarpTo(target)) {
+                LOG_INFO(Core, "VR seamless: arrived on checked ground beside the host");
+            } else if (crowded && g_follow.LastTry()) {
+                // Bodies pushed together on stairs or a bridge: already together.
+                LOG_INFO(Core, "VR seamless: no clear ground to step aside: staying beside the host");
+            } else {
+                const auto spot = allies.host ? allies.hunters[0].pos
+                                              : CoopLanding::Position{host.x, host.y, host.z, 1.f};
+                const auto fallback = CoopLanding::TravelFallback(
+                    spot, !crowded && g_follow.rejoining, allies.host && g_follow.LastTry(), LandingFloor);
+                if (fallback != CoopLanding::Fallback::Host || !WarpTo(spot)) {
+                    g_follow.PositionResult(false, now, fallback == CoopLanding::Fallback::Load);
+                    return;
+                }
+                LOG_INFO(Core, "VR seamless: no clear ground beside the host: warped onto his spot");
+            }
         }
         g_follow.PositionResult(true, now);
         return;
@@ -2909,6 +3245,8 @@ bool EmitSite(u64 base, u64 size, int tag, s32& displacement) {
     Hook::FlushCode(relay, 14);
     return true;
 }
+
+#include "bloodborne_boss_ai.inl"
 
 // VR_SEAMLESS_TEST_KILL=<s> (tests: the mock cannot fight a boss down): on the host, with a
 // partner here, the boss whose bar has been up this long gets 0 HP once (seamless on or off).
@@ -3229,15 +3567,18 @@ void TestTick(s64 now, int partners) {
 
 // ---- A Blood Vial for a specific room member ----------------------------------------------
 constexpr float GiveReachM = 4.0f;
+bool g_flat_vials = false;
 std::atomic<u32> g_vial_seq{0};
 struct VialWord {
     CoopVial::Gift gift{};
     u64 endpoint{};
     s64 at{};
+    int receipt_ms{-1}; // -1 gift, 0 heal receipt, positive timer cut
 };
+CoopVial::Receipts g_vial_receipts;
 CoopVial::Queue<VialWord, 16> g_vial_in;
 CoopVial::Inbox g_received; // game thread only; retain duplicate history over kept loads
-std::array<CoopVial::Heal, 3> g_early{};
+std::array<CoopVial::Heal, 4> g_early{};
 bool g_partner_published = false;
 s64 g_vial_since = 0;
 
@@ -3252,35 +3593,64 @@ CoopVial::Peer VialPeer(u64 endpoint, s64 at) {
 
 void ClearPartner() {
     if (g_partner_published) {
+        if (g_flat_vials) {
+            (void)FlatAssist::channel.Offer(0, NowNs());
+        }
         VR::CoopDown::SetPartner({});
         g_partner_published = false;
     }
 }
 
-void ResetVials() {
-    ClearPartner();
-    g_vial_since = NowNs();
-    g_vial_in.Clear();
-    g_heals.Clear();
-    g_early_vials = 0;
+// Only decline unconsumed gifts. Pop transfers ownership under the queue
+// lock, so a heal already taken by the player hook cannot also be refunded.
+void DeclineHeals() {
+    CoopVial::Heal h;
+    while (g_heals.Pop(h))
+        if (h.from == VialPeer(h.from.endpoint, h.at))
+            SeamlessVialRejected(h, false);
 }
 
-int TakeEarlyVials(s64 now) {
-    if (!g_early_vials) {
-        return 0;
+void DeclineEarlyVials() {
+    while (g_early_vials) {
+        const auto& h = g_early[--g_early_vials];
+        if (h.from == VialPeer(h.from.endpoint, h.at))
+            SeamlessVialRejected(h, true);
     }
+}
+
+void ResetVials(bool keep_receipts) {
+    ClearPartner();
+    if (g_flat_vials)
+        FlatAssist::channel.Cancel();
+    g_vial_since = NowNs();
+    if (keep_receipts) {
+        // VialInTick declines pre-load gifts through the usual duplicate filter.
+        DeclineHeals();
+        DeclineEarlyVials();
+    } else {
+        g_vial_in.Clear();
+        g_vial_receipts.Clear();
+        g_heals.Clear();
+        g_early_vials = 0;
+    }
+}
+
+void ApplyEarlyVials(s64 now, bool reject) {
     u8* const main = MainPlayer();
     const int count = g_early_vials;
     g_early_vials = 0;
-    if (!Plausible(main)) {
-        return 0;
-    }
-    int valid = 0;
+    if (!Plausible(main))
+        return;
     for (int i = 0; i < count; ++i) {
         const auto& h = g_early[i];
-        valid += h.Current(VialPeer(h.from.endpoint, h.at), main, Read<u32>(main + 8), now);
+        // Already accepted while fresh. A slow death script must not expire a gift.
+        if (!h.BelongsTo(VialPeer(h.from.endpoint, h.at), main, Read<u32>(main + 8)))
+            continue;
+        if (reject)
+            SeamlessVialRejected(h, true);
+        else
+            ApplyReviveVial(now, h);
     }
-    return valid;
 }
 
 bool PartnerDown(u8* chr) {
@@ -3288,12 +3658,21 @@ bool PartnerDown(u8* chr) {
     return ChrHp(chr) <= 0 || (Plausible(control) && (Read<u16>(control + 0x114) & 1) != 0);
 }
 
-// VR, every game update while together: the nearest partner's body for the vial's stab.
+// The flat prompt needs both the actor and that exact partner's recent death report.
+// A missing HP module or another player's death alone must never offer a vial.
+bool ReportedDown(const CoopVial::Peer& peer) {
+    std::lock_guard lock(g_seen_mutex);
+    return FlatAssist::ConfirmedDown(g_seen, peer.endpoint, peer.since, NowNs());
+}
+
+// VR tracks a body for the physical stab. Flat players can assist only a nearby downed hunter.
 void PartnerBodyTick(s64 now) {
-    // (Only while a vial in the hand asks: VictimCapsules walks his body; nothing otherwise.)
-    if (!VR::IsEnabled() ||
-        now - VR::CoopDown::g_partner_wanted.load(std::memory_order_relaxed) > Second ||
-        Loading() || !Together()) {
+    const bool flat = !VR::IsEnabled();
+    const bool wanted = flat
+        ? g_flat_vials && g_session && !g_unlatch_since && g_life.any_dead && !g_life.boss_up &&
+              !BarUp() && MainAlive() && FlatGameplayMenuClosed()
+        : now - VR::CoopDown::g_partner_wanted.load(std::memory_order_relaxed) <= Second;
+    if (!wanted || Loading() || !Together()) {
         ClearPartner();
         return;
     }
@@ -3304,11 +3683,13 @@ void PartnerBodyTick(s64 now) {
         return;
     }
     u8* best = nullptr;
-    float best_d2 = GiveReachM * GiveReachM;
+    const float reach = flat ? FlatAssist::ReachM : GiveReachM;
+    float best_d2 = reach * reach;
     Transform at{};
     ForEachPlayer([&](u8* chr) {
         Transform t{};
-        if (chr == main || !ReadTransform(chr, t)) {
+        if (chr == main || (flat && (!Plausible(ChrData(chr)) || !PartnerDown(chr))) ||
+            !ReadTransform(chr, t)) {
             return;
         }
         const float dx = t.pos[0] - own.pos[0], dy = t.pos[1] - own.pos[1], dz = t.pos[2] - own.pos[2];
@@ -3342,6 +3723,18 @@ void PartnerBodyTick(s64 now) {
     u8* const data = ChrData(best);
     body.full = !body.down && Plausible(data) && Read<s32>(data + 0xF8) >= Read<s32>(data + 0xFC);
     body.boss = body.down && (BarUp() || g_life.boss_up);
+    if (flat) {
+        if (!body.down || body.boss || !ReportedDown(body.peer)) {
+            ClearPartner();
+            return;
+        }
+        const u64 token = VR::CoopDown::SetPartner(body);
+        g_partner_published = true;
+        if (FlatAssist::channel.Offer(token, NowNs())) {
+            FlatAssist::channel.Finish(GiveFlatVial(g_base, main, token), NowNs());
+        }
+        return;
+    }
     std::array<GrabCamera::CollisionCapsule, 15> caps{};
     const std::size_t n = VictimCapsules(best, Body::Vec3{at.pos[0], at.pos[1], at.pos[2]}, 1.0f, caps);
     for (std::size_t i = 0; i < n && i < caps.size(); ++i) {
@@ -3370,6 +3763,7 @@ bool HealHereAsVial(u8* player) {
     u8* const mods = Plausible(player) ? Read<u8*>(player + 0x3B0) : nullptr;
     u8* const module = Plausible(mods) ? Read<u8*>(mods + 0x20) : nullptr;
     if (!Plausible(module) || Read<s32>(player + 0x490) != 0 ||
+        Read<s32>(module + 0xF8) >= Read<s32>(module + 0xFC) ||
         std::memcmp(g_base + UseGoodsRva, UseGoodsSig.data(), UseGoodsSig.size()) != 0) {
         return false;
     }
@@ -3381,66 +3775,233 @@ bool HealHereAsVial(u8* player) {
     return used;
 }
 
-// Game thread: the words for us. Down: 5 s off the countdown; up: the heal.
+// Game thread: the words for us. Down: shorten the countdown. Up: the heal.
+CoopVial::Debit VialOwner(u32 actor) {
+    const auto game = GameMan();
+    return {actor, Plausible(game) ? Read<s32>(game + 0x1490) : -1,
+            Libraries::Np::Friends::LogoutCount()};
+}
+
+bool ReturnVial(u8* player) {
+    static std::atomic<s64> check_after{};
+    const auto now = NowNs();
+    if (now < check_after.load(std::memory_order_relaxed))
+        return false;
+    if (!Plausible(player) || player != MainPlayer() || ChrHp(player) <= 0 ||
+        Read<s32>(player + 0x490) != 0 || ReturningToTitle())
+        return false;
+    const bool full = VialBagFull(g_base);
+    const auto sent = g_vial_receipts.TakeRefund(now, full);
+    if (full)
+        check_after.store(now + Second, std::memory_order_relaxed);
+    if (!sent.rejected_at)
+        return false;
+    const bool returned = sent.CanReturn(VialPeer(sent.peer.endpoint, sent.rejected_at),
+                                         VialOwner(Read<u32>(player + 8))) &&
+                          RefundPartnerVial(g_base, player);
+    Common::RenderDiagnostic::WriteCoop(returned ? "partner declined: Blood Vial returned"
+                                                 : "partner declined: could not restore Blood Vial");
+    return true;
+}
+
 void VialInTick(s64 now) {
+    if (g_vial_receipts.RefundReady() && !IsPlayerHookInstalled() && g_session &&
+        !g_unlatch_since && g_active.load(std::memory_order_relaxed) && !Loading() &&
+        !g_load_from.load(std::memory_order_relaxed))
+        ReturnVial(MainPlayer());
     VialWord w;
     for (int i = 0; i < 16 && g_vial_in.Pop(w); ++i) {
-        if (w.at < g_vial_since || now - w.at > CoopVial::LifetimeNs || Loading() ||
-            !g_active.load(std::memory_order_relaxed) || !g_session || g_unlatch_since) {
+        if (!g_session || g_unlatch_since) {
             continue;
         }
         const auto from = VialPeer(w.endpoint, w.at);
+        const bool unavailable = w.at < g_vial_since || now - w.at > CoopVial::LifetimeNs ||
+                                 Loading() || g_load_from.load(std::memory_order_relaxed) ||
+                                 !g_active.load(std::memory_order_relaxed);
+        if (w.receipt_ms >= 0) {
+            if (unavailable)
+                continue;
+            const auto sent = g_vial_receipts.Take(from, w.gift, w.at);
+            if (sent.hunter) {
+                CoopVialGlow(sent.hunter, from.endpoint, sent.route_since, now,
+                             sent.DelayedCut(w.at, w.receipt_ms));
+                Common::RenderDiagnostic::WriteCoop(w.receipt_ms
+                    ? fmt::format("partner confirmed Blood Vial: {} ms removed", w.receipt_ms)
+                    : "partner confirmed Blood Vial: healed");
+            }
+            continue;
+        }
         if (!g_received.Accept(from, w.gift, now)) {
             continue;
         }
-        u8* const main = MainPlayer();
+        u8* const main = unavailable ? nullptr : MainPlayer();
         if (!Plausible(main)) {
+            SeamlessVialRejected({from, w.at, nullptr, 0, w.gift.seq}, w.gift.down);
             continue;
         }
+        const CoopVial::Heal heal{from, w.at, main, Read<u32>(main + 8), w.gift.seq};
         const s32 hp = ChrHp(main);
         if (hp < 0 || w.gift.down != (hp == 0)) {
+            SeamlessVialRejected(heal, w.gift.down);
             continue; // A late countdown cut must never turn into a heal, or vice versa.
         }
-        const CoopVial::Heal heal{from, w.at, main, Read<u32>(main + 8)};
         if (w.gift.down) {
             if (g_death.wipe) {
+                SeamlessVialRejected(heal, true);
                 LOG_INFO(Core, "VR seamless: a Blood Vial from our partner while everyone is down: nothing to cut");
+                continue;
+            }
+            if (g_life.boss_up || ((!g_death.kept || g_death.boss) && BarUp())) {
+                SeamlessVialRejected(heal, true);
+                LOG_INFO(Core, "VR seamless: a Blood Vial from our partner in a boss fight: still down until the boss falls");
+                Common::RenderDiagnostic::WriteCoop("our partner gave us a Blood Vial in a boss fight: still down until the boss falls");
                 continue;
             }
             if (!g_death.kept) {
                 // (Our death step has not come yet: kept for the countdown once it runs.)
                 if (g_early_vials == static_cast<int>(g_early.size())) {
+                    SeamlessVialRejected(heal, true);
                     continue;
                 }
                 g_early[g_early_vials++] = heal;
-                LOG_INFO(Core, "VR seamless: a Blood Vial from our partner before our countdown: 5 s off once it runs");
-                Common::RenderDiagnostic::WriteCoop("our partner gave us a Blood Vial: up 5 s sooner");
+                LOG_INFO(Core, "VR seamless: a Blood Vial from our partner before our countdown: queued");
+                Common::RenderDiagnostic::WriteCoop("Blood Vial received before the countdown");
                 continue;
             }
-            if (g_life.boss_up || (g_death.boss && BarUp())) {
-                LOG_INFO(Core, "VR seamless: a Blood Vial from our partner in a boss fight: still down until the boss falls");
-                Common::RenderDiagnostic::WriteCoop("our partner gave us a Blood Vial in a boss fight: still down until the boss falls");
-                continue;
-            }
-            const s64 before = g_death.revive_at;
-            g_death.revive_at = std::max(g_death.revive_at - VialCutNs, g_step_ns + ReviveAfterStepNs);
-            VR::CoopDown::Set(VR::CoopDown::Kind::Up, g_death.revive_at);
-            LOG_INFO(Core, "VR seamless: a Blood Vial from our partner: up {:.1f} s sooner ({:.1f} s left)",
-                     (before - g_death.revive_at) / 1e9, std::max<s64>(g_death.revive_at - now, 0) / 1e9);
-            Common::RenderDiagnostic::WriteCoop("our partner gave us a Blood Vial: up 5 s sooner");
+            ApplyReviveVial(now, heal);
+            if (!g_death.wipe_since)
+                VR::CoopDown::Set(VR::CoopDown::Kind::Up, g_death.timer.until);
             continue;
         }
         if (IsPlayerHookInstalled()) {
-            if (g_heals.Push(heal)) {
+            if (g_heals.Push(heal, false)) {
                 Common::RenderDiagnostic::WriteCoop("our partner gave us a Blood Vial: heal queued");
+            } else {
+                SeamlessVialRejected(heal, false);
             }
         } else if (HealHereAsVial(main)) {
+            SeamlessVialApplied(heal);
             Common::RenderDiagnostic::WriteCoop("our partner gave us a Blood Vial: healed");
+        } else {
+            SeamlessVialRejected(heal, false);
         }
     }
 }
 
+// The stock Network menu edits a separate copy. Only import an actual change on Apply,
+// never a keyboard answer (the same keyboard is used for Chalice Glyphs).
+namespace PasswordSync {
+namespace Friends = Libraries::Np::Friends;
+using OptionsFn = void(PS4_SYSV_ABI*)(u8*, u8*);
+constexpr u64 LoadRva = 0x14EF730;
+constexpr u64 ApplyRva = 0x14EF550;
+constexpr size_t PasswordOffset = 0x20;
+u8* image{};
+std::mutex mutex;
+CoopPassword::Menu menu;
+std::atomic<bool> dirty{false};
+
+std::string Save(const std::string& key, const std::string& value) {
+    auto notice = Friends::SetPageValue(key, value);
+    if (key == "friends_password" && !value.empty()) {
+        // Keep the same profile ID across restarts without changing the launcher's name.
+        const auto base = Friends::ProfileNameBase();
+        if (!base.empty())
+            SaveSetting("friends_profile_name", base);
+    }
+    SaveSetting(key, value);
+    return notice;
+}
+
+void PS4_SYSV_ABI Load(u8* options, u8* edit) {
+    if (Plausible(options)) {
+        std::lock_guard lock(mutex);
+        CoopPassword::Mirror(options + PasswordOffset, Friends::SavedPassword());
+        menu.Begin(options + PasswordOffset);
+    }
+    reinterpret_cast<OptionsFn>(image + LoadRva)(options, edit);
+}
+
+void PS4_SYSV_ABI Apply(u8* options, u8* edit) {
+    reinterpret_cast<OptionsFn>(image + ApplyRva)(options, edit);
+    if (!Plausible(options))
+        return;
+    std::lock_guard lock(mutex);
+    auto* field = options + PasswordOffset;
+    if (auto value = menu.Changed(field); value && Friends::PageValue("friends_coop") == "1") {
+        Save("friends_password", *value);
+        FlushSettings();
+    } else {
+        CoopPassword::Mirror(field, Friends::SavedPassword());
+    }
+}
+
+// Only the game thread touches game memory. Never retain a pointer across loads.
+void SyncPending() {
+    if (!dirty.load(std::memory_order_acquire))
+        return;
+    auto* data = Read<u8*>(image + GameDataRva);
+    auto* options = Plausible(data) ? Read<u8*>(data + 0x48) : nullptr;
+    if (Plausible(options)) {
+        std::lock_guard lock(mutex);
+        dirty.store(false, std::memory_order_release);
+        CoopPassword::Mirror(options + PasswordOffset, Friends::SavedPassword());
+    }
+}
+
+void Install(u8* module, u64 size) {
+    const char* override = std::getenv("BBVR_FRIENDS_PASSWORD");
+    if ((override && *override) || size < GameDataRva + sizeof(u8*))
+        return;
+    // Retail 1.09 bounded UTF-16 copy and explicit terminator at options+0x30.
+    constexpr u8 copy[] = {0x49, 0x8d, 0x7e, 0x20, 0xba, 8, 0, 0, 0, 0xe8, 0xa8, 0, 0x6d,
+                           1, 0x66, 0x41, 0xc7, 0x46, 0x30, 0, 0};
+    if (std::memcmp(module + 0x14EF6F2, copy, sizeof(copy)) != 0)
+        return;
+    struct Site {
+        u64 rva;
+        u8 opcode;
+        u64 original;
+        OptionsFn replacement;
+    };
+    const Site sites[] = {{0x1BDA784, 0xe8, LoadRva, Load}, {0x1BB5054, 0xe9, ApplyRva, Apply}};
+    for (const auto& site : sites) {
+        const auto* at = module + site.rva;
+        if (*at != site.opcode || Read<s32>(at + 1) != static_cast<s32>(site.original - site.rva - 5))
+            return;
+    }
+    constexpr size_t stride = 16;
+    auto* thunks = Hook::NearAlloc(reinterpret_cast<u64>(module), size, std::size(sites) * stride);
+    if (!thunks)
+        return;
+    s32 offsets[std::size(sites)]{};
+    for (size_t i = 0; i < std::size(sites); ++i) {
+        auto* at = module + sites[i].rva;
+        if (!Hook::Rel32(reinterpret_cast<u64>(at + 5), reinterpret_cast<u64>(thunks + i * stride),
+                         offsets[i]) || !Hook::MakeWritable(at, 5))
+            return;
+    }
+    std::lock_guard lock(mutex);
+    image = module;
+    for (size_t i = 0; i < std::size(sites); ++i) {
+        Hook::WriteJump(thunks + i * stride, stride, reinterpret_cast<void*>(sites[i].replacement));
+        auto* at = module + sites[i].rva;
+        std::memcpy(at + 1, &offsets[i], sizeof(offsets[i])); // Preserve CALL vs tail JMP.
+        Hook::FlushCode(at, 5);
+    }
+    dirty.store(true, std::memory_order_release);
+}
+} // namespace PasswordSync
+
 } // namespace
+
+std::string SetFriendsSetting(const std::string& key, const std::string& value) {
+    std::lock_guard lock(PasswordSync::mutex);
+    auto notice = PasswordSync::Save(key, value);
+    if (PasswordSync::image && (key == "friends_password" || key == "friends_coop"))
+        PasswordSync::dirty.store(true, std::memory_order_release);
+    return notice;
+}
 
 void InstallSeamless(u64 base, u64 size) {
     static bool tried = false;
@@ -3449,6 +4010,10 @@ void InstallSeamless(u64 base, u64 size) {
     }
     tried = true;
     auto* module = reinterpret_cast<u8*>(base);
+    PasswordSync::Install(module, size);
+    if (LocalOn() && !VR::IsEnabled()) {
+        InitMapCast(base, size); // flat co-op uses the query without installing VR evasion
+    }
     // The first summon precedes the seamless opt-in exchange, including on flat clients.
     try {
         if (!VR::Coop::EarlyHello::Install(module, size)) {
@@ -3458,7 +4023,7 @@ void InstallSeamless(u64 base, u64 size) {
         LOG_WARNING(Core, "Co-op: keeping native version delivery ({})", e.what());
     }
     if (!LocalOn()) {
-        g_base = module; // (no hooks: SeamlessNotePeers only runs the test switches)
+        g_base = module; // Password sync also runs with seamless play disabled.
         LOG_INFO(Core, "VR seamless: off (coop_seamless=0): co-op ends as in the game");
         return;
     }
@@ -3517,6 +4082,18 @@ void InstallSeamless(u64 base, u64 size) {
         }
         Hook::FlushCode(site, n);
     }
+    if (!VR::IsEnabled()) {
+        g_flat_vials = VialGiftSupported(module, size);
+        InstallFlatLoadingTips(module, size, g_flat_vials);
+    }
+    try {
+        BossCombat::installed = BossCombat::Install(base, size);
+    } catch (const Xbyak::Error&) {
+        BossCombat::installed = false;
+    }
+    if (!BossCombat::installed) {
+        Common::RenderDiagnostic::WriteCoop("boss AI hooks unavailable, keeping native targeting and pauses");
+    }
     // Wall support is optional. Failure must not disable the other seamless hooks.
     const char* walls = std::getenv("VR_COOP_OPEN_WORLD");
     if (!walls || std::strcmp(walls, "0") != 0) {
@@ -3534,16 +4111,143 @@ void InstallSeamless(u64 base, u64 size) {
              static_cast<int>(TagCount));
 }
 
+// On demand only. Use the loaded actors, including those without an AI
+// controller. Exclude the party and interaction markers. Refuse malformed lists.
+static bool RegroupAreaClear(Body::Vec3 here, Body::Vec3 there, const std::array<u8*, 3>& party) {
+    u8* const world = Read<u8*>(g_base + WorldChrRva);
+    u8* const blocks = Plausible(world) ? Read<u8*>(world + 8) : nullptr;
+    const s32 count = Plausible(blocks) ? Read<s32>(blocks + 0x18) : -1;
+    if (count <= 0 || count > 62)
+        return false;
+    s32 remaining = 16384;
+    for (s32 block = 0; block < count + 2; ++block) {
+        u8* const set = Read<u8*>(world + 0x850 + 8 * block);
+        if (!set)
+            continue;
+        if (!Plausible(set))
+            return false;
+        const s32 slots = Read<s32>(set);
+        u8* const entries = Read<u8*>(set + 8);
+        if (slots < 0 || slots > remaining || (slots && !Plausible(entries)))
+            return false;
+        remaining -= slots;
+        for (s32 i = 0; i < slots; ++i) {
+            u8* const chr = Read<u8*>(entries + 0x38 * i);
+            if (!Plausible(chr) || std::find(party.begin(), party.end(), chr) != party.end() ||
+                ChrHp(chr) <= 0)
+                continue;
+            Transform t{};
+            if (ReadTransform(chr, t)) {
+                const Body::Vec3 pos{t.pos[0], t.pos[1], t.pos[2]};
+                if ((Body::LengthSq(pos - here) <= 100.f || Body::LengthSq(pos - there) <= 100.f) &&
+                    !CoopLanding::InteractionMarker(Read<s32>(chr + 0x74), Read<s32>(chr + 0x70)))
+                    return false;
+            }
+        }
+    }
+    return true;
+}
+
+static const char* Regroup(s64 now, u64 room) {
+    if (room != g_room_id.load() || now - g_regroup_time.load() > Second ||
+        !g_latched || !g_active.load() || SessionState() != 6 || LocalType() != 1 ||
+        Loading() || ReturningToTitle() || g_follow.loading_map || !g_follow.have_base ||
+        !MainAlive() || g_death.kept || g_life.any_dead || !g_life.any_alive ||
+        now - g_alive_since < 2 * Second || now - g_load_end_ns < 5 * Second)
+        return "Wait until everyone is alive and settled.";
+    if (BarUp() || g_life.boss_up)
+        return "Cannot regroup during a boss fight.";
+    VR::Coop::Follow host{};
+    {
+        std::lock_guard lock(g_seen_mutex);
+        if (!g_host.Known(room) || now - g_host.at > Second)
+            return "Waiting for your host.";
+        host = g_host.last;
+    }
+    // HP stays positive in free fall. Check support before re-arming a
+    // failed trip as well as before a manual warp.
+    u8* const main = MainPlayer();
+    Transform at{};
+    if (!ReadTransform(main, at))
+        return "Cannot find your hunter.";
+    const Body::Vec3 here{at.pos[0], at.pos[1], at.pos[2]};
+    float ground{};
+    if (!LandingFloor(here.x, here.y, here.z, ground) || !(std::abs(ground - here.y) <= 0.25f))
+        return "Stand on solid ground before regrouping.";
+    if (SharedArea(host.map) && g_follow.Retry(host.loads)) {
+        if (VR::CoopDown::TravelFailure(g_transition.kind))
+            g_transition = {};
+        return "Retrying travel to your host...";
+    }
+    if (!SharedArea(host.map) || host.map != CurrentMap() || host.loads != g_follow.followed)
+        return "Wait for the host's area to load.";
+    if (g_last_regroup && now - g_last_regroup < 15 * Second)
+        return "Wait a moment before regrouping again.";
+    // The other guest can still be alive after the host disappears or falls.
+    // Use the host's live body for placement, never just their last packet.
+    std::array<u8*, 3> party{main};
+    ForEachPlayer([&](u8* chr) {
+        if (chr == main)
+            return;
+        const s32 type = Read<s32>(chr + 0x78);
+        if (type == 0 || type == 1)
+            party[1 + type] = chr;
+    });
+    Transform target{};
+    if (!party[1] || PartnerDown(party[1]) || (party[2] && PartnerDown(party[2])) ||
+        !ReadTransform(party[1], target))
+        return "Wait until everyone is alive and settled.";
+    const Body::Vec3 there{target.pos[0], target.pos[1], target.pos[2]};
+    const float distance_sq = Body::LengthSq(here - there);
+    if (distance_sq < 0.0001f || (distance_sq < 4.f && MapSpherePathClear(
+            here + Body::Vec3{0, 1, 0}, there + Body::Vec3{0, 1, 0}, 0.2f)))
+        return "You are already together.";
+    if (!RegroupAreaClear(here, there, party))
+        return "Find a quiet spot away from other characters.";
+    Transform other{};
+    if (party[2] && !ReadTransform(party[2], other))
+        return "Wait until everyone is settled.";
+    if (!LandingNear(target.pos, party[2] ? &other.pos : nullptr) || !WarpTo(target.pos))
+        return "Ask your host to stand on clear ground.";
+    g_last_regroup = now;
+    return "Regrouped with your host.";
+}
+
+static void RecoverGuest(s64 now, int peers) {
+    auto& pending = GuestReturn::pending;
+    if (peers || g_session || g_ring || ReturningToTitle()) {
+        pending = {};
+        return;
+    }
+    if (Loading() || !MainAlive()) {
+        if (pending.since)
+            pending = {};
+        return;
+    }
+    auto* g = GameMan();
+    const GuestReturn::Visit current{Read<u32>(g + 0x1490), CurrentMap(), Read<u32>(g + 0x1528)};
+    const auto state = SessionState();
+    const bool solo = g[0x1592] && state >= 0 && state != 3 && state != 6 && !BarUp() &&
+                      SoloHunter(MainPlayer());
+    if (const u32 lamp = pending.Check(now, current, solo, LampLit)) {
+        LOG_INFO(Core, "VR seamless: interrupted guest trip, returning to personal lamp {}", lamp);
+        LampTravel(lamp);
+    }
+}
+
 void SeamlessNotePeers(s64 now, const Libraries::Net::P2PSidePeerInfo* peers, int n) {
     if (g_base == nullptr) {
         return;
     }
+    PasswordSync::SyncPending();
     g_keep_crossing = false; // a skipped Stop cannot authorize a cleanup in a later tick
     TestTick(now, n);
     FreeBeckonInsight(now);
     if (!LocalOn()) {
         return;
     }
+    if (GuestReturn::pending.any)
+        RecoverGuest(now, n);
     if (Libraries::Np::Friends::Enabled()) {
         LiftBellRule(true); // (once: Seamless co-op and co-op with friends are read at start)
         if (const u32 map = CurrentMap(); map != 0 && !Loading()) {
@@ -3551,6 +4255,8 @@ void SeamlessNotePeers(s64 now, const Libraries::Net::P2PSidePeerInfo* peers, in
             LiftResonantFlag(g_bell_rule == 1 && map >> 24 != 21);
         }
         if (LeftRejoinHunter()) {
+            BossCombat::Stop();
+            FreeCamera::spectator.Update(false, now);
             return;
         }
         // (Allow connections is hidden and off for now: the user, 2026-12-13, "let's hide that and
@@ -3577,11 +4283,19 @@ void SeamlessNotePeers(s64 now, const Libraries::Net::P2PSidePeerInfo* peers, in
     static s64 room_next = 0;
     if (now >= room_next) {
         room_next = now + 500'000'000;
-        const auto room = Libraries::Np::NpMatching2::CurrentRoomAuthority();
+        std::array<u16, 8> ids{};
+        const auto room = Libraries::Np::NpMatching2::CurrentRoomAuthority(&ids);
         g_party.Observe(room, g_session);
+        VR::Coop::MissingGuest missing{};
         if (g_session && !g_unlatch_since && !g_expected_end) {
             std::lock_guard lock(g_seen_mutex);
             g_disconnect.Observe(room, g_seen, now);
+            if (n && room.local_owner)
+                missing = g_disconnect.Warn(ids, g_seen, now);
+        }
+        if (missing.room) {
+            const auto wire = missing.Encode();
+            Libraries::Net::P2PSideSend(wire.data(), static_cast<u32>(wire.size()));
         }
         g_host_ep.store(room.room != 0 && !room.local_owner && room.addr != 0
                             ? (static_cast<u64>(room.addr) << 16) | room.port
@@ -3608,49 +4322,214 @@ void SeamlessNotePeers(s64 now, const Libraries::Net::P2PSidePeerInfo* peers, in
         members[i] = {peers[i].addr_nbo, peers[i].port_nbo, peers[i].first_ns};
     }
     VR::Coop::SeamlessParty::Decision agreement{};
-    {
+    // A silent transport can still have a reserved seat. Only an empty
+    // roster AND no live links make the receive-thread table irrelevant.
+    if (count || g_party.roster.partner_count) {
         std::lock_guard lock(g_seen_mutex);
         agreement = g_party.Check(now, std::span(members).first(count), g_seen);
         g_life = VR::Coop::PartnersLife(now, std::span(members).first(count), g_seen);
+    } else {
+        g_life = {};
     }
+    g_death_pair = agreement.death_pair;
     const bool all = agreement.active;
-    if (g_active.exchange(all, std::memory_order_relaxed) != all) {
+    // Only the game thread publishes this state (including title teardown).
+    if (g_active.load(std::memory_order_relaxed) != all) {
+        g_active.store(all, std::memory_order_relaxed);
         LOG_INFO(Core, "VR seamless: {}", all ? "every player here keeps the session (boss kills, deaths)"
                                               : "seamless off for now (alone, or a player who does not keep sessions)");
     }
     // Ours to the others: twice a second, and at once when we go down or get up.
-    const VR::Coop::SeamlessState state{true, !MainAlive(), BarUp()};
     static s64 send_next = 0;
     static bool last_dead = false;
-    if (n > 0 && (now >= send_next || state.dead != last_dead)) {
+    const bool dead = n > 0 && !MainAlive();
+    if (n > 0 && (now >= send_next || dead != last_dead)) {
+        const VR::Coop::SeamlessState state{true, dead, BarUp()};
         send_next = now + 500'000'000;
         last_dead = state.dead;
         const auto wire = VR::Coop::EncodeSeamless(state);
         Libraries::Net::P2PSideSend(wire.data(), static_cast<u32>(wire.size()));
     }
     LoadsTick(now, agreement.keep);
+    if (g_latched) SkyTick(now);
     FollowTick(now, n);
+    if (const u64 room = g_regroup_room.load(std::memory_order_acquire)) {
+        // Keep the slot busy until the game has used its original timestamp.
+        g_regroup_notice.store(Regroup(now, room));
+        g_regroup_room.store(0, std::memory_order_release);
+    }
     WorldSendTick(now, n);
     DreamTick(now);
     // Publish after DreamTick has started or stopped the bell, including on timeout.
-    VR::CoopDown::SetRejoin(g_ring != 0 && !Loading() && MainAlive() &&
-                            (CurrentMap() >> 24) != 21 && !Together());
-    PinTick(now);
+    const bool rejoining = g_ring != 0 && !Loading() && MainAlive() &&
+                           (CurrentMap() >> 24) != 21 && !Together();
+    const bool following = g_latched && g_follow.loading_map && all &&
+                           !Loading() && !ReturningToTitle() && MainAlive();
+    auto notice = VR::CoopDown::Kind::None;
+    if (g_transition.kind != VR::CoopDown::Kind::None) {
+        notice = g_transition.Tick(now, g_latched && all && !following && !rejoining &&
+            !g_follow.loading_map && !g_death.kept && SessionState() == 6 && LocalType() == 1 &&
+            !Loading() && !ReturningToTitle() && MainAlive() && !BarUp() &&
+            g_alive_since && now - g_alive_since >= 2 * Second);
+    }
+    VR::CoopDown::SetTravel(following, rejoining, notice);
     DeathTick(now);
+    FreeCamera::spectator.Update(g_death.kept && !g_death.wipe && !g_death.wipe_since &&
+                                 g_active.load(std::memory_order_relaxed) && g_life.any_alive &&
+                                 VR::CoopDown::Current() == VR::CoopDown::Kind::Boss && VR::IsEnabled(), now);
     VialInTick(now);
-    PartnerBodyTick(now);
+    if (VR::IsEnabled()) {
+        PartnerBodyTick(now);
+    }
     DownedBodyTick(now);
     RemoteReviveTick(now);
+    if (n || BossCombat::activeRoom)
+        BossCombat::Tick(now, n);
     UnlockTick(now);
+}
+
+void SeamlessFlatAssistTick(s64 now) {
+    if (g_flat_vials && (g_partner_published || (g_session && g_life.any_dead))) {
+        PartnerBodyTick(now);
+    }
+}
+
+void NoteCoopLampWarp(u32 destination) {
+    std::lock_guard lock(g_seen_mutex);
+    g_lamp_pending = {g_room_id.load(), destination, 0};
+    g_lamp_at = NowNs();
+}
+
+const char* RequestRegroup() {
+    const u64 room = g_room_id.load();
+    const s64 now = NowNs();
+    const bool pending = g_regroup_room.load(std::memory_order_acquire) != 0;
+    if (!VR::Coop::GuestFollow::CanRequestRegroup(now, g_regroup_time.load(), pending))
+        return nullptr;
+    g_regroup_time.store(now);
+    if (!room || !g_active.load() || !g_host_ep.load())
+        return "Only guests in seamless co-op can regroup.";
+    g_regroup_notice.store(nullptr);
+    g_regroup_room.store(room, std::memory_order_release);
+    return "Checking the way to your host...";
+}
+
+const char* TakeRegroupNotice() {
+    if (!g_regroup_notice.load(std::memory_order_acquire))
+        return nullptr;
+    return g_regroup_notice.exchange(nullptr);
 }
 
 bool SeamlessKept() {
     return g_kept_flag.load(std::memory_order_relaxed);
 }
 
+VR::Coop::ModeVisit ReadModeVisit(s64 now) {
+    VR::Coop::ModeVisit visit{};
+    visit.login = Libraries::Np::Friends::LogoutCount();
+    if (!g_base)
+        return visit;
+    visit.title = ReturningToTitle();
+    visit.recovering = g_session || g_guest_to_dream || Rejoining(now);
+    if (const auto* game = GameMan(); Plausible(game) && !game[0x08]) {
+        visit.slot = Read<s32>(game + 0x1490);
+        const auto state = SessionState();
+        visit.home = game[0x1592] && state >= 0 && state != 3 && state != 6;
+    }
+    return visit;
+}
+
 bool GameOnlineMode() {
     u8* const man = g_base != nullptr ? GameMan() : nullptr;
     return !Plausible(man) || Read<u8>(man + 0x1590) != 0;
+}
+
+std::optional<KeyFight> GuestKeyFight(u64 room, u32 watching) {
+    namespace C = CoopPickup::Cleric;
+    if (!g_base || !room || room != g_room_id.load() || !g_active.load() || !SeamlessKept() ||
+        Loading() || !MainAlive() ||
+        SessionState() != 6 || LocalType() != 1 || GameMan()[0x1592] != 0)
+        return {};
+    auto* const man = Read<u8*>(g_base + EventFlagManRva);
+    if (!Plausible(man) || Read<u32>(man + 0x80) != 1)
+        return {};
+    const bool bar = BarUp();
+    if (!bar && !watching)
+        return {};
+    const auto on = [](const u8* group, u32 flag) {
+        return (group[(flag % 1000) / 8] & (0x80u >> (flag % 8))) != 0;
+    };
+    const auto map = CurrentMap();
+    for (const auto& key : C::Keys) {
+        if (key.Map() != map || (watching && key.event != watching))
+            continue;
+        const auto* death = FlagGroup(key.event / 1000);
+        const auto* fight = FlagGroup(key.started / 1000);
+        if (!death || !fight)
+            continue;
+        const bool dead = on(death, key.event);
+        Transform pos{};
+        const bool fighting = bar && !dead && on(fight, key.started) &&
+            (on(fight, key.entered) || (key.event == C::Dead &&
+             ReadTransform(MainPlayer(), pos) && C::OnBridge(pos.pos[0], pos.pos[1], pos.pos[2])));
+        if (watching || fighting)
+            return KeyFight{g_guest_clears.load(), fighting, dead, key.event};
+    }
+    return {};
+}
+
+// Called during map construction, before Loading() becomes false. The
+// caller also checks the active manager, mapped ranges and non-overlap.
+u8* GuestTreasureBlock(u32 flag) {
+    return g_base && Plausible(GameMan()) && GameMan()[0x1592] == 0 &&
+           CoopPickup::PoolOffset(flag) < CoopPickup::PoolBytes ? FlagGroup(flag / 1000) : nullptr;
+}
+
+const u8* SharedPickupBlock(u32 flag) {
+    return g_base && !Loading() && CoopPickup::Find(flag) ? FlagGroup(flag / 1000) : nullptr;
+}
+
+std::optional<bool> EquipmentPickupFlag(u32 map, u32 flag) {
+    if (!g_base || Loading() || !GameMan()[0x1592] || map != CurrentMap() ||
+        !CoopPickup::Loot::EquipmentFlag(map, flag))
+        return {};
+    const auto* group = FlagGroup(flag / 1000);
+    if (!group)
+        return {};
+    return (group[(flag % 1000) / 8] & (0x80u >> (flag % 8))) != 0;
+}
+
+std::optional<bool> SharedPickupFlag(u32 flag) {
+    const auto* group = SharedPickupBlock(flag);
+    if (!group)
+        return {};
+    const u32 bit = flag % 1000;
+    return (group[bit / 8] & (0x80u >> (bit % 8))) != 0;
+}
+
+bool ReturningToTitle() {
+    if (!g_base)
+        return false;
+    const auto* event = Read<u8*>(g_base + EventManRva);
+    const auto* request = Plausible(event) ? Read<u8*>(event + 0x10) : nullptr;
+    // The game's return-to-title routine at 0x138BAF0 writes request 2. Death uses 4.
+    return Plausible(request) && Read<s32>(request + 8) == 2;
+}
+
+PickupWorld SharedPickupWorld(u64 room, bool personal_treasure) {
+    if (!g_base || Loading() || !MainAlive() || (!personal_treasure && BarUp()))
+        return PickupWorld::Unknown;
+    const bool home = Read<u8>(GameMan() + 0x1592) != 0;
+    const auto state = SessionState();
+    if (!room && home && state >= 0 && state != 3 && state != 6 && SoloHunter(MainPlayer()))
+        return PickupWorld::Home;
+    if (room && room == g_room_id.load() && g_active.load() && SeamlessKept()) {
+        if (state == 3 && home && LocalType() == 0)
+            return PickupWorld::Host;
+        if (state == 6 && !home && LocalType() == 1)
+            return PickupWorld::Guest;
+    }
+    return PickupWorld::Unknown;
 }
 
 bool SeamlessGiveTarget(u64 token, VR::CoopDown::PartnerBody& out) {
@@ -3664,29 +4543,71 @@ bool SeamlessGiveTarget(u64 token, VR::CoopDown::PartnerBody& out) {
            VialPeer(route.endpoint, now) == out.peer;
 }
 
-bool SeamlessTakeHeal(u8* player) {
-    if (!g_heals.Ready() || !g_active.load(std::memory_order_relaxed) || Loading() ||
+std::optional<CoopVial::Heal> SeamlessTakeHeal(u8* player) {
+    const bool refund = g_vial_receipts.RefundReady() && !g_load_from.load(std::memory_order_relaxed);
+    if ((!refund && !g_heals.Ready()) || !g_active.load(std::memory_order_relaxed) || Loading() ||
         Read<s32>(player + 0x490) != 0) { // an item is in use, leave it queued
-        return false;
+        return std::nullopt;
     }
+    if (refund && ReturnVial(player))
+        return std::nullopt;
     CoopVial::Heal h;
     const s64 now = NowNs();
     for (int i = 0; i < 3 && g_heals.Pop(h); ++i) {
-        if (h.Current(VialPeer(h.from.endpoint, h.at), player, Read<u32>(player + 8), now)) {
-            return true;
-        }
+        const auto peer = VialPeer(h.from.endpoint, h.at);
+        if (h.Current(peer, player, Read<u32>(player + 8), now))
+            return h;
+        if (h.from == peer)
+            SeamlessVialRejected(h, false);
     }
-    return false;
+    return std::nullopt;
 }
 
-void SeamlessSendVial(const VR::CoopDown::PartnerBody& target) {
-    const auto wire = CoopVial::Encode(target.peer, g_vial_seq.fetch_add(1) + 1, target.down);
+static void SendVialReply(const CoopVial::Heal& heal, u16 ms, bool down) {
+    const auto wire = CoopVial::EncodeReceipt(heal.from, heal.seq, ms, down);
+    // Like the gift, send twice. The donor consumes at most one confirmation.
+    Libraries::Net::P2PSideSend(wire.data(), static_cast<u32>(wire.size()));
+    Libraries::Net::P2PSideSend(wire.data(), static_cast<u32>(wire.size()));
+}
+
+void SeamlessVialApplied(const CoopVial::Heal& heal, s64 cut_ns) {
+    SendVialReply(heal, static_cast<u16>((cut_ns + 999'999) / 1'000'000), cut_ns > 0);
+}
+
+void SeamlessVialRejected(const CoopVial::Heal& heal, bool down) {
+    SendVialReply(heal, CoopVial::Rejected, down);
+}
+
+void SeamlessSendVial(const VR::CoopDown::PartnerBody& target, u32 paid_by) {
+    const u32 seq = g_vial_seq.fetch_add(1) + 1;
+    g_vial_receipts.Remember({target.peer, seq, target.hunter, target.route_since, NowNs(),
+                              target.down, VialOwner(paid_by)});
+    const auto wire = CoopVial::Encode(target.peer, seq, target.down);
     Libraries::Net::P2PSideSend(wire.data(), static_cast<u32>(wire.size()));
     Libraries::Net::P2PSideSend(wire.data(), static_cast<u32>(wire.size()));
     Common::RenderDiagnostic::WriteCoop("sent our partner a Blood Vial");
 }
 
 bool SeamlessPacket(u32 addr, u16 port, const u8* data, std::size_t size) {
+    if (size == sizeof(VR::Coop::BossAI::Wire) &&
+        BossCombat::Observe::Packet((u64(addr) << 16) | port, data, size))
+        return true;
+    if (SharedPickupPacket(addr, port, data, size))
+        return true;
+    if (size == CoopVial::ReceiptWire{}.size()) {
+        CoopVial::Gift reply{};
+        u16 ms{};
+        if (CoopVial::DecodeReceipt(data, size, reply, ms)) {
+            if (reply.room == g_room_id.load(std::memory_order_relaxed)) {
+                const u64 endpoint = (static_cast<u64>(addr) << 16) | port;
+                if (ms == CoopVial::Rejected)
+                    g_vial_receipts.Reject(endpoint, reply, NowNs());
+                else
+                    g_vial_in.Push({reply, endpoint, NowNs(), ms});
+            }
+            return true;
+        }
+    }
     // A vial gift only: 'B','V' is also the co-op body frame (coop_pose.h, 36 bytes), the partner's
     // hands and the hunter route the gifts themselves need. Claiming every 'B','V' here stopped both
     // (mock dream3 12-15: "arms are drawn from his own hands" never came after the merge).
@@ -3712,7 +4633,7 @@ bool SeamlessPacket(u32 addr, u16 port, const u8* data, std::size_t size) {
         // (Of the room we are in only, as his whereabouts: code review 12-12.)
         const u64 room = g_room_id.load(std::memory_order_relaxed);
         if (from_host && room != 0 && c.room == static_cast<u32>(room)) {
-            WorldChunkIn(c, now);
+            WorldChunkIn(c, now, from, room);
         }
         return true;
     }
@@ -3721,20 +4642,30 @@ bool SeamlessPacket(u32 addr, u16 port, const u8* data, std::size_t size) {
         // (His words of the room we are in only: a late one of a room before, the same friend
         // hosting again, is not this session's.)
         const u64 room = g_room_id.load(std::memory_order_relaxed);
+        if (from_host && room && size == VR::Coop::LampTrip::Wire{}.size() && data[2] == 3) {
+            const auto lamp = VR::Coop::LampTrip::Decode(data, size, room);
+            if (lamp.room) {
+                std::lock_guard lock(g_seen_mutex);
+                if (from != g_host_ep.load() || room != g_room_id.load())
+                    return true;
+                g_lamp_received = lamp;
+                g_lamp_received_at = now;
+            }
+            return true;
+        }
         if (from_host && VR::Coop::DecodeFollow(data, size, f) && room != 0 && f.room == static_cast<u32>(room)) {
             std::lock_guard lock(g_seen_mutex);
-            if (f.dream) {
-                // (Only after his whereabouts of this session, and newer than the last of them.)
-                if (g_host_known && VR::Coop::Newer(f.seq, g_host.seq)) {
-                    g_host_to_dream.store(true, std::memory_order_relaxed);
-                }
+            if (from != g_host_ep.load() || room != g_room_id.load())
                 return true;
-            }
-            if (!g_host_known || VR::Coop::Newer(f.seq, g_host.seq) || now - g_host_at > 5 * Second) {
-                g_host = f;
-                g_host_at = now;
-                g_host_known = true;
-            }
+            g_host.Observe(room, f, now);
+        }
+        return true;
+    }
+    if (from_host && size == VR::Coop::MissingGuest::Wire{}.size()) {
+        const auto missing = VR::Coop::MissingGuest::Decode(data, size);
+        if (missing.room) {
+            std::lock_guard lock(g_seen_mutex);
+            g_disconnect.NoteMissing(missing, addr, port, now);
         }
         return true;
     }

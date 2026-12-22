@@ -172,6 +172,7 @@ std::string LaunchIni(const std::string &text, StereoPreset preset, int refresh_
                       bool stream_mirror) {
     if(!ValidGameRefreshHz(refresh_hz))throw std::runtime_error("Invalid launch refresh rate.");
     auto edits = RendererIni();
+    edits.push_back({"coop_shared_items", std::nullopt}); // retired host-forwarded pickups
     // Zero means keep the runtime's display rate. Gameplay's cap is still set in
     // config.json and the private game patch using the resolved numeric rate.
     edits.push_back({"refresh_hz",follow_headset ? "0" : std::to_string(refresh_hz)});

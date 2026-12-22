@@ -82,7 +82,7 @@ public:
     void SetupAndMount(bool read_only = false, bool copy_icon = false, bool ignore_corrupt = false,
                        bool dont_restore_backup = false);
 
-    void Umount();
+    bool Umount();
 
     [[nodiscard]] std::filesystem::path GetIconPath() const noexcept {
         return save_path / "sce_sys" / "icon0.png";

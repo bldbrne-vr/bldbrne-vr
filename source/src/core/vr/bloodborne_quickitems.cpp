@@ -9,6 +9,7 @@
 #include "core/libraries/network/sockets.h"
 #include "core/vr/bloodborne_coop.h"
 #include "core/vr/coop_pose.h"
+#include "core/vr/coop_touch.h"
 #include "core/vr/coop_down.h"
 #include "core/vr/messenger_gift.h"
 #include "core/vr/blacksky_eye.h"
@@ -1463,6 +1464,9 @@ void MolotovBurstTick(s64 now) {
         return;
     }
     const float cos_max = std::cos(s.molotov_burst_deg * 0.0174532925f);
+    // Another player's bottle: our copy trails his by the trip over the network.
+    const float cos_partner = std::cos(
+        std::min(s.molotov_burst_deg + Q::PartnerBottleExtraDeg, 45.0f) * 0.0174532925f);
     const Q::V3 start{shot.start[0], shot.start[1], shot.start[2]};
     const Q::V3 ray{shot.ray[0], shot.ray[1], shot.ray[2]};
     std::scoped_lock lock{g_flying_mutex};
@@ -1481,7 +1485,7 @@ void MolotovBurstTick(s64 now) {
             continue;
         }
         const float cos_off = Q::Dot(to, ray) / dist;
-        if (cos_off < cos_max) {
+        if (cos_off < (f.partner.endpoint ? cos_partner : cos_max)) {
             continue;
         }
         if (f.partner.endpoint && !f.throw_id) {
@@ -5170,9 +5174,18 @@ void BuildRemoteHeld(F::List& list, const Mapping& map, const std::array<float, 
     }
 }
 
+// Read the bottle we actually submitted. Its scaled local Y is the second
+// column of the view transform. No second palm solve or local hand carry.
+Coop::Touch::Bottle RemoteBottle(const Mapping& map, const F::Item& item) {
+    const auto& m = item.mv;
+    const Q::V3 origin{m[3], m[7], m[11]}, axis{m[1], m[5], m[9]};
+    return {map.ViewToWorld(origin + axis * .135f),
+            map.ViewToWorld(origin + axis * VR::ColdOne::ChamberTopM), Q::Length(axis)};
+}
+
 void BuildHeld(F::List& list, const Mapping& map, const std::array<float, 12>& m,
                const Q::Scene& scene, const Q::Snapshot& snap, s64 now, float scale_m,
-               bool hide_monocular_source, s32 arm_armor = -1) {
+               bool hide_monocular_source, s32 arm_armor = -1, Coop::Touch::Bottle* bottle = nullptr) {
     const s32 goods = scene.held_goods;
     const Q::HeldLook look = TunedLook(goods);
     if (VR::GripPreview::Enabled() && (look.model <= 0 || VR::Assets::GetModel(look.model))) {
@@ -5310,6 +5323,9 @@ void BuildHeld(F::List& list, const Mapping& map, const std::array<float, 12>& m
                     g_cold_one_bubbles_ns = now;
                     const VR::Body::Vec3 mouth_w =
                         map.Carried(at + to_world_dir(axes[1]) * (k * VR::ColdOne::ChamberTopM));
+                    if (bottle) {
+                        *bottle = {map.Carried(at + to_world_dir(axes[1]) * (k * .135f)), mouth_w, k};
+                    }
                     if (const Q::V3 m = map.ToTracking(mouth_w);
                         std::isfinite(m.x) && std::isfinite(m.y) && std::isfinite(m.z) &&
                         std::isfinite(neck.y)) {
@@ -6675,6 +6691,10 @@ void InstallQuickItems(VAddr base, u64 size) {
                                               g_fake_target_m[1], g_fake_target_m[2])
                                 : std::string{}),
              g_autotest.empty() ? std::string{} : " autotest " + g_autotest);
+}
+
+bool VialContactReady() {
+    return g_ready && g_dmy_poly != nullptr;
 }
 
 bool QuickItemsReady() {
@@ -8056,6 +8076,9 @@ void QuickItemsRenderTick(u64 record_id, const float* rows, const float* positio
     // Co-op: the quick items the other players hold (none: one load).
     std::array<CoopHeldItem, 4> coop_held{};
     const int coop_held_n = CoopRemoteHeld(coop_held.data(), static_cast<int>(coop_held.size()));
+    static Coop::Touch::Toasts toasts{};
+    if (coop_held_n || toasts.current)
+        toasts.Begin(coop_held_n ? steady : 0);
     if (coop_held_n == 0 && !scabbard && !open && !folding && !held_mesh && !flashing && !g_markers && !drain && !syringe &&
         !holsters && g_solid_shapes == 0 && !gift_visual.active && !kos_notice && !kos_toss && !cold_one_found && !cold_one_thrown &&
         !tonitrus_bolt && !blade_shine && !ArmGushDue(now) && !SparksDue(now)) {
@@ -8315,6 +8338,7 @@ void QuickItemsRenderTick(u64 record_id, const float* rows, const float* positio
     if ((open || folding) && rs.placed_serial == scene.open_serial) {
         BuildArc(list, map, scene, snap, now, map.scale);
     }
+    Coop::Touch::Bottle our_bottle{};
     VR::MusicBox::Scene music_box{};
     if (held_mesh && scene.held_goods == VR::MusicBox::Goods &&
         VR::MusicBox::LatestScene(music_box) && VR::MusicBox::ActiveAt(music_box, now)) {
@@ -8335,7 +8359,7 @@ void QuickItemsRenderTick(u64 record_id, const float* rows, const float* positio
             arm_armor = EquippedArmArmor(chr);
         }
         BuildHeld(list, map, palm_m, scene, snap, now, map.scale,
-                  rec.dibr && rec.monocular_eye >= 0 && !native_stereo, arm_armor);
+                  rec.dibr && rec.monocular_eye >= 0 && !native_stereo, arm_armor, &our_bottle);
         CaptureGripLab(list, map, palm_m, first, scene.held_goods);
         MarkHand(list, first); // (in his fist: inframe_hand_sync carries it, F::Carry)
         if (scene.held_goods == VR::Cigarette::Goods) {
@@ -8993,7 +9017,15 @@ void QuickItemsRenderTick(u64 record_id, const float* rows, const float* positio
             g_dmy_poly(coop_held[static_cast<size_t>(i)].chr, rows_m.data(), &palm_id, 1) >= 1) {
             std::array<float, 12> palm_m{};
             std::memcpy(palm_m.data(), rows_m.data(), sizeof(palm_m));
-            BuildRemoteHeld(list, map, palm_m, coop_held[static_cast<size_t>(i)].goods);
+            const auto slot = static_cast<size_t>(i);
+            const auto first = list.count;
+            BuildRemoteHeld(list, map, palm_m, coop_held[slot].goods);
+            if (our_bottle.scale && first < list.count && list.items[first].mesh == F::MeshId::ColdOneBottle) {
+                const auto other = RemoteBottle(map, list.items[first]);
+                if (toasts.Step(coop_held[slot].peer_slot, our_bottle, other,
+                                reinterpret_cast<uintptr_t>(coop_held[slot].chr)))
+                    Coop::Touch::Signal(0, Coop::Touch::Cue::Glass, steady);
+            }
         }
     }
     AddArmGush(list, map, now); // (the Amygdalan Arm's latch: its blood; nothing while none is due)

@@ -737,6 +737,7 @@ void PublishInfo(const Run& r) {
     i.aborted = !r.active && !r.switched;
     i.start_ns = r.press_ns != 0 ? std::min(r.press_ns, r.start_ns) : r.start_ns;
     i.switched_ns = r.switched_ns;
+    i.t = r.t;
 }
 
 // The game has the right arm for a dodge (roll, quickstep, backstep), an unverified clip or the
@@ -910,7 +911,7 @@ void EndRun(u8* chr, TickState& t, const char* why, bool done, s64 now) {
 } // namespace
 
 bool AddPlayerEffect(u8* chr, s32 id) {
-    return chr != nullptr && !g_dry_run && AddPlayerSpEffect(chr, id);
+    return chr != nullptr && g_base != nullptr && !g_dry_run && AddPlayerSpEffect(chr, id);
 }
 
 bool SpawnWeaponFfx(u8* chr, s32 slot, s32 ffx, s32 dummy) {

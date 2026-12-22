@@ -10,6 +10,9 @@
 #include <mutex>
 
 #include "common/logging/log.h"
+#include "core/vr/amygdalan_hunger.h"
+#include "core/vr/bloodborne_evasion.h"
+#include "core/vr/whip_settings.h"
 #include "core/vr/body_channel.h"
 #include "core/vr/bloodborne_deflect.h"
 #include "core/vr/bloodborne_layout.h"
@@ -132,10 +135,14 @@ struct Tracked {
     std::array<float, 3> from{}; // the muzzle at the launch (the shooter's line runs through it)
     float gun_h{-1.0f};          // ... its height over the shooter's feet (< 0: not found)
     bool bottle{false};          // a thrown bottle (a Molotov): a swing catches it wider
+    bool gunshot{false};         // manual swat assist and Arm reflex, never wider passive guard
+    bool arrow_or_bolt{false};
     // Sent back at the shooter and steered at him on its way (Home); the bullet's owner is now
     // the hunter's, `owner` stays the shooter's.
     bool returning{false};
     s64 back_ns{0};
+    s64 reflex_ns{}; // positive only on the one round the idle Arm chose to meet
+    bool checked{};
 };
 
 std::array<Tracked, 32> g_tracked{};
@@ -158,6 +165,7 @@ struct Return {
 std::array<Return, 8> g_returns{};
 std::atomic<bool> g_returns_live{false};
 D::Rolls g_rolls;
+ArmHunger::ReflexGate g_reflex; // g_tracked_mutex
 u64 g_rng = 0x9E3779B97F4A7C15ull;
 
 struct BladeState {
@@ -484,6 +492,7 @@ void InstallDeflect(VAddr base, u64 size) {
     std::scoped_lock lock{g_tracked_mutex};
     g_tracked = {};
     g_blade = {};
+    g_reflex = {};
     g_feet = {};
     g_guard = {};
     g_guard_player = nullptr;
@@ -568,7 +577,8 @@ void DeflectLaunch(u8* p) {
     const auto from = Read3(p + OffsetPPos);
     const B::Vec3 v = V(Read3(p + OffsetPVel));
     const s32 bullet = Read<s32>(p + OffsetPBullet);
-    const bool bottle = row != nullptr && D::IsBottle(Read<s32>(row + RowFlyEffect));
+    const s32 effect = row != nullptr ? Read<s32>(row + RowFlyEffect) : 0;
+    const bool bottle = D::IsBottle(effect);
     const bool followed =
         D::Followed(radius, bottle, VR::Melee::GetMeleeSettings().deflect_max_radius_m);
     if (g_log >= 2) {
@@ -598,7 +608,8 @@ void DeflectLaunch(u8* p) {
     B::Vec3 feet{};
     const bool found = FeetOf(ChrByHandle(owner), feet);
     *slot = {p, Read<u32>(p + OffsetPHandle), owner, bullet, now, from,
-             found ? std::clamp(from[1] - feet.y, GunHeightMin, GunHeightMax) : -1.0f, bottle};
+             found ? std::clamp(from[1] - feet.y, GunHeightMin, GunHeightMax) : -1.0f, bottle,
+             D::IsGunshot(effect, bullet), D::IsArrowOrBolt(effect, bullet)};
 }
 
 void DeflectForget(const u8* p) {
@@ -666,6 +677,60 @@ void DeflectRegenTick(u8* player, s64 now) {
     if (Plausible(hks)) {
         hks[OffsetRegenPercent] = 0;
     }
+}
+
+static void CancelArmReflex(Tracked& t) {
+    if (t.reflex_ns) {
+        ArmHunger::reflex.Store({});
+        t.reflex_ns = 0;
+    }
+}
+
+// Predict only a ballistic shot crossing the hunter. Prediction can move the
+// limb, never the bullet. Only a recent animated tip in its actual path can block.
+static bool ArmReflex(Tracked& t, u8* player, s64 now, B::Vec3 at, B::Vec3 velocity,
+                      float scale, float dt, float radius, D::Contact& contact) {
+    namespace A = ArmHunger;
+    if (!t.reflex_ns && (t.checked || now < g_reflex.next)) return false;
+    const auto cancel = [&] {
+        CancelArmReflex(t);
+        return false;
+    };
+    A::Guard guard{};
+    if (!A::guard.Load(guard) || guard.player != reinterpret_cast<u64>(player) ||
+        now < guard.ns || now - guard.ns > 60 * Ms || !g_feet.ns ||
+        (t.reflex_ns && guard.since > t.reflex_ns) ||
+        Read<s32>(t.p + OffsetPMode) != 2) return cancel();
+    const auto intent = Whip::LatestSwingInput(now, AmygdalanHook::MaxAgeNs);
+    if (intent.arm_trigger != Whip::ArmTrigger::Open || intent.arm_speed >= A::RestSpeed)
+        return cancel();
+    if (!t.reflex_ns) {
+        B::Vec3 point{};
+        const auto chest = g_feet.at + B::Vec3{0, 1.25f * scale, 0};
+        if (!A::Intercept(at, velocity, chest, guard.grip, scale, point)) return false;
+        t.checked = true;
+        if (!g_reflex.Try(now, AmygdalanHook::ContactBits(t.ns, t.handle)) ||
+            !MapSpherePathClear(guard.grip, point, .04f * scale)) return false;
+        t.reflex_ns = now;
+        A::reflex.Store({now, guard.player, point});
+        return false;
+    }
+    A::Contact tip{};
+    if (now - t.reflex_ns > A::ReflexReturn) {
+        t.reflex_ns = 0;
+        return false;
+    }
+    if (!A::reflex_tip.Load(tip) ||
+        tip.start != t.reflex_ns || now < tip.ns || now - tip.ns > 35 * Ms ||
+        !B::IsFinite(tip.tip)) return false;
+    D::Blade end{};
+    end.n = 1;
+    end.caps[0] = {tip.tip, tip.tip, .045f * scale};
+    contact = D::Touch(at, at + velocity * dt, std::min(radius, D::GuardCoreRadiusM * scale),
+                       0.f, end, end, 0.f);
+    return contact.hit && MapSpherePathClear(guard.grip, tip.tip, .04f * scale) &&
+           (B::LengthSq(at - contact.point) <= 1e-10f ||
+            MapSpherePathClear(at, contact.point, .01f * scale));
 }
 
 void DeflectTick(s64 now) {
@@ -760,6 +825,7 @@ void DeflectTick(s64 now) {
             continue;
         }
         if (!blade && !g_test) {
+            CancelArmReflex(t);
             continue;
         }
         const B::Vec3 at = V(Read3(p + OffsetPPos));
@@ -775,14 +841,15 @@ void DeflectTick(s64 now) {
         const float own_r = Read<float>(row + RowHitRadius);
         D::Contact c{};
         bool wall = false;
+        const float assist = (t.gunshot ? D::GunshotAssistM
+                                        : t.arrow_or_bolt ? D::ArrowAssistM : D::SwingAssistM) * scale;
         if (blade && D::Near(bound, p0, p1,
-                             D::CatchRadius(own_r, t.bottle, true, scale) + margin +
-                                 D::SwingAssistM * scale)) {
+                             D::CatchRadius(own_r, t.bottle, true, scale) + margin + assist)) {
             // One swing snapshot for every nearby projectile in this update.
             read_swat();
             if (swat && end_s > start_s) {
                 const float rb = D::CatchRadius(own_r, t.bottle, true, scale);
-                const float reach = margin + D::SwingAssistM * scale;
+                const float reach = margin + assist;
                 const float span = end_s - start_s;
                 // A newly spawned projectile has no path before its launch.
                 const float launch_s = static_cast<float>(t.ns - now) * 1e-9f;
@@ -817,6 +884,18 @@ void DeflectTick(s64 now) {
                 }
             }
         }
+        bool reflex = false;
+        if (t.reflex_ns || (!c.hit && blade && t.gunshot && !t.bottle && !g_test &&
+                            !t.checked && now >= g_reflex.next &&
+                            ArmHunger::listening.load(std::memory_order_relaxed))) {
+            read_swat();
+            if (swat || !blade || !ArmHunger::listening.load(std::memory_order_relaxed)) {
+                CancelArmReflex(t);
+            } else if (!c.hit) {
+                reflex = ArmReflex(t, player, now, at, v, scale, dt, own_r, c);
+                if (!reflex) continue;
+            }
+        }
         if (!c.hit) {
             continue;
         }
@@ -828,7 +907,7 @@ void DeflectTick(s64 now) {
             if (t.bottle || Read<s32>(p + OffsetPMode) != 2) {
                 continue;
             }
-            const int spent = wall ? 0 : PayGuard(player, hunter, t, now);
+            const int spent = (wall || reflex) ? 0 : PayGuard(player, hunter, t, now);
             if (spent >= 0) {
                 // Glanced off the blade across its own line, any way round it (the user,
                 // 2026-12-07: "make it deflect at randomly flying up or down, left or right"),
@@ -889,7 +968,8 @@ void DeflectTick(s64 now) {
         // closer its bounce heads at him, one roll for its whole blast in this swing.
         const float chance =
             live && !misaimed
-                ? D::ReturnChance(off_deg, s.deflect_snap_deg, s.deflect_return_deg)
+                ? D::ReturnChance(off_deg, s.deflect_snap_deg, s.deflect_return_deg,
+                                  swat && t.gunshot && !t.bottle)
                 : 0.0f;
         bool returned = false;
         bool shared = false;

@@ -240,6 +240,15 @@ inline void DiffSpec(const Shader::StageSpecialization& existing,
     if (existing.fmasks != wanted.fmasks) {
         out.Add("fmasks");
     }
+    // A different resource layout makes positional binding comparisons meaningless.
+    if (existing.buffers.size() != wanted.buffers.size() ||
+        existing.images.size() != wanted.images.size() ||
+        existing.samplers.size() != wanted.samplers.size()) {
+        Field(out, "buffers.size", existing.buffers.size(), wanted.buffers.size());
+        Field(out, "images.size", existing.images.size(), wanted.images.size());
+        Field(out, "samplers.size", existing.samplers.size(), wanted.samplers.size());
+        return;
+    }
     // Descriptor-free stages can still read push constants at a compiled register offset.
     const bool none_bound = existing.bitset.none() && wanted.bitset.none();
     if (none_bound && !existing.info->HasDescriptors()) {

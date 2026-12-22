@@ -24,6 +24,8 @@
 #include "core/vr/map_lights.h"
 #include "core/vr/mist_ground.h"
 #include "core/vr/moon_screen.h"
+#include "core/vr/torch_fog.h"
+#include "core/vr/torch_glow.h"
 #include "core/vr/vr_session.h"
 #include "shader_recompiler/ir/passes/air_light.h"
 #include "shader_recompiler/ir/passes/fog_grid.h"
@@ -882,6 +884,44 @@ bool Rasterizer::VrFogGridParams(std::span<u32> out, bool past, bool atlas, bool
         // Apply the impulse last so a nearby body cannot immediately fill its clearing.
         if (melee_puff) mover(puff.at, puff.radius, puff.vx, puff.vz, kick, kick);
         put(Grid::StirVec4, 2, float(movers));
+        // The torch held up (core/vr/torch_fog.h): the glow's own signal (torch_glow.h, the flame
+        // while it is raised), its trail through the field; the shader thins after the movers.
+        {
+            namespace TF = VR::TorchFog;
+            static TF::Trail torch; // (one rasterizer, one hunter)
+            const TF::Tuning& tune = TF::TuningNow();
+            std::array<float, 3> flame{};
+            int level = 0;
+            const bool raised = tune.on && past && VR::TorchGlow::Take(TF::FreshS, flame, level);
+            static std::array<float, 3> last_flame{};
+            if (raised) last_flame = flame;
+            if (!past) torch.Reset();
+            const bool was = torch.Raised();
+            torch.Step(dt, raised, flame[0], flame[2], level, tune);
+            std::array<TF::Point, TF::MaxPoints> points{};
+            const u32 count = torch.Points(points);
+            put(Grid::TorchVec4, 0, float(count));
+            put(Grid::TorchVec4, 1, 1.0f / (tune.radius_m * tune.radius_m));
+            put(Grid::TorchVec4, 2, TF::ChurnShare);
+            put(Grid::TorchVec4, 3, TF::LinkM * TF::LinkM);
+            for (u32 i = 0; i < count; ++i) {
+                put(Grid::TorchVec4 + 1 + i, 0, points[i].x);
+                put(Grid::TorchVec4 + 1 + i, 1, points[i].z);
+                put(Grid::TorchVec4 + 1 + i, 2, points[i].share);
+            }
+            if constexpr (Common::Log::Enabled) {
+                static u32 told = 0;
+                if (raised != was && told < 40) {
+                    ++told;
+                    LOG_INFO(Render_Vulkan,
+                             "VR fog torch: {} at ({:.2f} {:.2f} {:.2f}), level {}, hunter ({:.2f} {:.2f} {:.2f}), "
+                             "trail {} places (thins {:.2f} / {:.2f}, half at {:.2f} m, settles {:.1f} s)",
+                             raised ? "held up, thinning the fog" : "lowered, the fog settles back", last_flame[0],
+                             last_flame[1], last_flame[2], level, feet[0], feet[1], feet[2], count, tune.raised, tune.high,
+                             tune.radius_m, TF::SettleS);
+                }
+            }
+        }
         std::array<FI::BlastNow, FI::Blasts::Max> blasts{};
         const int blast_count = state.stir_blasts.Sample(now_ns, blasts);
         put(Grid::StirVec4 + 1, 3, float(blast_count)); // (0..Max: the shader's loop trusts it)
@@ -1240,8 +1280,10 @@ static_assert(Air::MistDword + 16 <= Air::RaysDword, "the mist's 16 dwords, as v
 static_assert(Grid::PatchVec4 == Grid::CascadeVec4 + Moon::Cascades * Moon::CascadeDwords / 4 &&
                   Moon::CascadeDwords == 16,
               "the cascades, as the moon's buffer holds them");
-static_assert(Grid::WorldCenterVec4 == Grid::BlastVec4 + 24 && Grid::ParamVec4s == Grid::WorldCenterVec4 + 1,
-              "host_shaders/vr_fog_grid.comp world_center");
+static_assert(Grid::WorldCenterVec4 == Grid::BlastVec4 + 24 && Grid::TorchVec4 == Grid::WorldCenterVec4 + 1 &&
+                  Grid::TorchPoints == VR::TorchFog::MaxPoints && Grid::TorchPoints == 9 &&
+                  Grid::ParamVec4s == Grid::TorchVec4 + Grid::TorchVec4s,
+              "host_shaders/vr_fog_grid.comp world_center, torch0, torch_pt");
 static_assert(Patches::MaxPatches == 32, "host_shaders/vr_fog_grid.comp MAX_PATCHES");
 static_assert(Grid::MaxWake == 8 && Grid::WakeVec4 == Grid::LampTileVec4 + 480 && Grid::RectVec4 == Grid::WakeVec4 + 11 &&
                   Grid::LampShapeVec4 == Grid::RectVec4 + 32 && Grid::LampFreeVec4 == Grid::LampShapeVec4 + 1 &&

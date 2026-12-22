@@ -187,6 +187,7 @@ struct MeleeWindow {
     float damage_scale{1.0f};
     std::int32_t chikage_draw_weapon{-1}; // exact equipped right weapon at the draw
     bool blood_blast{false}; // the Bloodletter's blast without its animation (core/vr/blood_blast.h)
+    bool rakuyo_rear{false};
     bool ludwig_scrape{false}; // the heavy bought by scraping Ludwig's sword (either form)
     std::int64_t chikage_coat{}; // expiry identifying the clean blade coat this window may spend
 };
@@ -279,6 +280,7 @@ enum class MeleeEventKind : std::uint8_t {
     BloodBlast, // Bloodletter: the game created the physical slam's attack and started its blood FX.
     ArmLatch,   // The Amygdalan Arm caught a living enemy. One tug on the right hand.
     ArmRefusal,
+    ArmSlap,
     ArmEscapeWarning, // Standing target is about to break the hook.
     SpearImpale,
     SpearSlipping, // The pinned enemy is about to work free (RifleSpear::WarnNs before).
@@ -321,6 +323,8 @@ bool LatestMeleeWindow(MeleeWindow& out);
 void PublishMeleeWindowLeft(const MeleeWindow& window);
 // Any thread. False before the first left window.
 bool LatestMeleeWindowLeft(MeleeWindow& out);
+// No swing yet counts as idle. A contested read after publication does not.
+bool MeleeHandsIdle(std::int64_t now, std::int64_t max_age);
 
 // Presenter (one writer).
 void PublishMeleeTelegraph(const MeleeTelegraph& telegraph);

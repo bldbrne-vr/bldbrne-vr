@@ -182,11 +182,7 @@ public:
             return 0;
         }
 
-        u64 written = std::fwrite(data.data(), sizeof(T), data.size(), file);
-        ASSERT_MSG(std::ferror(file) == 0, "Failed to write to file, error = {}",
-                   std::strerror(errno));
-        std::fflush(file);
-        return written;
+        return WriteRaw<T>(data.data(), data.size());
     }
 
     template <typename T>
@@ -205,11 +201,12 @@ public:
 
     template <typename T>
     size_t WriteRaw(const void* data, size_t size) const {
-        u64 bytes = std::fwrite(data, sizeof(T), size, file);
-        ASSERT_MSG(std::ferror(file) == 0, "Failed to write to file, error = {}",
-                   std::strerror(errno));
-        std::fflush(file);
-        return bytes;
+        const auto written = std::fwrite(data, sizeof(T), size, file);
+        const bool flushed = std::fflush(file) == 0;
+        if (written != size || !flushed || std::ferror(file)) {
+            write_failed = true;
+        }
+        return flushed ? written : 0;
     }
 
     template <typename T>
@@ -221,10 +218,7 @@ public:
             return false;
         }
 
-        u64 bytes = std::fwrite(&object, sizeof(T), 1, file) == 1;
-        ASSERT_MSG(std::ferror(file) == 0, "Failed to read file, error = {}", std::strerror(errno));
-        std::fflush(file);
-        return bytes;
+        return WriteRaw<T>(&object, 1) == 1;
     }
 
     std::string ReadString(size_t length) const;
@@ -243,6 +237,8 @@ private:
     std::filesystem::path file_path;
     FileAccessMode file_access_mode{};
     FileType file_type{};
+    // A later successful flush cannot recover bytes lost earlier on this open handle.
+    mutable bool write_failed{};
 
     uintptr_t file_mapping = 0;
 };

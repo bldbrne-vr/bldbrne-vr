@@ -96,6 +96,16 @@ inline bool StandingInReach(float distance, float rope, bool movable, bool settl
            -Body::Dot(stroke, to) >= (distance - limit) * distance;
 }
 
+// A hooked enemy past StandingInReach stays caught this long, while it is within the rope + 1.2 m
+// that a near catch always has (MaxTetherM eats that give for a catch made far out: the user,
+// 2026-12-20, four catches of a small Woods enemy at 2.6-2.9 m all let go 0.3-0.4 s later during
+// the lash's follow-through, before a yank could be read). Back in reach, the clock starts over.
+inline constexpr std::int64_t ReachGraceNs = 300'000'000;
+inline bool ReachGrace(float distance, float rope, std::int64_t over_ns) {
+    return over_ns >= 0 && over_ns < ReachGraceNs && std::isfinite(distance) &&
+           distance <= rope + 1.2f;
+}
+
 inline bool EdgeHandoff(float rope, float distance) {
     return rope >= MaxTetherM - StrokeOvershootM && distance >= MaxTetherM - YankStrokeM;
 }
@@ -125,6 +135,9 @@ inline constexpr float FleshKgPerM3 = 185.0f;
 // An enemy too heavy to move, or with no ragdoll: the tip latched on and follows it, the enemy
 // itself untouched (the main-player adapter keeps it, core/vr/bloodborne_melee.cpp; the part hook
 // aims the tip at `point`, in the game's world units as ArmHookStatus's). Latest value.
+// The pause after two catches within 6.32 s (2.87 s until 2026-12-20, the user: "can we reduce
+// the cooldown to 2.42s from 2.9s?").
+inline constexpr std::int64_t RecoveryNs = 2'420'000'000LL;
 struct GrabRecovery {
     std::int64_t first{}, until{};
     bool second{};
@@ -133,7 +146,7 @@ struct GrabRecovery {
         first = second ? 0 : now;
     }
     void Released(std::int64_t now) {
-        if (second) until = now + 2'870'000'000LL;
+        if (second) until = now + RecoveryNs;
         second = false;
     }
 };
@@ -240,7 +253,10 @@ inline constexpr float LaunchShare = 0.85f, LaunchMinMps = 3.f, LaunchMaxMps = 1
 // enemy we can do is limited - but was it stronger before? I'm ok if it's a tiny bit stronger").
 inline constexpr float ThrowBoost = 1.1f;
 // A yank short of stamina throws at least this share of its strength (the rest by what it paid:
-// proportional from 2026-12-01, so a tug on an empty bar barely moved the enemy).
+// proportional from 2026-12-01, so a tug on an empty bar barely moved the enemy). An empty or
+// negative bar too, for free (until 2026-12-20 it priced nothing and the latch dropped silently;
+// the user, after a headset session where two catches on an empty bar could never yank: "can we
+// fix that?").
 inline constexpr float YankMinPower = 0.5f;
 
 inline bool EnabledValue(const char* value) {
@@ -286,8 +302,10 @@ struct YankBudget {
 };
 
 inline YankBudget PriceYank(float speed, int stamina, int maximum) {
-    if (!std::isfinite(speed) || speed < 0.f || stamina <= 0 || maximum <= 0)
+    if (!std::isfinite(speed) || speed < 0.f || maximum <= 0)
         return {0, 0.f};
+    if (stamina <= 0)
+        return {0, YankMinPower};
     // 10% at 1.2 m/s, 25% at 3 m/s, 50% at 6 m/s.
     const double fraction = std::clamp(.1 + (speed - 1.2) / 12., .1, .5);
     const int wanted = std::max(1, static_cast<int>(std::lround(maximum * fraction)));
@@ -467,7 +485,7 @@ inline Vec3 PullImpulse(const Pull& p) {
         p.max_speed <= 0.f)
         return {};
     const float force = std::clamp(stiffness * (distance - p.length) - damping * relative, 0.f,
-                                   Corpse::HoldForce(p.strength) * p.force_scale);
+                                   Corpse::HookForce(p.strength) * p.force_scale);
     const float speed2 = Body::LengthSq(p.velocity);
     const float MaxSpeed = p.max_speed;
     if (!std::isfinite(speed2) || speed2 >= MaxSpeed * MaxSpeed)
@@ -622,14 +640,15 @@ inline StandingAction StandingStep(YankGesture& gesture, std::int64_t start, std
 }
 // The impulse (kg m/s) that throws a body of `mass` moving at `body` on along the lever tip's
 // velocity `tip` (LaunchShare of it, LaunchMaxMps at most); none along the rest, none when the
-// body is already that fast that way or the tip was slow.
-inline Vec3 Launch(Vec3 tip, Vec3 body, float mass) {
+// body is already that fast that way or the tip was slow. `scale`: the throw's speed and its cap
+// (Arcade mode's 10%: core/vr/assist_settings.h PushScale).
+inline Vec3 Launch(Vec3 tip, Vec3 body, float mass, float scale = 1.f) {
     const float speed = Body::Length(tip);
     if (!Body::IsFinite(tip) || !Body::IsFinite(body) || !std::isfinite(mass) || mass <= 0.f ||
         mass > 10000.f || !(speed >= LaunchMinMps))
         return {};
     const Vec3 way = tip * (1.f / speed);
-    const float want = ThrowBoost * std::min(speed * LaunchShare, LaunchMaxMps);
+    const float want = ThrowBoost * scale * std::min(speed * LaunchShare, LaunchMaxMps);
     const float add = want - Body::Dot(body, way);
     return add > 0.f ? way * (add * mass) : Vec3{};
 }

@@ -56,12 +56,26 @@
         BeginBanner("resolution-warning", high_red,
                     high ? "RESOLUTION TOO HIGH" : "MAY NOT FIT IN GRAPHICS MEMORY");
         if (high) {
+            // Why it is slow: both eyes every frame, against a 4K screen (3840 x 2160).
+            const double times_4k = 2.0 * output.width * output.height / (3840.0 * 2160.0);
             if (render.width != output.width || render.height != output.height)
-                ImGui::TextWrapped("Render target per eye: %u x %u, upscaled output: %u x %u.",
-                                   render.width, render.height, output.width, output.height);
+                ImGui::TextWrapped("Each eye: %u x %u, upscaled to %u x %u.", render.width,
+                                   render.height, output.width, output.height);
             else
-                ImGui::TextWrapped("Requested output per eye: %u x %u.", output.width, output.height);
-            ImGui::TextWrapped("At this output size, demanding scenes may drop frames.");
+                ImGui::TextWrapped("Each eye: %u x %u.", output.width, output.height);
+            ImGui::TextWrapped("The game draws both eyes every frame, about %.1fx the pixels of a "
+                               "4K screen, 90+ times a second. If your card can't keep up, the "
+                               "picture judders when you turn your head.",
+                               times_4k);
+            // SteamVR's 100% is the panel plus supersampling.
+            const auto *panel = PanelHeadset(*h);
+            if (panel && panel->width < output.width)
+                ImGui::TextWrapped("Your headset's screen is %u x %u per eye, so scaling down "
+                                   "costs little sharpness.",
+                                   panel->width, panel->height);
+            else if (!panel)
+                ImGui::TextWrapped("SteamVR's 100%% often adds supersampling, so scaling down "
+                                   "costs little sharpness.");
         }
         if (!VramFits(vram))
             ImGui::TextWrapped("These settings need about %.1f of your card's %.0f GB of video "

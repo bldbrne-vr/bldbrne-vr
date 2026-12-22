@@ -58,6 +58,10 @@ inline constexpr bool ForwardAssistWeapon(std::int32_t variation, bool form_b) {
 
 enum class Verdict : std::uint8_t { None, Pending, Thrust, Swing };
 
+// Why a stab so soon after the last thrust is no thrust event of its own (Config::refractory). It
+// is still a stab, not a slash, to a pull's hold (visceral_intent.h StrokeVerdict).
+inline constexpr char RightAfterThrust[] = "right after a thrust";
+
 inline const char* VerdictName(Verdict v) {
     switch (v) {
     case Verdict::None:
@@ -338,7 +342,7 @@ public:
                     Decide(Verdict::Swing, stats_.elev > 0.0f ? "the blade raised"
                                                               : "the blade lowered");
                 } else if (!may_fire || since_fire_ < c.refractory) {
-                    Decide(Verdict::Swing, "right after a thrust");
+                    Decide(Verdict::Swing, RightAfterThrust);
                 } else {
                     Decide(Verdict::Thrust, by_blade ? "thrust" : "thrust (the hand's path)");
                     since_fire_ = 0.0f;
@@ -487,9 +491,11 @@ public:
             out.verdict = decided_;
             out.why = why_;
             since_fire_ = 0.0f;
-        } else if (may_fire && punch_active_ && out.verdict != Verdict::Pending &&
-                   punch.verdict == Verdict::Pending) {
-            // An axis rejection is not final while the straight-punch route is undecided.
+        } else if (punch_active_ && (punch.why == RightAfterThrust ||
+                                     (out.verdict != Verdict::Pending &&
+                                      punch.verdict == Verdict::Pending))) {
+            // An axis rejection is not final while the straight-punch route is undecided; a stab
+            // that route saw too soon after the last is one whatever the blade's axis says.
             out = punch;
             out.motion = motion;
         }

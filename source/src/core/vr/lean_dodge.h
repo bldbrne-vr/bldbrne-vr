@@ -23,18 +23,43 @@
 namespace VR::Lean {
 
 inline constexpr float DefaultSpeed = 0.875f;
-inline constexpr float DefaultDistance = 0.10f;
+inline constexpr float DefaultDistance = 0.095f; // 0.10 until 2026-12-21 (lean_095_seen)
 inline constexpr float EarlyHoldS = 0.030f;
 inline constexpr float EarlyDistM = 0.050f;
 // Within 30 degrees of straight back, allow a slightly slower start while keeping
 // a 0.70 m/s recoil below the ordinary early threshold (0.715 m/s by default).
-// Full and long leans still need more speed than sideways leans.
 inline constexpr float BackEarlySpeedLess = 0.035f;
-inline constexpr float BackFullSpeedMore = 0.04f;
-inline constexpr unsigned EarlyMs = 90;
-inline constexpr float ExtraDistM = 0.035f;
-inline constexpr unsigned ExtraMs = 80;
+// A body leans back slower and less far than to a side, so a full lean back takes less (the user,
+// 2026-12-21: "improve a bit the backwards dodge"; it took 0.04 m/s more than a side lean's until
+// then, and 5 of the 9 leans back in two logged sessions never got past the early part). Never
+// under the early lean's own sideways speed. Its early part lasts longer: it takes longer to grow
+// into the full lean.
+inline constexpr float BackFullSpeedLess = 0.065f;
+inline constexpr float BackFullDistLess = 0.010f;
+// A big lean that is a little slow is still a full lean (the user, 2026-12-21, after a 16 cm lean
+// back at 0.75 m/s only got the early part and was hit just after it ended): once the head has gone
+// as far as a long lean (ExtraDistM past the direction's full distance: 13.5 cm sideways, 12.5 cm
+// back by default), the last 80 ms need only average this share of the full lean's speed (0.65 m/s
+// by default). A lean of an ordinary size still takes the full speed ("big leans only").
+inline constexpr float BigLeanSpeedScale = 0.65f / DefaultSpeed;
+inline constexpr unsigned EarlyMs = 95;
+inline constexpr unsigned BackEarlyMs = 125;
+// The long lean stays at 13.5 cm by default (0.035 past a 10 cm full lean until 2026-12-21).
+inline constexpr float ExtraDistM = 0.040f;
+// 80 until 2026-12-21 (the user: "10ms more free invincibility for max lean").
+inline constexpr unsigned ExtraMs = 90;
 inline constexpr float ProtectionYawRate = 2.18166156f; // 125 degrees/s
+
+// A committed strike during a lean or a duck (dodge_attack_iframes=0) ends its protection early,
+// not at once: at CounterMinS from the gesture's start or CounterAfterS after the strike, the later
+// (the user, 2026-12-21: "make it so that they don't lose it fully"; 80 ms from the start until
+// then). Never past the gesture's own end.
+inline constexpr float CounterMinS = 0.160f;
+inline constexpr float CounterAfterS = 0.060f;
+// Both in seconds from the gesture's start.
+[[nodiscard]] constexpr float CounterEndS(float strike) {
+    return std::max(CounterMinS, strike + CounterAfterS);
+}
 
 [[nodiscard]] constexpr float EarlySpeedOf(float speed) {
     return std::max(0.3f, speed - 0.125f);
@@ -55,22 +80,75 @@ struct Config {
     float stick_dead{0.3f};   // the right stick counts as centred below this
 };
 
+// How long after a strike's window no new lean or duck protects (0.2 s until 2026-12-21: leaning
+// away right after a hit gave nothing; the swing's own sway is over by 0.1 s in recorded play).
+inline constexpr double StrikeBlockS = 0.10;
+
 // Both hands feed the same guard. Only an ordinary grant arms cancellation.
 // A committed window renews the guard while open, but cuts a given lean or duck only once.
 struct Counterattack {
     double blocked_until{-1.0};
+    double struck{-1.0}; // the strike that cut the running gesture (-1: none)
     bool ordinary{};
-    void OnGrant(bool granted, bool blade_equipped) {
-        ordinary = granted && !blade_equipped;
+    // `promotion`: a later stage of the same gesture. Its strike still counts.
+    void OnGrant(bool granted, bool blade_equipped, bool promotion = false) {
+        if (!promotion) struck = -1.0;
+        ordinary = granted && !blade_equipped && struck < 0.0;
     }
     bool Commit(double now, bool keep_iframes) {
-        blocked_until = now + 0.20;
+        blocked_until = now + StrikeBlockS;
         const bool cut = ordinary && !keep_iframes;
         ordinary = false;
+        if (cut) struck = now;
         return cut;
     }
     bool Blocks(double now) const { return now < blocked_until; }
+    // What a later stage's `ms` may still give at `now` to the gesture begun at `start`: all of it,
+    // or up to the strike's end (CounterEndS).
+    int Rest(double start, double now, int ms) const {
+        if (struck < 0.0) return ms;
+        const double end = start + CounterEndS(static_cast<float>(struck - start));
+        return std::min(ms, static_cast<int>(std::lround((end - now) * 1000.0)));
+    }
 };
+
+// One well-timed dodge is worth its whole time, rocking from side to side is no shield (the user,
+// 2026-12-21: "better without making it TOO easy ... if we lean within 1s"): a lean begun within
+// RepeatS of the start of the last full lean or duck protects half as long. An early part alone (a
+// sway) is no last dodge.
+inline constexpr double RepeatS = 1.0;
+struct Repeat {
+    double last{-1e9};
+    bool Soon(double start) const { return start - last < RepeatS; }
+};
+// `early_ms`: what the lean's early part already gave (never taken back); `keep_pct`: the share
+// it keeps (the split blades keep more: dual_blade_lean.h SplitRepeatPct).
+[[nodiscard]] constexpr int RepeatMs(int full_ms, int early_ms, int keep_pct = 50) {
+    return std::max(full_ms * keep_pct / 100, std::min(full_ms, early_ms));
+}
+// What such a lean's full stage still gives, `elapsed_ms` after its start: at least RepeatMinMs (a
+// slow one gave nothing, no glow and no whoosh), never more than a whole lean's.
+inline constexpr int RepeatMinMs = 60;
+[[nodiscard]] constexpr int RepeatRestMs(int full_ms, int early_ms, int elapsed_ms,
+                                        int keep_pct = 50) {
+    return std::min(full_ms - elapsed_ms,
+                    std::max(RepeatMs(full_ms, early_ms, keep_pct) - elapsed_ms, RepeatMinMs));
+}
+
+// The full lean's own speed and travel, by its direction (`early_speed`: Config's).
+[[nodiscard]] constexpr float FullSpeedOf(float speed, float early_speed, bool back) {
+    return back ? std::max(std::min(early_speed, speed), speed - BackFullSpeedLess) : speed;
+}
+[[nodiscard]] constexpr float FullDistOf(float dist, float early_dist, bool back) {
+    return back ? std::min(dist, std::max(early_dist, dist - BackFullDistLess)) : dist;
+}
+// The full lean's speed once its travel is `travel` (BigLeanSpeedScale from ExtraDistM past
+// `full_dist`, the direction's full distance).
+[[nodiscard]] constexpr float FullSpeedAt(float speed, float early_speed, bool back, float travel,
+                                          float full_dist) {
+    const float need = FullSpeedOf(speed, early_speed, back);
+    return travel >= full_dist + ExtraDistM ? std::min(need, speed * BigLeanSpeedScale) : need;
+}
 
 struct Input {
     double t{};          // seconds
@@ -89,6 +167,7 @@ struct Output {
     bool early{false}; // the early lean (Config::early_hold_s), once per lean, before `fire`
     bool fire{false};
     bool extra{false}; // the long lean (Config::extra_dist_m), once per lean, after `fire`
+    bool back{false};  // early, fire, extra: within 30 degrees of straight back
     float stick_x{}, stick_y{}; // fire: unit stick direction (+y = view forward)
     // A lean that reached the speed for `hold_s` but ended without a dodge: the last gate that
     // refused it ("distance", "yaw", "stick", "swing", "circle", "cooldown", "forward"; "" none).
@@ -228,6 +307,8 @@ public:
         out.dist = dist;
         out.yaw_rate = yaw_rate;
         out.angle_deg = angle;
+        const bool back = ClearlyBack(-sy, sx);
+        out.back = back;
         if (cfg.early_hold_s > 0.f && motion_x * dx + motion_z * dz <= 0.f) return out;
         if (extra_time) {
             // The long lean: fired, still going, that much further (the fire's gates but its hold
@@ -235,8 +316,7 @@ public:
             if (dist >= cfg.dist_m + cfg.extra_dist_m && yaw_rate < cfg.max_yaw_rate &&
                 std::abs(in.look_x) < cfg.stick_dead && std::abs(in.look_y) < cfg.stick_dead &&
                 !in.swing && !in.circle_held && std::abs(angle) >= cfg.forward_deg &&
-                DirectionalSpeed(in, cfg.hold_s, dx, dz, dist) >=
-                    lean_speed + (ClearlyBack(-sy, sx) ? BackFullSpeedMore : 0.f)) {
+                DirectionalSpeed(in, cfg.hold_s, dx, dz, dist) >= lean_speed) {
                 extra_fired = true;
                 out.extra = true;
                 out.stick_x = sx;
@@ -248,7 +328,7 @@ public:
         // The early lean: everything but the full lean's hold and distance (its own, shorter).
         if (early_time && !early_fired && dist >= cfg.early_dist_m && yaw_rate < cfg.max_yaw_rate &&
             (last_eased_back < 0.0 || in.t - last_eased_back >= cfg.early_hold_s ||
-             ClearlyBack(-sy, sx)) &&
+             back) &&
             std::abs(in.look_x) < cfg.stick_dead && std::abs(in.look_y) < cfg.stick_dead &&
             !in.swing && !in.circle_held && in.t - last_fire >= cfg.cooldown_s &&
             std::abs(angle) >= cfg.forward_deg) {
@@ -264,16 +344,18 @@ public:
         if (!full_time) {
             return out;
         }
+        float full_dist = cfg.dist_m;
         if (cfg.early_hold_s > 0.f) {
             // Measure progress along the lean. Side-to-side jitter must not add up to
             // a full dodge, and a return to centre must not upgrade the outgoing lean.
             out.speed = DirectionalSpeed(in, cfg.hold_s, dx, dz, dist);
-            if (out.speed < cfg.speed + (ClearlyBack(-sy, sx) ? BackFullSpeedMore : 0.f)) {
+            full_dist = FullDistOf(cfg.dist_m, cfg.early_dist_m, back);
+            if (out.speed < FullSpeedAt(cfg.speed, lean_speed, back, dist, full_dist)) {
                 return out;
             }
         }
         const char* refused = nullptr;
-        if (dist < cfg.dist_m) {
+        if (dist < full_dist) {
             refused = "distance";
         } else if (yaw_rate >= cfg.max_yaw_rate) {
             refused = "yaw";
@@ -302,6 +384,16 @@ public:
         out.stick_x = sx;
         out.stick_y = sy;
         return out;
+    }
+
+    // A lean under way that has had its early part and may still become a full one.
+    bool Growing() const {
+        return early_fired && !fired;
+    }
+
+    // A full lean under way that may still turn into the long one (Config::extra_dist_m).
+    bool Lengthening() const {
+        return fired && !extra_fired;
     }
 
     void Reset() {
@@ -375,11 +467,11 @@ private:
 // next waits until this one has ended (the average speed under half of `speed`). The caller's
 // cooldown is the lean i-frames' own (lean_iframes_cooldown_ms), shared by both.
 inline constexpr float DefaultDuckSpeed = 1.24f;
-inline constexpr unsigned DefaultDuckMs = 160;
+inline constexpr unsigned DefaultDuckMs = 170; // 160 until 2026-12-21
 struct DuckConfig {
     float speed{DefaultDuckSpeed}; // m/s down, averaged over hold_s
     float hold_s{0.060f};   // ... this long
-    float dist_m{0.18f};    // below the highest point ... (15 cm until 2026-10-26: the user's 18)
+    float dist_m{0.17f};    // below the highest point ... (15 cm until 2026-10-26, 18 until 12-21)
     float window_s{0.250f}; // ... within this window
     // A jump this big in one frame is a tracking glitch: start again (a fast duck moves the neck
     // about 2 cm a frame at 90 Hz, 7 cm in a 33 ms hitch).

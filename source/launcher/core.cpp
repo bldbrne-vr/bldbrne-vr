@@ -489,7 +489,10 @@ Profile Profile::Load(const Paths &paths) {
                            : views == "layers"  ? NativeViews::Layers
                                                 : NativeViews::Auto;
         out.refresh_hz=json.value("refresh_hz",90);
-        out.follow_headset=json.value("follow_headset",false);
+        // A profile from before the choice existed (2026-10-21) follows the headset too, unless it
+        // kept a rate other than the old default 90: that one was picked by hand.
+        out.follow_headset=json.value("follow_headset",
+                                      !json.contains("refresh_hz") || json.value("refresh_hz",90)==90);
         out.intel_sfx_workaround = json.value("intel_sfx_workaround", true);
         out.non_aggro = json.value("non_aggro", false);
         out.flat_screen = json.value("flat_screen", false);

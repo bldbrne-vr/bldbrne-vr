@@ -12,6 +12,7 @@
 #include <cmath>
 
 #include "common/types.h"
+#include "core/vr/lean_dodge.h"
 
 // Dodge i-frame extension (vr.ini dodge_iframes_extra): the state machine behind
 // core/vr/bloodborne_iframes.cpp, pure so tests/test_iframes.cpp can drive it.
@@ -333,6 +334,7 @@ struct LeanInput {
     u32 ordinary_bonus_ms{}; // the long stage also reached its unassisted distance
     bool counterattack{}; // committed physical strike during an in-place dodge
     bool continuation{};  // another stage of the same gesture
+    float begun{};        // ... of one whose protection had run out: s since the gesture began
     bool early{};         // silent initial lean request
 };
 
@@ -351,11 +353,10 @@ struct LeanOutput {
 class LeanGrant {
 public:
     // The split blades' earned long lean caps at 280 + 90 + 35 ms. Ordinary leans
-    // cap at 300 + 80 ms in DualBlades::LongBonusMs.
+    // cap at 380 ms in DualBlades::LongBonusMs (280 + 90 by default).
     static constexpr u32 MaxMs = 405;
     static constexpr u32 MaxUpdates = 64; // per grant, whatever dt says
     static constexpr u32 MaxWaits = 3;    // updates in a row without the reset
-    static constexpr float CounterSeconds = 0.080f;
 
     template <class Claim>
     LeanOutput Step(const LeanInput& in, Claim claim) {
@@ -363,15 +364,18 @@ public:
         if (!active_ && !pending_ && !in.request) return {};
         LeanOutput o{};
         const float dt = std::isfinite(in.dt) ? std::clamp(in.dt, 0.0f, MaxDt) : GameFrame;
-        // Only an already protected lean or duck can finish its first 80 ms. A
+        // The first strike of a lean or duck ends its protection at Lean::CounterEndS. A
         // counter never starts, extends or restarts a grant, even on promotion.
         if (in.request && !in.continuation) {
             elapsed_ = 0.0f;
+            clock_ = std::isfinite(in.begun) ? std::max(in.begun, 0.0f) : 0.0f;
             counter_ = false;
         }
-        if (in.counterattack) counter_ = true;
-        const bool in_grace = elapsed_ > 0.0f && elapsed_ + 1e-7f < CounterSeconds;
-        const bool cut = in.cut || (counter_ && !in_grace);
+        if (in.counterattack && !counter_) {
+            counter_ = true;
+            counter_end_ = VR::Lean::CounterEndS(clock_);
+        }
+        const bool cut = in.cut || (counter_ && clock_ + 1e-6f >= counter_end_);
         const char* why = !in.alive        ? "dead"
                           : in.interrupted ? "hit"
                           : cut            ? "attack"
@@ -442,7 +446,9 @@ public:
         if (request > 0) {
             // A refused promotion must leave any remaining early protection silent.
             early_ = early;
-            left_ = static_cast<float>(std::min(request, MaxMs)) * 0.001f;
+            const float asked = static_cast<float>(std::min(request, MaxMs)) * 0.001f;
+            // (A later stage never takes back what the running one still gives.)
+            left_ = in.request && in.continuation ? std::max(left_, asked) : asked;
             updates_ = 0;
             waits_ = 0;
             active_ = true;
@@ -479,6 +485,7 @@ public:
         }
         left_ -= dt;
         elapsed_ += dt;
+        clock_ += dt;
         ++updates_;
         o.feedback = !early_;
         o.blade_hit = blade_hit_;
@@ -521,7 +528,7 @@ public:
 private:
     void Stop() {
         active_ = false;
-        elapsed_ = 0.0f;
+        elapsed_ = clock_ = 0.0f;
         counter_ = false;
         left_ = 0.0f;
         updates_ = 0;
@@ -530,6 +537,8 @@ private:
 
     bool active_{false};
     bool counter_{false};
+    float clock_{0.0f};       // game time since the gesture began (LeanInput::begun, elapsed_)
+    float counter_end_{0.0f}; // ... at which a struck one ends
     bool early_{};
     bool pending_early_{};
     float elapsed_{0.0f}; // protected game time across all stages of the gesture

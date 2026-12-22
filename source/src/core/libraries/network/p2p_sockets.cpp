@@ -319,6 +319,24 @@ bool IsRetryableSocketError(int error) {
 #endif
 }
 
+// Wake on a datagram instead of making it wait out a sleep. Bound the idle wait for
+// relay timers, a newly opened IPv6 socket and shutdown. Both handles outlive the reader.
+void WaitForDatagram(net_socket host, net_socket v6) {
+#ifdef _WIN32
+    fd_set readers;
+    FD_ZERO(&readers);
+    FD_SET(host, &readers);
+    if (IsValidSocket(v6)) {
+        FD_SET(v6, &readers);
+    }
+    timeval timeout{0, 8'000};
+    if (::select(0, &readers, nullptr, nullptr, &timeout) >= 0) {
+        return;
+    }
+#endif
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+}
+
 void CloseSocket(net_socket& socket) {
     if (!IsValidSocket(socket)) {
         return;
@@ -996,7 +1014,7 @@ private:
                 LOG_WARNING(Lib_Net, "P2P IPv{} recvfrom failed error={}", ipv6 ? 6 : 4, code);
             });
             if (rc < 0) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                WaitForDatagram(host_socket, v6);
                 continue;
             }
             prefer_v6 = !six;

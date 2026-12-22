@@ -18,7 +18,8 @@ constexpr ItemAudio::CutSpec ReadyCut{"sprj_tame_light00", 0, 820, 0, 220};
 constexpr float Gain = 0.45f;
 
 // The presenter's frame thread only: one more start (PlayOut: it plays to its end).
-void Play(std::int64_t now);
+enum class Cue { Full, ClawHeavy };
+void Play(std::int64_t now, Cue cue = Cue::Full);
 ClipAudio::Frame Latest();
 
 class Mixer : public ClipAudio::Player {

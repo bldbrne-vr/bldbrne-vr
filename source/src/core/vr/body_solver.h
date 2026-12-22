@@ -31,7 +31,9 @@
 //     about the torso's right and forward axes, LeanShare) within lean_*_max of vertical (forward:
 //     more in a duck, LeanForwardLimit); height
 //     differences within vertical_deadband are left alone and the rest moves UpperPos (42) down
-//     (never up by default). Shift (the old way): UpperPos slides by the whole offset,
+//     (never up by default); of a duck, knee_share lowers the hips instead (the whole skeleton by
+//     Master 0, down and back) and both legs fold with the feet where the animation has them
+//     (FoldLegs: thighs, calves, feet). Shift (the old way): UpperPos slides by the whole offset,
 //     horizontally at most align_max, vertically -0.6 .. +0.15 m.
 //  3. Arms. Both arms through SolveArm (core/vr/arm_ik.h), effector = the weapon bone on the
 //     controller grip, with the body-feel design's parameters: the elbow hint from where the hand
@@ -275,6 +277,18 @@ struct BodyParams {
     float vertical_deadband{0.08f};
     float lean_up_max{0.0f};
     float vertical_tau{0.25f}; // s
+    // Lean, a duck with bent knees (2026-12-18, the user: "bend the knees rather than just
+    // lowering the torso"; tried first on his skeleton and his own idle, walk, run and sprint in
+    // a preview page). Of what the upper body would go down below his stance (the duck; never
+    // stand_drop's part), knee_share lowers his hips instead, at most knee_max_m, and moves them
+    // back by knee_hips_back of that (the trunk then leans to keep the eye on the camera). Both
+    // legs fold with each foot exactly where the animation has it (planted standing, its own
+    // steps walking), turned as it turns it, the knee bending the way the animation bends it. The
+    // rest still slides the upper body down. Upright (the eye within the deadband) nothing
+    // changes. knee_share 0: the duck before, bit for bit.
+    float knee_share{1.0f};
+    float knee_max_m{0.50f};
+    float knee_hips_back{0.5f};
     HideMode hide{HideMode::Head};
     // Both arms (upper arm and forearm) this many times their length: your height's body scale
     // (core/vr/player_body.h; 1 = no height set, the arms exactly as before).
@@ -375,6 +389,16 @@ struct BodyOutput {
     float duck{0.0f};           // the DuckWeight this solve (Lean only)
     Vec3 lean_eye{};          // how far the lean moved the eye, model space (evasion)
     Vec3 shift{};             // the UpperPos shift applied (weighted), model space
+    // The bent knees (knee_share): his hips' move (down, and back), weighted, model space. The
+    // upper body moved with them (not part of `shift`); the legs folded under them.
+    Vec3 hips{};
+    float knee{0.0f};         // the hips' drop (weighted, model units; hips.y = -knee)
+    // Each knee's (L_Calf, R_Calf) move from the animation's by the bent knees, model space (the
+    // calf hurtboxes; core/vr/evasion.h). The thighs' hip ends move with `hips`.
+    std::array<Vec3, 2> knee_move{};
+    // Each thigh's and calf's turn from the bent leg back to the animation's (model space; L thigh,
+    // L calf, R thigh, R calf; identity without the knees): the hurtboxes turn back by it.
+    std::array<Quat, 4> knee_turn{};
     Vec3 eye{};               // the hunter's eye before the shift, model space
     float eye_residual{0.0f}; // |eye after the shift - its target| (clamps, filter, weight)
     // The camera against his eye after the shift and lean (metres, model space): ahead (+) /
@@ -532,99 +556,212 @@ public:
             out.cam_above = cam.y;
             out.cam_side = Dot(cam, Cross(up, forward));
         } else {
-            // The lean: the horizontal offset of the goal from the eye, along the torso's forward
-            // and right, turned into the trunk angles that move the eye there (each joint's share
-            // times its height under the eye is the eye's travel per radian).
-            const Vec3 right = Cross(up, forward);
-            const Vec3 e = goal - out.eye;
-            float lever = 0.0f;
-            for (std::size_t k = 0; k < LeanJoints.size(); ++k) {
-                lever +=
-                    LeanShare[k] *
-                    std::max(out.eye.y - model[static_cast<std::size_t>(LeanJoints[k])].t.y, 0.0f);
+            // Bent knees (knee_share): his hips, and his upper body with them, start where the
+            // last solve's knees put them, so the lean below works on the eye they carry; after
+            // the height is known they go to this solve's depth and the legs fold under them.
+            const bool knees =
+                p.align && body_w > 0.0f && p.knee_share > 0.0f && p.knee_max_m > 0.0f;
+            // Per unit of drop: down, and back against the legs' heading (model -Z is ahead); the
+            // back part only as far as the lean can still bring the eye over the camera (below).
+            const float back_full = std::clamp(p.knee_hips_back, 0.0f, 2.0f);
+            // (From the last solve's room, recovering 2 cm of drop a solve: a steady duck far
+            // forward stays one pass.)
+            Vec3 hips_dir{0.0f, -1.0f, std::min(back_full, knee_back + 0.02f)};
+            float back_cap = back_full; // this pass's room for the back part, per unit of drop
+            const float knee_prev = knees ? knee : 0.0f;
+            constexpr std::array<int, 6> LegBones = {C::L_Thigh, C::L_Calf, C::L_Foot,
+                                                     C::R_Thigh, C::R_Calf, C::R_Foot};
+            if (knees) {
+                for (std::size_t k = 0; k < LegBones.size(); ++k) {
+                    legs[k] = model[static_cast<std::size_t>(LegBones[k])];
+                }
             }
-            lever = std::max(lever, 0.1f);
-            // The animation's own trunk angles (waist -> neck): the limits are on the result.
-            const Vec3 trunk = model[C::Neck].t - model[C::UpperTurn].t;
-            const float trunk_up = std::max(Dot(trunk, up), 0.05f);
-            const float anim_fwd = std::atan2(Dot(trunk, forward), trunk_up);
-            const float anim_side = std::atan2(Dot(trunk, right), trunk_up);
-            const auto angle = [lever](float offset, float anim, float back_max, float fwd_max) {
-                const float lo = std::min(0.0f, -std::max(back_max, 0.0f) - anim);
-                const float hi = std::max(0.0f, std::max(fwd_max, 0.0f) - anim);
-                return std::clamp(std::asin(std::clamp(offset / lever, -1.0f, 1.0f)), lo, hi);
+            // The whole skeleton moves (Master, at the hips: as rig_offset does), and the legs fold
+            // back to the feet below. (Not Root or Pelvis and UpperPos: the game hangs the
+            // ragdoll's pelvis, and the legs' hurtboxes with it, on Master. Measured in the mock
+            // 2026-12-18: with those moved the pelvis hurtbox stayed at standing height and the
+            // feet's rose 0.44 m.)
+            static_assert(C::Parents[C::Master] == -1);
+            const auto move_hips = [&](float by) {
+                pose[C::Master].t += hips_dir * by;
+                out.written.set(static_cast<std::size_t>(C::Master));
+                fk();
             };
             // A game height shorter than the hunter (stand_drop): his stance is that much lower,
             // and the duck is measured from it.
             const float stand =
                 std::isfinite(p.stand_drop) && p.stand_drop > 0.0f ? p.stand_drop : 0.0f;
-            const float drop = stand > 0.0f ? out.eye.y - goal.y - stand : out.eye.y - goal.y;
-            out.duck = DuckWeight(p, drop);
-            out.lean_fwd_limit = LeanForwardLimit(p, drop);
-            const float fwd_goal =
-                angle(Dot(e, forward), anim_fwd, p.lean_back_max, out.lean_fwd_limit);
-            const float side_goal =
-                angle(Dot(e, right), anim_side, p.lean_side_max, p.lean_side_max);
-            if (!lean_valid || dt <= 0.0f || p.align_tau <= 0.0f) {
-                lean_fwd = fwd_goal;
-                lean_side = side_goal;
-                lean_valid = true;
-            } else {
-                lean_fwd += (fwd_goal - lean_fwd) * smooth;
-                lean_side += (side_goal - lean_side) * smooth;
+            // More passes (at most 3) when the knees change by more than 2 mm, or their move back would need
+            // more lean than the forward limit gives (a duck far forward: the eye would stay
+            // behind the camera): the next pass starts again from the animation's pose with the
+            // last pass's knees and the back part it had room for (the filters as they were
+            // before this solve). Steady (or no knees) it is one pass, as before.
+            Vec3 leaned{};
+            float knee_est = knee_prev, knee_now = 0.0f;
+            if (knees) {
+                std::copy_n(pose, C::BoneCount, snap.begin());
             }
-            if (p.align && body_w > 0.0f) {
-                out.lean_fwd = lean_fwd * body_w;
-                out.lean_right = lean_side * body_w;
-                if (out.lean_fwd != 0.0f || out.lean_right != 0.0f) {
-                    // Waist up, each joint about its own position (the model frames of the joints
-                    // above follow after each fk()).
-                    for (std::size_t k = 0; k < LeanJoints.size(); ++k) {
-                        const auto j = static_cast<std::size_t>(LeanJoints[k]);
-                        const Quat turn =
-                            Normalize(AxisAngle(right, out.lean_fwd * LeanShare[k]) *
-                                      AxisAngle(-forward, out.lean_right * LeanShare[k]));
-                        const Quat turned = Normalize(turn * Normalize(model[j].q));
-                        pose[j].q = Normalize(
-                            Conjugate(Normalize(model[static_cast<std::size_t>(parents[j])].q)) *
-                            turned);
-                        out.written.set(j);
-                        fk();
+            const auto written0 = out.written;
+            const float lean_fwd0 = lean_fwd, lean_side0 = lean_side, vertical0 = vertical;
+            const bool lean_valid0 = lean_valid, vertical_valid0 = vertical_valid;
+            for (int pass = 0; pass < 3; ++pass) {
+                if (pass > 0) {
+                    std::copy_n(snap.begin(), C::BoneCount, pose);
+                    out.written = written0;
+                    lean_fwd = lean_fwd0;
+                    lean_side = lean_side0;
+                    vertical = vertical0;
+                    lean_valid = lean_valid0;
+                    vertical_valid = vertical_valid0;
+                    knee_est = knee_now;
+                    hips_dir.z = std::min(back_full, back_cap);
+                    fk();
+                }
+                if (knee_est > 0.0f) {
+                    move_hips(knee_est);
+                }
+                const Vec3 eye_h = knee_est > 0.0f ? eye_now() : out.eye;
+                // The lean: the horizontal offset of the goal from the eye, along the torso's forward
+                // and right, turned into the trunk angles that move the eye there (each joint's share
+                // times its height under the eye is the eye's travel per radian).
+                const Vec3 right = Cross(up, forward);
+                const Vec3 e = goal - eye_h;
+                float lever = 0.0f;
+                for (std::size_t k = 0; k < LeanJoints.size(); ++k) {
+                    lever +=
+                        LeanShare[k] *
+                        std::max(eye_h.y - model[static_cast<std::size_t>(LeanJoints[k])].t.y, 0.0f);
+                }
+                lever = std::max(lever, 0.1f);
+                // The animation's own trunk angles (waist -> neck): the limits are on the result.
+                const Vec3 trunk = model[C::Neck].t - model[C::UpperTurn].t;
+                const float trunk_up = std::max(Dot(trunk, up), 0.05f);
+                const float anim_fwd = std::atan2(Dot(trunk, forward), trunk_up);
+                const float anim_side = std::atan2(Dot(trunk, right), trunk_up);
+                const auto angle = [lever](float offset, float anim, float back_max, float fwd_max) {
+                    const float lo = std::min(0.0f, -std::max(back_max, 0.0f) - anim);
+                    const float hi = std::max(0.0f, std::max(fwd_max, 0.0f) - anim);
+                    return std::clamp(std::asin(std::clamp(offset / lever, -1.0f, 1.0f)), lo, hi);
+                };
+                // A game height shorter than the hunter (stand_drop): his stance is that much lower,
+                // and the duck is measured from it.
+                const float drop = stand > 0.0f ? out.eye.y - goal.y - stand : out.eye.y - goal.y;
+                out.duck = DuckWeight(p, drop);
+                out.lean_fwd_limit = LeanForwardLimit(p, drop);
+                const float fwd_goal =
+                    angle(Dot(e, forward), anim_fwd, p.lean_back_max, out.lean_fwd_limit);
+                if (knees && knee_est > 0.0f) {
+                    // The most forward offset the lean reaches (its limit, within the asin's own
+                    // reach), less what the goal asks without the back part: the room left for it.
+                    const float hi = std::clamp(out.lean_fwd_limit - anim_fwd, 0.0f, 0.5f * Pi);
+                    const float along = std::max(-forward.z, 0.1f); // the back part, torso-wise
+                    const float off_without = Dot(e, forward) - hips_dir.z * knee_est * along;
+                    back_cap = std::max((lever * std::sin(hi) * 0.98f - off_without) / along, 0.0f) /
+                               std::max(knee_est, 1e-3f);
+                }
+                const float side_goal =
+                    angle(Dot(e, right), anim_side, p.lean_side_max, p.lean_side_max);
+                if (!lean_valid || dt <= 0.0f || p.align_tau <= 0.0f) {
+                    lean_fwd = fwd_goal;
+                    lean_side = side_goal;
+                    lean_valid = true;
+                } else {
+                    lean_fwd += (fwd_goal - lean_fwd) * smooth;
+                    lean_side += (side_goal - lean_side) * smooth;
+                }
+                if (p.align && body_w > 0.0f) {
+                    out.lean_fwd = lean_fwd * body_w;
+                    out.lean_right = lean_side * body_w;
+                    if (out.lean_fwd != 0.0f || out.lean_right != 0.0f) {
+                        // Waist up, each joint about its own position (the model frames of the joints
+                        // above follow after each fk()).
+                        for (std::size_t k = 0; k < LeanJoints.size(); ++k) {
+                            const auto j = static_cast<std::size_t>(LeanJoints[k]);
+                            const Quat turn =
+                                Normalize(AxisAngle(right, out.lean_fwd * LeanShare[k]) *
+                                          AxisAngle(-forward, out.lean_right * LeanShare[k]));
+                            const Quat turned = Normalize(turn * Normalize(model[j].q));
+                            pose[j].q = Normalize(
+                                Conjugate(Normalize(model[static_cast<std::size_t>(parents[j])].q)) *
+                                turned);
+                            out.written.set(j);
+                            fk();
+                        }
                     }
                 }
+                leaned = eye_now();
+                // (The hips' move from the last solve is not the lean's: evasion reads lean_eye.)
+                const Vec3 hips_prev = hips_dir * knee_est;
+                out.lean_eye = leaned - hips_prev - out.eye;
+                // The height: what is left beyond the deadband, slowly (measured as if the hips had
+                // not moved: the knees take their share of it below).
+                const float dy = goal.y - (leaned.y + knee_est);
+                // A duck follows all the way down: the deadband (for the walk's bob) fades out.
+                const float band = std::max(p.vertical_deadband, 0.0f) * (1.0f - out.duck);
+                float vy_goal = 0.0f;
+                if (stand > 0.0f) {
+                    // The lowered stance in full, the deadband (the walk's bob) about it; never above
+                    // his own stance, at most align_down below the lowered one.
+                    const float rel = dy + stand;
+                    vy_goal = std::clamp((rel > band ? rel - band : (rel < -band ? rel + band : 0.0f)) -
+                                             stand,
+                                         -(std::max(p.align_down, 0.0f) + stand),
+                                         std::clamp(p.lean_up_max, 0.0f, std::max(p.align_up, 0.0f)));
+                } else {
+                    vy_goal = std::clamp(dy > band ? dy - band : (dy < -band ? dy + band : 0.0f),
+                                         -std::max(p.align_down, 0.0f),
+                                         std::clamp(p.lean_up_max, 0.0f, std::max(p.align_up, 0.0f)));
+                }
+                if (!vertical_valid || dt <= 0.0f || p.vertical_tau <= 0.0f) {
+                    vertical = vy_goal;
+                    vertical_valid = true;
+                } else {
+                    vertical += (vy_goal - vertical) * (1.0f - std::exp(-dt / p.vertical_tau));
+                }
+                // Bent knees: of the drop below his stance (beyond the deadband: the walk's bob never
+                // bends them; never stand_drop's part), knee_share goes into the hips, at most
+                // knee_max_m; the upper body slides only by the rest.
+                knee_now = 0.0f;
+                if (knees) {
+                    const float duck = std::max(-vertical - stand, 0.0f);
+                    knee_now =
+                        std::min(duck * std::min(p.knee_share, 1.0f), p.knee_max_m) * body_w;
+                    // (The filter's tail after standing up: under a millimetre is none, so the
+                    // legs are the animation's again, untouched.)
+                    if (knee_now < 0.001f) {
+                        knee_now = 0.0f;
+                    }
+                }
+                if (!knees || (std::abs(knee_now - knee_est) <= 0.002f &&
+                               hips_dir.z <= back_cap + 0.01f)) {
+                    break;
+                }
             }
-            const Vec3 leaned = eye_now();
-            out.lean_eye = leaned - out.eye;
-            // The height: what is left beyond the deadband, slowly.
-            const float dy = goal.y - leaned.y;
-            // A duck follows all the way down: the deadband (for the walk's bob) fades out.
-            const float band = std::max(p.vertical_deadband, 0.0f) * (1.0f - out.duck);
-            float vy_goal = 0.0f;
-            if (stand > 0.0f) {
-                // The lowered stance in full, the deadband (the walk's bob) about it; never above
-                // his own stance, at most align_down below the lowered one.
-                const float rel = dy + stand;
-                vy_goal = std::clamp((rel > band ? rel - band : (rel < -band ? rel + band : 0.0f)) -
-                                         stand,
-                                     -(std::max(p.align_down, 0.0f) + stand),
-                                     std::clamp(p.lean_up_max, 0.0f, std::max(p.align_up, 0.0f)));
-            } else {
-                vy_goal = std::clamp(dy > band ? dy - band : (dy < -band ? dy + band : 0.0f),
-                                     -std::max(p.align_down, 0.0f),
-                                     std::clamp(p.lean_up_max, 0.0f, std::max(p.align_up, 0.0f)));
+            const Vec3 hips_more = hips_dir * (knee_now - knee_est);
+            if (knee_now != knee_est) {
+                move_hips(knee_now - knee_est);
             }
-            if (!vertical_valid || dt <= 0.0f || p.vertical_tau <= 0.0f) {
-                vertical = vy_goal;
-                vertical_valid = true;
-            } else {
-                vertical += (vy_goal - vertical) * (1.0f - std::exp(-dt / p.vertical_tau));
+            knee = knee_now;
+            knee_back = knee_now > 0.0f ? hips_dir.z : back_full;
+            out.knee = knee_now;
+            if (knee_now > 0.0f) {
+                out.hips = hips_dir * knee_now;
             }
-            if (p.align && body_w > 0.0f && (vertical != 0.0f || ride.y != 0.0f)) {
-                out.shift = Vec3{0.0f, vertical * body_w, 0.0f} + ride;
+            const float slide = vertical * body_w + knee_now;
+            if (p.align && body_w > 0.0f && (slide != 0.0f || ride.y != 0.0f)) {
+                out.shift = Vec3{0.0f, slide, 0.0f} + ride;
                 move_upper(out.shift);
             }
-            out.eye_residual = Length(leaned + out.shift - (goal + ride));
-            const Vec3 cam = in.eye_m + ride - (leaned + out.shift);
+            if (knee_now > 0.0f) {
+                FoldLegs(pose, LegBones, out.knee_turn);
+                for (const int bone : LegBones) {
+                    out.written.set(static_cast<std::size_t>(bone));
+                }
+                out.knee_move = {model[C::L_Calf].t - legs[1].t, model[C::R_Calf].t - legs[4].t};
+            }
+            const Vec3 eye_end = leaned + hips_more + out.shift;
+            out.eye_residual = Length(eye_end - (goal + ride));
+            const Vec3 cam = in.eye_m + ride - eye_end;
             out.cam_ahead = Dot(cam, forward);
             out.cam_above = cam.y;
             out.cam_side = Dot(cam, Cross(up, forward));
@@ -744,6 +881,60 @@ public:
         return out;
     }
 
+    // Bent knees: both legs fold under the moved hips, each foot where the animation has it
+    // (`legs`, model space, saved before any move) and turned as it turns it, the knee bending the
+    // way the animation bends it (its knee's side of the hip-to-foot line), never backward (at least
+    // 2 cm ahead of that line: a straight or locked animation knee bends forward). A foot out of
+    // reach (the hips moved back past a long stride) gets the leg's full length. The legs' chains
+    // are composed directly (one skeleton pass at the end). `turn`: each thigh's and calf's turn
+    // back to the animation's (model space; L thigh, L calf, R thigh, R calf), for the hurtboxes.
+    void FoldLegs(QsTransform* pose, const std::array<int, 6>& bones, std::array<Quat, 4>& turn) {
+        namespace C = C0000;
+        const auto parents = C::Parents.data();
+        const Vec3 ahead{0.0f, 0.0f, -1.0f};
+        for (std::size_t side = 0; side < 2; ++side) {
+            const auto t = static_cast<std::size_t>(bones[3 * side]);
+            const auto c = static_cast<std::size_t>(bones[3 * side + 1]);
+            const auto f = static_cast<std::size_t>(bones[3 * side + 2]);
+            const QsTransform& thigh0 = legs[3 * side];
+            const QsTransform& calf0 = legs[3 * side + 1];
+            const QsTransform& foot0 = legs[3 * side + 2];
+            const Vec3 hip = model[t].t, knee0 = model[c].t, ankle0 = model[f].t;
+            const Vec3 ankle = foot0.t;
+            const float l1 = Length(knee0 - hip), l2 = Length(ankle0 - knee0);
+            const Vec3 v = ankle - hip;
+            float d = Length(v);
+            if (!(d > 1e-4f) || !(l1 > 1e-4f) || !(l2 > 1e-4f)) {
+                continue;
+            }
+            const Vec3 dir = v * (1.0f / d);
+            d = std::clamp(d, std::abs(l1 - l2) + 1e-4f, l1 + l2 - 1e-4f);
+            const float ca = std::clamp((l1 * l1 + d * d - l2 * l2) / (2.0f * l1 * d), -1.0f, 1.0f);
+            const float sa = std::sqrt(std::max(1.0f - ca * ca, 0.0f));
+            const Vec3 line0 = Normalize(foot0.t - thigh0.t, dir);
+            Vec3 bend = Perp(calf0.t - thigh0.t, line0);
+            const float fwd = Dot(bend, ahead);
+            if (fwd < 0.02f) {
+                bend = bend + ahead * (0.02f - fwd);
+            }
+            const Vec3 side_dir =
+                Normalize(Perp(bend, dir), Normalize(Perp(ahead, dir), AnyPerpendicular(dir)));
+            const Vec3 knee_at = hip + dir * (l1 * ca) + side_dir * (l1 * sa);
+            const auto parent = static_cast<std::size_t>(parents[t]);
+            QsTransform thigh = model[t];
+            thigh.q = Normalize(FromTo(knee0 - hip, knee_at - hip) * Normalize(thigh.q));
+            pose[t].q = Normalize(Conjugate(Normalize(model[parent].q)) * thigh.q);
+            QsTransform calf = Compose(thigh, pose[c]);
+            const Vec3 ankle1 = Compose(calf, pose[f]).t;
+            calf.q = Normalize(FromTo(ankle1 - calf.t, ankle - calf.t) * Normalize(calf.q));
+            pose[c].q = Normalize(Conjugate(thigh.q) * calf.q);
+            pose[f].q = Normalize(Conjugate(calf.q) * Normalize(foot0.q));
+            turn[2 * side] = Normalize(Normalize(thigh0.q) * Conjugate(thigh.q));
+            turn[2 * side + 1] = Normalize(Normalize(calf0.q) * Conjugate(calf.q));
+        }
+        LocalToModel(pose, parents, C::BoneCount, model.data());
+    }
+
     void Reset() {
         have_previous_pose = false;
         returning = {};
@@ -751,7 +942,8 @@ public:
         torso = {};
         shift = {};
         shift_valid = false;
-        lean_fwd = lean_side = vertical = 0.0f;
+        lean_fwd = lean_side = vertical = knee = 0.0f;
+        knee_back = 2.0f;
         lean_valid = vertical_valid = false;
         for (ArmState& a : arms) {
             a.Reset();
@@ -772,6 +964,10 @@ public:
     bool lean_valid{false};
     float vertical{0.0f};
     bool vertical_valid{false};
+    float knee{0.0f}; // the bent knees' hips drop of the last solve (weighted, model units)
+    float knee_back{2.0f}; // the back part the last solve's knees had room for (per unit of drop)
+    std::array<QsTransform, C0000::BoneCount> snap{}; // scratch: the pose before the knees' pass
+    std::array<QsTransform, 6> legs{}; // scratch: the animation's thighs, calves and feet (model)
     std::array<ArmState, 2> arms{};
     std::array<QsTransform, C0000::BoneCount> model{}; // scratch: FK of the pose being edited
 };

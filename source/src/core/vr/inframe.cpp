@@ -273,6 +273,12 @@ void NoteNothingInView() {
     NoteDrawn();
 }
 
+bool CanShowItems() {
+    const auto& r = R();
+    return !r.disabled.load(std::memory_order_relaxed) &&
+           r.submitted.load(std::memory_order_relaxed) - r.drawn_at.load(std::memory_order_relaxed) < RefusedStreak;
+}
+
 bool Available() {
     auto& r = R();
     if (r.disabled.load(std::memory_order_relaxed)) {

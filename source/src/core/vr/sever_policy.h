@@ -13,7 +13,8 @@
 // Dismemberment rules. Pure: no guest
 // memory, no allocation. Which hit severs, which limb, and where its cut goes:
 //  - Beast Claw heavies/charged hits in either form, lights in form B; Burial Blade in scythe
-//    form only, with a lower chance for lights (including light-judged wind-ups). Never a
+//    form only, with a lower chance for lights (including light-judged wind-ups); the Hunter Axe's
+//    wide, strong heavies and charged hits in either form, rarely (AxeChance). Never a
 //    transform attack, and only a kill as the instant ragdoll counts
 //    one (core/vr/ragdoll_kill.h ClassifyBlow == Kill: the hunter's right-hand weapon, lethal,
 //    the target not in a visceral). A corpse is cut once;
@@ -33,17 +34,19 @@ namespace VR::Sever {
 
 inline constexpr std::int32_t BeastClawVariation = 900;
 inline constexpr std::int32_t BurialBladeVariation = 510;
-// The Chikage's quick draw out of its scabbard (core/vr/chikage.h), either form: a kill cuts
-// ChikageDrawChance of the time (2026-11-20: "if it kills an enemy if it has a 50%
-// chance to dismember"; 2026-11-26: "can we up its dismemberment for the sheath attack change to
-// 58%?"; 2026-12-03: "a tiny bit" more, 65%). Its other swings never cut.
+// Only the Chikage's quick draw from its scabbard can cut, in either form.
 inline constexpr std::int32_t ChikageVariation = 200;
-inline constexpr float ChikageDrawChance = 0.65f;
+inline constexpr float ChikageDrawChance = 0.70f;
+// The Hunter Axe (the user, 2026-12-21: "can we give the hunter's axe a small dismemberment chance
+// for wide/strong swings? (like we did for burial blade), low chance for single handed, higher
+// chance for two handed"): its heavy and charged kills in either form (AxeChance).
+inline constexpr std::int32_t HunterAxeVariation = 500;
 
-// The hit policy: the folded Burial Blade never cuts; the Chikage only with its quick draw.
+// The hit policy: the folded Burial Blade never cuts; the Chikage only with its quick draw; the
+// Hunter Axe in either form.
 constexpr bool CanSever(std::int32_t variation, bool form_b, bool chikage_draw = false) {
     return variation == BeastClawVariation || (variation == BurialBladeVariation && form_b) ||
-           (variation == ChikageVariation && chikage_draw);
+           (variation == ChikageVariation && chikage_draw) || variation == HunterAxeVariation;
 }
 
 // The equipment wake-up: the weapon in either form. The Burial Blade folds and unfolds all fight
@@ -52,7 +55,7 @@ constexpr bool CanSever(std::int32_t variation, bool form_b, bool chikage_draw =
 // review, 2026-11-16). Each hit still checks CanSever.
 constexpr bool CanWake(std::int32_t variation) {
     return variation == BeastClawVariation || variation == BurialBladeVariation ||
-           variation == ChikageVariation;
+           variation == ChikageVariation || variation == HunterAxeVariation;
 }
 inline constexpr float MaxTiltDeg = 30.0f;  // a long bone's (upper arm, forearm, thigh, calf)
 inline constexpr float NeckTiltDeg = 12.0f; // the neck: short and thick
@@ -308,6 +311,7 @@ struct Hit {
     bool severed{false};    // this corpse was cut (or tried) before
     bool charged{false};    // a genuine charged attack, not a light-judged wind-up
     bool chikage_draw{false}; // the Chikage's quick draw (CanSever, ChikageDrawChance)
+    bool two_handed{false};   // the VR two-handed swing mark: grip on the handle, both hands moved (the Axe's odds)
 };
 
 // A heavy or charged kill cuts by chance, the stronger the swing the surer (the user,
@@ -338,15 +342,22 @@ inline constexpr float SeverChanceMax = 0.99f;
 // 5% to 50% at first).
 inline constexpr float SeverLightChanceMin = 0.2f;
 inline constexpr float SeverLightChanceMax = 0.8f;
-// The scythe, by the same strength (2026-11-16: "more fair, but I don't mind it
-// dismembering lots"): the swing decides, as with the claw, and it still cuts a lot. A weak flick
-// to a fast wide swing: lights 20% to 60%, heavies 50% to 98%, charged 75% to 99% (the first
-// odds were 5-15%, 70-98%, 90-99%: a heavy hardly cared how it was swung, a light hardly ever cut).
-// 2026-12-03, "a tiny bit" more for heavies and charged: heavies 58% to 99% (50-98), charged 82%
-// to 99% (75-99); lights as they were.
-inline constexpr float ScytheLightChanceMin = 0.20f, ScytheLightChanceMax = 0.60f;
-inline constexpr float ScytheHeavyChanceMin = 0.58f, ScytheHeavyChanceMax = 0.99f;
-inline constexpr float ScytheChargedChanceMin = 0.82f, ScytheChargedChanceMax = 0.99f;
+// Scythe kills scale with swing strength. Even the strongest cuts remain a roll. (2026-12-22, the
+// user: "let's up a little bit the dismemberment chance of transformed burial blade, and hunter's
+// axe too": 5 points more; lights 25-65%, heavies from 63%, charged from 87% before.)
+inline constexpr float ScytheLightChanceMin = 0.30f, ScytheLightChanceMax = 0.70f;
+inline constexpr float ScytheHeavyChanceMin = 0.68f, ScytheHeavyChanceMax = 0.99f;
+inline constexpr float ScytheChargedChanceMin = 0.92f, ScytheChargedChanceMax = 0.99f;
+
+// The Hunter Axe: a small chance, and only for a wide, strong swing: none up to AxeStrongFrom of
+// SwingStrength (a heavy whose stroke swept less than about 45 degrees when it struck, or a slow
+// one), then up in a line to the most at full strength (from 9 m/s at the tip and 90 degrees).
+// One-handed (the short axe) low; two-handed (the long axe, which form B is while both hands hold
+// it, or a swing VR marked two-handed: both hands on it and moving) higher. Lights never cut.
+// (Up a little 2026-12-22, as the scythe's: 10%, 15%, 22% and 32% before.)
+inline constexpr float AxeStrongFrom = 0.5f;
+inline constexpr float AxeOneHandHeavyMax = 0.13f, AxeOneHandChargedMax = 0.19f;
+inline constexpr float AxeTwoHandHeavyMax = 0.28f, AxeTwoHandChargedMax = 0.40f;
 
 // 0 (a weak swing, or unknown) .. 1 (fast and wide).
 inline float SwingStrength(float tip_mps, float arc_deg) {
@@ -371,10 +382,22 @@ inline float SeverChance(float tip_mps, float arc_deg) {
     return SeverChanceMin + (SeverChanceMax - SeverChanceMin) * SwingStrength(tip_mps, arc_deg);
 }
 
+// The Hunter Axe's chance for a heavy or charged hit (see AxeStrongFrom).
+inline float AxeChance(const Hit& h) {
+    const bool two = h.form_b || h.two_handed;
+    const float most = h.charged ? (two ? AxeTwoHandChargedMax : AxeOneHandChargedMax)
+                                 : (two ? AxeTwoHandHeavyMax : AxeOneHandHeavyMax);
+    const float wide = (SwingStrength(h.tip_mps, h.arc_deg) - AxeStrongFrom) / (1.0f - AxeStrongFrom);
+    return most * std::clamp(wide, 0.0f, 1.0f);
+}
+
 // This hit's chance: a heavy's or charged's, or (form B) a light's.
 inline float HitChance(const Hit& h) {
     if (h.weapon_variation == ChikageVariation && h.chikage_draw) {
         return ChikageDrawChance;
+    }
+    if (h.weapon_variation == HunterAxeVariation) {
+        return LightHit(h) ? 0.0f : AxeChance(h);
     }
     if (h.weapon_variation == BurialBladeVariation) {
         const bool light = LightHit(h);
@@ -406,8 +429,10 @@ inline Verdict Decide(const Hit& h) {
     if (!h.swing) {
         return Verdict::NotSwing;
     }
-    // A transform's own attack never cuts; lights only in transformed form.
-    if (h.transform || (LightHit(h) && !h.form_b)) {
+    // A transform's own attack never cuts; lights only in transformed form (the Hunter Axe's
+    // never).
+    if (h.transform ||
+        (LightHit(h) && (!h.form_b || h.weapon_variation == HunterAxeVariation))) {
         return Verdict::NotHeavy;
     }
     if (!h.kill) {

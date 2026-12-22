@@ -458,6 +458,7 @@ set(SYSTEM_LIBS src/core/libraries/system/commondialog.cpp
                 src/core/libraries/system/msgdialog_ui.cpp
                 src/core/libraries/save_data/save_backup.cpp
                 src/core/libraries/save_data/save_backup.h
+                src/core/libraries/save_data/save_restore.h
                 src/core/libraries/save_data/save_instance.cpp
                 src/core/libraries/save_data/save_instance.h
                 src/core/libraries/save_data/save_memory.cpp
@@ -1107,6 +1108,8 @@ set(CORE src/core/aerolib/stubs.cpp
          src/core/vr/bloodborne_summon_bell.cpp
          src/core/vr/bloodborne_coop.cpp
          src/core/vr/bloodborne_seamless.cpp
+         src/core/vr/coop_boss_ai.h
+         src/core/vr/bloodborne_boss_ai.inl
          src/core/vr/bloodborne_seamless.h
          src/core/vr/bloodborne_coop.h
          src/core/vr/bloodborne_solo.h
@@ -1116,6 +1119,8 @@ set(CORE src/core/aerolib/stubs.cpp
          src/core/vr/bloodborne_pickup.h
          src/core/vr/bloodborne_gpu_memory.cpp
          src/core/vr/bloodborne_gpu_memory.h
+         src/core/vr/bloodborne_movie.cpp
+         src/core/vr/bloodborne_movie.h
          src/core/vr/bloodborne_render_jobs.cpp
          src/core/vr/bloodborne_render_jobs.h
          src/core/vr/bloodborne_frame_rate.cpp

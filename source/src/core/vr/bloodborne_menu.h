@@ -35,6 +35,8 @@ void MenuUpdate(u8* player);
 // whenever it refuses it, and whenever what it found is no longer the game's menu system (it
 // only runs with a hunter; the pad is read at the title and through loading too).
 bool MenuOpenNow();
+// Flat gameplay has no player hook. Fail closed if the modal menu cannot be checked.
+bool FlatGameplayMenuClosed();
 // Site A only: exact job identity, tied to the modal menu serial.
 bool MenuIsMessageBox(u64 serial);
 

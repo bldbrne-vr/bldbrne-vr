@@ -53,9 +53,19 @@ else:
                               input=json.dumps(dict(game=str(game), action=action, **kwargs)))
         assert proc.returncode == 0, proc.stderr
         return json.loads(proc.stdout)
+    # The --headset probe above creates user/, but no profile or game data.
+    def initial_dodge(folder, ini=""):
+        result = helper("initial-graphics", data_root=str(folder), ini=ini)
+        return [line for line in result["ini"].splitlines() if line.startswith("dodge_iframes_extra=")]
+
+    returning = root / "returning"
+    (returning / "user/home/1000").mkdir(parents=True)
+    assert not initial_dodge(returning)
+    assert initial_dodge(profile, "dodge_iframes_extra=0\n") == ["dodge_iframes_extra=0"]
     exe = game / "eboot.bin"
     exe.touch()
     cli("--hz", "90", good=False)
+    assert "dodge_iframes_extra=1" in (profile / "user/vr.ini").read_text().splitlines()
     assert not (profile / "user/config.json").exists()
     with exe.open("wb") as file:
         for address, signature in (

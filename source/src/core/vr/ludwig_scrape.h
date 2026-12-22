@@ -2,29 +2,27 @@
 // SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 #pragma once
 
+#include "core/vr/arm_ik.h"
+#include "core/vr/seqlock.h"
+
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 
 namespace VR::Melee {
 // One pose writer, one presenter reader. Only a moving sword starts publication.
 // Low two bits carry contact and slide; repeated stereo poses never refresh the stamp.
-// The other way: the presenter stamps `ready` as a drag becomes one (its cue), and the pose
-// thread, which may call the game, plays the cue's sound once where the steel touches (Hear).
 struct LudwigSurface {
     using Time = std::int64_t;
-    static constexpr Time HearWindow = 250'000'000;
     std::atomic<Time> latest{};
-    std::atomic<Time> ready{}; // presenter writes, pose thread reads
     bool tracking{}; // pose thread only
-    Time heard{};    // pose thread only: the `ready` already answered
-
-    // A `ready` not answered yet, once, and only while it is fresh (never a late sound).
-    bool Hear(Time now) {
-        const Time at = ready.load(std::memory_order_relaxed);
-        if (at == heard) return false;
-        heard = at;
-        return at != 0 && now - at < HearWindow && at - now < HearWindow;
-    }
+    struct Blade {
+        Time ns{};
+        Body::Vec3 base{}, tip{};
+        bool form_b{};
+    };
+    std::atomic<bool> show{}; // presenter requests poses only during the shimmer
+    SeqLock<Blade> blade{};
 
     void Cancel() {
         if (tracking) latest.store(0, std::memory_order_relaxed);
@@ -41,7 +39,7 @@ inline LudwigSurface ludwig_surface;
 
 struct LudwigScrape {
     using Time = std::int64_t;
-    static constexpr Time Drag = 440'000'000, Grace = 400'000'000, Cooldown = 7'000'000'000;
+    static constexpr Time Drag = 380'000'000, Grace = 600'000'000, Cooldown = 7'000'000'000;
 
     Time last{}, start{}, released{}, cooldown_until{};
     bool primed{};
@@ -60,7 +58,9 @@ struct LudwigScrape {
 
     bool Sample(Time stamp, bool touching, bool sliding) {
         if (stamp <= last || stamp < cooldown_until) return false;
-        if (stamp - last > 150'000'000) Cancel();
+        // After lift the pose writer goes quiet. A brush while swinging must neither
+        // cancel the earned heavy nor start a new grace period.
+        if (stamp - last > 150'000'000 && !released) Cancel();
         last = stamp;
         if (primed) {
             if (!touching && !released) released = stamp;
@@ -95,7 +95,14 @@ struct LudwigScrape {
         return Sample(stamp, (sample & 1) != 0, (sample & 2) != 0);
     }
     bool Ready(Time now) const {
-        return primed && released && now >= released && now - released <= Grace;
+        // A real swing may open before the pose thread observes lift. The swing gate
+        // still decides whether the motion counts, and only a paid commit spends it.
+        return primed && now >= last &&
+               (released ? now - released <= Grace : now - last <= 150'000'000);
+    }
+    float Shine(Time now) const {
+        if (!Ready(now)) return 0.0f;
+        return released ? std::min(1.0f, float(Grace - (now - released)) / 180'000'000.f) : 1.0f;
     }
     void Spend(Time now) { Cancel(); cooldown_until = now + Cooldown; }
 };

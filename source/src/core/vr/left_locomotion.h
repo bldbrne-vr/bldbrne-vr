@@ -313,6 +313,12 @@ public:
         hist_count_ = 0;
     }
 
+    // An external leap (Beast Claw L2) interrupts a sprint just like the stick
+    // click. Never start a sprint here, and still let centring the stick end one.
+    void NoteExternalLeap() {
+        if (latched_) StartLeapHold();
+    }
+
     [[nodiscard]] bool Latched() const {
         return latched_;
     }

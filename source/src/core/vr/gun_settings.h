@@ -28,7 +28,7 @@ struct GunSettings {
     // Shots leave along the gun's visible barrel, wherever the hunter faces (the game's own aim:
     // his facing, or the lock-on point). 0 = the game's direction.
     bool aim{true};
-    float headshot_multiplier{1.8f}; // confirmed left-gun head collision; 1 disables the bonus
+    float headshot_multiplier{1.8f}; // non-boss left-gun head collision; 1 disables the bonus
     bool wrist_reload{true}; // live: a wrist flick after each confirmed left-weapon shot
     // direct: the bang at the trigger pull (no draw animation; pistols, Blunderbuss, Ludwig's
     // Rifle); vanilla: the left trigger is the game's L2 (its 0.3-0.5 s draw), still aimed along

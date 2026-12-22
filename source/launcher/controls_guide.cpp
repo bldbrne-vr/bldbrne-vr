@@ -376,10 +376,23 @@ std::vector<Section> Interactions(Platform platform, const Lookup &value, std::s
          "In hammer form, a fast, wide swing can knock lighter enemies off their feet. Charge "
          "the stroke for the best chance. Heavier enemies are harder to topple.",
          "kirkhammer hammer knockdown shove stagger weight charged");
+    line("Burial Blade",
+         "In scythe form, tap the left trigger to dash up to 3.5 m. Steer with the movement "
+         "stick, or start with it centred to back away. You can swing during the dash, but you "
+         "can still be hit. It costs no stamina and recharges 2.1 seconds after it starts.",
+         "burial blade scythe dash left trigger steer retreat");
+    line("Beast Claw",
+         "Once transformed, tap the left trigger to leap forward, even from a standstill. You "
+         "need some stamina. The leap recharges in 2 seconds.",
+         "beast claw leap jump lunge left trigger");
+    line("Beasthunter Saif",
+         "Any kill with the Saif, in either form, makes you walk and run 7% faster for 6.5 "
+         "seconds. Another kill starts the time again.",
+         "beasthunter saif kill speed faster walk run");
     line("Ludwig's Holy Blade",
-         "With Solid weapons set to On, drag the sword along a wall or floor until you feel a "
-         "knock. Lift it and swing within 0.4 s for a heavy hit that counts as one attack in "
-         "your combo. "
+         "With Solid weapons set to On, drag the blade along a wall or floor until it rings "
+         "and shimmers. Swing straight out of the scrape or within 0.6 s of lifting the blade "
+         "for a heavy hit that uses one combo slot. "
          "Use the sword in one hand or the greatsword in both. It recovers in seven seconds.",
          "ludwig holy blade greatsword wall floor scrape drag heavy combo");
     line("Chikage",
@@ -392,6 +405,12 @@ std::vector<Section> Interactions(Platform platform, const Lookup &value, std::s
          "In whip form, swing briskly to start unrolling the chain. Once it extends, a slower "
          "follow-through keeps it out. A small wrist movement can leave the chain folded.",
          "beast cutter whip chain unroll extend folded");
+    line("Threaded Cane",
+         "In whip form, spin the whip over your head with your hand at about eye height or "
+         "higher. After about one full turn it flies lighter, out nearly level at full reach. "
+         "Lash sharply upward to break out of the spin and hit a jumping foe. Ordinary lashes "
+         "keep their usual weight.",
+         "threaded cane whip spin overhead circle level lash upward");
     if (!c.layout.classic) {
         line("Bloodletter",
              std::string("With physical combat, transform it into the flail. Tap the ") +
@@ -404,8 +423,10 @@ std::vector<Section> Interactions(Platform platform, const Lookup &value, std::s
          "With physical combat, transform the Arm and swing to crack its tentacle in the "
          "direction of your swing. Keep swinging to keep it out. Press the right trigger with "
          "your hand still to jab straight ahead. Chop down hard from above to slam it into the "
-         "ground in front of you.",
-         "amygdalan arm whip tentacle lash jab crack slam chop trigger");
+         "ground in front of you. Let it rest during a fight and it may curl toward a nearby "
+         "enemy or slap it on its own. With Deflect bullets on, the resting tip now and then "
+         "flicks a gunshot aside.",
+         "amygdalan arm whip tentacle lash jab crack slam chop trigger hunger rest slap");
     line("Amygdalan Arm hook",
          "Press the right trigger to cast and keep it held through contact. Aim the very tip "
          "for a reliable catch. A graze can slip. When you feel it bite, let the swing settle, "
@@ -434,10 +455,10 @@ std::vector<Section> Interactions(Platform platform, const Lookup &value, std::s
                                    : "Squeeze the left grip to close the bow."),
          "bow arrow bowblade simon draw nock shoot quiver archery");
     line("Bowblade over-draw and volley",
-         "At full draw, stretch your hands about 10 cm further and hold for 2 seconds. The arrow "
-         "is now over-drawn: it goes through enemies. Shoot it steeply up under open sky and 12 "
-         "arrows rain down in three bursts in front of you, the way your body faces. The volley "
-         "costs 3 bullets.",
+         "At full draw, stretch your hands about 2 cm further and hold for 1.5 seconds. The "
+         "arrow is now over-drawn: it goes through enemies. Shoot it steeply up under open sky "
+         "and 14 arrows rain down in three bursts in front of you, the way your body faces. The "
+         "volley costs 3 bullets.",
          "bow bowblade simon overdraw over-draw pierce through volley rain sky arrows burst");
     line("Grip adjust",
          "Stand still and hold {A}+{B} for about a second: the weapon freezes in place. Hold the "
@@ -456,7 +477,7 @@ std::vector<Section> Interactions(Platform platform, const Lookup &value, std::s
     section("Fighting");
     line("Shoot and parry",
          "Point the gun in your left hand and pull the left trigger. It fires where the barrel "
-         "points, not where you look. Headshots do extra damage. Shoot an enemy just as it "
+         "points, not where you look. Headshots give a bonus against non-boss enemies. Shoot an enemy just as it "
          "attacks to parry it. With the default settings, a pistol can still fire while a hit "
          "staggers you on your feet if you have ammo and stamina.",
          "gun pistol blunderbuss shoot fire aim parry headshot");
@@ -489,8 +510,10 @@ std::vector<Section> Interactions(Platform platform, const Lookup &value, std::s
          "to duck under a swing. In standing Motion controls, a quick lean or duck just "
          "before impact can make you briefly invulnerable. A quick lean starts protecting "
          "you silently at 5 cm. Listen for one whoosh when you reach a full lean (normally "
-         "10 cm) or duck. With Dodge glow on, a blue rim shows which way you dodged. "
-         "You can still press {A} for a regular dodge.",
+         "9.5 cm) or duck. Keep going to about 13.5 cm for a little more protection. A lean that "
+         "big counts as a full one even if it is a bit slower. A lean within a second of the "
+         "last protects only half as long, so time it. With Dodge glow on, a blue rim shows "
+         "which way you dodged. You can still press {A} for a regular dodge.",
          "lean left right backward duck dodge evade sidestep crouch body invulnerable");
     line("Ragdoll kills",
          "Enemies you kill with your blade go limp and fly from the force of your swing. Their "
@@ -535,9 +558,15 @@ std::vector<Section> Interactions(Platform platform, const Lookup &value, std::s
                          "the wheel's left-trigger spin buffs." :
              "Squeeze the right grip, then grab the second handle across the wheel with your "
              "left grip. With both hands on the wheel, tap the left trigger to spin it. Each tap "
-             "adds one of five buff steps. The right trigger still charges attacks.",
-             "logarius wheel spin rev buff second handle two hands");
+             "adds one of five buff steps. While it spins, hold the wheel against an enemy to "
+             "grind it, with no stamina cost: it gets pushed back, and now and then it flinches. "
+             "The right trigger still charges attacks.",
+             "logarius wheel spin rev buff second handle two hands grind flinch");
     }
+    line("Joined Rakuyo",
+         "Cut with the long blade, then turn the short blade toward your enemy and slash or stab. "
+         "The short blade recovers separately. Its light attacks deal damage without staggering enemies.",
+         "rakuyo joined reverse short rear blade stab twin");
     line("Dual blades",
          std::string(
              optimized ? "Blade of Mercy and Rakuyo: press and release {turn_click} to split or "
@@ -550,8 +579,9 @@ std::vector<Section> Interactions(Platform platform, const Lookup &value, std::s
                             "the blades side by side and squeeze the left grip, or squeeze the "
                             "right grip.") +
              " Split, rub the blades together four times quickly to hone them: a ding, and each "
-             "blade's next hit lands harder. Land a hit while split, then lean or duck within "
-             "0.9 s for an easier dodge with longer protection. Its blue rim glows more strongly.",
+             "blade's next hit lands harder. Split, your leans are a little easier and protect "
+             "longer. Land a hit while split, then lean or duck within 0.9 s for an even easier "
+             "dodge with longer protection. Its blue rim glows more strongly.",
          "dual wield blades mercy rakuyo split two weapons offhand hone sharpen rub dodge lean duck");
     line("Left-hand attacks",
          "Swing your left hand to attack with what it holds: a second blade, the Beast Claw, a "

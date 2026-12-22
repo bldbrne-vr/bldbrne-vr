@@ -327,6 +327,15 @@ void RenderNotice(const Assets& assets, const View& v, Canvas& page) {
     constexpr float FrameH = PageArt::FrameY1 - PageArt::FrameY0;
     constexpr float Down = 0.5f * (FrameH - CardH); // the card's top below the frame's top
     constexpr float Up = FrameH - CardH;            // the bottom band moved up by this
+    // A short world transition line needs no menu frame or screen dimming.
+    if (v.big.empty() && v.help.empty()) {
+        constexpr float y = PageArt::FrameY0 + Down + 176.0f;
+        DrawText(page, assets.font, v.headers[0], HelpCentreX + 1.5f, y + 2.0f,
+                 Align::Centre, {0, 0, 0}, 0.9f, 32.0f);
+        DrawText(page, assets.font, v.headers[0], HelpCentreX, y,
+                 Align::Centre, TitleGold, 1.0f, 32.0f);
+        return;
+    }
     const auto place = [](int i, Piece& p, float& oy) {
         const bool top = i == 0 || i == 3 || i == 6 || (i >= 41 && i <= 45);
         const bool middle = i == 1 || i == 4 || i == 7;

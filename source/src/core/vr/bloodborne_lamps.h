@@ -8,6 +8,8 @@
 #pragma once
 #include "common/types.h"
 namespace VR::Bloodborne {
+void NoteCoopLampWarp(u32 destination);
+void RefillGuestAtLamp(u8* player);
 void LampsEbootLoaded(VAddr base, u64 size);
 void LampsSiteA(u8* player);
 } // namespace VR::Bloodborne

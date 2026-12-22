@@ -76,6 +76,7 @@ public:
     u64 touch_time_since_held_down{};
     bool connected{};
     u8 connected_count{};
+    PadLayers::Report sources{};
 };
 
 inline int GetAxis(int min, int max, int value) {
@@ -102,7 +103,7 @@ public:
     // presenter drives off its rest (128; 0 for a trigger) over the physical one, which shows again
     // when the presenter lets go. So a gamepad held through one of our presses is not dropped when
     // we let go, and a gamepad event never ends a press or a stick we are holding.
-    void InjectButton(Libraries::Pad::OrbisPadButtonDataOffset button, bool isPressed);
+    void InjectButton(Libraries::Pad::OrbisPadButtonDataOffset button, bool isPressed, bool menu = false);
     void InjectAxis(Input::Axis axis, int value);
     // The gamepad's and the keyboard's own buttons and sticks, without the presenter's, in one
     // read (any thread).
@@ -138,6 +139,8 @@ private:
     std::atomic<SDL_GamepadType> m_gamepad_type{SDL_GAMEPAD_TYPE_UNKNOWN};
     // The two layers of m_state (InjectButton, input/pad_layers.h): m_state_mutex.
     PadLayers m_layers;
+    // A flat co-op hold stays out of the report history through its physical release.
+    bool m_deferred_triangle{};
     // m_state_mutex must be held by the caller.
     void PushStateLocked(u64 timestamp = 0);
     void UpdateOrientationLocked(u64 timestamp);

@@ -1441,6 +1441,12 @@ void ParseSettingsLine(Settings& s, const std::string& key, const std::string& v
     } else if (key == "dodge_iframes_extra") {
         s.dodge_iframes_extra = std::clamp(static_cast<s32>(std::lround(f())), 0, 10);
         Assists::live.SetDodgeFrames(s.dodge_iframes_extra);
+    } else if (key == "truthful_soulslike") {
+        s.truthful_soulslike = !(value == "0" || value == "false");
+    } else if (key == "dodge_steer_deg") {
+        s.dodge_steer_deg = std::clamp(f(), 0.0f, DodgeSteer::MaxMaxDeg);
+    } else if (key == "dodge_steer_deg_s") {
+        s.dodge_steer_deg_s = std::clamp(f(), 0.0f, DodgeSteer::MaxRateDegS);
     } else if (key == "lean_iframes_ms") {
         s.lean_iframes_ms = std::clamp(static_cast<s32>(std::lround(f())), 0, 300);
     } else if (key == "lean_250_seen") {
@@ -1473,6 +1479,8 @@ void ParseSettingsLine(Settings& s, const std::string& key, const std::string& v
         s.lean_0895_seen = value == "1" || value == "true";
     } else if (key == "lean_0875_seen") {
         s.lean_0875_seen = value == "1" || value == "true";
+    } else if (key == "lean_095_seen") {
+        s.lean_095_seen = value == "1" || value == "true";
     } else if (key == "lean_cd_470_seen") {
         s.lean_cd_470_seen = value == "1" || value == "true";
     } else if (key == "lean_cd_500_seen") {
@@ -1481,6 +1489,8 @@ void ParseSettingsLine(Settings& s, const std::string& key, const std::string& v
         s.duck_127_seen = value == "1" || value == "true";
     } else if (key == "duck_124_seen") {
         s.duck_124_seen = value == "1" || value == "true";
+    } else if (key == "duck_170_seen") {
+        s.duck_170_seen = value == "1" || value == "true";
     } else if (key == "heavy_130_seen") {
         s.heavy_130_seen = value == "1" || value == "true";
     } else if (key == "duck_iframes_ms") {
@@ -1818,6 +1828,14 @@ void ParseSettingsLine(Settings& s, const std::string& key, const std::string& v
         s.coop_enemy_hp_pct = std::clamp(std::atoi(value.c_str()), 0, 300);
     } else if (key == "coop_allow_joins") {
         s.coop_allow_joins = value == "1" || value == "true" || value == "on" || value == "yes";
+    } else if (key == "coop_difficulty") {
+        s.coop_difficulty = value == "0" ? 0 : value == "2" ? 2 : value == "3" ? 3 : 1;
+    } else if (key == "coop_personal_treasures") {
+        s.coop_personal_treasures = value == "1" || value == "true" || value == "on" || value == "yes";
+    } else if (key == "coop_independent_drops") {
+        s.coop_independent_drops = value == "1" || value == "true" || value == "on" || value == "yes";
+    } else if (key == "coop_shared_boss_progression") {
+        s.coop_shared_boss_progression = value == "1" || value == "true" || value == "on" || value == "yes";
     } else if (key == "coop_seamless") {
         s.coop_seamless = !(value == "0" || value == "false" || value == "off" || value == "no");
     } else if (key.starts_with("friends_")) {
@@ -1845,6 +1863,8 @@ void ParseSettingsLine(Settings& s, const std::string& key, const std::string& v
         s.camera_fill_light = value == "1" || value == "true";
     } else if (key == "wet_streets") {
         s.wet_streets = value == "1" || value == "true";
+    } else if (key == "stone_detail") {
+        s.stone_detail.Store(value == "1" || value == "true");
     } else if (key == "raised_bricks") {
         s.raised_bricks = value == "1" || value == "true";
     } else if (key == "upscale_focus") {
@@ -1975,7 +1995,8 @@ void LoadingTips::PublishControls() {
     const bool motion = !s.controls_classic && CurrentPlayStyle() == PlayStyle::Style::Motion;
     const auto& two_hand = TwoHand::GetTwoHandSettings();
     const auto& quick = Quick::GetQuickSettings();
-    const bool physical_vials = motion && Body::GetBodySettings().body && s.inject && !s.right_grip_draw &&
+    const bool body = Body::GetBodySettings().body;
+    const bool physical_vials = motion && body && s.inject && !s.right_grip_draw &&
                                 quick.quick_items && quick.quick_arc;
     const bool pockets = physical_vials && quick.holster_mode != 0;
     controls.store({motion && s.shoulder_switch,
@@ -1983,7 +2004,8 @@ void LoadingTips::PublishControls() {
                     melee.visceral_pull, motion, two_hand.enabled && !s.right_grip_draw,
                     two_hand.optimized_controls,
                     pockets || (physical_vials && s.left_scheme == 2 && quick.belt_vial),
-                    pockets && quick.shoulder_vial}, std::memory_order_relaxed);
+                    pockets && quick.shoulder_vial, StabConfigured(s, quick, body), s.loading_tips},
+                   std::memory_order_relaxed);
 }
 
 int EmptyVialRefillCount() {
@@ -2057,6 +2079,22 @@ std::filesystem::path SettingsPath() {
     return Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "vr.ini";
 }
 } // Anonymous namespace
+
+// Arcade mode's gate (core/vr/assist_settings.h ArcadeEligible): at the start, and again when the
+// VR page switches Control style (Motion / Buttons) live.
+void UpdateArcade(const Settings& s) {
+    const bool can = Assists::ArcadeEligible(
+        static_cast<PlayStyle::Style>(s.play_style) == PlayStyle::Style::Motion, s.first_person != 0,
+        s.controls_classic, g_flat_graphics.load(std::memory_order_relaxed));
+    Assists::live.SetArcade(!s.truthful_soulslike, can);
+    LOG_INFO(Core, "VR: {}{}{}", Assists::live.OwnArcade() ? "Arcade mode" : "Soulslike Experience",
+             !s.truthful_soulslike && !can ? " (Arcade is first person with motion controls only)"
+                                           : "",
+             Assists::live.HostArcade() >= 0
+                 ? fmt::format("; we play {} (the host's word)",
+                               Assists::live.Arcade() ? "Arcade" : "Soulslike Experience")
+                 : std::string{});
+}
 
 void LoadSettings() {
     const auto path = SettingsPath();
@@ -2970,6 +3008,11 @@ void LoadSettings() {
                 << "evasion_feedback=" << (d.evasion_feedback ? 1 : 0) << "\n"
                 << "# extra max HP for the hunter in % (makes VR a little easier), 0 = vanilla\n"
                 << "player_hp_bonus_pct=" << d.player_hp_bonus_pct << "\n"
+                << "# 1 = Soulslike Experience, the game as it is; 0 = Arcade mode in first person "
+                   "with motion controls\n# (half the stamina regen pauses, one more swing per "
+                   "weapon, attacks never cut a dodge short,\n# +1 dodge frame, +10% max HP, "
+                   "10% stronger pushes). Set in the launcher; in co-op the host's mode wins\n"
+                << "truthful_soulslike=" << (d.truthful_soulslike ? 1 : 0) << "\n"
                 << "# Blood Vials you get when you die or rest at a lamp with none carried and "
                    "none\n# stored (1..8; solo, online or offline)\n"
                 << "empty_vial_refill=" << d.empty_vial_refill << "\n"
@@ -3002,10 +3045,15 @@ void LoadSettings() {
                 << "# extra invincibility after a quickstep's or roll's own i-frames, in 1/30 s "
                    "frames (0 .. 10; backsteps have none), 0 = vanilla\n"
                 << "dodge_iframes_extra=" << d.dodge_iframes_extra << "\n"
+                << "# the left stick gently bends a quickstep or backstep toward where it points: "
+                   "at most this\n# many degrees off the game's direction (0 = off, up to 45), "
+                   "turning this many degrees a second\n"
+                << "dodge_steer_deg=" << d.dodge_steer_deg << "\n"
+                << "dodge_steer_deg_s=" << d.dodge_steer_deg_s << "\n"
                 << "# a quick sideways or backward lean of the head (lean_dodge_speed / _dist_m) "
                    "makes you invulnerable for this\n# many ms of game time, at most once per the "
                    "cooldown; no dodge and no animation (0 .. 300, 0 = off;\n# standing, motion "
-                   "controls). A lean that goes on 3.5 cm further: 80 ms more\n"
+                   "controls). A lean that goes on 4 cm further: 90 ms more\n"
                 << "lean_iframes_ms=" << d.lean_iframes_ms << "\n"
                 << "# the one-time switch of an older default lean_iframes_ms (180, 200) to 250 "
                    "already happened\n"
@@ -3020,16 +3068,18 @@ void LoadSettings() {
                 << "lean_0925_seen=1\n"
                 << "lean_0895_seen=1\n"
                 << "lean_0875_seen=1\n"
+                << "lean_095_seen=1\n"
                 << "lean_cd_470_seen=1\n"
                 << "lean_cd_500_seen=1\n"
                 << "lean_iframes_cooldown_ms=" << d.lean_iframes_cooldown_ms << "\n"
-                << "# a quick duck of the head (down at least duck_speed m/s and 18 cm) makes "
+                << "# a quick duck of the head (down at least duck_speed m/s and 17 cm) makes "
                    "you invulnerable for this many ms of game\n# time, sharing the lean's "
                    "cooldown (0 .. 300, 0 = off; standing, motion controls)\n"
                 << "duck_iframes_ms=" << d.duck_iframes_ms << "\n"
                 << "duck_speed=" << d.duck_speed << "\n"
                 << "duck_127_seen=1\n"
                 << "duck_124_seen=1\n"
+                << "duck_170_seen=1\n"
                 << "# 1 = a swing or a gun shot works at any moment of a dodge (the dodge goes on), "
                    "0 = they wait for the dodge's attack window\n# (needs arm_keep_on_dodge=1: "
                    "a dodge that takes the arms takes no attack)\n"
@@ -3132,8 +3182,11 @@ void LoadSettings() {
                 << "# (not set: by your graphics card's memory, on from 13.8 GiB)\n"
                 << "#wet_streets=1\n"
                 << "# raised brickwork: brick walls, stone blocks and roof shingles get real "
-                   "depth, their joints sunk and shaded (read at start)\n"
+                   "depth, their joints sunk and shaded (read at once)\n"
                 << "raised_bricks=" << (d.raised_bricks ? 1 : 0) << "\n"
+                << "# stone detail: fine grain on nearby stonework; needs raised_bricks=1 "
+                   "(read at once)\n"
+                << "stone_detail=" << (d.stone_detail.Load() ? 1 : 0) << "\n"
                 << "# the Doll offers a respec: in her Level Up, move points between attributes "
                    "at the same level (0 = her list as the game has it)\n"
                 << "doll_respec=" << (d.doll_respec ? 1 : 0) << "\n"
@@ -3265,6 +3318,17 @@ void LoadSettings() {
     }
     auto& loaded = S().settings;
     auto& bow = Bow::GetBowSettings();
+    if (!bow.draw_58_seen) {
+        if (Bow::MigrateDraw(bow)) {
+            SaveSetting("bow_draw_cm", "58");
+            SaveSetting("bow_over_cm", "2");
+        }
+        SaveSetting("bow_draw_58_seen", "1");
+    }
+    if (!bow.over_1500_seen) {
+        if (Bow::MigrateOverdraw(bow)) SaveSetting("bow_over_ms", "1500");
+        SaveSetting("bow_over_1500_seen", "1");
+    }
     if (!bow.damage_108_seen) {
         if (bow.damage_pct == 105.0f) {
             bow.damage_pct = Bow::Settings{}.damage_pct;
@@ -3272,6 +3336,22 @@ void LoadSettings() {
         }
         bow.damage_108_seen = true;
         SaveSetting("bow_damage_108_seen", "1");
+    }
+    if (!bow.volley_14_seen) {
+        const int arrows = bow.volley_arrows;
+        const float damage = bow.volley_damage_pct;
+        const bool previous_seen = bow.volley_1220_seen;
+        Bow::MigrateVolleyDefaults(bow);
+        if (arrows != bow.volley_arrows) {
+            SaveSetting("bow_volley_arrows", std::to_string(bow.volley_arrows));
+        }
+        if (damage != bow.volley_damage_pct) {
+            SaveSetting("bow_volley_damage_pct", fmt::format("{}", bow.volley_damage_pct));
+        }
+        if (!previous_seen) {
+            SaveSetting("bow_volley_1220_seen", "1");
+        }
+        SaveSetting("bow_volley_14_seen", "1");
     }
     // The card's defaults (card_tier.h) turn the new graphics on with an upscaler only: at native
     // they cost some 3.6 ms in the Woods, a third of a 90 Hz frame, and a player who runs native
@@ -3486,11 +3566,22 @@ void LoadSettings() {
             SaveSetting("lean_dodge_speed", "0.875");
         }
         if (std::abs(loaded.lean_dodge_dist_m - 0.11f) < 1e-4f) {
-            loaded.lean_dodge_dist_m = Lean::DefaultDistance;
+            loaded.lean_dodge_dist_m = 0.10f; // (moved on below)
             SaveSetting("lean_dodge_dist_m", "0.10");
         }
         loaded.lean_0875_seen = true;
         SaveSetting("lean_0875_seen", "1");
+    }
+    if (!loaded.lean_095_seen) {
+        // One time (the user, 2026-12-21: "make the full lean require 0.5cm less to trigger"): a
+        // vr.ini written before carries 0.10, the old default. Other values stay.
+        if (std::abs(loaded.lean_dodge_dist_m - 0.10f) < 1e-4f) {
+            LOG_INFO(Core, "VR: lean_dodge_dist_m 0.10 -> 0.095 (the new default)");
+            loaded.lean_dodge_dist_m = Lean::DefaultDistance;
+            SaveSetting("lean_dodge_dist_m", "0.095");
+        }
+        loaded.lean_095_seen = true;
+        SaveSetting("lean_095_seen", "1");
     }
     if (!loaded.lean_cd_470_seen) {
         // One time (2026-11-20: "it would be nice if the cooldown is 0.47s"): a vr.ini
@@ -3538,11 +3629,20 @@ void LoadSettings() {
             SaveSetting("duck_speed", "1.24");
         }
         if (loaded.duck_iframes_ms == 145) {
-            loaded.duck_iframes_ms = Lean::DefaultDuckMs;
+            loaded.duck_iframes_ms = 160;
             SaveSetting("duck_iframes_ms", "160");
         }
         loaded.duck_124_seen = true;
         SaveSetting("duck_124_seen", "1");
+    }
+    if (!loaded.duck_170_seen) {
+        // One time (the user, 2026-12-21: "the duck dodge a tiny bit"). Other values stay.
+        if (loaded.duck_iframes_ms == 160) {
+            loaded.duck_iframes_ms = Lean::DefaultDuckMs;
+            SaveSetting("duck_iframes_ms", std::to_string(Lean::DefaultDuckMs));
+        }
+        loaded.duck_170_seen = true;
+        SaveSetting("duck_170_seen", "1");
     }
     if (!loaded.heavy_130_seen) {
         // One time (2026-11-01: heavies "special, not easy to trigger"): a vr.ini
@@ -3733,6 +3833,26 @@ void LoadSettings() {
         melee.large_790_seen = true;
         SaveSetting("large_790_seen", "1");
     }
+    if (auto& melee = Melee::GetMeleeSettings(); !melee.regen_1220_seen) {
+        // One time (the user, 2026-12-20: "make the stamina regen like 10ms less (just 10ms)"): a
+        // vr.ini written before carries 0.35 / 0.44 / 0.79, the old defaults. Another value stays.
+        const Melee::MeleeSettings d{};
+        const auto move = [&](float& value, float old, float now, const char* key) {
+            if (std::abs(value - old) < 1e-4f) {
+                LOG_INFO(Core, "VR: {} {} -> {} (the new default)", key, old, now);
+                value = now;
+                SaveSetting(key, fmt::format("{}", now));
+            }
+        };
+        const auto& old = Melee::MeleeSettings::OldLightRegenPause1213S;
+        move(melee.light_regen_pause_s, old[0], d.light_regen_pause_s, "melee_light_regen_pause_s");
+        move(melee.light_regen_pause_medium_s, old[1], d.light_regen_pause_medium_s,
+             "melee_light_regen_pause_medium_s");
+        move(melee.light_regen_pause_large_s, old[2], d.light_regen_pause_large_s,
+             "melee_light_regen_pause_large_s");
+        melee.regen_1220_seen = true;
+        SaveSetting("regen_1220_seen", "1");
+    }
     if (auto& quick = Quick::GetQuickSettings(); !quick.molotov_wide_seen) {
         // One time (the user, 2026-11-30: Molotovs easier to shoot, "strengthen that a bit"): a
         // vr.ini written before carries molotov_burst_deg=12, the old default. Another value stays.
@@ -3743,6 +3863,17 @@ void LoadSettings() {
         }
         quick.molotov_wide_seen = true;
         SaveSetting("molotov_wide_seen", "1");
+    }
+    if (auto& quick = Quick::GetQuickSettings(); !quick.molotov_wide19_seen) {
+        // One time (the user, 2026-12-18: "a tiny bit easier"): a saved 16, the old default
+        // (or the 12 moved to it just above), becomes 19. Another value stays.
+        if (quick.molotov_burst_deg == 16.0f) {
+            LOG_INFO(Core, "VR: molotov_burst_deg 16 -> 19 (the new default)");
+            quick.molotov_burst_deg = 19.0f;
+            SaveSetting("molotov_burst_deg", "19");
+        }
+        quick.molotov_wide19_seen = true;
+        SaveSetting("molotov_wide19_seen", "1");
     }
     if (auto& quick = Quick::GetQuickSettings(); !quick.fan_seen) {
         // One time (2026-10-27: Fan A the default): a vr.ini written before carries
@@ -3933,6 +4064,10 @@ void LoadSettings() {
         LOG_INFO(Core, "VR: play style {}: {} settings set for it (vr.ini keeps yours)",
                  PlayStyle::Name(style), count);
     }
+    // Arcade mode (core/vr/assist_settings.h): Soulslike Experience unticked, in first person with
+    // motion controls (no gamepad style, no flat screen). The launcher's choice, for this session.
+    UpdateArcade(loaded);
+    Assists::live.SetSessionArcade(Assists::live.OwnArcade()); // (what a host gives his room)
     PublishFrameSettings();
     if (g_flat_graphics.load(std::memory_order_relaxed)) {
         LOG_INFO(Core, "Flat graphics: lamp shadows {} (tier {}), ambient occlusion {}, bounce light {}, lamp glow {}, "
@@ -4537,8 +4672,14 @@ std::atomic<bool>& FreeCameraOn() {
 }
 std::atomic<bool> free_camera_restart{false}; // the next camera update starts at the hunter's view
 FreeCamera::LoadEnd free_camera_load_end; // turned on in game: ends at the next load
-bool IsFreeCamera() {
+bool IsManualFreeCamera() {
     return FreeCameraOn().load(std::memory_order_acquire);
+}
+bool IsBossSpectator() {
+    return FreeCamera::spectator.Active([] { return NowNs(); });
+}
+bool IsFreeCamera() {
+    return IsManualFreeCamera() || IsBossSpectator();
 }
 void SetFreeCamera(bool on, const char* why) {
     {
@@ -4563,6 +4704,12 @@ bool ApplyFreeCamera(const CameraOverride& camera, float* position, const Vec3* 
     if (free_camera_load_end.Ends(S().load_end_serial.load(std::memory_order_acquire))) {
         SetFreeCamera(false, "a load (death, travel or quit)");
         return false;
+    }
+    static bool was_spectating = false;
+    const bool spectating = IsBossSpectator();
+    if (spectating != was_spectating) {
+        was_spectating = spectating;
+        free_camera_controller.Reset();
     }
     if (free_camera_restart.exchange(false, std::memory_order_acq_rel))
         free_camera_controller.Reset(); // turned on: from the hunter's view
@@ -4878,6 +5025,12 @@ CameraOverride OnCameraTick(float game_pitch, float game_yaw, float game_vfov, b
                             bool game_orbit_mode, float game_aspect, bool render_camera,
                             const Vec3* game_anchor) {
     auto& st = S();
+    // A dead hunter may still be locked on, or using the third-person orbit.
+    // Only the spectator's view is free. Leave gameplay lock-on state alone.
+    if (IsBossSpectator()) {
+        lock_on = false;
+        game_orbit_mode = false;
+    }
     // VR_TUNE_FILE cam.stall=<n> (tests): each new non-zero value stalls this camera tick once by
     // cam.stall_ms (default 300 ms): a game hitch on demand.
     if (Tune::Active()) {
@@ -6813,6 +6966,12 @@ bool ApplySetting(const std::string& key, const std::string& value) {
         LOG_INFO(Core, "VR: play_style changes at the next start (the launcher); unchanged");
         return false;
     }
+    if (Ini::Trim(key) == "truthful_soulslike") {
+        // The launcher's only (the user, 2026-12-21: "within in-game VR settings there should be no
+        // option to toggle, only in the launcher").
+        LOG_INFO(Core, "VR: truthful_soulslike changes in the launcher; unchanged");
+        return false;
+    }
     try {
         const auto name = Ini::Trim(key);
         if (name == "empty_vial_refill") {
@@ -6837,6 +6996,9 @@ bool ApplySetting(const std::string& key, const std::string& value) {
             return true;
         }
         ParseSettingsLine(S().settings, std::string{Ini::Trim(key)}, std::string{Ini::Trim(value)});
+        if (Ini::Trim(key) == "controls") {
+            UpdateArcade(S().settings); // (Buttons play Truthful; back on Motion, the choice again)
+        }
         if (name == "native_turn_warp") {
             LOG_INFO(Core, "VR native turn: Smooth stick turning {} (live)",
                      S().settings.native_turn_warp.Load() ? "on" : "off");

@@ -11,12 +11,15 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <xxhash.h>
+#include "core/vr/coop_guest_return.h"
 #include "common/logging/log.h"
 #include "common/thread.h"
 #include "core/emulator_settings.h"
 #include "core/libraries/save_data/save_backup_lock.h"
 #include "core/vr/bloodborne_enemy_bars.h"
 #include "core/vr/bloodborne_solo.h"
+#include "core/vr/coop_pickup_trial.h"
 #include "core/vr/hook_util.h"
 #include "core/vr/soft_save.h"
 #include "core/vr/soft_save_backup.h"
@@ -209,6 +212,86 @@ void EnemyProbe(const char* event, bool kill = false) {
 // the game's executable ID: different releases can share a save-data title.
 SaveLocation location;
 fs::path save_folder, save_home, save_archive;
+
+// Observation only. Never write to the game directory, read a partial-size slot, or
+// use this note to insert a lamp, change event flags or restore an older character.
+struct GuestNote {
+    u64 digest{};
+    GuestReturn::Visit visit{};
+    u32 version{1};
+};
+std::atomic<bool> guest_mount{};
+std::atomic<int> guest_fd{-1};
+u64 guest_open{};
+
+fs::path GuestSlot(u32 slot) {
+    return save_home / save_folder / ("userdata000" + std::to_string(slot));
+}
+
+u64 GuestDigest(const fs::path& path, u32 map) {
+    constexpr std::size_t size = 0x140000;
+    if (!fs::is_regular_file(fs::symlink_status(path)) || fs::file_size(path) != size)
+        return 0;
+    std::ifstream input(path, std::ios::binary);
+    u32 header[2]{};
+    if (!input.read(reinterpret_cast<char*>(header), sizeof(header)) || header[1] != map)
+        return 0;
+    auto bytes = std::make_unique_for_overwrite<char[]>(size);
+    std::memcpy(bytes.get(), header, sizeof(header));
+    if (!input.read(bytes.get() + sizeof(header), size - sizeof(header)))
+        return 0;
+    return XXH3_64bits(bytes.get(), size);
+}
+
+void ReadGuestNotes() noexcept {
+    try {
+        if (save_archive.empty() || !fs::is_directory(fs::symlink_status(save_archive)))
+            return;
+        for (u32 i = 0; i < 10; ++i) {
+            const auto path = save_archive / ("guest-trip-" + std::to_string(i));
+            if (!fs::is_regular_file(fs::symlink_status(path)) || fs::file_size(path) != sizeof(GuestNote))
+                continue;
+            GuestNote note{};
+            std::ifstream in(path, std::ios::binary);
+            if (in.read(reinterpret_cast<char*>(&note), sizeof(note)) && note.version == 1 &&
+                note.visit.slot == i && note.visit.Valid() && note.digest &&
+                GuestDigest(GuestSlot(i), note.visit.map) == note.digest)
+                GuestReturn::pending.Add(note.visit);
+        }
+    } catch (...) { // An unavailable note must never block game startup.
+    }
+}
+
+void FinishGuestWrite(const fs::path& host, u64 token) noexcept {
+    try {
+        const auto visit = GuestReturn::Decode(token);
+        if (!token || !guest_mount.load() || save_archive.empty() ||
+            GuestReturn::armed.load() != token || !fs::equivalent(host, GuestSlot(visit.slot)))
+            return;
+        const GuestNote note{GuestDigest(host, visit.map), visit};
+        if (!note.digest || GuestReturn::armed.load() != token)
+            return;
+        for (const auto& dir : {Archive(save_home), save_archive}) {
+            fs::create_directory(dir);
+            if (!fs::is_directory(fs::symlink_status(dir)))
+                return;
+        }
+        const auto path = save_archive / ("guest-trip-" + std::to_string(visit.slot));
+        auto tmp = path;
+        tmp += "." + std::to_string(Clock::now().time_since_epoch().count()) + ".tmp";
+        std::ofstream out(tmp, std::ios::binary | std::ios::noreplace);
+        if (!out)
+            return;
+        out.write(reinterpret_cast<const char*>(&note), sizeof(note));
+        out.close();
+        std::error_code ec;
+        if (out)
+            fs::rename(tmp, path, ec);
+        if (!out || ec)
+            fs::remove(tmp, ec);
+    } catch (...) { // Best effort only, independent of the native write's result.
+    }
+}
 int save_user{-1};
 std::atomic_bool matching_mount{false};
 
@@ -246,7 +329,7 @@ bool BackedUpTrial(const fs::path& home) {
 // inherits this environment, the save changed since) keeps it if the backup still holds the save.
 constexpr const char* LauncherBackupEnv = "VR_SOFT_SAVE_LAUNCHER_BACKUP";
 constexpr const char* LauncherVerifiedEnv = "VR_SOFT_SAVE_LAUNCHER_VERIFIED";
-bool BackedUpByLauncher(const fs::path& home) {
+bool BackedUpByLauncher(const fs::path& home, bool personal = false) {
     const char* named = std::getenv(LauncherBackupEnv);
     if (named == nullptr || *named == '\0')
         return false;
@@ -256,10 +339,12 @@ bool BackedUpByLauncher(const fs::path& home) {
     // A graphics restart may reuse verification only for this user and save title.
     const std::string token = std::string(named) + "|" + location.user + "/" + location.title;
     if (const char* verified = std::getenv(LauncherVerifiedEnv);
-        verified != nullptr && token == verified) {
+        !personal && verified != nullptr && token == verified) {
         return BackupHolds(backup, save_folder); // this session's, verified at its first start
     }
-    if (!BackupMatches(home, backup, save_folder))
+    // Personal treasures always need a fresh comparison, even on a graphics restart.
+    if (personal ? !CoopPickup::trial.VerifyLauncher(home, location, named)
+                 : !BackupMatches(home, backup, save_folder))
         return false;
 #ifdef _WIN32
     _putenv_s(LauncherVerifiedEnv, token.c_str()); // this process's getenv
@@ -279,7 +364,7 @@ const char* BackedUp() {
         return nullptr;
     if (BackedUpTrial(home))
         return "the backed-up private trial";
-    if (BackedUpByLauncher(home))
+    if (CoopPickup::trial.LauncherBacked() || BackedUpByLauncher(home))
         return "the launcher's backup of this save";
     return nullptr;
 }
@@ -599,7 +684,7 @@ void ClearSnapshot() {
         }
     }
     if (lantern_pending.exchange(false, std::memory_order_acq_rel)) {
-        boss_guard.End(); // a lantern, or a slain boss (BossKilled)
+        boss_guard.End(Bloodborne::BossBarUpdates()); // lantern or boss slain
         ClearSnapshot();
         return;
     }
@@ -638,6 +723,8 @@ void ClearSnapshot() {
         const int current_respawn = Read<s32>(game + 0x1528);
         if (respawn != current_respawn) {
             respawn = current_respawn;
+            if (death_pending.load(std::memory_order_acquire))
+                boss_guard.End(Bloodborne::BossBarUpdates());
             ClearSnapshot();
             return;
         }
@@ -681,11 +768,9 @@ void ClearSnapshot() {
         // or a load (blocked), and after a minute with no bar.
         const auto now_ms =
             std::chrono::duration_cast<std::chrono::milliseconds>(now - epoch).count();
-        if (blocked)
-            boss_guard.End();
-        else if (Bloodborne::BossBarsShown() > 0)
-            boss_guard.Bar(now_ms);
-        if (death_pending.exchange(false, std::memory_order_acq_rel) && has_snapshot && Solo())
+        const bool died = death_pending.exchange(false, std::memory_order_acq_rel);
+        boss_guard.Observe(Bloodborne::BossBarUpdates(), now_ms, blocked || died);
+        if (died && has_snapshot && Solo())
             Mailbox().Death();
         if (test_delay && !test_save_sent && !blocked) {
             if (first == Clock::time_point{})
@@ -753,9 +838,10 @@ void ClearSnapshot() {
         }
         // The boss's bar came up while the game was still writing (the request was a moment
         // before it): no snapshot from inside the fight. The one before it is untouched.
-        if (Bloodborne::BossBarsShown() > 0) {
-            boss_guard.Bar(
-                std::chrono::duration_cast<std::chrono::milliseconds>(now - epoch).count());
+        const auto now_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - epoch).count();
+        boss_guard.Observe(Bloodborne::BossBarUpdates(), now_ms, false);
+        if (boss_guard.Fighting(now_ms)) {
             Abort(BossFightBeganMessage);
             return;
         }
@@ -989,6 +1075,11 @@ void ClearSnapshot() {
     }
 }
 void PS4_SYSV_ABI MainTick(u8*, u8*) {
+    // A guest reward requests a save but never counts as a local boss kill.
+    if (CoopPickup::boss_tick && phase == Phase::Idle && CoopPickup::boss_tick()) {
+        using Request = void(PS4_SYSV_ABI*)();
+        reinterpret_cast<Request>(base + SaveRequest)();
+    }
     Tick(false);
 }
 void PS4_SYSV_ABI TitleTick(u8*, u8*) {
@@ -1000,6 +1091,13 @@ void PS4_SYSV_ABI TitleTick(u8*, u8*) {
 // launcher backup. A crash between directory renames can leave no live save.
 bool RecoverBeforeStartup(const fs::path& requested_home, int user, std::string_view title) {
     try {
+        GuestReturn::pending = {};
+        GuestReturn::Arm();
+        guest_mount.store(false);
+        guest_fd.store(-1);
+        CoopPickup::boss_tick = nullptr;
+        CoopPickup::trial_mount.Publish(false);
+        CoopPickup::trial = {};
         matching_mount.store(false, std::memory_order_relaxed);
         save_user = user;
         location = {std::to_string(user), std::string(title)};
@@ -1035,9 +1133,27 @@ bool RecoverBeforeStartup(const fs::path& requested_home, int user, std::string_
             Storage::Recover(save_home / save_folder, save_archive, location.Key())) {
             LOG_WARNING(Core, "VR soft save: recovered an interrupted restore before game startup");
         }
+        ReadGuestNotes();
+        const char* pickups = std::getenv("BBVR_PICKUP_TRIAL");
+        if (!CoopPickup::trial.Start(save_home, location,
+                                     pickups && std::string_view(pickups) == "1",
+                                     std::getenv(LauncherBackupEnv))) {
+            LOG_CRITICAL(Core, "Invalid private pickup trial journal");
+            return false;
+        }
         return true;
     } catch (const std::exception& e) {
-        LOG_CRITICAL(Core, "VR soft save: interrupted restore recovery failed: {}", e.what());
+        LOG_CRITICAL(Core, "VR save recovery failed: {}", e.what());
+        return false;
+    }
+}
+
+bool PreparePersonalTreasures() {
+    if (save_home.empty() || save_folder.empty() || save_archive.empty())
+        return false;
+    try {
+        return BackedUpByLauncher(save_home, true);
+    } catch (const fs::filesystem_error&) {
         return false;
     }
 }
@@ -1045,6 +1161,10 @@ bool RecoverBeforeStartup(const fs::path& requested_home, int user, std::string_
 // Remember the last successful /savedata0 mount across unmounts: the game closes
 // the mount before we can capture its files. Never redirect another mount's reads.
 void NoteMount(int user, std::string_view title, std::string_view directory) {
+    guest_mount.store(user == save_user && title == location.title && directory == "SPRJ0005");
+    if (CoopPickup::trial.Active() || CoopPickup::trial.LauncherBacked())
+        CoopPickup::trial_mount.Publish(user == save_user && title == location.title &&
+                                         directory == "SPRJ0005");
     if (!enabled.load(std::memory_order_acquire))
         return;
     std::scoped_lock lock(io_mutex);
@@ -1052,12 +1172,11 @@ void NoteMount(int user, std::string_view title, std::string_view directory) {
                          std::memory_order_relaxed);
 }
 
-void EbootLoaded(VAddr address, u64 size) {
-    const char* backed_up = nullptr;
-    if (size > 0x5580e40) {
-        backed_up = BackedUp();
-    }
-    if (backed_up == nullptr) {
+void EbootLoaded(VAddr address, u64 size, bool trial_only) {
+    if (size <= 0x5580e40 || (trial_only && !CoopPickup::boss_tick))
+        return;
+    const char* backed_up = trial_only ? nullptr : BackedUp();
+    if (!backed_up && !CoopPickup::boss_tick) {
         LOG_INFO(Core, "VR soft save: unavailable: no verified backup of this save home");
         return;
     }
@@ -1084,7 +1203,7 @@ void EbootLoaded(VAddr address, u64 size) {
     use_title_reload = Flag("VR_SOFT_SAVE_TITLE_RELOAD");
     try {
         if (!Hook::MakeWritable(base + MainTickRva, MainTickSignature.size()) ||
-            !Hook::MakeWritable(base + TitleTickRva, TitleTickSignature.size()))
+            (backed_up && !Hook::MakeWritable(base + TitleTickRva, TitleTickSignature.size())))
             return;
         tick_code = std::make_unique<Xbyak::CodeGenerator>(1024);
         auto* stub = Hook::EmitHostCallStub(
@@ -1092,6 +1211,10 @@ void EbootLoaded(VAddr address, u64 size) {
             MainTickSignature.size(),
             reinterpret_cast<u64>(base + MainTickRva + MainTickSignature.size()), Xbyak::util::r13);
         Hook::WriteJump(base + MainTickRva, MainTickSignature.size(), stub);
+        if (CoopPickup::boss_tick)
+            CoopPickup::trial.SaveDispatchInstalled();
+        if (!backed_up)
+            return; // pre-save test callback only, no soft-save or title hook
         title_code = std::make_unique<Xbyak::CodeGenerator>(1024);
         stub = Hook::EmitHostCallStub(
             *title_code, reinterpret_cast<void*>(&TitleTick), TitleTickSignature.data(),
@@ -1140,6 +1263,15 @@ std::filesystem::path ReadOverride(std::string_view path, bool read_only) {
     return read_lease.Resolve(path, read_only);
 }
 void NoteOpen(int fd, std::string_view path, bool write, bool snapshot_read) {
+    if (write && path.size() == 23 && path.starts_with("/savedata0/userdata000")) {
+        const auto token = GuestReturn::armed.load();
+        int idle = -1;
+        if (token && GuestReturn::Decode(token).Matches(path) && guest_mount.load() &&
+            guest_fd.compare_exchange_strong(idle, -2)) {
+            guest_open = token;
+            guest_fd.store(fd);
+        }
+    }
     if (!enabled.load(std::memory_order_acquire) || !path.starts_with("/savedata0/"))
         return;
     int file_slot = -1;
@@ -1160,13 +1292,20 @@ void NoteOpen(int fd, std::string_view path, bool write, bool snapshot_read) {
     LOG_INFO(Core, "VR soft save probe: OPEN fd={} write={} path={} t={:.3f} thread='{}'", fd,
              write, path, Seconds(), Common::GetCurrentThreadName());
 }
-void NoteClose(int fd, std::string_view path) {
+void NoteClose(int fd, std::string_view path, const fs::path& host, bool committed) {
+    int closing = fd;
+    if (path.size() == 23 && path.starts_with("/savedata0/userdata000") &&
+        guest_fd.compare_exchange_strong(closing, -2)) {
+        if (committed)
+            FinishGuestWrite(host, guest_open);
+        guest_fd.store(-1);
+    }
     if (!enabled.load(std::memory_order_acquire) || !path.starts_with("/savedata0/"))
         return;
     std::scoped_lock lock(io_mutex);
     const auto it = handles.find(fd);
     const bool write = it != handles.end() && it->second.write;
-    if (it != handles.end() && it->second.slot >= 0) {
+    if (committed && it != handles.end() && it->second.slot >= 0) {
         ++(write ? writes[it->second.slot] : reads[it->second.slot]);
         if (it->second.snapshot_read && !write)
             ++snapshot_reads[it->second.slot];

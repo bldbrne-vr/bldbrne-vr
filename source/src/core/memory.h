@@ -288,6 +288,31 @@ public:
         return visit(std::span<const u8>{reinterpret_cast<const u8*>(address), size});
     }
 
+    // Resolve a short chain of guest data pointers under one non-blocking
+    // mapping pin. No nested manager calls, waits or escaping spans in visit.
+    template <typename Visitor>
+    bool TryVisitCpuRanges(Visitor&& visit) {
+        std::shared_lock lock{mutex, std::try_to_lock};
+        if (!lock) return false;
+        const auto range = [&](VAddr address, size_t bytes, bool writable) -> std::span<u8> {
+            if (!bytes || address < vma_lower || address >= vma_upper ||
+                bytes > vma_upper - address) return {};
+            auto it = FindVMA(address);
+            const auto end = address + bytes;
+            for (auto at = address; at < end; ++it) {
+                if (it == vma_map.end() || it->first > at || !HasPhysicalBacking(it->second) ||
+                    !True(it->second.prot & MemoryProt::CpuRead) ||
+                    (writable && !True(it->second.prot & MemoryProt::CpuWrite))) return {};
+                const auto next = it->first + it->second.size;
+                if (next <= at) return {};
+                at = next;
+            }
+            return {reinterpret_cast<u8*>(address), bytes};
+        };
+        return visit([&](VAddr a, size_t n) -> std::span<const u8> { return range(a, n, false); },
+                     [&](VAddr a, size_t n) { return range(a, n, true); });
+    }
+
     u64 ClampRangeSize(VAddr virtual_addr, u64 size);
 
     // A speculative read from a page-fault handler must neither wait for a mapping

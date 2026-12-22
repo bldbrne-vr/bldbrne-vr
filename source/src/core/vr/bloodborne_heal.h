@@ -10,6 +10,10 @@
 
 #include "common/types.h"
 
+namespace VR::FlatAssist {
+enum class Result;
+}
+
 // Bloodborne (v1.09 eboot) instant Blood Vial injection.
 //
 // Hooks PlayerIns::Update once per character update. For the main player it takes a pending
@@ -26,6 +30,12 @@ namespace VR::Bloodborne {
 
 // Called from OnEbootLoaded (VR enabled only).
 void InstallPlayerHook(VAddr base, u64 size);
+
+// Both donation paths require the native vial count, use and consumption sites.
+[[nodiscard]] bool RefundPartnerVial(u8* base, u8* player);
+[[nodiscard]] bool VialGiftSupported(const u8* base, u64 size);
+// Flat co-op calls the same checked gift path on the game thread without a VR player hook.
+[[nodiscard]] FlatAssist::Result GiveFlatVial(u8* base, u8* player, u64 token);
 
 // The game's own item use for `goods` on the main player, now (PlayerIns::UseGoods: the item's
 // effect if it has one, then one taken out of the inventory if its row says it is consumed).

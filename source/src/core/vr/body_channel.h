@@ -95,6 +95,21 @@ struct BodyStatus {
     const char* evade_block{"body not driven"};
     std::array<float, 3> upper_shift{};
     std::array<float, 3> upper_lean{};
+    // The bent knees (body_solver.h knee_share): the hips' move (the pelvis, the thighs' hip ends
+    // and the whole upper body with them) and each knee's (the calves), world axes, game units.
+    std::array<float, 3> hips_move{};
+    std::array<std::array<float, 3>, 2> knee_move{};
+    // ... and the part of the upper body's slide they took back (up; `upper_shift` is the slide the
+    // body would have without them, so its cancel stays the duck's own; world, game units).
+    std::array<float, 3> knee_lift{};
+    // ... and each thigh's and calf's turn back to the animation's angle (world, x y z w; L thigh,
+    // L calf, R thigh, R calf; all zero without the knees).
+    std::array<std::array<float, 4>, 4> knee_turn{};
+    // The hunter's model-to-world frame this pose (rows of R, then t; tests' hurtbox dumps).
+    std::array<float, 12> chr_frame{};
+    // Tests (VR_EVADE_LOG=4 only, else zero): 24 joints of the drawn pose, model space (x, y, z
+    // each; the order of bloodborne_body.cpp TestJoints), for the hurtbox pictures.
+    std::array<float, 72> test_joints{};
     // A kept hit or dodge: upper_shift / upper_lean are the arms' look only (the torso alignment
     // under the game's clip); the hurtboxes cancel them fully (core/vr/evasion.h Input::look_only).
     bool look_only{false};

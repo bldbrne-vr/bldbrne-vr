@@ -19,6 +19,7 @@
 #include "core/vr/play_style.h"
 #include "core/vr/aa_mode.h"
 #include "core/vr/assist_settings.h"
+#include "core/vr/dodge_steer.h"
 #include "core/vr/lean_dodge.h"
 #include "core/vr/cinematic_state.h"
 #include "core/vr/space_shift.h"
@@ -1305,7 +1306,7 @@ struct Settings {
     // m/s head speed (1.3 until 2026-10-27, 1.18 until 2026-11-01, 1.12 until 2026-11-08, 1.08
     // and then 1.07 until 2026-11-10, 1.04 until 2026-11-17, 1.00 until 2026-11-20)
     float lean_dodge_speed{Lean::DefaultSpeed};
-    float lean_dodge_dist_m{Lean::DefaultDistance}; // head travel within 250 ms (0.15, then 0.12 until 2026-11-08)
+    float lean_dodge_dist_m{Lean::DefaultDistance}; // head travel within 250 ms (0.15, then 0.12 until 2026-11-08; 0.10 until 2026-12-21)
     float lean_dodge_cooldown_ms{600.0f}; // between two lean dodges
     // Physical evasion (core/vr/bloodborne_evasion.h): your real lean, step and duck move the
     // hunter's hurtboxes (times evasion_gain), no dodge animation. Turns lean_dodge off.
@@ -1350,6 +1351,14 @@ struct Settings {
     // at once, 100 = never. Read at each kill; vr.ini only (no VR page row).
     s32 melee_ragdoll_vanilla_pct{13};
     s32 dodge_iframes_extra{Assists::DefaultDodgeFrames};
+    // truthful_soulslike (the launcher's Play page only, never the VR page; core/vr/assist_settings.h
+    // Arcade*): 1 = the game as it is (the default); 0 = Arcade mode in first person with motion
+    // controls. Read at the start; in co-op the host's mode wins.
+    bool truthful_soulslike{true};
+    // A gentle steer of a quickstep / backstep toward the left stick (core/vr/dodge_steer.h):
+    // at most this many degrees off the game's direction (0 = off), turning this fast (deg/s).
+    float dodge_steer_deg{DodgeSteer::DefaultMaxDeg};
+    float dodge_steer_deg_s{DodgeSteer::DefaultRateDegS};
     // Lean i-frames (core/vr/bloodborne_iframes.h IframesLeanGrant): a quick sideways or backward
     // lean of the head (the lean_dodge_speed / _dist_m thresholds) makes the hunter invulnerable
     // for this many ms of game time at any frame rate (0 .. 300, 0 = off), at most once per
@@ -1376,6 +1385,7 @@ struct Settings {
     bool lean_0925_seen{false}; // migrated the previous 0.96 m/s default once
     bool lean_0895_seen{false}; // migrated the previous 0.925 m/s default once
     bool lean_0875_seen{false}; // migrated the old lean speed and travel independently
+    bool lean_095_seen{false}; // the one-time lean_dodge_dist_m 0.10 -> 0.095 migration ran
     // the one-time lean_iframes_cooldown_ms 480 -> 470 migration ran
     bool lean_cd_470_seen{false};
     bool heavy_130_seen{false}; // the one-time heavy_windup_deg 110 -> 130 migration ran
@@ -1384,7 +1394,7 @@ struct Settings {
     float lean_iframes_cooldown_ms{500.0f};
     bool lean_cd_500_seen{false}; // the one-time lean_iframes_cooldown_ms 470 -> 500 migration ran
     // Duck i-frames: a quick duck of the head
-    // (core/vr/lean_dodge.h DuckDetector: the neck pivot down at least duck_speed and 18 cm) makes
+    // (core/vr/lean_dodge.h DuckDetector: the neck pivot down at least duck_speed and 17 cm) makes
     // the hunter invulnerable for this many ms of game time (0 .. 300, 0 = off), through the lean's
     // grant and sharing its lean_iframes_cooldown_ms. Standing, motion controls; vr.ini only.
     s32 duck_iframes_ms{Lean::DefaultDuckMs};
@@ -1393,6 +1403,7 @@ struct Settings {
     // the one-time duck_speed 1.3 -> 1.27 and duck_iframes_ms 135 -> 145 migration ran
     bool duck_127_seen{false};
     bool duck_124_seen{false}; // migrated the previous 1.27 m/s and 145 ms defaults once
+    bool duck_170_seen{false}; // migrated the previous 160 ms default once
     // Attacks through dodges (core/vr/anim_classes.h GateOut::dodge_attack): a physical swing or a
     // gun shot works at any moment of a backstep, quickstep or roll (the dodge plays on; 0 = they
     // wait for the dodge's own attack window, as the game). dodge_attack_iframes=0: the dodge's
@@ -1509,9 +1520,9 @@ struct Settings {
     // own 1920x1080): the size the game renders at on the flat screen (16:9, multiples of 8).
     int flat_width{0};
     int flat_height{0};
-    // Co-op (TRIAL; vr.ini coop_boss_hp_pct, coop_enemy_hp_pct; the user, 2026-12-08): with a
-    // partner who runs this build, bosses and the other enemies have this much more health
-    // (0..300; 0 and 0: off).
+    // RETIRED 2026-12-18 (read, no longer used): Classic is now the game's own co-op health, and
+    // the presets (coop_difficulty) carry our bonuses. Were: with a partner who runs this build,
+    // bosses and the other enemies have this much more health (0..300).
     int coop_boss_hp_pct{66};
     int coop_enemy_hp_pct{44};
     // Seamless co-op (vr.ini coop_seamless; the user, 2026-12-11): a boss kill keeps the session
@@ -1576,6 +1587,8 @@ struct Settings {
     // window the headset never shows, so its name box is answered at once with a random name, as
     // if typed and confirmed (2026-10-16); 0 = the keyboard as before.
     bool auto_name{true};
+    // Read once per frame by the renderer, independently of shader selection.
+    LiveValue<bool> stone_detail{false};
     // The light sets' camera-attached fill lights (core/vr/bloodborne_lights.h): 1 = they follow
     // the hunter's heading instead of your head (no sliding highlights, but less of the game's
     // sheen when you look sideways); 2 (the default since 2026-10-29, the user: "it's good") = a
@@ -1646,9 +1659,16 @@ struct Settings {
     float cinematic_ladder_skip_speed{6.0f}; // 3 -> 6 (the user, 2026-11-06: "even faster")
     bool cinematic_ladder_combat_exit{true};       // attack / damage / blocked returns to VR
     float cinematic_ladder_damage_pct{3.0f};       // smallest damage, % of max HP (0 = any drop)
+    bool coop_independent_drops{true};
+    bool coop_shared_boss_progression{true}; // legacy name, reviewed rewards only
+    bool coop_personal_treasures{true}; // requires a verified launcher backup
+    u8 coop_difficulty{1}; // 0 Classic (the game's own), 1 Normal (default), 2 Hard, 3 Nightmare
 };
 
 Settings& GetSettings();
+// Arcade mode's gate again (core/vr/assist_settings.h ArcadeEligible): after `s` switched Control
+// style (Motion / Buttons) while the game runs.
+void UpdateArcade(const Settings& s);
 // Live requests used by the refill hook and the renderer. The Settings fields hold the
 // startup and default values used by the ini parser and the settings page.
 [[nodiscard]] int EmptyVialRefillCount();
@@ -1941,6 +1961,8 @@ s32 CycleStereoMode(s32 direction);
 // Sightseeing, on and off in game (SetFreeCamera) or for a whole launch (VR_FREE_CAMERA=1).
 // Input publication is XR-thread -> game-camera-thread.
 [[nodiscard]] bool IsFreeCamera();
+[[nodiscard]] bool IsBossSpectator();
+[[nodiscard]] bool IsManualFreeCamera();
 // Free camera on or off while the game runs (the VR page's Comfort > Free camera, Y in it):
 // on starts at the hunter's view and ends at the next load (a death, a travel, a quit); it is
 // never saved. VR_FREE_CAMERA=1 (the launcher's "next launch") starts the game with it on, for

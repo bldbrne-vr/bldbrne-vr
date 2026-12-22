@@ -1237,6 +1237,34 @@ void AppendGripGuide(std::vector<DrawItem>& out, Vec3 centre, Vec3 axis, float a
                        Mat4::Scale({0.035f, 0.035f, half_length_m}), m});
 }
 
+void AppendLudwigGlint(std::vector<DrawItem>& out, Vec3 base, Vec3 tip, bool greatsword,
+                       float progress, float fade) {
+    const Vec3 span = tip - base;
+    const float length = Length(span);
+    if (!(length > 1e-4f) || !std::isfinite(length) || !std::isfinite(progress) ||
+        !(fade > 0.f) || !std::isfinite(fade)) {
+        return;
+    }
+    const Vec3 z = span * (1.f / length);
+    const Vec3 up = std::abs(z.y) > 0.95f ? Vec3{1, 0, 0} : Vec3{0, 1, 0};
+    const Vec3 x = Normalize(Cross(up, z));
+    const float t = std::clamp(progress, 0.f, 1.f);
+    const float sweep = t * t * (3.f - 2.f * t);
+    const float flare = 4.f * sweep * (1.f - sweep);
+    const Vec3 centre = base + span * (0.19f + 0.66f * sweep);
+    const float radius = (greatsword ? 0.042f : 0.025f) * (1.f + 0.15f * flare);
+    const float half_length = length * (0.13f + 0.08f * flare);
+
+    // The same rounded halo as the grip guide. A pale crest warms to gold as it settles.
+    Material m;
+    m.emissive = {1.f, 0.58f + 0.20f * flare, 0.16f + 0.26f * flare, 0.f};
+    m.params = {0.f, 0.f, 4.f, -1000.f};
+    m.fade = std::min(fade, 1.f) * (0.72f - 0.23f * sweep + 0.26f * flare);
+    out.push_back({MeshId::LaserDot, Pass::Additive, Shade::Glow,
+                   Mat4::FromBasis(x, Cross(z, x), z, centre) *
+                       Mat4::Scale({radius, radius, half_length}), m});
+}
+
 void AppendSpark(std::vector<DrawItem>& out, Vec3 head, Vec3 tail, float radius_m, Vec3 color,
                  float alpha) {
     const Vec3 back = tail - head;

@@ -21,6 +21,7 @@
 #include "core/memory.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/buffer_cache/buffer_cache.h"
+#include "video_core/buffer_cache/vertex_ranges.h"
 #include "video_core/buffer_cache/buffer_eviction.h"
 #include "video_core/buffer_cache/kept_page_upload.h"
 #include "video_core/buffer_cache/memory_tracker.h"
@@ -727,29 +728,22 @@ void BufferCache::PrepareVertexInputs(const Vulkan::GraphicsPipeline& pipeline,
     output.attributes.clear();
     output.bindings.clear();
     output.guest_buffers.clear();
-    output.ranges.clear();
+    VertexRangeBuilder ranges{output.ranges};
     Vulkan::VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT> divisors;
     pipeline.GetVertexInputs(output.attributes, output.bindings, divisors, output.guest_buffers,
                              step_rate_0, step_rate_1);
+    const bool motion = pipeline.HasVrMotion();
     u64 hash = 14695981039346656037ull;
     for (const auto& buffer : output.guest_buffers) {
-        if (pipeline.HasVrMotion())
-            for (const auto byte : std::as_bytes(std::span(&buffer, 1)))
+        if (motion) {
+            for (const auto byte : std::as_bytes(std::span(&buffer, 1))) {
                 hash = (hash ^ std::to_integer<u8>(byte)) * 1099511628211ull;
-        if (buffer.base_address && buffer.GetSize())
-            output.ranges.push_back({buffer.base_address, buffer.base_address + buffer.GetSize()});
+            }
+        }
+        ranges.Add(buffer.base_address, buffer.GetSize());
     }
-    output.geometry = !pipeline.HasVrMotion() || output.guest_buffers.empty() ? 0 : hash;
-    std::ranges::sort(output.ranges, {}, &Vulkan::VertexPreparation::Range::base_address);
-    size_t count = 0;
-    for (const auto range : output.ranges) {
-        if (!count || output.ranges[count - 1].end_address < range.base_address)
-            output.ranges[count++] = range;
-        else
-            output.ranges[count - 1].end_address =
-                std::max(output.ranges[count - 1].end_address, range.end_address);
-    }
-    output.ranges.resize(count);
+    output.geometry = !motion || output.guest_buffers.empty() ? 0 : hash;
+    ranges.Finish();
 }
 
 void BufferCache::BindVertexBuffers(

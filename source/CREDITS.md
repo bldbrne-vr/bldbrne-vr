@@ -25,8 +25,10 @@ Bloodborne VR builds on the work of many people. Licences and notices are in
   game's frame pacer and step, and the per-frame values it ties to a 30 FPS frame, with every site
   and value as there.
   Its render-job slot repair (`gpu/games/bloodborne/hooks_jobs.cpp`, commit `0fc2921`)
-  is adapted in `src/core/vr/bloodborne_render_jobs.cpp`: failed and cancelled jobs
-  return their slots to the game's queue, preventing its six-slot pool from leaking.
+  informed the repair in `src/core/vr/bloodborne_render_jobs.cpp` and the separate render cache.
+- **[bbhost](https://github.com/droogie/bbhost/blob/2e9911665a3a8f9e09ea702b108b22237cbecfa7/src/engine/frame_pool.cpp)**:
+  the finding that overlapping render jobs can overwrite a runner's slot. Our in-place
+  repair keeps each job's slot in a private register until it is returned.
 
 ## The camera
 
@@ -153,6 +155,14 @@ The eight swallows mix separate takes with quiet liquid sounds. The recordings w
 
 - [SGAK – gulps](https://freesound.org/people/SGAK/sounds/87565/) · [sagetyrtle – drinking](https://freesound.org/people/sagetyrtle/sounds/37226/) · [Mikes-MultiMedia – heavy swallow](https://freesound.org/people/Mikes-MultiMedia/sounds/368711/)
 - [Breviceps – Drink / Drinking liquid](https://freesound.org/people/Breviceps/sounds/445970/) · [Q.K. – Water Drink](https://freesound.org/people/Q.K./sounds/56270/) · [FillSoko – Pouring Water and Drinking](https://freesound.org/people/FillSoko/sounds/257957/)
+
+## Co-op hand and bottle sounds
+
+These [CC0](https://creativecommons.org/publicdomain/zero/1.0/) recordings were trimmed, filtered, mixed and resampled to 24 kHz mono.
+
+- High five — [olehenriksen, Hand Clap / High Five](https://freesound.org/people/olehenriksen/sounds/771247/)
+- Fist bump — [giddster, Fist bump kick](https://freesound.org/people/giddster/sounds/387973/) layered with [Vrymaa, Grab hands](https://freesound.org/people/Vrymaa/sounds/734662/). Another take from that recording accompanies handshakes.
+- Toast — [a glass toast by Vrymaa](https://freesound.org/people/Vrymaa/sounds/805464/)
 
 ## Glass recording
 

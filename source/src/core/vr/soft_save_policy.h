@@ -18,16 +18,28 @@ struct Barrier {
 // fog), and a soft save is a copy of that save. Loading one made in the Orphan of Kos' arena put
 // the hunter at the old place's coordinates: back before the fight at best, through the floor of
 // another map at worst (a fall, a death, the same soft save offered again). So none is made
-// there. A fight is on from the game's boss bar (bloodborne_enemy_bars.h BossBarsShown) until
+// there. A fight is on from the game's boss bar (bloodborne_enemy_bars.h BossBarUpdates) until
 // none has shown for QuietMs (a boss's own scene mid-fight hides its bar for half a minute), and
 // ends at once when the hunter dies, a boss is slain, a lantern is used or the game loads.
 struct BossGuard {
     static constexpr std::int64_t QuietMs = 60'000;
     std::int64_t seen_ms{-1};
+    std::uint64_t updates{};
+    // Consume even the last HUD update of a dying hunter. Only a new draw can
+    // start a fight again, never the HUD's cached visibility after respawn.
+    void Observe(std::uint64_t current, std::int64_t now_ms, bool ended) {
+        if (ended) {
+            End(current);
+        } else if (updates != current) {
+            updates = current;
+            Bar(now_ms);
+        }
+    }
     void Bar(std::int64_t now_ms) {
         seen_ms = now_ms;
     }
-    void End() {
+    void End(std::uint64_t current) {
+        updates = current;
         seen_ms = -1;
     }
     bool Fighting(std::int64_t now_ms) const {

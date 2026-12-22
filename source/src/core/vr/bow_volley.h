@@ -100,11 +100,12 @@ inline V3 VolleyApex(V3 start, V3 at) {
 // Bursts circles of BurstRadiusM, the first BurstFirstM ahead of where he stood, each BurstStepM
 // further, BurstGapS apart; the volley's arrows are shared out among them in order. Round the
 // hunter (rings) until then, and for a few hours 1.5 m ahead of him.
+// The centres are 2.5, 5 and 7.5 m ahead. The last burst can aim out to 9.3 m.
 constexpr int Bursts = 3;
 constexpr int PerTarget = 2; // (aimed arrows for each one under a burst, below)
-constexpr float BurstFirstM = 1.5f;
-constexpr float BurstStepM = 1.5f;
-constexpr float BurstRadiusM = 1.0f;
+constexpr float BurstFirstM = 2.5f;
+constexpr float BurstStepM = 2.5f;
+constexpr float BurstRadiusM = 1.2f;
 constexpr float BurstGapS = 0.21f; // (0.18 first; the user, seeing it: "add 30ms between the volley groups")
 // Which burst arrow `i` of `count` belongs to, a burst's first arrow, and how many it has.
 constexpr int BurstOf(int i, int count) {
@@ -124,14 +125,12 @@ constexpr float BurstAlong(int burst, float scale = 1.0f) {
     return (BurstFirstM + BurstStepM * static_cast<float>(std::clamp(burst, 0, Bursts - 1))) * scale;
 }
 // The lane's length for the test that looks for a wall across it (the last burst's far edge).
-constexpr float LaneTestM = BurstFirstM + BurstStepM * static_cast<float>(Bursts - 1) + BurstRadiusM;
+constexpr float LaneTestM = BurstAlong(Bursts - 1) + BurstRadiusM;
 // A wall across the lane `clear_m` ahead of him: the bursts keep their order and are drawn in so
 // the last one's middle is LaneBackM short of it. Right at a wall they all but fall on one place,
-// round the hunter himself (LaneLeastScale: the last one's middle 0.45 m ahead of him; 0.35 as
-// first written would have put the far bursts behind the wall). No wall met (below 0, or not a
-// number): the whole lane.
+// round the hunter himself. Keep the last centre 0.45 m ahead at minimum.
 constexpr float LaneBackM = 0.5f;
-constexpr float LaneLeastScale = 0.1f;
+constexpr float LaneLeastScale = 0.45f / BurstAlong(Bursts - 1);
 constexpr float LaneScale(float clear_m) {
     if (!(clear_m >= 0.0f)) {
         return 1.0f;
@@ -141,7 +140,7 @@ constexpr float LaneScale(float clear_m) {
 }
 // Who is under a burst: within BurstReachM of its middle (level). A place `along` the lane and
 // `across` it (m, from where the hunter stood): the burst it is under (the nearest one's), or -1.
-constexpr float BurstReachM = 1.3f;
+constexpr float BurstReachM = 1.8f;
 constexpr int BurstUnder(float along, float across, float scale = 1.0f) {
     int best = -1;
     float best_d2 = BurstReachM * BurstReachM;

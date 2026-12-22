@@ -5,6 +5,7 @@
 // LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR, offer your
 // changes under the same licence, and release any model trained on this file as it requires.
 #include "core.h"
+#include "first_run.h"
 #include "mods.h"
 #include "benchmark.h"
 #include "controls_guide.h"
@@ -517,14 +518,19 @@ struct App {
         fs::create_directories(paths.User());
         std::error_code error;
         const bool new_player = !fs::exists(paths.Profile(), error) && !error;
+        // Profile::Load creates user/home, even on the very first run.
+        const bool fresh_data = new_player && !preview && FreshPlayerData(paths.root);
         profile = Profile::Load(paths);
         Reload();
         // The Vulkan multiview probe (0.1 s or more with overlay layers) runs off the UI thread;
         // until it reports, the window shows the DXGI facts.
         system = ReadSystem(false);
         system_task = std::async(std::launch::async, [] { return ReadSystem(); });
-        if (new_player && !preview)
+        if (new_player && !preview) {
+            if (fresh_data)
+                StartNewPlayerAssists();
             StartNewPlayerGraphics();
+        }
         xr_runtime = OpenXrRuntime();
         Dlss5Work([] { return std::string(); });
         sky.state = Skies::Look(paths.User(), sky.kind);
@@ -538,6 +544,16 @@ struct App {
         shader_cache_bytes.reset();
         if (!shaders_ready)
             status = FirstLaunchNote;
+    }
+    void StartNewPlayerAssists() {
+        try {
+            if (!ini.empty() || RuntimeRunning())
+                return;
+            Write(paths.Ini(), VR::Ini::ApplyEdits(ini, {NewPlayerDodge()}), ini);
+            Reload();
+        } catch (const std::exception &) {
+            // Leave the game's fallback in place if the file can't be updated.
+        }
     }
     // A new player (no launcher profile yet) starts with the upscaler their card runs well
     // (StartupUpscaler), on a fast card with Light foveation (StartupFoveation) and with 8 GB or less on
@@ -2068,6 +2084,7 @@ struct App {
         for (const auto& [key, value] : edits) {
             std::string name = key;
             if (key == "play_style") name = "Play style";
+            else if (key == "truthful_soulslike") name = "Soulslike Experience";
             else if (key == "graphics_config") name = "Scaling and upscaling";
             else {
                 for (const auto& row : Settings()) {

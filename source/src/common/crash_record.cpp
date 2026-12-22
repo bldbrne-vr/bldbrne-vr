@@ -368,6 +368,35 @@ void SureLeave() {
     g_sure_busy.clear(std::memory_order_release);
 }
 
+// Single writer at game load. An odd or changed version means that the fault
+// interrupted publication. Omit the mapping in that case, never spin or wait.
+static_assert(std::atomic<uintptr_t>::is_always_lock_free);
+static_assert(std::atomic<size_t>::is_always_lock_free);
+constinit std::atomic<uintptr_t> g_game_version{};
+constinit std::atomic<uintptr_t> g_game_base{};
+constinit std::atomic<size_t> g_game_size{};
+
+bool GameImageLines(Text& t, uintptr_t pc) {
+    const uintptr_t version = g_game_version.load();
+    const uintptr_t base = g_game_base.load();
+    const size_t size = g_game_size.load();
+    if (!base || !size || (version & 1) || version != g_game_version.load()) {
+        return false;
+    }
+    t.Str("  game: eboot.bin base ");
+    t.Hex(base);
+    t.Str(" size ");
+    t.Hex(size);
+    t.Put('\n');
+    if (pc < base || pc - base >= size) {
+        return false;
+    }
+    t.Str("  in eboot.bin+");
+    t.Hex(pc - base);
+    t.Put('\n');
+    return true;
+}
+
 // "name.dll+0x1234" of the module `address` is in; false outside every module.
 bool ModuleText(Text& t, const void* address) {
     HMODULE module{};
@@ -472,16 +501,27 @@ void SureFatalBody(const EXCEPTION_POINTERS* info) {
     }
     t.Put('\n');
     MemoryLines(t, ReadMemory());
+    const bool in_game = GameImageLines(t, address);
     SureWrite(g_sure_text, t);
     GiveBackReserve();
 
-    // 2. The rest asks the loader and the heap; the lines above are already in the file.
+    // 2. Sample the faulting instruction, never the address it tried to read or write.
+    // Keep this before module lookup, which can stall if the loader was interrupted.
     t.at = g_sure_text;
-    t.Str("  in ");
-    if (!ModuleText(t, r->ExceptionAddress)) {
-        t.Str("no module: guest code or generated code");
-    }
+    t.Str("  instruction bytes: ");
+    t.Str(InstructionAt(r->ExceptionAddress).text);
     t.Put('\n');
+    SureWrite(g_sure_text, t);
+
+    // 3. The rest asks the loader and the heap; the lines above are already in the file.
+    t.at = g_sure_text;
+    if (!in_game) {
+        t.Str("  in ");
+        if (!ModuleText(t, r->ExceptionAddress)) {
+            t.Str("no module: guest code or generated code");
+        }
+        t.Put('\n');
+    }
     CxxTypeLine(t, r);
     ThreadNameLine(t);
     // Another program's filter in place of this file's: its note would not have been written.
@@ -626,6 +666,54 @@ LONG WINAPI NoteException(EXCEPTION_POINTERS* info) {
 #endif
 
 } // namespace
+
+#ifdef _WIN32
+void SetGameImage(std::uintptr_t base, std::size_t size) noexcept {
+    ++g_game_version;
+    g_game_base.store(base);
+    g_game_size.store(size);
+    ++g_game_version;
+}
+
+InstructionText InstructionAt(const void* pc) noexcept {
+    constexpr InstructionText unavailable{"unavailable"};
+    MEMORY_BASIC_INFORMATION region{};
+    constexpr DWORD readable_code =
+        PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if (!pc || VirtualQuery(pc, &region, sizeof(region)) != sizeof(region) ||
+        region.State != MEM_COMMIT || (region.Protect & PAGE_GUARD) ||
+        !(region.Protect & readable_code)) {
+        return unavailable;
+    }
+
+    // Stop at a protection boundary, even if only a prefix of the instruction fits.
+    // The mapping may change after VirtualQuery. Let Windows do the actual copy.
+    const auto offset = reinterpret_cast<uintptr_t>(pc) -
+                        reinterpret_cast<uintptr_t>(region.BaseAddress);
+    if (offset >= region.RegionSize) {
+        return unavailable;
+    }
+    u8 bytes[InstructionText::MaxBytes];
+    const SIZE_T remaining = region.RegionSize - offset;
+    const SIZE_T count = remaining < sizeof(bytes) ? remaining : sizeof(bytes);
+    SIZE_T copied = 0;
+    if (!ReadProcessMemory(GetCurrentProcess(), pc, bytes, count, &copied) || copied != count) {
+        return unavailable;
+    }
+
+    InstructionText result{};
+    Text t{result.text, result.text + sizeof(result.text) - 1};
+    constexpr char hex[] = "0123456789abcdef";
+    for (SIZE_T i = 0; i < count; ++i) {
+        if (i != 0) {
+            t.Put(' ');
+        }
+        t.Put(hex[bytes[i] >> 4]);
+        t.Put(hex[bytes[i] & 15]);
+    }
+    return result;
+}
+#endif
 
 bool DumpsEnabled() {
     static const bool on = [] {

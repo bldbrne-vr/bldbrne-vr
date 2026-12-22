@@ -13,6 +13,7 @@
 #include "shader_recompiler/backend/spirv/emit_spirv_discard_frag.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
 #include "shader_recompiler/ir/passes/ambient_occlusion.h"
+#include "shader_recompiler/ir/passes/parallax.h"
 #include "shader_recompiler/ir/passes/reflections.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
@@ -54,6 +55,11 @@ GraphicsPipeline::GraphicsPipeline(
     vr_capture = infos[u32(Shader::LogicalStage::Vertex)] != nullptr &&
                  runtime_infos[u32(Shader::LogicalStage::Vertex)].vr_motion.Capture();
     const vk::Device device = instance.GetDevice();
+    const auto* vertex_info = infos[u32(Shader::LogicalStage::Vertex)];
+    const auto* fragment_info = infos[u32(Shader::LogicalStage::Fragment)];
+    stone_detail = fragment_info && fragment_info->vr_bump_image != 0xff && vertex_info &&
+                   Shader::Optimization::BumpGaps::StoneDetailPair(vertex_info->pgm_hash,
+                                                                    fragment_info->pgm_hash);
     std::ranges::copy(infos, stages.begin());
     BuildDescSetLayout(preloading);
     const auto debug_str = GetDebugString();

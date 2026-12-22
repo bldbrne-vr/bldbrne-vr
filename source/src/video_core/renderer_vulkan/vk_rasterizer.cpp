@@ -163,6 +163,12 @@ void VrBumpProbe(const Shader::Info& stage, u32 index, const AmdGpu::Image& tsha
              static_cast<u32>(tsharp.base_level), static_cast<u32>(tsharp.last_level), path);
 }
 
+// FAST_CPU_REPEAT_DRAW (vk_rasterizer.h RepeatDraw), read once at start-up.
+static const char g_repeat_draw = [] {
+    const char* value = std::getenv("FAST_CPU_REPEAT_DRAW");
+    return value && (value[0] == '1' || value[0] == 'v') ? value[0] : '0';
+}();
+
 // FAST_CPU_GUARD (on unless '0'; read once at start-up): the constant ring's write guard keeps
 // bbport's rule (FastRender::PendingWriteGuard): only writes still queued refuse a constant, and
 // image downloads are caught on B (VideoCore::DownloadLog). Off: the merged ranges as before.
@@ -4863,7 +4869,10 @@ void Rasterizer::VrBumpEndFrame() {
         return std::isfinite(v) ? v : -1.0f;
     }();
     ++vr_bump.frame;
-    float depth = VR::GetSettings().raised_bricks ? Tune::ParallaxDepthM : 0.0f;
+    const auto& settings = VR::GetSettings();
+    const bool parallax = settings.raised_bricks;
+    vr_bump.stone_detail = parallax && settings.stone_detail.Load() ? 0.29f : 0.0f;
+    float depth = parallax ? Tune::ParallaxDepthM : 0.0f;
     if (override_m >= 0.0f) {
         depth = override_m;
     }
@@ -4897,6 +4906,7 @@ void Rasterizer::VrNativeDrawValues(const GraphicsPipeline* pipeline,
         vr_bump.pushed_depth = vr_bump.draw_need == NeedDepth ? vr_bump.depth_m : 0.0f;
     }
     vr_push.bump_depth = vr_bump.pushed_depth;
+    vr_push.stone_detail = pipeline->SupportsStoneDetail() ? vr_bump.stone_detail : 0.0f;
     if constexpr (Common::Log::Enabled) {
         // (Tests: each fragment program that draws with a depth, once: why it has one.)
         static std::unordered_set<u64> noted;
@@ -6668,10 +6678,18 @@ u32 Rasterizer::VrFogUpload(std::span<u32> out) {
                       [](const Candidate* a, const Candidate* b) { return a->score > b->score; });
     // The lights with a glow of their own first (their order kept): the glow's loop ends after
     // them (the count's high half), only the pixels that vote on the sources go on to the rest.
-    const u32 glow_count = static_cast<u32>(
-        std::stable_partition(order.begin(), order.begin() + count,
-                              [](const Candidate* c) { return c->weight > 0.0f; }) -
-        order.begin());
+    // A bounded list. Keep the order of both groups without stable_partition's temporary allocation.
+    std::array<const Candidate*, Fog::MaxLights> unlit;
+    u32 glow_count = 0, unlit_count = 0;
+    for (u32 k = 0; k < count; ++k) {
+        const Candidate* const light = order[k];
+        if (light->weight > 0.0f) {
+            order[glow_count++] = light;
+        } else {
+            unlit[unlit_count++] = light;
+        }
+    }
+    std::copy_n(unlit.begin(), unlit_count, order.begin() + glow_count);
     for (VrFogRemembered& m : vr_fog.memory) {
         m.chosen = false;
     }
@@ -8293,7 +8311,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, bool is_indexed, u
         targets.back() = db_desc.first.index;
         FrameMatch::Get().Note(pipeline, pipeline->GetStages(), targets.data(), targets.size());
     }
-    repeat.allowed = true; // FAST_CPU_REPEAT_DRAW
+    if (g_repeat_draw != '0') {
+        repeat.allowed = true;
+    }
     if (!BindResources(pipeline)) {
         return;
     }
@@ -8676,7 +8696,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, bool is_indexed, u
     ResetBindings();
     // FAST_CPU_REPEAT_DRAW: what this draw recorded is the next draw's starting point; anything
     // recorded before the next draw's BindResources makes it miss.
-    repeat.uses_end = scheduler.CommandUses();
+    if (g_repeat_draw != '0') {
+        repeat.uses_end = scheduler.CommandUses();
+    }
 }
 
 // VR_BATCH_CENSUS (vr_batch_census.h): this draw's identity at each batching level, right after its
@@ -10134,12 +10156,6 @@ static const u64 g_resource_prep_force_fallback_every = [] {
     return v ? std::strtoull(v, nullptr, 0) : 0ULL;
 }();
 
-// FAST_CPU_REPEAT_DRAW (vk_rasterizer.h RepeatDraw), read once at start-up.
-static const char g_repeat_draw = [] {
-    const char* value = std::getenv("FAST_CPU_REPEAT_DRAW");
-    return value && (value[0] == '1' || value[0] == 'v') ? value[0] : '0';
-}();
-
 bool Rasterizer::RepeatKey(const Pipeline* pipeline, std::array<u32, 9>& targets,
                            Shader::PushData& base) {
     repeat_flat.clear();
@@ -10265,32 +10281,34 @@ const char* Rasterizer::RepeatCompare() const {
 
 bool Rasterizer::BindResources(const Pipeline* pipeline) {
     // FAST_CPU_REPEAT_DRAW: only DrawRecord's call may take or leave the remembered bindings.
-    const bool repeat_allowed = g_repeat_draw != '0' && repeat.allowed;
+    // No epoch snapshots or replay bookkeeping when repeated bindings are disabled.
+    if (g_repeat_draw == '0') {
+        return BindResourcesFull(pipeline);
+    }
+    if (!repeat.allowed) {
+        repeat.valid = false;
+        return BindResourcesFull(pipeline);
+    }
     repeat.allowed = false;
     std::array<u32, 9> repeat_targets;
     Shader::PushData repeat_base;
-    bool repeat_hit = false;
-    if (!repeat_allowed) {
-        repeat.valid = false;
-    } else {
-        repeat_hit = RepeatKey(pipeline, repeat_targets, repeat_base);
-        if (repeat_hit && g_repeat_draw == '1') {
-            resource_bindings = nullptr;
-            FastRender::BProfile::Scope b_profile{FastRender::BProfile::Resources};
-            Perf::NextDraw();
-            vr_mirror_pipeline = pipeline;
-            vr_mirror_noted = vr_mirror_looked = false;
-            RepeatRestore();
-            ++repeat.hits;
-            if constexpr (Common::Log::Enabled) {
-                if (((repeat.hits + repeat.misses) & 0x7FFFF) == 0)
-                    LOG_INFO(Render_Vulkan, "FAST_CPU_REPEAT_DRAW: hits {} misses {} stored {}",
-                             repeat.hits, repeat.misses, repeat.stored);
-            }
-            return true;
+    const bool repeat_hit = RepeatKey(pipeline, repeat_targets, repeat_base);
+    if (repeat_hit && g_repeat_draw == '1') {
+        resource_bindings = nullptr;
+        FastRender::BProfile::Scope b_profile{FastRender::BProfile::Resources};
+        Perf::NextDraw();
+        vr_mirror_pipeline = pipeline;
+        vr_mirror_noted = vr_mirror_looked = false;
+        RepeatRestore();
+        ++repeat.hits;
+        if constexpr (Common::Log::Enabled) {
+            if (((repeat.hits + repeat.misses) & 0x7FFFF) == 0)
+                LOG_INFO(Render_Vulkan, "FAST_CPU_REPEAT_DRAW: hits {} misses {} stored {}",
+                         repeat.hits, repeat.misses, repeat.stored);
         }
-        repeat.misses += repeat_hit ? 0 : 1;
+        return true;
     }
+    repeat.misses += repeat_hit ? 0 : 1;
     const u64 repeat_uses = scheduler.CommandUses();
     // The epochs from before the resolve: a change during it makes the next draw resolve too.
     const u64 epoch_faults = FastRender::g_fault_epoch.load(std::memory_order_acquire);
@@ -10300,8 +10318,6 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     const u64 epoch_buffer_gen = NativeStereo::BufferGeneration();
     const u64 epoch_view_gen = NativeStereo::ViewGeneration();
     const bool full = BindResourcesFull(pipeline);
-    if (!repeat_allowed)
-        return full;
     if (repeat_hit) {
         // Verify: the full path ran; it must agree and must have recorded nothing.
         ++repeat.verified;

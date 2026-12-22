@@ -31,6 +31,7 @@
 #include "core/vr/vr_page_runtime.h"
 #include "core/vr/vr_session.h"
 #include "core/vr/coop_down.h"
+#include "core/vr/coop_flat_assist.h"
 #include "imgui/friends_layer.h"
 #include "imgui/invitation_prompt_layer.h"
 #include "imgui/notifications_layer.h"
@@ -1428,12 +1429,14 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
                         const std::string help = VR::CoopDown::Help(kind);
                         const ImVec2 origin = ImGui::GetItemRectMin();
                         const float unit = std::max(18.0f, size.y * 0.028f);
-                        const float title_px = unit * 1.5f, big_px = unit * 3.0f, help_px = unit;
-                        const float band_h = (big.empty() ? 0.0f : big_px) + title_px + help_px + unit * 2.2f;
+                        const bool quiet = VR::CoopDown::WorldNotice(kind);
+                        const float title_px = quiet ? unit : unit * 1.5f, big_px = unit * 3.0f, help_px = unit;
+                        const float band_h = quiet ? unit * 2.6f :
+                            (big.empty() ? 0.0f : big_px) + title_px + help_px + unit * 2.2f;
                         const float band_y = origin.y + 0.26f * size.y;
                         auto* draw = ImGui::GetForegroundDrawList();
                         const float cx = origin.x + 0.5f * size.x, half = 0.30f * size.x;
-                        const ImU32 dark = IM_COL32(0, 0, 0, 190), clear = IM_COL32(0, 0, 0, 0);
+                        const ImU32 dark = IM_COL32(0, 0, 0, quiet ? 95 : 190), clear = IM_COL32(0, 0, 0, 0);
                         draw->AddRectFilledMultiColor({cx - half - unit * 4, band_y}, {cx - half, band_y + band_h},
                                                       clear, dark, dark, clear);
                         draw->AddRectFilled({cx - half, band_y}, {cx + half, band_y + band_h}, dark);
@@ -1457,6 +1460,30 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
                 }
                 // The lamp page on the flat screen (vk_flat_lamp.h): over the picture.
                 if (!VR::IsEnabled()) {
+                    const auto now = VR::CoopDown::Now();
+                    if (!VR::CoopDown::Active() && VR::FlatAssist::channel.Visible(now)) {
+                        using VR::FlatAssist::Result;
+                        const auto assist = VR::FlatAssist::channel.Display(now);
+                        const char* label = assist.result == Result::Sent ? "Blood Vial sent"
+                                          : assist.result == Result::Empty ? "No Blood Vials left"
+                                          : assist.result == Result::Denied ? "Could not give Blood Vial"
+                                          : assist.release ? "Release Triangle and center the left stick"
+                                          : "Triangle   Tap to heal yourself   /   Hold 1.25 s to give your ally a vial";
+                        const auto origin = ImGui::GetItemRectMin();
+                        const float text_w = std::max(1.f, ImGui::CalcTextSize(label).x);
+                        const float px = std::min(std::max(16.f, size.y * .026f),
+                                                  .86f * size.x * ImGui::GetFontSize() / text_w);
+                        const float w = text_w * px / ImGui::GetFontSize();
+                        const float x = origin.x + (size.x - w) * .5f, y = origin.y + size.y * .77f;
+                        auto* draw = ImGui::GetForegroundDrawList();
+                        draw->AddRectFilled({x - px, y - px * .5f}, {x + w + px, y + px * 1.6f},
+                                            IM_COL32(0, 0, 0, 190));
+                        draw->AddText(nullptr, px, {x, y}, IM_COL32(225, 220, 192, 255), label);
+                        if (assist.progress > 0.f) {
+                            draw->AddLine({x, y + px * 1.3f}, {x + w * assist.progress, y + px * 1.3f},
+                                          IM_COL32(196, 160, 92, 255), 3.f);
+                        }
+                    }
                     FlatLamp::Frame(ImGui::GetItemRectMin(), size, ImGui::GetIO().DeltaTime);
                 }
                 if (VR::LagTestEnabled() && frame->vr_tag.valid) {

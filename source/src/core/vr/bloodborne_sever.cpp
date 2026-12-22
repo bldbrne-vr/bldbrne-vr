@@ -524,6 +524,7 @@ const u8* g_base = nullptr; // the eboot (InstallSever)
 std::mutex g_queue_mutex;
 std::condition_variable g_wake;
 std::deque<Capture> g_queue; // under g_queue_mutex
+S::ActorKey g_processing{}; // the single worker's current capture, under the same lock
 S::Jobs g_jobs;              // its own lock (Known from the game thread)
 // Read ahead of a kill (SeverPrefetch): the characters whose models are wanted, waiting (under
 // g_queue_mutex), and recent accepted requests; eviction or a failed read permits another try.
@@ -2138,7 +2139,12 @@ struct WorkerHost {
         }
     }
 };
-WorkerHost g_worker;
+std::atomic<bool> g_gun_equipped{false};
+WorkerHost g_worker; // joins before the equipment flag and queue are destroyed
+bool WorkerEquipped() {
+    return (SeverAwake() & SeverAwakeWeapon) != 0 ||
+           g_gun_equipped.load(std::memory_order_relaxed);
+}
 constexpr s64 ReleaseAfterNs = 5'000'000'000; // no dismembering weapon in the hand
 // The weapon in the hand: its next kill most likely the same enemies (2026-11-16: the
 // 5 s release made nearly every cut read its model again, tens of ms between blow and cut).
@@ -2169,14 +2175,14 @@ void WorkerRun() {
         bool release = false, leave = false, keep_flesh = false;
         {
             std::unique_lock lock{g_queue_mutex};
-            const auto equipped = [] { return (SeverAwake() & SeverAwakeWeapon) != 0; };
+            g_processing = {}; // previous cut finished, including failed reads and exceptions
             // The weapon in the hand and no flesh tile (freed while it was away; the worker kept
             // alive by cut corpses when it came back): work, baked at once, never in the next
             // cut (a code review, 2026-11-16: the equip's wake went back to sleep for 5 s).
             // g_flesh is this thread's own.
             const auto ready = [&] {
                 return g_worker.stop || !g_queue.empty() || !g_prefetch.Empty() ||
-                       (!g_flesh && !bake_failed && equipped());
+                       (!g_flesh && !bake_failed && WorkerEquipped());
             };
             if (test) {
                 g_wake.wait_for(lock, std::chrono::seconds(3), ready);
@@ -2184,16 +2190,17 @@ void WorkerRun() {
                 // Something to free, or cut corpses to outlast: looked at every few seconds.
                 g_wake.wait_for(lock, std::chrono::seconds(5), ready);
             } else {
-                g_wake.wait(lock, [&] { return ready() || !equipped(); });
+                g_wake.wait(lock, [&] { return ready() || !WorkerEquipped(); });
             }
             if (g_worker.stop) {
                 return;
             }
             if (!g_queue.empty()) {
                 c = std::move(g_queue.front());
+                g_processing = c->key;
                 g_queue.pop_front();
             } else if (!g_prefetch.Take(prefetch)) {
-                const bool weapon = equipped();
+                const bool weapon = WorkerEquipped();
                 leave = !test && !weapon && NothingCut(); // (a test's worker stays: it polls)
                 release = held && (leave || NowNs() - last_use_ns >=
                                                 (weapon ? ReleaseIdleNs : ReleaseAfterNs));
@@ -2226,7 +2233,7 @@ void WorkerRun() {
             if (g_worker.stop) {
                 return;
             }
-            if (g_queue.empty() && g_prefetch.Empty() && (SeverAwake() & SeverAwakeWeapon) == 0) {
+            if (g_queue.empty() && g_prefetch.Empty() && !WorkerEquipped()) {
                 g_flesh.reset(); // (kept through an idle release: it goes with the worker)
                 g_worker.running = false; // (its last step: StartWorker joins it)
                 return;
@@ -2236,7 +2243,7 @@ void WorkerRun() {
         if (!c) {
             // Idle with the weapon in the hand and no flesh tile (freed while it was away, the
             // worker already running when it came back): baked now, never in the next cut.
-            const bool weapon_now = (SeverAwake() & SeverAwakeWeapon) != 0;
+            const bool weapon_now = WorkerEquipped();
             bake_failed = bake_failed && weapon_now; // (put away: tried again when it is back)
             if (!g_flesh && !bake_failed && weapon_now) {
                 try {
@@ -2303,19 +2310,16 @@ void InstallSever(VAddr base, u64 size) {
     if (!SeverEnabled()) {
         return;
     }
-    LOG_INFO(Core, "VR sever: on (VR_SEVER=0 turns it off); lethal Beast Claw and transformed "
-                   "Burial Blade swings cut by chance, the stronger the swing the surer{}",
+    LOG_INFO(Core, "VR sever: on (VR_SEVER=0 turns it off); lethal Beast Claw, transformed Burial "
+                   "Blade, Chikage quick-draw and Hunter Axe swings cut by chance, the stronger "
+                   "the swing the surer{}",
              TestOn() ? "; TEST: the nearest characters are cut too" : "");
     if (TestOn()) {
         StartWorker(); // the worker polls for the test
     }
 }
 
-void SeverWeaponEquipped(bool on) {
-    if (!SeverEnabled()) {
-        return;
-    }
-    SetAwake(SeverAwakeWeapon, on);
+static void UpdateWorker(bool on) {
     if (on) {
         StartWorker();
     } else {
@@ -2324,6 +2328,18 @@ void SeverWeaponEquipped(bool on) {
         { std::scoped_lock lock{g_queue_mutex}; }
         g_wake.notify_all();
     }
+}
+
+void SeverWeaponEquipped(bool on) {
+    if (!SeverEnabled()) return;
+    SetAwake(SeverAwakeWeapon, on);
+    UpdateWorker(on);
+}
+
+void SeverGunEquipped(bool on) {
+    if (!SeverEnabled()) return;
+    g_gun_equipped.store(on, std::memory_order_relaxed);
+    UpdateWorker(on);
 }
 
 bool SeverEnabled() {
@@ -3352,6 +3368,8 @@ void SeverRenderTick(u64 record_id, const float* rows, const float* position) {
         bool charged = false;
         for (std::size_t i = 0; i < tear_count; ++i) {
             const Tear& t = tears[i];
+            if (!t.feel) // A bullet still makes the splash, without a melee tear in the hand.
+                continue;
             VR::Combat::PushMeleeEvent({VR::Combat::MeleeEventKind::Sever, t.feel,
                                         t.charged ? 1.0f : 0.0f, static_cast<float>(t.hands), now});
             charged = charged || t.charged;
@@ -3405,7 +3423,7 @@ bool SeverCutsCharacter(const u8* target) {
     return Read<s32>(target + OffsetChrId) != 0 && SeverHookedCharacter(target);
 }
 
-void SeverPrefetch(const u8* target) {
+void SeverPrefetch(const u8* target, bool opportunistic) {
     if (!SeverEnabled() || !Plausible(target)) {
         return;
     }
@@ -3426,8 +3444,17 @@ void SeverPrefetch(const u8* target) {
         return; // (never cut: nothing to read for it)
     }
     {
-        std::scoped_lock lock{g_queue_mutex};
-        if (!EnsureWorkerLocked() || !g_prefetch.Add(chr)) {
+        std::unique_lock lock{g_queue_mutex, std::defer_lock};
+        if (opportunistic) {
+            // A surviving bullet hit (possibly one of many pellets) may
+            // borrow an idle worker, never wait or start one on impact.
+            if (!lock.try_lock() || !g_worker.running || g_worker.stop || g_processing.actor ||
+                !g_queue.empty() || !g_prefetch.Empty()) return;
+        } else {
+            lock.lock();
+            if (!EnsureWorkerLocked()) return;
+        }
+        if (!g_prefetch.Add(chr)) {
             return; // (waiting already, or MaxPrefetch are: its kill reads its own)
         }
         g_prefetch_asked.Note(chr);
@@ -3450,7 +3477,7 @@ float SeverRoll() {
 }
 
 bool SeverKill(const u8* target, const S::Site& site, const std::array<float, 3>& contact,
-               const MeleeHitInfo& info, bool heavy) {
+               const MeleeHitInfo& info, bool heavy, bool projectile) {
     const s64 t0 = NowNs();
     if (!SeverCutsCharacter(target)) {
         LOG_INFO(Core, "VR sever: c{:04d}: not one of the hooked enemy classes (or a human "
@@ -3493,7 +3520,9 @@ bool SeverKill(const u8* target, const S::Site& site, const std::array<float, 3>
     c.ns = t0;
     // Room for it, before its pose is copied (a code review, 2026-11-17: a busy multi-kill copied
     // a skeleton to throw it away); checked again as it goes in.
-    const auto full = [&c] {
+    const auto unavailable = [&c, projectile] {
+        if (projectile && S::CapturePending(c.key, g_processing, g_queue))
+            return true;
         if (g_queue.size() < MaxQueued) {
             return false;
         }
@@ -3502,7 +3531,7 @@ bool SeverKill(const u8* target, const S::Site& site, const std::array<float, 3>
     };
     {
         std::scoped_lock lock{g_queue_mutex};
-        if (full()) {
+        if (unavailable()) {
             return false;
         }
     }
@@ -3511,19 +3540,23 @@ bool SeverKill(const u8* target, const S::Site& site, const std::array<float, 3>
         return false;
     }
     const std::size_t bones = c.local.size();
-    // The cut's id for its feel: its bite now, its tear as it comes off (never 0).
+    // Zero means no melee hand feedback. The splash still plays when the piece appears.
     static std::atomic<u32> next_feel{0};
-    u32 feel = next_feel.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (feel == 0) {
+    u32 feel = 0;
+    while (!projectile && !feel) {
         feel = next_feel.fetch_add(1, std::memory_order_relaxed) + 1;
     }
     c.feel = feel;
     {
         std::scoped_lock lock{g_queue_mutex};
-        if (full() || !EnsureWorkerLocked()) {
+        if (unavailable() || !EnsureWorkerLocked()) {
             return false;
         }
         g_queue.push_back(std::move(c));
+    }
+    if (projectile) {
+        g_wake.notify_all();
+        return true;
     }
     // The cut's hit-stop: the claw stays in the flesh a beat longer than a hit's (the right
     // claw's: the left hand has no bite hold).

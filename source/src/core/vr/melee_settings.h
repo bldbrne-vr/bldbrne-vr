@@ -123,7 +123,8 @@ struct MeleeSettings {
     // 0 .. 1 s; 0 = none (as before 2026-12-08). Off with melee_regen_pause=0.
     // That one is a small weapon's; melee_light_regen_pause_medium_s and
     // melee_light_regen_pause_large_s: a medium and a large weapon's (LightRegenPauseFor).
-    // 350 / 440 / 790 ms (the user, 2026-12-13: "big heavy weapons (eg kirkhammer transformed,
+    // 340 / 430 / 780 ms (the user, 2026-12-20: "I feel like I run out of stamina too often...
+    // make the stamina regen like 10ms less (just 10ms)"); 350 / 440 / 790 ms (the user, 2026-12-13: "big heavy weapons (eg kirkhammer transformed,
     // ludwig's holy blade transformed etc) add +80ms of stamina regen pause"; 350 / 440 / 710 earlier
     // that day: "up stamina pause regen for all weapons by 20ms
     // more (and for large/heavy weapons by 50ms more?)"; 330 / 420 / 660 from 2026-12-10: "lower
@@ -132,18 +133,21 @@ struct MeleeSettings {
     // once (vr_session.cpp); large_660_seen: one written by the 670 ms build (6c5ddf04b) carries
     // 0.67 for large, moved once too; regen_1213_seen: one written between carries 0.33 / 0.42 /
     // 0.66, moved once; large_790_seen: one written by the 710 ms builds carries 0.71 for large,
-    // moved once. Values someone chose stay.
+    // moved once; regen_1220_seen: one written by the 350 / 440 / 790 builds, moved once. Values
+    // someone chose stay.
     static constexpr float OldLightRegenPauseS[3] = {0.34f, 0.43f, 0.68f};
     static constexpr float OldLargeRegenPause670S = 0.67f;
     static constexpr float OldLightRegenPause1210S[3] = {0.33f, 0.42f, 0.66f};
     static constexpr float OldLargeRegenPause710S = 0.71f;
-    float light_regen_pause_s{0.35f};
-    float light_regen_pause_medium_s{0.44f};
-    float light_regen_pause_large_s{0.79f};
+    static constexpr float OldLightRegenPause1213S[3] = {0.35f, 0.44f, 0.79f};
+    float light_regen_pause_s{0.34f};
+    float light_regen_pause_medium_s{0.43f};
+    float light_regen_pause_large_s{0.78f};
     bool regen_10ms_seen{false};
     bool large_660_seen{false};
     bool regen_1213_seen{false};
     bool large_790_seen{false};
+    bool regen_1220_seen{false};
     // Which swings the enemies may read (core/vr/melee_window.h TelegraphTracker): 1 = heavy (a
     // wind-up, a heavy, charged, long or wide swing sends the game's own "the target attacks"
     // notice to the AIs, as a vanilla attack does; a quick light flick never does), 2 = all (every

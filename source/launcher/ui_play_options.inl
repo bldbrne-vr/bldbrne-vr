@@ -148,7 +148,37 @@
                    "are locked."
                  : "Third person with a gamepad: the hunter in view, the game's own buttons. "
                    "Motion-only settings are locked.");
+        TruthfulSoulslikeOption(current, first_person);
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + S(4));
+    }
+    // Soulslike Experience (vr.ini truthful_soulslike; the user, 2026-12-21): under Play style while
+    // First Person / Motion is picked. Ticked (the default) is Bloodborne as it is; unticked is
+    // Arcade mode (core/vr/assist_settings.h). The launcher's only: the VR page has no row for it.
+    static bool OffWord(const std::optional<std::string> &value) {
+        return value && (*value == "0" || *value == "false");
+    }
+    void TruthfulSoulslikeOption(VR::PlayStyle::Style style,
+                                 const std::optional<std::string> &first_person) {
+        const auto controls = Value("controls");
+        if (style != VR::PlayStyle::Style::Motion ||
+            (first_person && VR::Mirror::ThirdPersonWord(*first_person)) ||
+            (controls && *controls == "classic"))
+            return; // (Arcade mode is first person with motion controls only)
+        bool truthful = !OffWord(Value("truthful_soulslike"));
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + S(6));
+        if (Checkbox("Soulslike Experience", &truthful))
+            Try([&] {
+                RequireStopped();
+                Edit("truthful_soulslike", std::optional<std::string>(truthful ? "1" : "0"));
+            });
+        HelpMarker("On: Bloodborne as it is, in VR. Off: Arcade mode, easier and made for VR. "
+                   "Stamina comes back sooner after a swing, every weapon gets one more swing "
+                   "before it slows, attacking never cuts a dodge or a lean short, dodges protect "
+                   "a frame longer, you have 10% more health, and pushes and ragdolls hit 10% "
+                   "harder. In co-op, the host's choice counts for everyone. Applies on the next "
+                   "launch.");
+        Hint(truthful ? "Bloodborne as it is. Untick for Arcade mode: easier, made for VR."
+                      : "Arcade mode: easier, made for VR. In co-op, the host's choice counts.");
     }
     // Flat Screen's own two settings, under the play style box while it is picked (vr.ini
     // flat_res, flat_fps: the game reads them with --flat-graphics).

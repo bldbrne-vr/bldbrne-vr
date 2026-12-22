@@ -70,7 +70,8 @@ struct VrPushData {
     static constexpr u32 ProjectionIndex = 17; // left 17, right 18
     static constexpr u32 LightIndex = 19;      // left 19, right 20
     static constexpr u32 MotionIndex = 21;     // the parameters' address 21, the positions' 22
-    static constexpr u32 BumpDepthIndex = 23;  // bump_depth, then bump_scale at 24
+    static constexpr u32 BumpDepthIndex = 23;
+    static constexpr u32 StoneDetailIndex = 24;
     static constexpr u32 CutNearOffset = 136, CutScaleOffset = 140, ProjectionOffset = 144,
                          LightOffset = 176, MotionOffset = 208, BumpOffset = 224;
     // A light test that keeps every pixel (a draw without a tile of its own).
@@ -98,10 +99,10 @@ struct VrPushData {
     // The raised brickwork (ir/passes/parallax.h BumpGaps; vk_rasterizer.h VrBumpState):
     // bump_depth is the joints' depth in metres for a draw whose bump map is a height map; 0 (the
     // default: every read of ours is skipped) for a blue that is none, and with raised_bricks
-    // off. bump_scale is not read any more (one scale for every map: the shader's constant) and
-    // stays 0: a value that never changes keeps the block the recorder can leave out.
+    // off.
     float bump_depth{0.0f};
-    float bump_scale{0.0f};
+    // Reuses the former bump scale word. Zero outside eligible stone draws.
+    float stone_detail{0.0f};
 
     // The cut of the draw's code (0: none, the default). A Monocular code (its eye is baked
     // into the variant) pushes `free_cut`, the body cut its free eye keeps.
@@ -125,6 +126,7 @@ static_assert(offsetof(VrPushData, cut_scale) == VrPushData::CutScaleOffset - Vr
 static_assert(offsetof(VrPushData, projection) == VrPushData::ProjectionOffset - VrPushData::Begin);
 static_assert(offsetof(VrPushData, light) == VrPushData::LightOffset - VrPushData::Begin);
 static_assert(offsetof(VrPushData, motion_params) == VrPushData::MotionOffset - VrPushData::Begin);
+static_assert(offsetof(VrPushData, stone_detail) == VrPushData::BumpOffset + 4 - VrPushData::Begin);
 static_assert(offsetof(VrPushData, bump_depth) == VrPushData::BumpOffset - VrPushData::Begin);
 static_assert(offsetof(VrPushData, motion_positions) ==
               VrPushData::MotionOffset + 8 - VrPushData::Begin);

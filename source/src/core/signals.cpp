@@ -203,13 +203,9 @@ static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
             record && record->NumberParameters > 1 ? record->ExceptionInformation[1] : 0ull);
         if (pExp && pExp->ContextRecord && address) {
             const auto* ctx = pExp->ContextRecord;
-            const auto* bytes = static_cast<const u8*>(address);
-            LOG_CRITICAL(
-                Debug,
-                "  bytes {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} r13={:#x} "
-                "rsp={:#x} rbp={:#x} rax={:#x}",
-                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-                ctx->R13, ctx->Rsp, ctx->Rbp, ctx->Rax);
+            LOG_CRITICAL(Debug, "  bytes {} r13={:#x} rsp={:#x} rbp={:#x} rax={:#x}",
+                         Common::CrashRecord::InstructionAt(address).text, ctx->R13, ctx->Rsp,
+                         ctx->Rbp, ctx->Rax);
         }
         Common::Singleton<Core::Emulator>::Instance()->Shutdown();
     } else if (LostOffWindowsStack(pExp)) {

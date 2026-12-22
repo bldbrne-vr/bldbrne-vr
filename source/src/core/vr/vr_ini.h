@@ -473,8 +473,13 @@ private:
             const bool ok = WriteFile(path, batch, &why, &changed);
             std::string keys;
             for (const Edit& e : batch) {
-                keys += (keys.empty() ? "" : ", ") + e.key +
-                        (e.value ? "=" + *e.value : std::string{" removed"});
+                keys += (keys.empty() ? "" : ", ") + e.key;
+                if (!e.value)
+                    keys += " removed";
+                else if (Trim(e.key) == "friends_password")
+                    keys += "=<redacted>";
+                else
+                    keys += "=" + *e.value;
             }
             lk.lock();
             writing = false;

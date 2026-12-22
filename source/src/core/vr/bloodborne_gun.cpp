@@ -27,6 +27,9 @@
 #include "common/thread.h"
 #include "core/cpu_patches.h"
 #include "core/vr/bloodborne_gun.h"
+#include "core/vr/bloodborne_headshot.h"
+#include "core/vr/bloodborne_sever.h"
+#include "core/vr/rifle_spear.h"
 #include "core/vr/blacksky_eye.h"
 #include "core/vr/bloodborne_evasion.h"
 #include "core/vr/bloodborne_held.h"
@@ -1463,7 +1466,11 @@ void PS4_SYSV_ABI GunEmitterHook(u8* out, u8* /*saved_ymm*/, u8* launcher) {
     B::Vec3 shift{};
     bool moved = false;
     B::Vec3 palm{};
-    const s32 muzzle_id = info.attach == 348 || info.family == G::Family::Sprayer ? 20206 : 20215;
+    // (The Church Cannon's muzzle is 206 like the Cannon's; it has no 215: that id found another
+    // part's dummy half a metre off its barrel, mock 2026-12-20.)
+    const s32 muzzle_id = info.attach == 348 || info.attach == 350 || info.family == G::Family::Sprayer
+                              ? 20206
+                              : 20215;
     B::Vec3 muzzle{};
     std::array<float, 12> muzzle_rows{};
     const bool have_muzzle = DummyAt(player, muzzle_id, muzzle, &muzzle_rows);
@@ -2380,6 +2387,18 @@ BladeRows ScanBladeRows(s32 variation, VR::Tricks::Shot shot) {
     };
     switch (shot) {
     case T::Shot::GunBlade:
+        if (variation == RifleSpear::Variation) {
+            // Fail closed on a missing or repurposed row. Both retail rows fire
+            // bullet 800 and differ only in their judge, at offset 4.
+            RowOut normal{}, direct{};
+            g_behavior_row(&normal, 101000500, 1);
+            g_behavior_row(&direct, RifleSpear::DirectBehavior, 1);
+            if (Plausible(normal.row, 4) && Plausible(direct.row, 4) &&
+                Read<u8>(direct.row + RowRefType) == 1 && Read<s32>(direct.row + RowRefId) == 800 &&
+                !std::memcmp(normal.row + 8, direct.row + 8, 24))
+                r.shot = RifleSpear::DirectJudge;
+            break;
+        }
         r.shot = first_of(T::HeavyJudgesB);
         r.shot = r.shot >= 0 ? r.shot : (n > 0 ? found[0] : -1);
         break;
@@ -2689,7 +2708,9 @@ void MeasureBarrel(u8* chr, const TickState& t, bool in_hand) {
     }
     g_barrel.valid = false; // another gun: none until it shows in the hand
     const s32 muzzle_id =
-        t.info.attach == 348 || t.info.family == G::Family::Sprayer ? 20206 : 20215;
+        t.info.attach == 348 || t.info.attach == 350 || t.info.family == G::Family::Sprayer
+            ? 20206
+            : 20215;
     B::Vec3 grip{};
     B::Vec3 back{};
     B::Vec3 muzzle{};
@@ -2763,7 +2784,8 @@ void GunPoseTick(u8* chr, const GunBody& body) {
         t.last_ns = now;
     }
     t.cooldown_left = std::max(t.cooldown_left - dt, 0.0f);
-    t.regen_left = std::max(t.regen_left - dt, 0.0f);
+    // (Arcade mode: the shot's regen pause runs out twice as fast, half as long.)
+    t.regen_left = std::max(t.regen_left - dt * Assists::live.RegenRate(), 0.0f);
     if (t.flash_left > 0.0f) {
         t.flash_left -= dt;
         if (t.flash_left > 0.0f) {
@@ -2790,6 +2812,15 @@ void GunPoseTick(u8* chr, const GunBody& body) {
         t.bid = BehaviorId(chr, JudgeShot);
         t.info = G::GunOfBehavior(t.bid);
         t.gun = G::DirectGunOf(t.info.family);
+        // Use the existing equipment sample. Keep the tile across a temporary
+        // holster (vial, two-handing), without enabling melee or render hooks.
+        static bool gun_warm = false;
+        const bool warm = body.body && G::CanSeverHead(t.info.family) &&
+                          gs.headshot_multiplier > 1 && HeadshotsWanted();
+        if (warm != gun_warm) {
+            gun_warm = warm;
+            SeverGunEquipped(warm);
+        }
         t.can_fire = t.info.family != G::Family::None && g_can_fire(chr, 0) != 0;
         t.two_handed = TwoHanded(chr);
     }
@@ -3930,6 +3961,9 @@ void BladeShotTick(u8* chr, const BladeBody& body) {
                      req.serial);
         }
     }
+    // A native transform shot may still have 6060 active. Never reduce twice.
+    if (ms.variation == RifleSpear::Variation && HasEffect(chr, RifleSpear::ShotEffect))
+        judge = 500;
     const s32 bid = 100000000 + ms.variation * 1000 + judge;
     if (g_log >= 1 && line && shot == T::Shot::GunBlade) {
         B::Vec3 muzzle{};

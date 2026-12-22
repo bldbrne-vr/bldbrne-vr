@@ -14,7 +14,9 @@ namespace VR::SoftSave {
 bool RecoverBeforeStartup(const std::filesystem::path& home, int user, std::string_view title);
 void NoteMount(int user, std::string_view title, std::string_view directory);
 void RequestRecoveryExit();
-void EbootLoaded(VAddr address, u64 size);
+bool PreparePersonalTreasures();
+// Flat mode uses only the pre-save callback.
+void EbootLoaded(VAddr address, u64 size, bool trial_only = false);
 void Death();
 void LanternUsed();
 // PREY SLAUGHTERED / NIGHTMARE SLAIN: a boss is dead. Clears the soft save as a lantern does, so a
@@ -25,5 +27,5 @@ void BossKilled();
 std::unique_lock<std::recursive_mutex> LockIo(std::string_view path, std::string_view other = {});
 std::filesystem::path ReadOverride(std::string_view path, bool read_only);
 void NoteOpen(int fd, std::string_view path, bool write, bool snapshot_read = false);
-void NoteClose(int fd, std::string_view path);
+void NoteClose(int fd, std::string_view path, const std::filesystem::path& host, bool committed);
 } // namespace VR::SoftSave

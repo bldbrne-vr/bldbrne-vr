@@ -212,37 +212,148 @@ inline float WeakArmFactor(float hand_peak, const DamageConfig& c) {
     return c.floor + (1.0f - c.floor) * Smoothstep(c.hand_weakest, c.hand_weak, hand_peak);
 }
 
-// Per hand. Cache the position on the attack, so extra capsules and enemies in one
-// sweep neither advance the streak nor refresh its clock. Zero means unscored.
+// A streak advances once per damaging swing, across all its capsules and victims.
+// Keep the original whole-point count for ordinary weapons and native knockback.
+// Large forms also remember how much of the previous swings' momentum penalty remains.
+struct LargeHitScale {
+    float damage{1.f};
+    float poise{1.f};
+};
+
+inline LargeHitScale LargeHitAt(float points) {
+    static constexpr LargeHitScale hits[] = {{1.f, 1.f}, {.95f, .85f}, {.78f, .60f},
+                                      {.65f, .40f}, {.55f, .25f}};
+    if (!(points > 1.f)) return hits[0];
+    if (points >= 5.f) return hits[4];
+    const int whole = static_cast<int>(points);
+    const float part = points - whole;
+    const auto& a = hits[whole - 1];
+    const auto& b = hits[whole];
+    return {a.damage + part * (b.damage - a.damage), a.poise + part * (b.poise - a.poise)};
+}
+
 struct WeakSwingChain {
     static constexpr std::uint64_t ResetNs = 1'100'000'000;
+    static constexpr std::uint8_t MaxPoints = 9;
     std::uint64_t last_ns{};
     std::uint8_t count{};
+    float rapid_points{};
 
+    // A weak arm costs two points. Extra enemies and capsules of the same
+    // swing never advance the count or refresh the clock.
     void Record(std::uint8_t& position, bool weak, float damage, std::uint64_t now) {
         if (position || !(damage > 0.0f) || !std::isfinite(damage)) return;
-        if (!weak) {
-            count = 0;
-            position = 1;
-            return;
-        }
-        if (now - last_ns >= ResetNs) count = 0;
+        if (now < last_ns || now - last_ns >= ResetNs) count = 0;
         last_ns = now;
-        if (count < 5) ++count;
+        count = static_cast<std::uint8_t>(std::min<int>(count + (weak ? 2 : 1), MaxPoints));
         position = count;
     }
 };
 
-// Relative to the existing weak-arm scale (0.90 at the slow end). Keep the first
-// two hits, then ease 0.80, 0.75 and 0.70 back towards full damage as the arm speeds up.
-inline float WeakRepeatScale(std::uint8_t position, float hand_peak, const DamageConfig& c) {
-    if (position < 3 || !WeakArm(hand_peak, c)) return 1.0f;
+// Original knockback curve for all weapons, also the damage curve for small forms.
+inline float StreakStrongScale(std::uint8_t position, bool large) {
+    if (large) {
+        return position <= 2 ? 1.0f : position == 3 ? 0.85f : position == 4 ? 0.72f : 0.62f;
+    }
+    return position <= 3 ? 1.0f : position == 4 ? 0.88f : 0.80f;
+}
+// A weak hit's on top of its weak-arm scale (WeakArmFactor, 0.90 at the slow end): 0.80, 0.69 and
+// 0.58 from the 3rd point (a weak hit counts two, so a second flick in a row is already at 0.69),
+// easing back towards whole as the arm speeds up; never above a proper hit's at that position.
+inline float StreakScale(std::uint8_t position, bool weak, bool large, float hand_peak,
+                         const DamageConfig& c) {
+    const float strong = StreakStrongScale(position, large);
+    if (!weak || !WeakArm(hand_peak, c)) return strong;
     const float softness = c.hand_weak > c.hand_weakest
                                ? 1.0f - Smoothstep(c.hand_weakest, c.hand_weak, hand_peak)
                                : 1.0f;
-    const float penalty = position == 3 ? 1.0f / 9.0f : position == 4 ? 1.0f / 6.0f : 2.0f / 9.0f;
-    return 1.0f - softness * penalty;
+    const float table = position <= 2 ? 1.0f : position == 3 ? 0.80f : position == 4 ? 0.69f : 0.58f;
+    return std::min(strong, 1.0f - softness * (1.0f - table));
 }
+
+// The streak's hit reaction (the record's dmgLevel: 1 a small flinch, 2 medium, 3 a large stagger,
+// 8 the smallest flinch, 4 and up (not 8) a throw; 0 none stays none): one step lighter from the
+// 4th point (a large weapon: the 3rd), two from the 5th, down throw -> 3 -> 2 -> 1 -> 8.
+constexpr std::int32_t LighterReaction(std::int32_t level) {
+    if (level >= 4 && level != 8) return 3;
+    return level == 3 ? 2 : level == 2 ? 1 : level == 1 ? 8 : level;
+}
+constexpr int StreakReactionSteps(std::uint8_t position, bool large) {
+    return position >= 5 ? 2 : position >= (large ? 3 : 4) ? 1 : 0;
+}
+constexpr std::int32_t StreakReaction(std::int32_t level, std::uint8_t position, bool large) {
+    for (int i = StreakReactionSteps(position, large); i > 0; --i) level = LighterReaction(level);
+    return level;
+}
+
+constexpr bool FullyChargedHit(MoveKind kind, bool transform, bool judged_light) {
+    return kind == MoveKind::Charged && !transform && !judged_light;
+}
+
+enum class StreakSize : std::uint8_t { Small, Medium, Large };
+
+// Both hands use this for split blades. The first three proper hits retain full poise damage.
+constexpr float SmallStreakPoise(std::uint8_t position) {
+    return position <= 3 ? 1.f : position == 4 ? .85f : position == 5 ? .70f : .60f;
+}
+struct StreakEffect {
+    float damage{1.f};
+    float poise{1.f};
+    float knockback{1.f};
+    std::uint8_t reaction_position{};
+};
+
+struct SwingStreak {
+    std::uint8_t position{};
+    std::uint8_t reaction_position{};
+    LargeHitScale large{};
+
+    void Record(WeakSwingChain& chain, bool weak, float damage, std::uint64_t now,
+                float large_recovery_s) {
+        if (position) return;
+        const auto previous = chain.last_ns;
+        chain.Record(position, weak, damage, now);
+        if (!position) return;
+        if (!(large_recovery_s > 0.f)) {
+            chain.rapid_points = 0.f;
+            return;
+        }
+
+        // Keep the full penalty through 75% of this form's light recovery.
+        // At 115% the history clears, so a quick follow-up starts at hit two.
+        float carried = 0.f;
+        if (chain.rapid_points > 0.f && now >= previous && std::isfinite(large_recovery_s)) {
+            const float seconds = static_cast<float>(now - previous) * 1.e-9f;
+            const float rest =
+                Smoothstep(.75f * large_recovery_s, 1.15f * large_recovery_s, seconds);
+            carried = chain.rapid_points * (1.f - rest);
+        }
+        chain.rapid_points = std::min(5.f, carried + (weak ? 2.f : 1.f));
+        // A first weak swing already has its arm penalty. Its extra point
+        // counts against repeats, never against a lone hit after resting.
+        const float points = 1.f + carried + (weak ? std::min(carried, 1.f) : 0.f);
+        large = LargeHitAt(points);
+        reaction_position = static_cast<std::uint8_t>(points + .5f);
+    }
+
+    // Keep native knockback on the original curve. A weak flick can reduce
+    // the result further, but never multiply two streak penalties together.
+    StreakEffect Effect(StreakSize size, bool charged, bool weak, float hand_peak,
+                        const DamageConfig& cfg) const {
+        if (!position || (size == StreakSize::Large && charged)) return {};
+        const float original = StreakScale(position, weak, size == StreakSize::Large, hand_peak, cfg);
+        if (size == StreakSize::Large)
+            return {large.damage, large.poise, original, reaction_position};
+        if (size == StreakSize::Small)
+            return {original, std::min(original, SmallStreakPoise(position)), original, position};
+
+        // Medium forms reach their floor on the sixth point.
+        static constexpr float damage[] = {1.f, 1.f, 1.f, .95f, .85f, .78f, .75f};
+        static constexpr float poise[] = {1.f, 1.f, 1.f, .85f, .70f, .55f, .45f};
+        const auto i = std::min<int>(position, 6);
+        return {std::min(original, damage[i]), std::min(original, poise[i]), original, position};
+    }
+};
 
 // The penalty eases in below an ordinary swing, the bonus above it (its share the lower of the
 // blade's and the arm's, `hand_peak` < 0: unknown, the blade's); one ramp without an ordinary swing.
@@ -756,6 +867,7 @@ struct TrackerInput {
     // ... and the heaviest move it has in that form (ChooseMove's fallback: a heavy swing of a
     // weapon without a heavy row opens its light row, and costs a light's charge).
     MoveKind top{MoveKind::Charged};
+    bool rear_strike{false}; // joined Rakuyo only
     bool scrape_ready{false};
     // melee_left: an off-hand stroke that holds a charge started this long ago (s; < 0: none).
     // Within TrackerConfig::hold_s of a swing's own start (either first) it may be that swing's
@@ -767,11 +879,20 @@ struct TrackerInput {
 
 enum class Charge : std::uint8_t { None, Heavy, Full };
 
+// m/s, head-relative: the weapon hand's peak in a window a lean's own motion opened stays under this
+// (2026-12-20/21, two headset sessions: 2.0 - 3.6 in the seven a lean carried; three real strikes in
+// four peak over 5.4).
+inline constexpr float CarriedHandMax = 4.0f;
+
 struct Window {
     std::uint32_t serial{0};
     MoveKind kind{MoveKind::Light};
     bool open{false};
     bool committed{false}; // through the swing gate (an onset window until then)
+    // Committed by its blade's contact alone, the swing gate not having called it a swing (yet). A
+    // quick lean carries the weapon along and opens such a window (2026-12-21: about one quick
+    // dodge in three); its touch hits, but is no strike of the hunter's (BlocksLean).
+    bool touched{false};
     bool aborted{false};   // closed without committing: no stamina for it unless it hit
     bool interrupted{false}; // a context reset or swings disabled, even if already committed
     bool cocked{false};    // the stroke started wound up
@@ -831,6 +952,7 @@ struct Window {
     // at its commit, no empty buzz (what it paid at its start comes back from the game when the
     // transform attack takes over and its own attack had hit nothing).
     bool flick{false};
+    bool rakuyo_rear{false};
     bool scrape_heavy{false};
 };
 
@@ -849,9 +971,10 @@ struct TrackerOutput {
     bool refunded{false};  // the window's charges came back this frame (aborted, judged light)
     bool miss_refunded{false}; // ... because the swing ended having hit nothing (miss_refund)
 
-    // A paid strike, including a commit and close on the same step. Preparation is free.
+    // A paid strike, including a commit and close on the same step. Preparation is free, and so is
+    // a carried blade's touch.
     bool BlocksLean(const Window& w) const {
-        return !w.unpaid && (committed || (w.open && w.committed));
+        return !w.unpaid && !w.touched && (committed || (w.open && w.committed));
     }
 };
 
@@ -940,12 +1063,12 @@ public:
     // The game refused window `serial`, or its stroke became a flick's transform attack before
     // its own attack hit anything: its charges come back. True when it held any.
     bool RefundWindow(std::uint32_t serial) {
-        if (!Pool().Refund(Key(serial), Clock())) {
+        if (!Pool().Refund(Key(serial), Clock()) && !rear_budget.Refund(serial, Clock())) {
             return false;
         }
         if (w.serial == serial) {
             w.charges = 0;
-            w.left = static_cast<std::uint8_t>(Pool().Available(Clock()));
+            w.left = static_cast<std::uint8_t>((w.rakuyo_rear ? rear_budget : Pool()).Available(Clock()));
         }
         return true;
     }
@@ -1121,10 +1244,11 @@ public:
                 // The swing given back as a miss hit after all (reported after it ended): its
                 // charges are used again, even if the next swing took them (they come back that
                 // much later): a hit is never free.
-                if (Pool().Restore(Key(m.serial), m.charges, m.refill_s, m.used, Clock()) &&
+                ComboBudget& paid = m.rear ? rear_budget : Pool();
+                if (paid.Restore(Key(m.serial), m.charges, m.refill_s, m.used, Clock()) &&
                     w.serial == m.serial) {
                     w.charges = m.charges;
-                    w.left = static_cast<std::uint8_t>(Pool().Available(Clock()));
+                    w.left = static_cast<std::uint8_t>(paid.Available(Clock()));
                 }
                 m = {};
             } else if (t - m.t > MissLateHitS) {
@@ -1199,7 +1323,10 @@ public:
         // An onset window commits or is aborted. One whose blade already hit something at speed
         // is a swing whatever the swing gate says later (the gate is often still measuring).
         if (w.open && !w.committed) {
-            if (w.hit || (in.fired && (in.fired_stroke == w.stroke || in.fired_stroke == 0))) {
+            const bool struck =
+                in.fired && (in.fired_stroke == w.stroke || in.fired_stroke == 0);
+            if (w.hit || struck) {
+                w.touched = !struck;
                 Commit(cfg, out);
             } else if (in.gate == Kind::Ignored ||
                        (in.gate == Kind::Rejected && cfg.commit_tip <= 0.0f)) {
@@ -1227,6 +1354,17 @@ public:
         // window and turn down every new lash until it slowed.
         if (w.open && w.contact_hold && in.ended_serial != 0 && in.ended_serial == w.serial) {
             Close(out, "the game ended its attack");
+        }
+        // A measured rear strike replaces the front hit list. Never keep both
+        // ends live, or let the same stroke's delayed verdict open a front hit.
+        if (in.rear_strike && in.swings && !pool && t - flick_t > flick_attach &&
+            (!w.open || !w.flick)) {
+            if (w.open) Close(out, "turn to the short blade");
+            onset_stroke = in.stroke;
+            draw_stroke = std::max(draw_stroke, std::max(in.stroke, in.fired_stroke));
+            Open(in, cfg, out, true, in.stroke, "Rakuyo short blade", true);
+            out.charge = charge;
+            return out;
         }
         const bool keep_contact = KeepsContactSweep(in, cfg);
         if (keep_contact && in.fired) {
@@ -1256,10 +1394,19 @@ public:
         // A commit with no window of its own: a new one (the previous stroke's ends). A commit
         // that follows a window which hit, in the same motion (the classifier split it into two
         // strokes), stays that window: one hit list, one stamina cost for one motion.
-        if (cfg.commit_tip <= 0.0f && in.fired && in.swings && w.open && w.hit &&
+        if (cfg.commit_tip <= 0.0f && in.fired && in.swings && w.open && w.hit && !w.rakuyo_rear &&
             w.stroke != in.fired_stroke && t - w.open_t < cfg.merge_s) {
             // (A whip's next stroke is a lash of its own, never the last one's.)
             w.stroke = in.fired_stroke != 0 ? in.fired_stroke : w.stroke;
+        }
+        // A strike after all: the swing gate's verdict after the contact ("too soon" is a swing too,
+        // only soon after the last), a hand faster than a lean carries it (the gate gives a quick
+        // second stroke no verdict), a whip's lash flying.
+        if (w.open && w.touched &&
+            ((in.fired && (in.fired_stroke == w.stroke || in.fired_stroke == 0)) ||
+             in.gate == Kind::Rejected || w.hand_peak >= CarriedHandMax ||
+             (cfg.commit_tip > 0.0f && w.tip_peak >= cfg.commit_tip))) {
+            w.touched = false;
         }
         if (!keep_contact && in.fired && in.swings &&
             !covered(in.fired_stroke != 0 ? in.fired_stroke : in.stroke) &&
@@ -1440,7 +1587,7 @@ private:
     }
 
     void Open(const TrackerInput& in, const TrackerConfig& cfg, TrackerOutput& out, bool committed,
-              unsigned stroke, const char* why) {
+              unsigned stroke, const char* why, bool rear = false) {
         // The trigger's heavy still waiting for its verdict (ArmedVerdictWaitS after its close,
         // or closed this frame by this very swing) is settled now, as the game has paid it so
         // far: once this swing takes its place nothing settles it, and it kept a heavy's two
@@ -1539,6 +1686,13 @@ private:
         if (w.flick) {
             flick_t = -10.0f; // that transform's stroke (one)
         }
+        if (rear) {
+            w.rakuyo_rear = true;
+            w.kind = w.verdict = MoveKind::Light;
+            w.verdict_known = true;
+            w.armed = w.cocked = false;
+            w.armed_speed = 0.0f;
+        }
         if (in.scrape_ready && !w.flick && w.kind != MoveKind::Charged &&
             in.top >= MoveKind::Heavy && !draw_free_) {
             w.scrape_heavy = true;
@@ -1560,10 +1714,10 @@ private:
         if (!b.enabled) {
             return;
         }
-        ComboBudget& pay = Pool();
+        ComboBudget& pay = w.rakuyo_rear ? rear_budget : Pool();
         const double now = Clock();
         if (pool == nullptr) {
-            pay.SetCapacity(BudgetCapacity(b, w_light_pace)); // (the owner's, as in Step)
+            pay.SetCapacity(w.rakuyo_rear ? 1 : BudgetCapacity(b, w_light_pace)); // (the owner's, as in Step)
         }
         w.capacity = static_cast<std::uint8_t>(pay.Capacity());
         const int free = pay.Available(now);
@@ -1712,18 +1866,19 @@ private:
         w.aborted = !w.committed;
         out.closed = true;
         out.aborted = w.aborted;
+        ComboBudget& paid = w.rakuyo_rear ? rear_budget : Pool();
         const bool unhit = !w.hit && w.charges > 0;
-        if (w.aborted && unhit && Pool().Refund(Key(w.serial), Clock())) {
+        if (w.aborted && unhit && paid.Refund(Key(w.serial), Clock())) {
             // Not a swing (a wind-up, a reach, a gesture): its charges come back.
             w.charges = 0;
-            w.left = static_cast<std::uint8_t>(Pool().Available(Clock()));
+            w.left = static_cast<std::uint8_t>(paid.Available(Clock()));
             out.refunded = true;
         } else if (refund_misses && w.committed && unhit && !w.flick && !w.keep_charges) {
             // A swing that hit nothing (BudgetConfig::miss_refund): its charges come back, so the
             // next swing registers. Kept a moment for a late hit report (Step).
             const std::uint8_t held = w.charges;
             double used = -1.0;
-            const bool returned = Pool().Refund(Key(w.serial), Clock(), &used);
+            const bool returned = paid.Refund(Key(w.serial), Clock(), &used);
             if (used >= 0.0) {
                 // A free slot, else the oldest.
                 MissRefund* slot = &misses[0];
@@ -1736,9 +1891,9 @@ private:
                         slot = &m;
                     }
                 }
-                *slot = {w.serial, held, w.refill_s, t, used};
+                *slot = {w.serial, held, w.refill_s, t, used, w.rakuyo_rear};
                 w.charges = 0;
-                w.left = static_cast<std::uint8_t>(Pool().Available(Clock()));
+                w.left = static_cast<std::uint8_t>(paid.Available(Clock()));
                 out.refunded = returned;
                 out.miss_refunded = returned;
             }
@@ -1788,6 +1943,7 @@ private:
         float refill_s{0.0f};
         float t{0.0f}; // when it ended (tracker clock)
         double used{}; // when it was billed (shared budget clock)
+        bool rear{};
     };
     std::array<MissRefund, MissPending> misses{};
     // Window `serial`, given back as a miss, was judged light after: a late hit pays a light's.
@@ -1813,7 +1969,7 @@ private:
     float slow{0.0f};
     PoweredMove powered_move{PoweredMove::Discharge};
     bool draw_free_{false}; // (OpenPowered: the quick draw's window is not billed)
-    unsigned draw_stroke{}; // a late classification of the draw cannot spend a second attack
+    unsigned draw_stroke{}; // a delayed verdict after a draw or rear strike cannot attack twice
     unsigned onset_stroke{0};
     unsigned contact_covered_stroke{0};
     unsigned refused_stroke{0}; // the stroke the swing detector turned down (0: none)
@@ -1825,6 +1981,7 @@ private:
     float charge_hold{0.0f};
     float released_t{-10.0f};
     ComboBudget budget{};
+    ComboBudget rear_budget{}; // independent, one light follow-up at the joined blade pace
     double bt{0.0}; // the budget's clock (s)
     WindowTracker* pool{nullptr}; // PayFrom: the tracker whose budget this one pays from
     float hold_ago{-1.0f};        // TrackerInput::hold_ago, this step's ...
@@ -2297,6 +2454,20 @@ constexpr float LightRegenPauseFor(float light_recover_s, float small_s, float m
 constexpr bool AlwaysSmallWeapon(std::int32_t variation) {
     return variation == 400 || variation == 1010 || variation == 2700;
 }
+// Classify the equipped form once, using the same thresholds as light stamina recovery.
+struct StreakProfile {
+    StreakSize size{StreakSize::Small};
+    float large_recovery_s{};
+};
+
+inline StreakProfile StreakFor(std::int32_t variation, bool form_b) {
+    if (AlwaysSmallWeapon(variation)) return {};
+    const float seconds = PaceRecover(FindPace(variation), form_b, MoveKind::Light);
+    if (seconds >= LargeLightRecoverS) return {StreakSize::Large, seconds};
+    if (seconds >= MediumLightRecoverS) return {StreakSize::Medium, 0.f};
+    return {};
+}
+
 constexpr float LightRegenPauseOf(std::int32_t variation, float light_recover_s, float small_s,
                                   float medium_s, float large_s) {
     return AlwaysSmallWeapon(variation)

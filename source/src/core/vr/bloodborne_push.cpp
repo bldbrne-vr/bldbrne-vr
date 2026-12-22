@@ -21,15 +21,24 @@
 #include "common/singleton.h"
 #include "core/file_sys/fs.h"
 #include "core/vr/amygdalan_hook.h"
+#include "core/vr/beast_claw_movement.h"
+#include "core/vr/burial_dash.h"
+#include "core/vr/bloodborne_coop.h"
+#include "core/vr/bloodborne_facing.h"
 #include "core/vr/bloodborne_melee.h"
+#include "core/vr/bloodborne_motion.h"
 #include "core/vr/bloodborne_push.h"
 #include "core/vr/bloodborne_ragdoll.h"
+#include "core/vr/bloodborne_transform.h"
+#include "core/vr/dodge_steer.h"
 #include "core/vr/hook_util.h"
 #include "core/vr/push_policy.h"
 #include "core/vr/ragdoll_kill.h"
 #include "core/vr/rifle_spear.h"
+#include "core/vr/saif_haste.h"
 #include "core/vr/sever_model.h"
 #include "core/vr/shield_bash.h"
+#include "core/vr/vr_session.h"
 
 namespace VR::Bloodborne {
 
@@ -76,6 +85,7 @@ constexpr u32 OffsetDataModule = 0x20;
 constexpr u32 OffsetPhysicsModule = 0x68;
 constexpr u32 OffsetPhysicsYaw = 0x1D4;
 constexpr u32 OffsetHp = 0xF8;
+constexpr u32 OffsetStamina = 0x134;
 constexpr u32 OffsetTimeActRing = 0x20;
 constexpr u32 OffsetTimeActWrite = 0xC0;
 // WorldChrMan (the test's walk; as core/vr/bloodborne_sever.cpp).
@@ -115,6 +125,38 @@ std::atomic<u8> g_active{0}; // the stub's flag: a push runs
 static_assert(sizeof(g_active) == 1);
 std::mutex g_mutex;
 std::array<Slot, 8> g_slots{};
+// The stub's second slot holds the hunter for dodge steering or Beast Claw strides.
+// PushUpdate arms it for the relevant clips only.
+std::atomic<u64> g_steer_chr{0};
+// When PushUpdate last armed it: a slot left over (the hunter unloaded, his memory reused by an
+// NPC hunter, who plays the same quicksteps) is never followed.
+std::atomic<s64> g_steer_arm_ns{0};
+// Only the exact pull verified by the player update may replace a stride.
+std::atomic<s64> g_burial_arm_ns{0};
+// The Saif's haste (StartSaifHaste): its end (steady clock ns; 0 none). While it runs PushUpdate
+// arms the steer's slot for the hunter, so the stub hands his steps to OnMoveDelta.
+std::atomic<s64> g_haste_until{0};
+// (Logs) this haste's steps: how many were stretched, the metres walked and the metres added.
+struct HasteTally {
+    u32 steps{0};
+    float walked{0.0f}, added{0.0f};
+};
+// (Written by the stub's slow path and PushUpdate, which may run on different threads; only while
+// a haste runs and after it ends: a log, nothing reads it to decide.)
+HasteTally g_haste_tally{};
+struct SteerInput {
+    float x{0.0f}, y{0.0f};
+    float max_deg{0.0f}, rate_deg_s{0.0f};
+    s64 ns{0};
+};
+std::mutex g_steer_mutex;
+SteerInput g_steer_in{};
+std::atomic<bool> g_steer_on{false};
+int g_steer_log = 1; // VR_DODGE_STEER_LOG (logs builds: every steered dodge once; 2 every frame; 0 off)
+constexpr s64 SteerFreshNs = 150'000'000;
+constexpr float SteerPushed = 0.35f; // the stick past this counts as pointing
+// How the ChrCtrl's own frame turns right (DodgeSteer::Turn) [MOCK 2026-12-20].
+constexpr float SteerRightSign = 1.0f;
 bool g_trace = false;
 bool g_hit_push = true; // VR_HIT_PUSH=0 (tests): the hits' pushes decided and logged, not made
 bool g_strong = P::StrongHitsPush; // the stake's and the hammer's pushes (VR_HIT_PUSH_STRONG=0/1)
@@ -169,6 +211,17 @@ float SizeShareOf(const u8* chr, S::NpcSize& size) {
     return P::SizeShare(size.radius, size.height);
 }
 
+} // namespace
+
+float PushSizeOf(const u8* chr, float& radius) {
+    S::NpcSize size{};
+    const float share = chr != nullptr ? SizeShareOf(chr, size) : P::UnknownShare;
+    radius = std::isfinite(size.radius) && size.radius > 0.0f ? size.radius : 0.0f;
+    return share;
+}
+
+namespace {
+
 s64 NowNs() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
@@ -185,12 +238,13 @@ std::array<float, 3> CtrlPos(const u8* ctrl) {
             Read<float>(ctrl + OffsetCtrlWorld + 0x2C)};
 }
 
-s32 AnimOf(const u8* chr) {
+s32 AnimOf(const u8* chr, bool require_valid_index = false) {
     const u8* const timeact = Module(chr, OffsetTimeActModule);
     if (!Plausible(timeact)) {
         return -1;
     }
     const s32 write = Read<s32>(timeact + OffsetTimeActWrite);
+    if (require_valid_index && (write < 0 || write >= 10)) return -1;
     const u32 at = static_cast<u32>(((write % 10) + 9) % 10);
     return Read<s32>(timeact + OffsetTimeActRing + 16 * at);
 }
@@ -228,6 +282,152 @@ void EndPushOf(const u8* chr) {
     }
 }
 
+// Game thread, from the existing dodge steer stub for the armed hunter only. The clip
+// can change between the player update and the controller consuming its movement.
+void AdjustHunterStep(const u8* chr, u8* ctrl, s64 now) {
+    namespace DS = VR::DodgeSteer;
+    struct State {
+        DS::Steer steer{};
+        s32 anim{-1};
+        float clip{0.0f};
+        s64 last_ns{0};
+        s32 frames{0}, bent_frames{0};
+        float sx{0.0f}, sz{0.0f}; // the game's own steps summed (ChrCtrl's frame): its travel
+        float travel{0.0f}; // metres this dodge (the log's)
+        float stick_deg{0.0f};
+        bool pushed{false};
+    };
+    static State st{};
+    static s32 logged = 0;
+    const s32 anim = AnimOf(chr, true);
+    float clip = 0.0f;
+    const bool steerable = DS::ClipAngle(anim, clip);
+    if (st.anim != -1 && (anim != st.anim || !steerable || now - st.last_ns > SteerFreshNs)) {
+        if constexpr (Common::Log::Enabled) {
+            if (g_steer_log > 0 || (std::abs(st.steer.off) > 0.5f && logged < 5)) {
+                ++logged;
+                LOG_INFO(Core,
+                         "VR dodge steer: a{} (it travels {:.0f} deg) bent {:.1f} deg, {} of {} "
+                         "frames, {:.2f} m; the stick last {:.0f} deg{}",
+                         st.anim, st.clip, st.steer.off, st.bent_frames, st.frames, st.travel,
+                         st.stick_deg, st.pushed ? "" : " (let go)");
+            }
+        }
+        st = {};
+    }
+    if (!steerable) {
+        // Finish the preceding dodge above, even if the next step is a claw stride.
+        if (!VR::BeastClaw::WalkingOrRunning(anim) || !TransformedBeastClaw(chr)) return;
+        float x = Read<float>(ctrl + OffsetCtrlDelta);
+        float z = Read<float>(ctrl + OffsetCtrlDelta + 2 * sizeof(float));
+        if (VR::BeastClaw::BoostStride(anim, x, z)) {
+            std::memcpy(ctrl + OffsetCtrlDelta, &x, sizeof(x));
+            std::memcpy(ctrl + OffsetCtrlDelta + 2 * sizeof(float), &z, sizeof(z));
+        }
+        return;
+    }
+    float dt = 0.0f;
+    if (st.anim == -1) {
+        st.anim = anim;
+        st.clip = clip;
+    } else {
+        dt = std::clamp(static_cast<float>(now - st.last_ns) * 1e-9f, 0.0f, 0.1f);
+    }
+    st.last_ns = now;
+    ++st.frames;
+    float dx = Read<float>(ctrl + OffsetCtrlDelta);
+    float dz = Read<float>(ctrl + OffsetCtrlDelta + 2 * sizeof(float));
+    if (!std::isfinite(dx) || !std::isfinite(dz)) {
+        return;
+    }
+    st.travel += std::hypot(dx, dz);
+    st.sx += dx;
+    st.sz += dz;
+    clip = DS::TravelDeg(st.sx, st.sz, clip);
+    st.clip = clip;
+    SteerInput in;
+    {
+        std::scoped_lock lock{g_steer_mutex};
+        in = g_steer_in;
+    }
+    const FacingReading fr = LatestFacing();
+    float yaw = 0.0f;
+    if (now - in.ns > SteerFreshNs || !(in.max_deg > 0.0f) || !fr.valid ||
+        now - fr.steady_ns > SteerFreshNs || !PhysicsYawNow(yaw)) {
+        return; // no first-person VR view or no fresh stick: the game's step
+    }
+    const bool pushed = std::hypot(in.x, in.y) > SteerPushed;
+    const float stick_deg =
+        pushed ? DS::Wrap180((fr.stick_yaw + std::atan2(in.x, in.y) - yaw) * 57.2957795f) : 0.0f;
+    const float off = st.steer.Step(pushed, stick_deg, clip, in.max_deg, in.rate_deg_s, dt);
+    st.pushed = pushed;
+    if (pushed) {
+        st.stick_deg = stick_deg;
+    }
+    if constexpr (Common::Log::Enabled) {
+        if (g_steer_log > 1) {
+            LOG_INFO(Core,
+                     "VR dodge steer: a{} frame {} dt {:.4f}: step ({:.4f}, {:.4f}) at {:.0f} deg "
+                     "in its frame; stick {:.0f} deg of him{}; bend {:.2f}; at ({:.3f}, {:.3f}) "
+                     "yaw {:.1f}",
+                     anim, st.frames, dt, dx, dz, std::atan2(dx, dz) * 57.2957795f, stick_deg,
+                     pushed ? "" : " (let go)", off, CtrlPos(ctrl)[0], CtrlPos(ctrl)[2],
+                     yaw * 57.2957795f);
+        }
+    }
+    if (std::abs(off) > 0.01f) {
+        DS::Turn(dx, dz, off, SteerRightSign);
+        std::memcpy(ctrl + OffsetCtrlDelta, &dx, sizeof(dx));
+        std::memcpy(ctrl + OffsetCtrlDelta + 2 * sizeof(float), &dz, sizeof(dz));
+        ++st.bent_frames;
+    }
+}
+
+// The Saif's haste on the hunter's own step of the frame (core/vr/saif_haste.h): his walk and run
+// go Scale times as far while it runs. Game thread, from the stub for the armed character only.
+void HasteOwnStep(const u8* chr, u8* ctrl) {
+    const s64 until = g_haste_until.load(std::memory_order_relaxed);
+    if (until == 0) {
+        return;
+    }
+    const float scale = VR::SaifHaste::StepScale(until, NowNs(), AnimOf(chr, true));
+    if (scale == 1.0f) {
+        return;
+    }
+    float dx = Read<float>(ctrl + OffsetCtrlDelta);
+    float dz = Read<float>(ctrl + OffsetCtrlDelta + 2 * sizeof(float));
+    if (!std::isfinite(dx) || !std::isfinite(dz)) {
+        return;
+    }
+    const float step = std::hypot(dx, dz);
+    ++g_haste_tally.steps;
+    g_haste_tally.walked += step * scale;
+    g_haste_tally.added += step * (scale - 1.0f);
+    dx *= scale;
+    dz *= scale;
+    std::memcpy(ctrl + OffsetCtrlDelta, &dx, sizeof(dx));
+    std::memcpy(ctrl + OffsetCtrlDelta + 2 * sizeof(float), &dz, sizeof(dz));
+}
+
+// Pre-collision, like a stride. No Circle input, native roll, stamina or combat state.
+bool BurialStep(const u8* chr, u8* ctrl, s64 now) {
+    namespace BD = VR::BurialDash;
+    const auto start = BD::dash.Start();
+    if (!start || g_burial_arm_ns.load(std::memory_order_acquire) != start) return false;
+    const auto* physics = Module(chr, OffsetPhysicsModule);
+    if (!Plausible(physics) || !BD::Grounded(AnimOf(chr, true)) ||
+        !TransformedBurialBlade(chr) || HpOf(chr) <= 0) {
+        BD::dash.Cancel(start);
+        return false;
+    }
+    float x = Read<float>(ctrl + OffsetCtrlDelta);
+    float z = Read<float>(ctrl + OffsetCtrlDelta + 2 * sizeof(float));
+    if (!BD::dash.Step(start, now, Read<float>(physics + OffsetPhysicsYaw), x, z)) return false;
+    std::memcpy(ctrl + OffsetCtrlDelta, &x, sizeof(x));
+    std::memcpy(ctrl + OffsetCtrlDelta + 2 * sizeof(float), &z, sizeof(z));
+    return true;
+}
+
 // The stub's slow path: this ChrCtrl's delta for the frame is in +0x150.
 void PS4_SYSV_ABI OnMoveDelta(u8* ctrl) {
     if (!Plausible(ctrl)) {
@@ -236,6 +436,20 @@ void PS4_SYSV_ABI OnMoveDelta(u8* ctrl) {
     u8* const chr = Read<u8*>(ctrl + OffsetCtrlOwner);
     if (chr == nullptr) {
         return;
+    }
+    if (reinterpret_cast<u64>(chr) == g_steer_chr.load(std::memory_order_acquire)) {
+        const s64 now = NowNs();
+        if (now - g_steer_arm_ns.load(std::memory_order_relaxed) <= SteerFreshNs) {
+            if (!BurialStep(chr, ctrl, now)) {
+                AdjustHunterStep(chr, ctrl, now);
+                HasteOwnStep(chr, ctrl);
+            }
+        } else {
+            g_steer_chr.store(0, std::memory_order_release);
+        }
+        if (g_active.load(std::memory_order_acquire) == 0) {
+            return;
+        }
     }
     // Keep gravity, turning and the enemy's animation clock. Only its planar step is held: none,
     // or (a Rifle Spear pin) toward where the spear's point keeps its wound.
@@ -500,6 +714,20 @@ bool PushChr(const u8* chr, const PushOrder& order) {
     return true;
 }
 
+void ArcadeKnockback(u8* res, u8* player, u8* target) {
+    const float scale = Assists::live.PushScale();
+    // Never another hunter's (HitPush: the same class as our own).
+    if (scale == 1.0f || res == nullptr || !Plausible(player) || !Plausible(target) ||
+        target == player || Read<u8*>(target) == Read<u8*>(player)) {
+        return;
+    }
+    const float knock = Read<float>(res + ResKnockback);
+    if (const float further = P::KnockbackAt(knock, scale); further != knock) {
+        std::memcpy(res + ResKnockback, &further, sizeof(further));
+        LOG_INFO(Core, "VR push: Arcade mode: knock-back {:.2f} -> {:.2f} m", knock, further);
+    }
+}
+
 void HitPush(u8* res, u8* player, u8* target, float damage) {
     if (!g_installed || res == nullptr || !Plausible(player) || !Plausible(target) ||
         target == player) {
@@ -560,7 +788,7 @@ void HitPush(u8* res, u8* player, u8* target, float damage) {
     }
     if (hammer && g_hit_push && g_strong) {
         const float chance = info.blade ? P::HammerKnockdownChance(info.tip_peak, info.arc_deg,
-            info.charged, info.heavy, info.judged_light) : 0.f;
+            info.charged, info.heavy, info.judged_light, info.knockdown_scale) : 0.f;
         if (chance > 0.f && R::HitDamage(damage) > 0 && P::Survives(HpOf(target), damage)) {
             const float roll = P::HammerRoll(info.serial, Read<u32>(target + OffsetHandle));
             // (Logs: why a hammer blow that lives knocks down or not; once per swing and enemy.)
@@ -643,12 +871,14 @@ void HitPush(u8* res, u8* player, u8* target, float damage) {
     PushOrder order{};
     order.dir_x = plan.dir.x;
     order.dir_z = plan.dir.z;
-    order.metres = plan.metres;
+    // (Arcade mode: 10% further.)
+    const float arcade = Assists::live.PushScale();
+    order.metres = plan.metres * arcade;
     order.seconds = plan.seconds;
     order.yields = plan.yields;
     order.sideways_x = plan.sideways.dir.x;
     order.sideways_z = plan.sideways.dir.z;
-    order.sideways_metres = plan.sideways.metres;
+    order.sideways_metres = plan.sideways.metres * arcade;
     order.away_x = plan.away.x;
     order.away_z = plan.away.z;
     const bool pushed = plan.push && g_hit_push && PushChr(target, order);
@@ -728,6 +958,77 @@ void PushUpdate(u8* player) {
             RecountLocked();
         }
     }
+    // Reuse the dodge steer's main-player slot. In beast form the same hook scales
+    // walking/running steps only, before collision and before any external push; and while the
+    // Saif's haste runs (HasteOwnStep: his walk and run only).
+    {
+        namespace BC = VR::BeastClaw;
+        const bool steer = g_steer_on.load(std::memory_order_relaxed);
+        const bool beast = MeleePhysicalWanted() && TransformedBeastClaw(player) &&
+                           VR::CurrentPlayStyle() == VR::PlayStyle::Style::Motion &&
+                           VR::IsFirstPerson() && VR::IsImmersive() && !CoopPlainPeer() &&
+                           !VR::CinematicActive();
+        namespace BD = VR::BurialDash;
+        // The hook compares the armed timestamp to the live press, so an
+        // expired arm needs no write on an ordinary game tick.
+        const auto start = BD::dash.Start();
+        const s32 anim = (steer || beast || start) && Plausible(player) ? AnimOf(player, true) : -1;
+        bool scythe = false;
+        if (start) {
+            scythe = now - start <= BD::Duration + BD::Fresh && BD::Grounded(anim) &&
+                     MeleePhysicalWanted() && TransformedBurialBlade(player) &&
+                     VR::CurrentPlayStyle() == VR::PlayStyle::Style::Motion &&
+                     VR::IsFirstPerson() && VR::IsImmersive() && !CoopPlainPeer() &&
+                     !VR::CinematicActive() && !VR::IsGameMenuOpen() && !VR::MenuPanelActive();
+            if (scythe) {
+                const auto effects = LatestDashEffects();
+                if (effects.valid && now - effects.steady_ns < BD::Fresh &&
+                    (effects.dodge || (effects.jump_valid && effects.jump_ns == effects.jump_read_ns))) {
+                    scythe = false;
+                }
+            }
+            if (scythe) {
+                g_burial_arm_ns.store(start, std::memory_order_release);
+            } else {
+                BD::dash.Cancel(start);
+            }
+        }
+        // Site A, outside any effect-list walk. Only the game thread touches the player.
+        BC::leap.Service(now, [&] {
+            if (!beast || VR::IsGameMenuOpen() || VR::MenuPanelActive()) return false;
+            const auto* data = Module(player, OffsetDataModule);
+            if (!Plausible(data) ||
+                !BC::CanLeap(anim, Read<s32>(data + OffsetHp), Read<s32>(data + OffsetStamina))) {
+                return false;
+            }
+            const auto dash = LatestDashEffects();
+            if (dash.valid && now >= dash.steady_ns && now - dash.steady_ns < BC::Leap::MaxAge) {
+                if (dash.dodge || (dash.jump_valid && dash.jump_ns == dash.jump_read_ns)) {
+                    return false; // including a jump or landing blended with a locomotion clip
+                }
+                if (dash.dash) return true; // 391 becomes 390 when the sprint is released
+            }
+            return AddPlayerEffect(player, BC::JumpWindow);
+        });
+        float clip = 0.0f;
+        s64 haste = g_haste_until.load(std::memory_order_relaxed);
+        if (haste != 0 && !VR::SaifHaste::Active(haste, NowNs()) &&
+            g_haste_until.compare_exchange_strong(haste, 0)) {
+            LOG_INFO(Core, "VR saif: the haste is over: {} walk / run steps went further, {:.2f} m "
+                           "walked, {:.2f} m of it the haste's",
+                     g_haste_tally.steps, g_haste_tally.walked, g_haste_tally.added);
+            g_haste_tally = {};
+        }
+        const bool hasted =
+            Plausible(player) &&
+            VR::SaifHaste::Active(g_haste_until.load(std::memory_order_relaxed), NowNs());
+        const bool arm = (steer && VR::DodgeSteer::ClipAngle(anim, clip)) ||
+                         (beast && BC::WalkingOrRunning(anim)) || hasted || scythe;
+        if (arm) {
+            g_steer_arm_ns.store(NowNs(), std::memory_order_relaxed);
+        }
+        g_steer_chr.store(arm ? reinterpret_cast<u64>(player) : 0, std::memory_order_release);
+    }
     // TEST (VR_PUSH_TEST=<metres>).
     static const float metres = EnvF("VR_PUSH_TEST", 0.0f);
     if (metres == 0.0f || !Plausible(player)) {
@@ -793,6 +1094,16 @@ void PushUpdate(u8* player) {
 
 bool PushInstalled() { return g_installed; }
 
+void SetDodgeStick(float x, float y, float max_deg, float rate_deg_s) {
+    const bool on = std::isfinite(x) && std::isfinite(y) && max_deg > 0.0f && rate_deg_s > 0.0f;
+    {
+        std::scoped_lock lock{g_steer_mutex};
+        g_steer_in = {on ? x : 0.0f, on ? y : 0.0f, on ? max_deg : 0.0f, on ? rate_deg_s : 0.0f,
+                      NowNs()};
+    }
+    g_steer_on.store(on, std::memory_order_relaxed);
+}
+
 void InstallPush(VAddr base, u64 size) {
     if (g_code || size <= SiteRva + SiteLen) {
         return;
@@ -821,7 +1132,7 @@ void InstallPush(VAddr base, u64 size) {
         // The entry: no push running (the usual frame) costs a flag test, no host call.
         c.align(16);
         void* const entry = const_cast<u8*>(c.getCurr());
-        Xbyak::Label busy, idle;
+        Xbyak::Label busy, idle, steer;
         c.lea(rsp, ptr[rsp - 128]); // the guest's red zone
         c.pushf();
         c.push(rax);
@@ -830,6 +1141,15 @@ void InstallPush(VAddr base, u64 size) {
         c.jne(busy);
         { // Standing holds are shared by the Amygdalan Arm and Rifle Spear.
             c.mov(rax, reinterpret_cast<u64>(ArmStandingTargetSlot()));
+            c.mov(rax, qword[rax]);
+            c.test(rax, rax);
+            c.jz(steer);
+            c.cmp(rax, qword[r13 + OffsetCtrlOwner]);
+            c.je(busy);
+        }
+        c.L(steer);
+        { // The hunter through a steered dodge or a transformed Beast Claw stride.
+            c.mov(rax, reinterpret_cast<u64>(&g_steer_chr));
             c.mov(rax, qword[rax]);
             c.test(rax, rax);
             c.jz(idle);
@@ -864,6 +1184,9 @@ void InstallPush(VAddr base, u64 size) {
     }
     g_base = module;
     g_trace = std::getenv("VR_PUSH_TRACE") != nullptr;
+    if (const char* v = std::getenv("VR_DODGE_STEER_LOG"); v != nullptr) {
+        g_steer_log = std::atoi(v);
+    }
     if (const char* v = std::getenv("VR_HIT_PUSH"); v != nullptr && v[0] == '0') {
         g_hit_push = false;
     }
@@ -877,6 +1200,19 @@ void InstallPush(VAddr base, u64 size) {
     LOG_INFO(Core, "VR push: installed at {:#x} (a live character can be pushed with no hit "
                    "reaction)",
              SiteRva);
+}
+
+void StartSaifHaste() {
+    if (!g_installed) {
+        return; // no hook to make him faster: no haste
+    }
+    const s64 now = NowNs();
+    const s64 before = g_haste_until.load(std::memory_order_relaxed);
+    g_haste_until.store(VR::SaifHaste::Until(VR::SaifHaste::Active(before, now) ? before : 0, now),
+                        std::memory_order_relaxed);
+    LOG_INFO(Core, "VR saif: a kill: walking and running x{:.2f} for {:.0f} s{}",
+             VR::SaifHaste::Scale, VR::SaifHaste::DurationNs * 1e-9,
+             VR::SaifHaste::Active(before, now) ? " (again)" : "");
 }
 
 } // namespace VR::Bloodborne

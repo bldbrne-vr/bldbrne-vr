@@ -130,7 +130,7 @@ struct Settings {
     std::string left_rows{};
     // l2_canned: the right weapons (vr.ini weapon_grip_<key> keys, comma separated) whose
     // two-handed form still sends the left trigger to the game as L2 (its canned special, with
-    // the animation); in every other two-handed form the left trigger does nothing.
+    // the animation). By default the transformed Beast Claw leaps forward instead.
     std::string l2_canned{"bloodletter,kos_parasite"};
     // chikage_scabbard (core/vr/chikage.h; the tester, 2026-11-19): the Chikage's scabbard on the
     // hip, or taken in the left hand. The blade slid into it comes out bloodied (the same blade:
@@ -324,8 +324,8 @@ inline void WriteTrickDefaults(std::ostream& out) {
            "swing is over\n# (the base game: one; 0 = it stays lit)\n"
         << "boom_fire_hits=" << d.boom_fire_hits << "\n"
         << "# the right weapons whose two-handed form keeps the game's own left-trigger special "
-           "(L2, with its\n# animation), by their weapon_grip_ keys; any other two-handed form's "
-           "left trigger does nothing\n"
+           "(L2, with its\n# animation), by their weapon_grip_ keys. By default the transformed "
+           "Beast Claw leaps forward.\n"
         << "l2_canned=" << d.l2_canned << "\n"
         << "# 1 = a shield held up in front of you blocks (the left hand this far in front of "
            "your eyes, cm)\n"

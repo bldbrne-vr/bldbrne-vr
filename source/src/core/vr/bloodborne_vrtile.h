@@ -22,6 +22,9 @@ namespace VR::Bloodborne {
 // OnEbootLoaded (VR enabled, via MenuEbootLoaded): checks every site, installs or logs why not.
 void VrTileEbootLoaded(VAddr base, u64 size);
 
+// Flat seamless co-op gets only the loading text hooks, never the VR Options tile.
+void InstallFlatLoadingTips(u8* module, u64 size, bool vial_ready);
+
 // MenuUpdate (player update, menus on): follows the cursor while the Options grid is open.
 void VrTileMenuUpdate(bool menu_open);
 

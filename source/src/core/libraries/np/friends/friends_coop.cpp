@@ -324,6 +324,7 @@ struct Peer : PeerCounts {
     std::string sender;
     s64 started_ms{};
     u64 address_seq{};
+    u32 discovery_generation{};
     Probe::Route route;
     Probe::ReturnPath back;
     bool supports_back{};
@@ -486,6 +487,9 @@ struct State {
     std::set<std::pair<std::string, u64>> seen;     // (sender, seq) already taken
     // Ours.
     std::string my_sign_key;                        // advertising (guest)
+    // A clear during a room change retires the wire ID, but keeps the native
+    // search until explicit replacement, silence, sign-out or lease expiry.
+    bool PausedSign() const { return my_bell.empty() && !my_sign_key.empty(); }
     std::string host_from;                          // the host whose summon we took last (guest)
     std::string host_name;                          // his name: the same host after a restart (a new run
                                                     // has a new `from`)
@@ -494,6 +498,7 @@ struct State {
     s64 last_admission_ns{};
     std::array<s64, 32> admission_ns{}; // indexed by current member ID minus one
     u64 last_joined_room{}; // confirmed guest membership, retained through teardown
+    u64 last_joined_ticket{};
     std::string seat_from; // sender of the pending ticket's accepted reply
     u32 ctx_id{};
     bool hosting{false};
@@ -1416,8 +1421,11 @@ void Stamp(json& msg) {
 
 // The legacy packet logger masks dotted IPv4 only.
 std::string RelayLogText(json message) {
-    if (message.is_object())
+    if (message.is_object()) {
         message.erase("ipv6");
+        // Older clients can include the native group code in their summon JSON.
+        message.erase("raw");
+    }
     return message.dump();
 }
 
@@ -2985,6 +2993,20 @@ void LoseHostedRoom(u64 room, u32 cause) {
 
 void QueueWithdrawal(json msg, Keys keys);
 
+// A rejoin can start while the healthy guest is still in this room. Restore
+// the original party route for a departed guest even if the password changed.
+void ListenForReturningGuests(u64 room) {
+    bool wake = false;
+    for (auto& [sender, peer] : g.recovery) {
+        if (peer.room == room && !peer.listen && g.party.recent.contains(sender)) {
+            peer.listen = true;
+            wake = true;
+        }
+    }
+    if (wake)
+        g_worker.Post(std::chrono::milliseconds(0), RefreshSubscriptions);
+}
+
 void CloseHostedRoom() {
     if (!g.hosting) {
         return;
@@ -3018,15 +3040,7 @@ void CloseHostedRoom() {
                 RemovePeer(guest->second.name);
             }
         }
-        bool wake = false;
-        for (auto& [sender, peer] : g.recovery) {
-            if (peer.room == room && !peer.listen && g.party.recent.contains(sender)) {
-                peer.listen = true;
-                wake = true;
-            }
-        }
-        if (wake)
-            g_worker.Post(std::chrono::milliseconds(0), RefreshSubscriptions);
+        ListenForReturningGuests(room);
         g.room_guests.clear();
     }
     VR::Coop::Walls::Leave(room);
@@ -3447,6 +3461,20 @@ void Dispatch(const json& m, u32 generation, const Keys& keys) {
                 p.back.return_nonce = 0;
             }
         }
+        // A returning hunter can have the same sender ID but have missed our
+        // sign while subscribed elsewhere. Refresh once per new subscription,
+        // without treating them as a new peer or restarting their connection.
+        if (!party_only && kind == "here") {
+            const auto generation_it = m.find("discovery_generation");
+            if (generation_it != m.end() && generation_it->is_number_unsigned()) {
+                const auto announced = generation_it->get<u64>();
+                if (announced > p.discovery_generation && announced <= UINT32_MAX) {
+                    p.discovery_generation = static_cast<u32>(announced);
+                    if (!fresh && !g.my_bell.empty() && g.my_claim.empty())
+                        g.sign_refresh.requested = true;
+                }
+            }
+        }
         if (fresh) {
             const auto [a, port] = Reach(p);
             PunchTo(name, p, ProbeBurst::Discovery);
@@ -3457,6 +3485,27 @@ void Dispatch(const json& m, u32 generation, const Keys& keys) {
         p.seen_ms = now;
     }
     if (kind == "seamless") {
+        // An occupied room can resume searching for a missing guest. A different
+        // party sharing the password must never be able to start that search.
+        if (g.hosting && m.value("event", "") == "drop" &&
+            m.value("value", 0ull) == g.room.room_data().room_id()) {
+            auto guest = g.room_guests.find(from);
+            if (guest == g.room_guests.end() || guest->second.name != m.value("name", ""))
+                return;
+            // The same outage may have swallowed the native leave. Retire the
+            // exact old admission now so the other guest sees a separate leave
+            // and join. A delayed copy must never remove a replacement seat.
+            const auto seat = g.seats.find(from);
+            const auto ticket = m.value("left_ticket", 0ull);
+            if (ticket && seat != g.seats.end() && seat->second.ticket != ticket)
+                return;
+            if (ticket && seat != g.seats.end() && seat->second.id) {
+                const u32 id = std::exchange(seat->second.id, 0u);
+                seat->second.seen_ms = LeaseMs();
+                guest->second.at_ms = now;
+                RemoveGuest(id, NpMatching2::ORBIS_NP_MATCHING2_EVENT_CAUSE_MEMBER_DISAPPEARED, from);
+            }
+        }
         SeamlessNoteIn(from, g.host_from, m.value("trip", 0ull), m.value("event", ""), m.value("value", 0ll), now);
         return;
     }
@@ -3978,6 +4027,8 @@ void Heartbeat(bool discovered) {
                 h["guest_room"] = guest_room;
                 h["ticket"] = ticket;
             }
+            if (generation)
+                h["discovery_generation"] = generation;
             Publish(std::move(h), false, generation);
         }
         if (!details.empty()) {
@@ -4189,6 +4240,12 @@ void QueueWithdrawal(json msg, Keys keys = KeysNow()) {
     });
 }
 
+// Under g.mutex. Only a native poll can extend the search's original lease.
+bool CanCarrySign() {
+    return !g.my_sign_key.empty() && !g.joined_room && !g.hosting &&
+           !g.sign_refresh.body.empty() && LeaseMs() < g.sign_refresh.expires;
+}
+
 void WithdrawSign(bool ring_again = false) {
     if (!g.Switching() && !g.my_bell.empty()) {
         const auto* route = RecoveryRoute(g.host_from);
@@ -4197,9 +4254,7 @@ void WithdrawSign(bool ring_again = false) {
     }
     // Keep the game's current search, never another hunter's claim. Rotate
     // the ID so a late answer cannot take the new bell, even on A -> B -> A.
-    // Only the game can extend the original validity window.
-    if (ring_again && !g.my_bell.empty() && (g.my_claim.empty() || g.pending_join) && !g.joined_room &&
-        !g.hosting && !g.sign_refresh.body.empty() && LeaseMs() < g.sign_refresh.expires) {
+    if (ring_again && (g.my_claim.empty() || g.pending_join) && CanCarrySign()) {
         EndGuestWindow();
         g.my_claim.clear();
         g.claim_retry_ms = 0;
@@ -4305,7 +4360,7 @@ void DeliverSeat(ShadNet::ShadNetClient& client, u64 pkt_id, u64 room, u64 ticke
         g.host_from = std::move(g.seat_from);
         g.host_name = g.pending_host;
         g.joined_member = id;
-        g.joined_ticket = ticket;
+        g.joined_ticket = g.last_joined_ticket = ticket;
         g.joined_host = g.pending_host;
         g.joined_seen_ms = LeaseMs();
         if (g.mapped_until)
@@ -4448,11 +4503,9 @@ bool Matches(const json& req, const json& sign, bool any_area) {
             return false;
         }
     }
-    const std::string word = req.contains("SummonWord") && req["SummonWord"].is_string() ? req["SummonWord"].get<std::string>() : "";
-    const std::string sword = sign.contains("SummonWord") && sign["SummonWord"].is_string() ? sign["SummonWord"].get<std::string>() : "";
-    if (!word.empty() && word != sword) {
-        return false;
-    }
+    // Dispatch already checked the Friends group or the specific returning partner.
+    // SummonWord is a case-sensitive snapshot taken when the bell first rang. It
+    // can also predate a live room change, so it cannot be a second group filter.
     // (No level range: the password already made these players friends. A rejoin skips the distance
     // too: the guest's sign stands at his own lamp, far from the host's.)
     if (!any_area && req.contains("DistanceThreshold") && req["DistanceThreshold"].is_number() && req.contains("PosX") &&
@@ -4508,11 +4561,22 @@ void RejoinData(ordered_json& o, const json& req) {
     o["SummonData"] = ToB64(data.data(), data.size());
 }
 
-std::string Summon(const std::string& route, const std::string& body) {
-    const json req = json::parse(body, nullptr, false);
+std::string Summon(const std::string& route, const std::string& input) {
+    const json req = json::parse(input, nullptr, false);
     if (!req.is_object()) {
         return R"({"ResKind":1,"MessageId":""})";
     }
+    // Never cache or forward the old group's code when a ringing bell moves.
+    // Preserve the game's field order and the empty-word form it already accepts.
+    std::string sanitized;
+    if ((route == "create" || route == "request") && req.contains("SummonWord")) {
+        auto native = ordered_json::parse(input, nullptr, false);
+        if (!native.is_object())
+            return R"({"ResKind":1,"MessageId":""})";
+        native["SummonWord"] = "";
+        sanitized = native.dump();
+    }
+    const auto& body = sanitized.empty() ? input : sanitized;
     const std::string key = req.value("SessionId", "") + ":" + std::to_string(req.value("UserId", 0ll));
     if (route == "create") {
         std::string claim, bell;
@@ -4520,6 +4584,9 @@ std::string Summon(const std::string& route, const std::string& body) {
         bool first_delivery = false;
         {
             std::lock_guard lock(g.mutex);
+            // A delayed poll for the paused search must not send it to the old room.
+            if (g.PausedSign() && g.my_sign_key == key && LeaseMs() < g.sign_refresh.expires)
+                return R"({"ResKind":0,"MessageId":"SummonDataCreateResponse"})";
             const bool new_bell = g.my_sign_key != key || g.my_bell.empty();
             bool retry = false;
             if (!new_bell && !g.my_claim.empty()) {
@@ -5748,6 +5815,15 @@ std::string PageValue(const std::string& key) {
     return PageValueLocked(key);
 }
 
+std::optional<std::string> SavedPassword() {
+    std::lock_guard lock(g_page_mutex);
+    if (PageValueLocked("friends_coop") == "0" || !Env("BBVR_FRIENDS_PASSWORD").empty())
+        return std::nullopt;
+    if (const auto it = g_page.find("friends_password"); it != g_page.end())
+        return it->second;
+    return VR::Ini::ValueOf(IniText(), "friends_password");
+}
+
 std::string ProfileNameBase() {
     std::lock_guard lock(g.mutex);
     return g.profile_name_base;
@@ -5769,9 +5845,17 @@ static void CancelPendingJoin() {
 
 // A canceled edit must never release its buffered bell or ticket into
 // the still-active group.
-static void CancelPasswordEdit() {
+static void CancelPasswordEdit(bool keep_search) {
     if (g.Switching()) {
         CancelPendingJoin();
+        if (keep_search && g.my_claim.empty() && CanCarrySign()) {
+            EndGuestWindow();
+            g.my_bell.clear();
+            g.sign_refresh.requested = false;
+        } else {
+            ForgetSign();
+        }
+    } else if (!keep_search && g.PausedSign()) {
         ForgetSign();
     }
     g.switching_to.clear();
@@ -5784,7 +5868,7 @@ std::string SetPageValue(const std::string& key, const std::string& value) {
     if (key == "friends_coop") {
         if (value == "0") {
             std::lock_guard lock(g.mutex);
-            CancelPasswordEdit();
+            CancelPasswordEdit(false);
         }
         return Enabled() == (value == "1") ? std::string{}
                                            : std::string{"Co-op with friends changes at the next start."};
@@ -5802,16 +5886,17 @@ std::string SetPageValue(const std::string& key, const std::string& value) {
         return password.empty() ? std::string{} : std::string{"Co-op with friends uses it from the next start."};
     }
     if (password.empty()) {
-        CancelPasswordEdit();
+        CancelPasswordEdit(true);
         return Enabled() ? "The current password stays active until you restart the game."
                          : std::string{};
     }
     // The worker takes the queued value before deriving its keys. A repeat
     // save during that interval must not retire a new join for the same group.
-    if (password == (g.Switching() ? g.switching_to : g.active_password))
+    const bool resume = g.PausedSign() && !g.pending_join && CanCarrySign();
+    if (!resume && password == (g.Switching() ? g.switching_to : g.active_password))
         return {};
 
-    WithdrawSign(Enabled() || g.Switching());
+    WithdrawSign(g.PausedSign() ? resume : Enabled() || g.Switching());
     CancelPendingJoin();
     const char* notice = "Password changed. Ring your bell to find companions.";
     if (g.joined_room || (g.hosting && g.room.members_size() > 1)) {
@@ -6279,11 +6364,14 @@ void SendSeamlessNote(const std::string& event, s64 value) {
         return;
     }
     std::string name;
+    u64 left_ticket = 0;
     std::vector<Keys> routes;
     {
         std::lock_guard lock(g.mutex);
         name = g.name;
         const auto room = static_cast<u64>(value);
+        if (event == "drop" && !g.joined_room && room && room == g.last_joined_room)
+            left_ticket = g.last_joined_ticket;
         if (event == "drop" && !g.recovery.empty() && g.recovery.begin()->second.room == room &&
             !(g.hosting && g.room.room_data().room_id() == room)) {
             // Native teardown already emptied the roster. Send only to the
@@ -6310,9 +6398,12 @@ void SendSeamlessNote(const std::string& event, s64 value) {
     static std::atomic<u64> trips{0};
     const u64 trip = (static_cast<u64>(UnixMs()) << 8) + (trips.fetch_add(1) & 0xFF);
     for (int i = 0; i < 3; ++i) {
-        g_worker.Post(std::chrono::milliseconds(1000 * i), [event, value, name, trip, routes] {
-            PublishParty({{"kind", "seamless"}, {"name", name}, {"event", event}, {"value", value},
-                          {"trip", trip}}, routes);
+        g_worker.Post(std::chrono::milliseconds(1000 * i), [event, value, name, trip, routes, left_ticket] {
+            json msg{{"kind", "seamless"}, {"name", name}, {"event", event}, {"value", value},
+                     {"trip", trip}};
+            if (left_ticket)
+                msg["left_ticket"] = left_ticket;
+            PublishParty(std::move(msg), routes);
         });
     }
     LOG_INFO(Lib_NpMatching2, "friends: a seamless note to the friends: {} {}", event, value);
@@ -6330,7 +6421,7 @@ void ForgetRejoinParty() {
     // These fields also identify the host for live room updates. If a new session has
     // already joined, keep its transport and discard only remembered recovery state.
     if (!g.joined_room) {
-        g.last_joined_room = 0;
+        g.last_joined_room = g.last_joined_ticket = 0;
         g.host_from.clear();
         g.host_name.clear();
     }
@@ -6377,14 +6468,16 @@ int DisconnectPartySize(u64 room, bool host) {
             return 0; // A newer occupied room owns our matchmaking now.
         }
         g.party.Remember(room, g.room_guests, UnixMs());
+        ListenForReturningGuests(room);
     }
     return g.party.Prepare(room);
 }
 
-RejoinPresence DisconnectPresence(u64 origin, const RejoinLinks& links) {
+RejoinPresence DisconnectPresence(u64 origin, const RejoinLinks& links, s64 retained_since) {
     std::lock_guard lock(g.mutex);
     const auto& expected = g.party.lost_guests;
-    if (!origin || origin != g.party.lost_room || !g.hosting || !links.room || links.room == origin ||
+    if (!origin || origin != g.party.lost_room || !g.hosting || !links.room ||
+        (links.room == origin && !retained_since) ||
         links.room != g.room.room_data().room_id() || expected.empty() || expected.size() > 32) {
         return {};
     }
@@ -6404,7 +6497,7 @@ RejoinPresence DisconnectPresence(u64 origin, const RejoinLinks& links) {
             break;
         }
         // A hello from just before the last guest arrived cannot complete the reunion.
-        result.complete &= seen > 0 && seen >= g.last_admission_ns;
+        result.complete &= seen > 0 && seen >= g.last_admission_ns && seen >= retained_since;
         bit <<= 1;
     }
     return result;
@@ -6645,7 +6738,7 @@ void SignOut(const std::shared_ptr<ShadNet::ShadNetClient>& client) {
     g.host_name.clear();
     g.party = {};
     ClearRecovery();
-    g.last_joined_room = 0;
+    g.last_joined_room = g.last_joined_ticket = 0;
     g.signs.clear();
     g.rooms.clear();
     g.announce = true;

@@ -93,10 +93,23 @@ struct ChainConfig {
     int constraint_iters{64};
     int handle_links{0}; // proximal links coupled to the handle; the remaining chain stays free
     bool cane_hilt_flex{false};
+    float hilt_flex{1.0f}; // the share of those bends (the Cane spun overhead: none)
     // Bounded, damped drive on the chain during a deliberate swing. It fades
     // toward the tip and switches off with hand motion; resting weight stays gravitational.
     float swing_drive{0.0f}; // angular frequency (1/s), zero disables the assistance
     float launch_drive{0.0f}; // travelling pickup on each deliberate Cane stroke
+    // The Cane spun overhead (cane_spin.h): a soft, critically damped pull of the whole flight
+    // toward the handle's own line, laid flatter (spin_rise of its climb: held up at 45 degrees it
+    // flies out like a helicopter blade, not up a cone); rad/s at the root, spin_taper of it at the
+    // tip. 0: none.
+    float spin_drive{0.0f};
+    float spin_taper{0.6f};
+    float spin_rise{0.4f};
+    static constexpr float SpinUpSlope = 0.10510424f; // tan(6 degrees), target only
+    // The tip flies where the line was this long ago (s), less nearer the hand: the whip curls
+    // behind the spin instead of turning as a pole (at most SpinCurl behind).
+    float spin_trail{0.050f};
+    static constexpr float SpinCurl = 0.70f; // rad (40 degrees)
     float drive_span{1.3f}; // linear taper: the heavy tip receives 23% of the handle drive
     float drive_accel{240.0f}; // m/s^2 maximum before the spatial taper
     bool lock_closed{false}; // hold the closed chain rigidly while the Cutter trigger is down
@@ -456,6 +469,7 @@ public:
         guide_ready_ = false;
         path_count_ = 0;
         path_have_target_ = false;
+        spin_w_ = {};
         path_flight_ = 0.0f;
         ready_ = true;
     }
@@ -475,6 +489,7 @@ public:
         path_ptr_ = B::Rotate(r, path_ptr_);
         path_spin_ = B::Rotate(r, path_spin_);
         path_flat_ = B::Rotate(r, path_flat_);
+        spin_w_ = B::Rotate(r, spin_w_);
         for (int i = 0; i < n_; ++i) {
             x_[i] = to + B::Rotate(r, x_[i] - from);
             v_[i] = B::Rotate(r, v_[i]);
@@ -491,6 +506,7 @@ public:
         guide_ready_ = false;
         path_count_ = 0;
         path_have_target_ = false;
+        spin_w_ = {};
         payout_rate_ = 0.0f;
         drive_left_ = drive_idle_ = 0.0f;
         lash_drive_.Reset();
@@ -929,6 +945,40 @@ private:
             aimed_f.t = f.t + d - B::Rotate(turn, d);
             aimed_prev.t = previous.t + dp - B::Rotate(turn, dp);
         }
+        // The spun Cane's line (ChainConfig::spin_drive), now and a substep ago.
+        B::Vec3 spin_line{};
+        std::array<B::Vec3, MaxPoints> spin_at{}; // each link's place on it, from the root
+        if (c.spin_drive > 0.0f) {
+            const auto flat = [&](const Frame& at) {
+                B::Vec3 d = B::Normalize(B::Rotate(at.q, rest_[n_ - 1] - rest_[0]));
+                // Keep the downward sweep, but aim a rising overhead spin nearly level.
+                const float level = std::hypot(d.x, d.z);
+                d.y = std::clamp(d.y * std::clamp(c.spin_rise, 0.0f, 1.0f), -0.364f * level,
+                                 ChainConfig::SpinUpSlope * level);
+                return B::Normalize(d, B::Vec3{0.0f, 1.0f, 0.0f});
+            };
+            spin_line = flat(f);
+            // Its turning (rad/s, a vector), smoothed: a tremor of the hand curls nothing.
+            const B::Vec3 turning = B::Cross(flat(previous), spin_line) * (1.0f / h);
+            spin_w_ = spin_w_ + (turning - spin_w_) * (1.0f - std::exp(-h / 0.04f));
+            const float rate = B::Length(spin_w_);
+            const B::Vec3 axis = rate > 1e-3f ? spin_w_ * (1.0f / rate) : B::Vec3{0.0f, 1.0f, 0.0f};
+            const B::Vec3 handle = B::Normalize(B::Rotate(f.q, rest_[n_ - 1] - rest_[0]));
+            for (int i = 1; i < n_; ++i) {
+                // Out of the hilt along the cane, bending over onto the flat line by a third of
+                // the way, and round behind the spin toward the tip.
+                const float u = static_cast<float>(i) / static_cast<float>(n_ - 1);
+                const float w = std::clamp((u - 0.12f) / 0.25f, 0.0f, 1.0f);
+                const float bend = w * w * (3.0f - 2.0f * w);
+                const B::Vec3 line = B::Normalize(handle * (1.0f - bend) + spin_line * bend, handle);
+                spin_at[i] = spin_at[i - 1] +
+                             B::RotateAbout(line, axis, -std::min(rate * std::max(c.spin_trail, 0.0f) *
+                                                                      u, c.SpinCurl)) *
+                                 (len_[i] * s);
+            }
+        } else {
+            spin_w_ = {};
+        }
         std::array<B::Vec3, MaxPoints> p{};
         std::array<bool, MaxPoints> contact{};
         p[0] = root;
@@ -965,6 +1015,23 @@ private:
                     acceleration = acceleration * (c.drive_accel / magnitude);
                 const float taper = 1.0f - u / std::max(c.drive_span, 1e-3f);
                 v += acceleration * (h * drive * taper);
+            }
+            if (c.spin_drive > 0.0f && !c.lock_closed && i > c.handle_links) {
+                // The rigid hilt can lift the whole line. Limit the spring's target
+                // from the hand too, leaving the actual links free to follow momentum.
+                const auto& offset = spin_at[i];
+                B::Vec3 target = root + offset;
+                if (offset.y > 0.0f) {
+                    target.y = root.y + std::min(offset.y, ChainConfig::SpinUpSlope *
+                        std::sqrt(offset.x * offset.x + offset.z * offset.z));
+                }
+                const B::Vec3 target_v = hand_v + B::Cross(spin_w_, spin_at[i]);
+                const float k = c.spin_drive * (1.0f - (1.0f - c.spin_taper) * u);
+                B::Vec3 acceleration = (target - x_[i]) * (k * k) + (target_v - v) * (2.0f * k);
+                const float magnitude = B::Length(acceleration);
+                if (magnitude > c.drive_accel)
+                    acceleration = acceleration * (c.drive_accel / magnitude);
+                v += acceleration * (h * e);
             }
             if (guiding && s > 1.02f && i > c.handle_links) {
                 // Toward the guide vector's line, a damped spring riding on its swing.
@@ -1041,7 +1108,7 @@ private:
                 // Let the paid-out base trail wrist rotation by 12 ms. Carry each
                 // bend into the next joint. Cone slopes are tan(6°, 6°, 12°, 18°).
                 constexpr std::array slopes{.10510424f, .10510424f, .21255656f, .32491970f};
-                const float lag_scale = s * .012f / h;
+                const float lag_scale = s * .012f / h * std::clamp(c.hilt_flex, 0.f, 1.f);
                 auto basis = f.q;
                 for (int i = 1; i <= pinned; ++i) {
                     const auto link = rest_[i] - rest_[i - 1];
@@ -1232,6 +1299,7 @@ private:
     std::array<bool, MaxPoints> path_ground_{};     // the links on the ground at the last substep
     std::array<B::Vec3, MaxPoints> path_target_{};
     bool path_have_target_{false};
+    B::Vec3 spin_w_{}; // ChainConfig::spin_drive's line turning (rad/s)
     float impact_{0.0f}; // the fastest landing on the ground in the last Step, m/s
     std::array<B::Vec3, MaxPoints> rest_{};
     std::array<float, MaxPoints> len_{};
