@@ -14,7 +14,10 @@ An unofficial, independent VR mod for Bloodborne. No game files are included.
 
 ## Download
 
-You can download the [portable version (ZIP)](https://github.com/bldbrne-vr/bldbrne-vr/releases/latest/download/Bldbrne-VR-win-Portable.zip) or the [Windows installer](https://github.com/bldbrne-vr/bldbrne-vr/releases/latest/download/Bldbrne-VR-win-Setup.exe). If you’d like to skip installation, just unzip the portable version and open `Bldbrne-VR.exe`.
+You can download the portable version or use the Windows installer.
+
+- [Portable (ZIP)](https://github.com/bldbrne-vr/bldbrne-vr/releases/latest/download/Bldbrne-VR-win-Portable.zip)
+- [Installer (Windows)](https://github.com/bldbrne-vr/bldbrne-vr/releases/latest/download/Bldbrne-VR-win-Setup.exe)
 
 You can also check the [**VR Setup/Beginner’s Guide**](https://docs.google.com/document/d/1f0WRNCToFrngMoaiwINkvxm18-zY8slWpvEEiVMvZBQ) for help getting started.
 
