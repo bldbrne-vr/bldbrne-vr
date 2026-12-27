@@ -14,10 +14,10 @@ An unofficial, independent VR mod for Bloodborne. No game files are included.
 
 ## Download
 
+**[VR Setup/Beginner’s Guide](https://docs.google.com/document/d/1f0WRNCToFrngMoaiwINkvxm18-zY8slWpvEEiVMvZBQ)**
+
 - [Portable (zip)](https://github.com/bldbrne-vr/bldbrne-vr/releases/latest/download/Bldbrne-VR-win-Portable.zip)
 - [Installer (Windows)](https://github.com/bldbrne-vr/bldbrne-vr/releases/latest/download/Bldbrne-VR-win-Setup.exe)
-
-**Antivirus warning on an older version?** Before 0.9.79, Windows Defender and some other antivirus programs flagged the small `Bldbrne-VR.exe` in the install folder as a virus. It was a false alarm: that file is the standard starter from Velopack, the installer we use, but it carried a spare copy of the launcher's pictures, and that made it look suspicious. 0.9.79 fixes it, and updating replaces the old file. Windows Defender reports 0.9.79 as clean; a couple of smaller scanners may still flag the starter until they finish reviewing it.
 
 ## Supported game version
 
@@ -45,51 +45,56 @@ Night of the Hunt VR also runs natively on x86-64 Linux, with any OpenXR runtime
 
 ## Controls
 
-These are the default **Motion** controls with **Move with: Left stick**, using Touch-style button names (X/Y left, A/B right). For your headset's bindings, choose **Show VR controls** on the in-game VR page.
+Open **Controls** in the launcher for a diagram of your controllers, or choose **VR → Show VR controls** in the game menu. The launcher's **VR interactions** tab lets you search for a weapon or item by name.
 
-### LEFT CONTROLLER
+These are the defaults for **Motion** controls with the left stick for movement and **Original** two-handed controls. The button names below are for Quest Touch controllers.
 
-- **Move:** push the stick. **Run:** click it while moving; centre it to stop running.
-- **Jump:** while running forward, press **A** on the right controller or click the left stick again. Steering away from your run direction makes A dodge instead.
-- **Shoot / parry:** aim your gun and press the trigger.
-- **Quick items:** squeeze the grip to open the quick-item fan, move your hand a little toward an item to light it and use the trigger to take or use it; pull the hand away to close. With body slots enabled, grip at a pouch to take its item, or reach over your right shoulder with the left hand and grip for a Blood Vial.
-- **Heal:** press **X**, then bring the vial to your wrist or body. Press X again to put it away. With **Blood Vial: Button**, X heals directly.
-- **Y:** open the quick-item menu. On SteamVR's menu layout, Y opens the game menu instead; hold it to recenter.
-- **Menu:** open the game menu; hold to recenter. On SteamVR, this button opens the dashboard instead.
+### Left controller
 
-### RIGHT CONTROLLER
+| Action | What to do |
+| --- | --- |
+| Move and sprint | Push the left stick to walk. Click it while moving to sprint. Centre it to stop sprinting. |
+| Shoot or parry | Aim the barrel and pull the left trigger. To parry, shoot just before the enemy's blow lands. |
+| Heal | Reach over your **right shoulder** with your **left hand** or reach for the vial pouch on your belt. Squeeze and hold the left grip, then bring the vial to your wrist or body. Release to put an unused vial back. |
+| Quick items | Press **X** or briefly squeeze the left grip away from your body. Move your hand until the item lights up, then squeeze and hold the grip to take it. Pull the trigger to use most items. |
+| Open the menu or recenter | Use **Y** on SteamVR and Virtual Desktop's VDXR, or **Menu** on Meta Link. Tap to open the menu. To recenter, look straight ahead, centre both sticks and hold the button for about 0.7 seconds. |
 
-- **Attack:** swing your weapon. **Heavy attack:** hold the trigger to charge, then swing. A short ring tells you a charged attack is ready.
-- **Grip:** transform or prepare a physical weapon action; see the examples below.
-- **Turn:** move the stick left/right. **Target / lock on:** click the stick.
-- **Switch weapons:** hold the stick click and push left/right for that hand's equipped weapons.
-- **Next quick item:** flick the stick down. **Blood bullets:** hold it up.
-- **Dodge:** press **A**, steering with the movement stick. While running forward, A jumps.
-- **Interact:** press **B** to talk, open doors or pick up items.
-- **Roll:** while moving, press **A+B together**, or **B then A in quick succession**, to roll in the movement-stick direction. While locked on, this becomes a quickstep.
+**Want X to draw a Blood Vial?** Go to **VR → Controls → X button** and choose **Vial**. The default is **Fan menu**.
+
+### Right controller
+
+| Action | What to do |
+| --- | --- |
+| Attack | Swing or thrust. No button needed. |
+| Heavy or charged attack | On most weapons, hold the right trigger until the first tick and swing briskly for a heavy. Wait for the triple buzz before swinging for a fully charged attack. |
+| Transform | Squeeze the right grip. Some weapons need a second hand or a gesture. See [Physical actions](#physical-actions). |
+| Turn and lock on | Move the right stick left or right to turn. Click and release it to lock on or unlock. With **Optimized** two-handed controls, the click transforms your weapon instead. |
+| Dodge, roll or jump | Press **A** to dodge. While moving, press **A + B** together to roll. If locked on, you’ll quickstep instead. Sprint forward and press **A** or click the left stick again to jump. |
+| Interact | Press **B** to pick up items, talk, open doors or use a lamp. In menus, **A** confirms and **B** goes back. |
+| Items and Blood Bullets | Flick the right stick down to cycle items. Hold it up for half a second to trade health for five Blood Bullets. |
 
 ### Physical actions
 
-- **Soft dodge:** lean, step or duck to move the hunter out of a blow. A quick lean, or a quick duck of at least 18 cm, also gives a moment of invincibility. This physical evasion does not play a roll animation; the separate lean-to-roll option is off by default.
-- **Switch at the shoulder:** with **Shoulder weapon switch** enabled, tap **B at your right shoulder** or **Y at your left shoulder**. Hold there for about **0.4 seconds** to go unarmed; tap again to draw your weapon back.
-- **Two-hand a weapon:** squeeze the right grip to free your left hand, bring the left hand to the handle, then squeeze the left grip. Release **both grips** to let go. The Whirligig Saw skips the initial right-grip squeeze.
-- **Split Blade of Mercy / Rakuyo:** squeeze the right grip, grip the hilt with your left hand, then pull apart. To rejoin, bring the blades together side by side and squeeze the left grip again.
-- **Physical gestures:** near the Doll, bow, point/wave, or raise a hand for rally/approval. Make Contact is also recognised; see the guide below for its pose and encounter. The corresponding gesture must be learned. Hold **Y**, then press **B** for the normal gesture menu.
-- **Levers:** with **Physical levers** enabled, grip and pull with either hand.
+- **Switch weapons.** Bring your right hand to your right shoulder and tap **B**, or your left hand to your left shoulder and tap **Y**. Hold the button there for about 0.4 seconds to go unarmed. Tap again to draw your weapon.
+- **Use both hands.** On weapons like the Hunter Axe, hold the right grip to see where to grab, then place your left hand on the handle and squeeze the left grip. Release both grips to let go. For the Whirligig Saw, grab the handle directly.
+- **Perform a visceral attack.** After a successful parry, move in close. When you feel a heartbeat in your right hand, thrust straight into the enemy and pull back.
+- **Throw a Molotov.** Swing your left hand and release the grip mid-throw. Let go gently to put it back.
+- **Coat your weapon.** Rub Fire Paper, Bolt Paper or the Empty Phantasm Shell along the blade.
+- **Dodge with your body.** Lean, step aside or duck. In standing mode, a quick lean or duck just before impact can briefly protect you.
+- **Adjust your grip.** Stand still and hold **A + B** until the weapon freezes. Reposition your hand and release to save, or pull the right trigger to reset.
+- **Open the gesture menu.** Hold **Y** and press **B**.
+- **Pull a lever.** Grab it with either grip and pull.
 
-[Full controls and weapon guide](CONTROLS.md) — weapon-specific transformations, bow use, paired blades, gestures and alternate controls.
-
-**Using different controls?** Hold both stick clicks for one second to switch Motion / Buttons. **Move with: Right stick** swaps sticks, stick clicks and face-button actions; triggers, grips and weapon hands stay in place.
+Hold both stick clicks for one second to switch between **Motion** and **Buttons**. See the [full controls and weapon guide](CONTROLS.md) for paired blades, special attacks, physical gestures and alternate layouts.
 
 ### Playing with a gamepad
 
-Choose **Play style: Gamepad, first person** or **Gamepad, third person** on the Play page. You play with the game's own buttons; the options that need tracked hands are set for you and locked, and your motion settings come back when you switch to Motion controls. Your VR controllers keep working alongside.
+On the launcher's **Play** page, choose **Gamepad, first person** or **Gamepad, third person**. Both use Bloodborne's standard gamepad controls.
 
-- **Options:** tap for the game's menu (it also skips cutscenes). Hold 0.7 seconds to recenter; on the flat screen, hold 2.5 seconds to go back to VR.
-- **First person:** the right stick turns you; hold it back to turn around.
-- **Third person:** the right stick moves the camera; hold **L3** and push the right stick up or down to zoom.
-- **VR settings:** the **VR** tile in the game's menu opens them, and they work with the pad: L1/R1 change tabs, L2/R2 change values.
-- Xbox pads show Xbox button icons.
+- **First person** — Use the right stick to turn. Hold it back to turn around.
+- **Third person** — Use the right stick to move the camera. Hold **L3** and move the right stick up or down to zoom.
+- **Menu and recenter** — Tap **Options** (Xbox **Menu**) to open the menu or bring up the cutscene skip prompt. Hold for about 0.7 seconds to recenter, or for 2.5 seconds on the virtual screen to return to VR.
+- **VR settings** — Open the **VR** tile in the game menu. Use **L1/R1** to change tabs and **L2/R2** to change values.
 
 ## Options
 

@@ -9,20 +9,20 @@ For your connected controllers and current settings, open **Show VR controls** o
 ## LEFT CONTROLLER
 
 - **Stick:** move. **Click to run** until you centre the stick. While running forward, **press A or click the stick again to jump**; steering away from the run direction makes A dodge instead.
-- **Trigger:** fire the gun or parry. Aim with your hand. When pointing at a quick-item card, take or use that item instead.
-- **Grip:** open the quick-item arc. With body slots enabled, reach for a pouch and grip to take an item. Release to return an unused vial or throw a throwable.
-- **X:** ready a Blood Vial, then bring it into your wrist or body to inject. Press again to put it away. With **Blood Vial: Button**, X heals directly.
-- **Y:** open the quick-item arc. **On SteamVR's menu layout, Y opens the game's menu instead; hold it to recenter.**
-- **Menu:** open the game's menu; hold to recenter when this button is available to the game. On SteamVR, it belongs to the SteamVR dashboard; use Y for the game menu.
+- **Trigger** — Fire your gun or parry. When holding an item, pull the trigger to use it or perform its [physical action](#items-and-interactions).
+- **Grip** — Squeeze briefly away from your body to open the quick-item fan. Move onto an item, then squeeze and hold to take it. At a body slot, squeeze to take the item directly.
+- **X** — Open or close the quick-item fan. To draw a Blood Vial with X instead, choose **VR → Controls → X button → Vial**. With **Blood Vial** set to **Button**, X heals directly.
+- **Y** — On SteamVR and VDXR, tap to open the game menu or hold to recenter. On Meta Link, tap to open quick items.
+- **Menu** — On Meta Link, tap for the game menu or hold to recenter. On SteamVR and VDXR, use **Y** for these actions.
 
 ## RIGHT CONTROLLER
 
 - **Swing your hand:** attack with your melee weapon.
-- **Trigger:** prepare a heavy attack; hold to charge, then swing. A short ring tells you a charged attack is ready (on weapons that have one).
+- **Trigger** — On most weapons, hold until the first tick and swing briskly for a heavy attack. Wait for the triple buzz for a fully charged attack. Some transformed weapons use the trigger for a special move.
 - **Grip:** transform or prepare the weapon for a physical action, depending on the weapon (see below). Hold to show the two-hand grip guide when **Grip guide** is enabled.
 - **Stick left/right:** turn using your chosen snap or smooth turning mode.
 - **Stick down:** cycle to the next quick item. **Hold up:** make blood bullets.
-- **Stick click:** target / lock on. Hold the click and push left/right to switch the corresponding hand's weapon; up makes blood bullets and down selects the next item.
+- **Stick click** — Tap to lock on or unlock. With **Optimized** two-handed controls, the click transforms your weapon instead.
 - **A:** dodge. While running forward, press A to jump; steering away from the run direction makes A dodge instead.
 - **B:** interact: talk, open doors, and pick up items.
 
@@ -49,18 +49,18 @@ With **Shoulder weapon switch** enabled:
 - **Go unarmed:** keep the hand at its shoulder and **hold B or Y for about 0.4 seconds** to put away that hand's weapon.
 - **Draw again:** while unarmed, tap the same shoulder button to draw your weapon back.
 
-You can also switch weapons by holding the **right stick click** and pushing the stick left or right.
-
 ## Holding a weapon with both hands
 
-For weapons with a shared two-hand handle:
+With **Original** two-handed controls, use these steps for weapons with a shared handle.
 
 1. **Squeeze the right grip** to free your left hand. With **Grip guide** enabled, hold the right grip to see where to grab.
 2. Bring your **left hand to the weapon's handle**, then **squeeze the left grip**. Move into position before squeezing; sliding an already-squeezed hand onto the handle does not grab it.
 3. Swing and steer with both hands. You can slide the support hand along the handle.
 4. **Release both grip buttons** to let go with the support hand. Keeping either grip pressed keeps the attachment.
 
-For the Hunter Axe, Kirkhammer, Ludwig's Holy Blade, Burial Blade, Chikage and Rifle Spear, the grab opens the two-hand form; letting go returns it to its one-hand form. The **Whirligig Saw** opens when the left hand grabs the handle, without the initial right-grip squeeze. While holding the transformed saw with both hands, hold either trigger to spin it.
+For the Hunter Axe, Kirkhammer, Ludwig's Holy Blade, Holy Moonlight Sword, Burial Blade, Chikage and Rifle Spear, grabbing the handle opens the two-handed form. Letting go returns the weapon to its one-handed form. The **Whirligig Saw** skips the initial right-grip squeeze. With both hands on the saw, hold the **left trigger** to spin it or the **right trigger** to charge a swing.
+
+With **Optimized** two-handed controls, click the right stick to transform, then use the left trigger at the handle to grab with your support hand. The weapon stays transformed when you let go. On the Whirligig Saw, the right trigger spins the saw in this layout.
 
 Your left hand must be free: put away any item or readied Blood Vial first. Paired blades, bows, claws and fists use their own interactions instead of a shared handle.
 
@@ -82,9 +82,10 @@ These apply to Motion controls with physical weapon transformations enabled:
 
 - **Bloodletter:** hold the right grip, turn the weapon toward yourself, and bring it into your character's chest to transform. Squeeze the right grip again to return it.
 - **Tonitrus:** hold the right grip and raise the weapon overhead to charge it.
-- **Boom Hammer:** hold the right grip until the furnace lights.
-- **Beast Claw:** hold the right grip for two seconds to transform.
-- **Simon's Bowblade:** hold the right grip for half a second to open the bow; squeeze again to close it. With the bow in your right hand, bring the arrow in your left hand to the string, squeeze the left trigger, pull back, and release the trigger to shoot. Take subsequent arrows from over your shoulder with the left trigger. Let the string down before releasing to cancel a shot.
+- **Boom Hammer** — Pump the right grip until the furnace catches. Hold the grip, keep pumping or strike the head with your left hand to ignite it. The flame lasts for one damaging hit.
+- **Beast Claw** — Hold the right grip for two seconds to transform. Tap the left trigger in beast form to leap forward.
+- **Burial Blade** — In scythe form, tap the left trigger to dash. Steer with the movement stick, or leave it centred to dash backward. You can attack and take hits during the dash.
+- **Simon's Bowblade** — Hold the right grip for half a second to open the bow. Bring the arrow to the string and squeeze the trigger on your arrow hand to nock it. Draw back and release the trigger to shoot. Reach over that shoulder and pull the same trigger for another arrow. Squeeze the right grip again to close the bow.
 - **Shield:** raise the shield in front of you to block.
 - **Beast Cutter:** hold the right grip to turn it into the whip. The chain flies along your swing: big, wide swings throw it all the way out, a lazy one keeps it short. Stop and it reels back in; swing again and it stays out. The trigger or a flick back pulls it in at once.
 - **Amygdalan Arm:** hold the right grip to transform. Swing and the tentacle lashes out, then sags and comes back when you stop. Hold the trigger and it grabs what it hits: yank them, swing them round and hurl them. Press the trigger with your hand still to stab straight ahead.
@@ -114,11 +115,13 @@ At the fallen **Brain of Mensis**, raise both hands above your head, apart, and 
 
 ## Items and interactions
 
-- **Blood Vials:** press X to ready one, then bring it to your wrist or body to inject. Press X again to put it away. In seated mode, your lap also counts.
-- **Body pouches:** with body slots enabled, reach to a pouch and squeeze the left grip to take its item. Release to return an unused vial or throw a throwable. Pouches follow the equipped quick-item slots.
-- **Quick-item arc:** open it with the left grip (or Y when Y is not assigned to the game menu), then use the left trigger on an item card to take or use it.
+- **Blood Vials** — Reach over your right shoulder with your left hand or reach for the vial pouch on your belt. Hold the left grip and bring the vial to your wrist, arm, torso or thigh to heal. Release to return an unused vial. In seated mode, your lap also counts.
+- **Body pouches** — Grab quick items 1 and 2 directly from your left thigh and chest pockets with the left grip.
+- **Quick-item fan** — Press X or briefly squeeze the left grip. Reach toward the item until its name lights up, then squeeze and hold the left grip to take it. Pull the left trigger to use most items. Pull your hand away to close the fan.
+- **Throwables** — Release the grip mid-swing to throw. Let go gently to put the item back.
+- **Weapon coatings** — Rub Fire Paper, Bolt Paper or the Empty Phantasm Shell along the blade.
 - **Physical levers, when enabled:** grip a lever with either hand and pull.
-- **Recenter:** face your intended forward direction and hold the game's menu button for about 0.7 seconds. Use Y on SteamVR's menu layout.
+- **Recenter** — Face forward, centre both sticks and hold **Y** on SteamVR or VDXR, or **Menu** on Meta Link, for about 0.7 seconds.
 - **Change control style:** hold both stick clicks for one second to switch between Motion and Buttons controls.
 
 **Buttons control style:** right trigger is a light attack; right grip is a heavy attack (hold to charge); left grip transforms; left trigger fires/parries. A dodges (hold to sprint), B interacts, X uses a vial, and Y uses the selected quick item. Click the left stick while sprinting to jump; hold the right stick click for lock-on.
