@@ -255,6 +255,17 @@ Thanks to **[ID-Gamer](https://github.com/ID-Gamer)** for the third-person gamep
 
 ## Changelog
 
+### 0.9.97
+
+[Release notes and downloads](https://github.com/bldbrne-vr/bldbrne-vr/releases/tag/v0.9.97)
+
+- **Co-op for four**: bring up to three friends. Enemies and bosses get tougher with every hunter who joins. Everyone in the party needs 0.9.97.
+- **First person on your monitor**: no headset needed. Pick *Flat / First Person / Gamepad* on the Play page.
+- **A lot more frames**: more than twice as many on the flat screen, and more in VR too.
+- **Simplified Rendering at your headset's full rate**: 90 FPS at 90 Hz instead of 45.
+- **Better Perf Scan**: it always suggests DLSS or FSR at Quality, sized to fit your PC.
+- **Lean dodges are more reliable**, Blood Vials work with split blades in both hands, a crash when arriving in a new area is fixed, and more fixes.
+
 ### 0.9.9
 
 [Release notes and downloads](https://github.com/bldbrne-vr/bldbrne-vr/releases/tag/v0.9.9)
