@@ -45,6 +45,19 @@ Night of the Hunt VR also runs natively on x86-64 Linux, with any OpenXR runtime
 
 [Running and building on Linux](source/launcher/linux/README.md) lists the requirements, the build commands and the packaging.
 
+## Reimagined for VR
+
+- **Seamless co-op for up to 4 hunters.** Ring the Beckoning Bell and explore Yharnam together without multiplayer fog walls between areas.
+- **Perform visceral attacks.** Parry, feel a heartbeat in your palm, then drive your blade in and rip it free.
+- **Shoot Molotovs mid-air.** Throw one yourself or have a friend set up the shot.
+- **Crack a whip.** Spin the Threaded Cane overhead or unfurl the Beast Cutter’s chain with a wide swing.
+- **Hook, yank and throw.** Catch enemies with the Amygdalan Arm and fling them across the street.
+- **Call for an airstrike.** Overdraw Simon’s Bowblade and fire skyward to rain down 14 arrows.
+- **Send limbs flying.** Finishing blows with the Hunter Axe, Beast Claw or Burial Blade in scythe form can dismember enemies.
+- **Return fire with your blade.** Time your swing to send a bullet back at the shooter.
+- **Fire up the Boom Hammer.** Pump the grip and slap the hammerhead to ignite the furnace.
+- **Heal on the move.** Grab a Blood Vial from your belt and inject it into your thigh.
+
 ## Controls
 
 Open **Controls** in the launcher for a diagram of your controllers, or choose **VR → Show VR controls** in the game menu. The launcher's **VR interactions** tab lets you search for a weapon or item by name.
