@@ -85,6 +85,7 @@
 #include "core/vr/seqlock.h"
 #include "core/vr/transform_settings.h"
 #include "core/vr/aa_transition.h"
+#include "core/vr/flat_look.h"
 #include "core/vr/flip_ticket.h"
 #include "core/vr/two_hand_settings.h"
 #include "core/vr/vr_ini.h"
@@ -208,6 +209,7 @@ struct State {
     float steady_off_mm_max{0.0f};
     std::atomic_bool first_person_detected{false};
     bool pad_turn_armed{true};
+    std::atomic<float> flat_look_pitch{0.0f}; // --flat-first-person: where the right stick looks (+ up)
     float pad_pitch{NAN};       // third person: the orbit pitch the right stick set (NAN = none)
     bool pad_pitch_fast{false}; // the stick is moving the pitch this tick
     bool pad_zoomed{false};     // L3 + right stick zoomed (PollPadTurn: saved when let go)
@@ -293,6 +295,7 @@ struct State {
     std::atomic_bool lock_aim{false};    // the game's camera faces the target (LockAimYaw)
     std::atomic<float> lock_aim_yaw{0.0f};
     std::atomic<float> lock_target_dist{0.0f};
+    std::atomic<float> lock_target_pitch{0.0f}; // + up, from his eyes
     float lock_follow_last_off{0.0f};  // logs: the target off the view at its last reading
     float lock_follow_last_dist{0.0f}; // logs: and its distance
     bool lock_follow_up_close{false};  // logs: the view holding still up close
@@ -538,6 +541,18 @@ u64 InjectAgeMs(u64 word) {
 }
 
 HeadState SimulatedHead() {
+    if (FlatFirstPerson()) {
+        // A head that never moves but nods with the right stick (FlatLook), and a 16:9 screen's
+        // view for both "eyes".
+        HeadState head{};
+        head.valid = true;
+        head.head.orientation =
+            QuatFromYawPitch(0.0f, S().flat_look_pitch.load(std::memory_order_relaxed));
+        const float h = 0.5f * S().settings.flat_fp_fov * DegToRad;
+        const float v = std::atan(std::tan(h) * 9.0f / 16.0f);
+        head.eye_fov[0] = head.eye_fov[1] = {-h, h, v, -v};
+        return head;
+    }
     const double t = S().settings.sim_motion ? static_cast<double>(NowNs()) * 1e-9 : 0.0;
     const float yaw = 0.6f * static_cast<float>(std::sin(t * 0.7));
     const float pitch = 0.25f * static_cast<float>(std::sin(t * 0.45));
@@ -691,7 +706,7 @@ constexpr LampShadowRequest UnpackLampShadowRequest(u8 word) {
 void PublishLampShadowRequest(std::optional<bool> enabled, std::optional<u8> tier) {
     // (The flat screen: flat_light_shadows decides, not the headset's light_shadows. Only when the
     // setting is published, never a frame.)
-    if (enabled && *enabled && !IsEnabled() && GraphicsOn() && !S().settings.flat_light_shadows) {
+    if (enabled && *enabled && FlatScreen() && !S().settings.flat_light_shadows) {
         enabled = false;
     }
     auto& request = S().lamp_shadow_request;
@@ -800,6 +815,9 @@ void ParseSettingsLine(Settings& s, const std::string& key, const std::string& v
         s.frame_hooks_seen = value == "1" || value == "true";
     } else if (key == "nvidia_max_power") {
         s.nvidia_max_power = value == "1" || value == "true";
+    } else if (key == "respawn_wait_s") {
+        if (const float v = f(); std::isfinite(v))
+            s.respawn_wait_s = std::clamp(v, 0.0f, 12.0f);
     } else if (key == "game_fps") {
         s.game_fps = value == "headset" ? 0 : std::clamp(static_cast<s32>(std::lround(f())), 0, 480);
         if (s.game_fps > 0 && s.game_fps < 20) {
@@ -1166,7 +1184,9 @@ void ParseSettingsLine(Settings& s, const std::string& key, const std::string& v
     } else if (key == "canted_eyes") {
         s.canted_eyes = value == "1" || value == "true" || value == "on";
     } else if (key == "shadows_busy") {
-        s.shadows_busy = value == "1" || value == "true" || value == "on";
+        s.shadows_busy.Store(value == "1" || value == "true" || value == "on");
+    } else if (key == "skip_hidden") {
+        s.skip_hidden.Store(value == "1" || value == "true" || value == "on");
     } else if (key == "shadows_busy_on") {
         s.shadows_busy_on = std::clamp(static_cast<int>(std::lround(f())), 100, 100000);
     } else if (key == "shadows_busy_off") {
@@ -1841,6 +1861,12 @@ void ParseSettingsLine(Settings& s, const std::string& key, const std::string& v
     } else if (key.starts_with("friends_")) {
         // Co-op with friends (friends_coop, friends_password, friends_name, ...): read by
         // core/libraries/np/friends/friends_coop.cpp at start.
+    } else if (key == "flat_fp_fov") {
+        s.flat_fp_fov = std::clamp(finite(), 60.0f, 120.0f);
+    } else if (key == "flat_fp_turn_deg_per_s") {
+        s.flat_fp_turn_deg_per_s = std::clamp(finite(), 30.0f, 480.0f);
+    } else if (key == "flat_fp_invert") {
+        s.flat_fp_invert = value == "1" || value == "true";
     } else if (key == "flat_light_shadows") {
         s.flat_light_shadows = value == "1" || value == "true";
     } else if (key == "flat_fps_counter") {
@@ -2025,7 +2051,7 @@ void ApplyLampShadowChoice(std::string_view enabled, std::string_view tier) {
 }
 
 namespace {
-std::atomic<bool> g_flat_graphics{false};
+std::atomic<bool> g_flat_graphics{false}, g_flat_first_person{false};
 }
 
 void ApplyCardDefaults(Settings& settings) {
@@ -2096,12 +2122,54 @@ void UpdateArcade(const Settings& s) {
                  : std::string{});
 }
 
+// play_style (core/vr/play_style.h): a gamepad style's settings over the file's, never saved
+// (vr.ini keeps the player's own: back on Motion they are as they were). The flat screen in first
+// person takes its own as well, whether there is a vr.ini to read or not.
+static void ApplySessionStyle(Settings& loaded) {
+    if (FlatFirstPerson()) {
+        loaded.play_style = static_cast<s32>(PlayStyle::Style::PadFirst); // whatever the headset plays
+    }
+    S().play_style_live.store(true, std::memory_order_release);
+    if (const auto style = static_cast<PlayStyle::Style>(loaded.play_style);
+        style != PlayStyle::Style::Motion) {
+        int count = 0;
+        PlayStyle::ForEach(style, [&](std::string_view key, std::string_view value) {
+            if (key == "lamp_travel") {
+                // (The headset's only; the flat screen keeps the player's own: lamp_channel.h.)
+                Lamps::SetStyleOff(value == "0");
+                ++count;
+                return;
+            }
+            try {
+                ParseSettingsLine(loaded, std::string{key}, std::string{value});
+                ++count;
+            } catch (const std::exception& e) {
+                LOG_WARNING(Core, "VR: play style {}: {}={} refused ({})", PlayStyle::Name(style),
+                            key, value, e.what());
+            }
+        });
+        LOG_INFO(Core, "VR: play style {}: {} settings set for it (vr.ini keeps yours)",
+                 PlayStyle::Name(style), count);
+    }
+    if (FlatFirstPerson()) {
+        // One view, no head to lean, roll or turn the picture with, and no presenter to warp it.
+        for (const auto& [key, value] : FlatLook::Forced) {
+            ParseSettingsLine(loaded, std::string{key}, std::string{value});
+        }
+        loaded.vfov_deg =
+            2.0f * std::atan(std::tan(0.5f * loaded.flat_fp_fov * DegToRad) * 9.0f / 16.0f) / DegToRad;
+    }
+}
+
 void LoadSettings() {
     const auto path = SettingsPath();
     // The new graphics by the card's memory first (card_tier.h): the file's keys then win.
     ApplyCardDefaults(S().settings);
     std::ifstream file{path};
     if (!file) {
+        if (FlatFirstPerson()) {
+            ApplySessionStyle(S().settings);
+        }
         PublishFrameSettings();
         if (std::error_code ec; std::filesystem::exists(path, ec) || ec) {
             // There but unreadable (another program holds it, its permissions): the defaults
@@ -2355,9 +2423,9 @@ void LoadSettings() {
                    "movement\n# too (positional timewarp; untested on Link: try it); 0 = "
                    "rotation only\n"
                 << "xr_depth=" << (d.xr_depth ? 1 : 0) << "\n"
-                << "# game frame rate cap for an even cadence on the headset: auto (120 Hz: 60, "
-                   "40 when\n# 60 cannot be held; 90 Hz: 45; 72 Hz: none), off (the game's own "
-                   "60), or fps\n"
+                << "# game frame rate cap for an even cadence on the headset: auto (the headset's "
+                   "rate while\n# the PC holds it, else half of it; 72 Hz: none), off (the game's "
+                   "own 60), or fps\n"
                 << "frame_cap="
                 << (d.frame_cap < 0    ? std::string{"auto"}
                     : d.frame_cap == 0 ? std::string{"off"}
@@ -2369,6 +2437,9 @@ void LoadSettings() {
                 << "frame_hooks=" << (d.frame_hooks ? 1 : 0) << "\n"
                 << "frame_hooks_seen=1\n"
                 << "game_fps=" << d.game_fps << "\n"
+                << "# the shortest loading screen after a death, in seconds (0 .. 12; the game's "
+                   "own is 12, for the PS4's disk)\n"
+                << "respawn_wait_s=" << d.respawn_wait_s << "\n"
                 << "# 1 = NVIDIA: the driver keeps GPU clocks up for this executable (Prefer "
                    "maximum\n# performance; a mode you chose in the NVIDIA Control Panel is kept); "
                    "0 = takes it back\n"
@@ -2821,9 +2892,13 @@ void LoadSettings() {
                 << "# fewer shadows when busy: 1 = above shadows_busy_on draws a frame the "
                    "next-farthest shadow cascade\n# is skipped too, until the frames fall below "
                    "shadows_busy_off; 0 = off\n"
-                << "shadows_busy=" << (d.shadows_busy ? 1 : 0) << "\n"
+                << "shadows_busy=" << (d.shadows_busy.Load() ? 1 : 0) << "\n"
                 << "shadows_busy_on=" << d.shadows_busy_on << "\n"
                 << "shadows_busy_off=" << d.shadows_busy_off << "\n"
+                << "# skip hidden scenery: 1 = scenery the graphics card finds behind walls is not "
+                   "drawn\n# (default, native stereo and the flat screen; scenery can appear a few "
+                   "frames late around\n# corners), 0 = off\n"
+                << "skip_hidden=" << (d.skip_hidden.Load() ? 1 : 0) << "\n"
                 << "# frame overlap: 1 = the game prepares its next frame while the renderer "
                    "finishes this one\n# (smoother in busy views), 0 = off; applies at the next "
                    "start\n"
@@ -4040,30 +4115,7 @@ void LoadSettings() {
         SaveSetting("camera_roll_on_seen", "1");
     }
     LOG_INFO(Core, "VR: camera_roll={}", loaded.camera_roll ? 1 : 0);
-    // play_style (core/vr/play_style.h): a gamepad style's settings over the file's, never saved
-    // (vr.ini keeps the player's own: back on Motion they are as they were).
-    S().play_style_live.store(true, std::memory_order_release);
-    if (const auto style = static_cast<PlayStyle::Style>(loaded.play_style);
-        style != PlayStyle::Style::Motion) {
-        int count = 0;
-        PlayStyle::ForEach(style, [&](std::string_view key, std::string_view value) {
-            if (key == "lamp_travel") {
-                // (The headset's only; the flat screen keeps the player's own: lamp_channel.h.)
-                Lamps::SetStyleOff(value == "0");
-                ++count;
-                return;
-            }
-            try {
-                ParseSettingsLine(loaded, std::string{key}, std::string{value});
-                ++count;
-            } catch (const std::exception& e) {
-                LOG_WARNING(Core, "VR: play style {}: {}={} refused ({})", PlayStyle::Name(style),
-                            key, value, e.what());
-            }
-        });
-        LOG_INFO(Core, "VR: play style {}: {} settings set for it (vr.ini keeps yours)",
-                 PlayStyle::Name(style), count);
-    }
+    ApplySessionStyle(loaded);
     // Arcade mode (core/vr/assist_settings.h): Soulslike Experience unticked, in first person with
     // motion controls (no gamepad style, no flat screen). The launcher's choice, for this session.
     UpdateArcade(loaded);
@@ -4084,7 +4136,8 @@ PlayStyle::Style CurrentPlayStyle() {
 
 bool PlayStyleForces(std::string_view key) {
     return S().play_style_live.load(std::memory_order_acquire) &&
-           PlayStyle::IsForced(CurrentPlayStyle(), Ini::Trim(key));
+           (PlayStyle::IsForced(CurrentPlayStyle(), Ini::Trim(key)) ||
+            (FlatFirstPerson() && FlatLook::IsForced(Ini::Trim(key))));
 }
 
 const char* UiClassName(UiClass cls) {
@@ -4378,7 +4431,7 @@ void NoteUiMarker(bool seen) {
 bool MenuPanelActive() {
     auto& st = S();
     const auto& s = st.settings;
-    if (!s.menu_mode || !IsEnabled()) {
+    if (!s.menu_mode || !HasHeadset()) {
         return false;
     }
     switch (MenuPresentMode()) {
@@ -4459,6 +4512,21 @@ int FlatFps() {
 
 bool FlatFineFog() {
     return g_flat_graphics.load(std::memory_order_relaxed) && S().settings.flat_fine_fog;
+}
+bool FlatScreen() {
+    return g_flat_graphics.load(std::memory_order_relaxed);
+}
+void SetFlatFirstPerson() {
+    g_flat_graphics.store(true);
+    g_flat_first_person.store(true);
+    S().enabled.store(true);
+    S().simulated.store(true);
+}
+bool FlatFirstPerson() {
+    return g_flat_first_person.load(std::memory_order_relaxed);
+}
+bool HasHeadset() {
+    return IsEnabled() && !FlatScreen();
 }
 bool GraphicsOn() {
     return S().enabled.load(std::memory_order_relaxed) || g_flat_graphics.load(std::memory_order_relaxed);
@@ -4617,6 +4685,11 @@ void ToggleScreenMode(const char* why) {
         return;
     }
     const auto mode = GetDisplayMode();
+    if (FlatFirstPerson() && mode != DisplayMode::Auto) {
+        // (There Tab is the switch between first and third person: back in first person you look
+        // level, not where the stick had left the view.)
+        S().flat_look_pitch.store(0.0f, std::memory_order_relaxed);
+    }
     SetDisplayMode(mode == DisplayMode::Auto ? DisplayMode::Screen : DisplayMode::Auto);
 }
 
@@ -4664,9 +4737,11 @@ double free_camera_input_time{};
 FreeCamera::Controller free_camera_controller; // game-camera thread only
 }
 std::atomic<bool>& FreeCameraOn() {
+    // (Not on the flat screen: only the headset's controllers fly it and turn it off. In flat
+    // first person it would hold the view and take the gamepad for the whole session.)
     static std::atomic<bool> on{[] {
         const char* value = std::getenv("VR_FREE_CAMERA");
-        return value && std::strcmp(value, "1") == 0;
+        return value && std::strcmp(value, "1") == 0 && !FlatScreen();
     }()};
     return on;
 }
@@ -4728,6 +4803,40 @@ bool ApplyFreeCamera(const CameraOverride& camera, float* position, const Vec3* 
     position[1]=p.y+camera.render_offset.y;
     position[2]=p.z+camera.render_offset.z;
     return true;
+}
+
+// The flat screen in first person: the right stick looks as in a shooter, sideways and up and
+// down, and R3 held turns you round (core/vr/flat_look.h). Locked on, the stick is the game's (it
+// switches targets), the view keeps the target in its middle (lockon_follow 3) and this looks up
+// or down to it.
+void PollFlatLook(float dt, bool driving, bool lock_on) {
+    auto& st = S();
+    const auto& s = st.settings;
+    const auto phys = (*Common::Singleton<Input::GameControllers>::Instance())[0]->Physical();
+    const auto stick = [&phys](Input::Axis axis, const char* tune) {
+        const float held = (static_cast<float>(phys.axes[static_cast<size_t>(axis)]) - 128.0f) / 127.0f;
+        const float t = Tune::Get(tune, NAN); // (tests: the stick as if held there)
+        return std::isfinite(t) ? std::clamp(t, -1.0f, 1.0f) : held;
+    };
+    const auto look = FlatLook::Look(stick(Input::Axis::RightX, "pad.right_x"),
+                                     stick(Input::Axis::RightY, "pad.right_y"),
+                                     s.flat_fp_turn_deg_per_s * DegToRad, s.flat_fp_invert, dt);
+    // (AddTurn takes a turn only while the view is ours: IsImmersive, !GameOwnsCamera.)
+    const bool may = driving && !lock_on && !IsFreeCamera() && !IsGameMenuOpen() &&
+                     IsImmersive() && !GameOwnsCamera() &&
+                     !FlatLook::pad_elsewhere.load(std::memory_order_relaxed);
+    const float round = FlatLook::turnaround.Step(may, dt, NowNs());
+    if (may) {
+        AddTurn(look.yaw + round);
+        st.flat_look_pitch.store(FlatLook::Pitch(st.flat_look_pitch.load(std::memory_order_relaxed),
+                                                 look.pitch),
+                                 std::memory_order_relaxed);
+    } else if (driving && lock_on && st.lock_target_have.load(std::memory_order_relaxed)) {
+        const float now = st.flat_look_pitch.load(std::memory_order_relaxed);
+        st.flat_look_pitch.store(
+            FlatLook::Follow(now, st.lock_target_pitch.load(std::memory_order_relaxed), dt),
+            std::memory_order_relaxed);
+    }
 }
 
 // Gamepad / keyboard right stick turns the view (the game's own camera input is disabled
@@ -5065,7 +5174,10 @@ CameraOverride OnCameraTick(float game_pitch, float game_yaw, float game_vfov, b
     }
     st.locked_on.store(lock_on, std::memory_order_relaxed);
     st.pad_pitch_fast = false;
-    if (IsEnabled() && st.driving && !game_orbit_mode && !(lock_on && st.settings.decoupled)) {
+    if (FlatFirstPerson()) {
+        PollFlatLook(dt, st.driving && !game_orbit_mode, lock_on);
+    } else if (IsEnabled() && st.driving && !game_orbit_mode &&
+               !(lock_on && st.settings.decoupled)) {
         if (!IsFreeCamera()) PollPadTurn(dt);
     }
     const float stale_ns = st.settings.camera_stale_ms * 1e6f;
@@ -6580,7 +6692,7 @@ FrameTag OnGpuFrameBoundary(u64 flip, void (*finish_rendering)()) {
     const bool stereo = st.current_frame_immersive && stereo_config.stereo && vfov > 0.0f;
     st.current_draw_shift = (stereo && shift_mode) ? ComputeShift(st.current_eye, vfov) : 0.0f;
     st.current_hud = 0.0f;
-    if (st.current_frame_immersive) {
+    if (st.current_frame_immersive && !FlatFirstPerson()) { // (the flat screen: the game's own HUD)
         // stereo_mode 1 refines the eye when the HUD phase starts (see StereoForDraw).
         st.current_hud = HudValue(stereo && shift_mode ? st.current_eye : -1, vfov);
     }
@@ -7078,12 +7190,14 @@ bool IsLockedOn() {
     return S().locked_on.load(std::memory_order_relaxed) && (IsImmersive() || CinematicActive());
 }
 
-void NoteLockTarget(bool locked, bool have_yaw, float target_yaw, float distance) {
+void NoteLockTarget(bool locked, bool have_yaw, float target_yaw, float distance,
+                    float target_pitch) {
     auto& st = S();
     st.lock_target_locked.store(locked, std::memory_order_relaxed);
     st.lock_target_have.store(locked && have_yaw, std::memory_order_relaxed);
     st.lock_target_yaw.store(target_yaw, std::memory_order_relaxed);
     st.lock_target_dist.store(distance, std::memory_order_relaxed);
+    st.lock_target_pitch.store(target_pitch, std::memory_order_relaxed);
     st.lock_target_ns.store(NowNs(), std::memory_order_release);
 }
 

@@ -32,6 +32,15 @@ inline bool ConfirmedDown(std::span<const Coop::SeamlessSeen> reports, u64 endpo
     });
 }
 
+// The same report, but he says he is up: his last word, a second old at most (they come twice a
+// second; an older one may be from before his death). No fresh word of his: neither.
+inline bool ConfirmedUp(std::span<const Coop::SeamlessSeen> reports, u64 endpoint, s64 admitted, s64 now) {
+    return std::any_of(reports.begin(), reports.end(), [&](const auto& s) {
+        return s.on && !s.dead && ((static_cast<u64>(s.addr) << 16) | s.port) == endpoint &&
+               s.at_ns >= admitted && s.at_ns <= now && now - s.at_ns < 1'000'000'000;
+    });
+}
+
 inline s64 Now() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
                std::chrono::steady_clock::now().time_since_epoch()).count();

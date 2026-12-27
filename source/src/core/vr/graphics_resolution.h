@@ -64,9 +64,13 @@ inline std::string Hex32(uint32_t value, bool bytes = false) {
 // Only values in the audited Kyo-derived 01.00 VR template. No guest instructions are
 // synthesized outside that template, and the caller validates the complete group first.
 inline std::optional<std::string> ResolutionPatchValue(uint32_t address, std::string_view old,
-                                                       Extent output) {
+                                                       Extent output,
+                                                       Extent light_tiles = TemplateLightTiles) {
     const uint32_t ui_height = uint32_t(std::lround(1920. * output.height / output.width));
     const auto mov = [](uint32_t n, uint32_t opcode) { return Hex32((n << 8) | opcode); };
+    // Rounded up: the game counts the tiles by the same rule, and a rounded-down size would leave
+    // a sliver tile at the edge.
+    const auto tile = [](uint32_t size, uint32_t count) { return (size + count - 1) / count; };
     switch (address) {
     case 0x0183A35D:
         return Hex32(std::bit_cast<uint32_t>(float(output.width) / output.height), true);
@@ -95,9 +99,9 @@ inline std::optional<std::string> ResolutionPatchValue(uint32_t address, std::st
     case 0x04CF9AE4:
         return Hex32(std::bit_cast<uint32_t>(540.f / ui_height));
     case 0x02695CB6:
-        return "C783A8780000" + Hex32(output.width / 2, true);
+        return "C783A8780000" + Hex32(tile(output.width, light_tiles.width), true);
     case 0x02695CC0:
-        return "C783AC780000" + Hex32(output.height / 2, true);
+        return "C783AC780000" + Hex32(tile(output.height, light_tiles.height), true);
     case 0x02594AA6: {
         // Two immediate dimensions within the template's display-buffer allocation stub.
         std::string value(old);

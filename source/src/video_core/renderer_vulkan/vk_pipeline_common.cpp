@@ -185,7 +185,9 @@ u32 Pipeline::VrFsBuffers() const {
                 bits |= VrFsDepthPyramid;
                 break;
             case Shader::BufferType::VrShadowEdges:
-                bits |= VrFsShadowEdges;
+                // (One word: declared only, light_shadow_pass.cpp. Such a draw reads no edge.)
+                if (buffer.inline_cbuf.GetSize() > sizeof(u32))
+                    bits |= VrFsShadowEdges;
                 break;
             default:
                 break;
@@ -208,7 +210,7 @@ u32 Pipeline::VrFsBuffers() const {
 static void EyeDrawPaired(std::span<const vk::WriteDescriptorSet> writes,
                           EyeSpecVariants::DrawMask& out) {
     for (const auto& w : writes) {
-        if (w.descriptorType != vk::DescriptorType::eStorageBuffer || !w.pBufferInfo ||
+        if (StereoSetCodec::KindOf(w.descriptorType) != StereoSetCodec::Kind::Buffer || !w.pBufferInfo ||
             w.descriptorCount < 2 || (w.descriptorCount & 1) != 0 ||
             w.dstBinding >= Shader::EyeSpec::MaxBindings) {
             continue;
@@ -475,7 +477,8 @@ void Pipeline::EncodeBound(DescriptorWrites& set_writes, const BufferBarriers& e
     std::array<std::byte, Shader::VrPushData::End> scaled_push;
     const void* push_bytes = &push_data;
     u32 push_size = sizeof(push_data);
-    if (!IsCompute() && NativeStereo::Enabled() && profile.max_push_constant_size >= 136) {
+    if (!IsCompute() && (NativeStereo::Enabled() || profile.one_view_push) &&
+        profile.max_push_constant_size >= 136) {
         static_assert(sizeof(push_data) == Shader::VrPushData::Begin);
         push_size = profile.SupportsVrPushData() ? Shader::VrPushData::End : 136u;
         std::memcpy(scaled_push.data(), &push_data, sizeof(push_data));

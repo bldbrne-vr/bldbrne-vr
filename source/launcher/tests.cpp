@@ -78,6 +78,108 @@ static void WriteParamSfo(const fs::path &path, const std::string &app_version,
     }
     std::ofstream(path, std::ios::binary) << sfo << keys << values;
 }
+// One file-backed ELF load segment, with the original 1.09 fixture's code offset.
+static void WriteGameHeader(std::ostream& out) {
+    const auto put = [&](auto value) { out.write(reinterpret_cast<const char*>(&value), sizeof(value)); };
+    out.write("\x7f" "ELF\x02\x01\x01\x09", 8);
+    out.seekp(16);
+    put(uint16_t{0xfe10}); put(uint16_t{62}); put(uint32_t{1});
+    out.seekp(32);
+    put(uint64_t{64});
+    out.seekp(52);
+    put(uint16_t{64}); put(uint16_t{56}); put(uint16_t{1});
+    out.seekp(64);
+    put(uint32_t{1}); put(uint32_t{5}); put(uint64_t{0x28eb0});
+    out.seekp(96);
+    constexpr uint64_t size = 0x04D29558 - 0x400000 + 4;
+    put(size); put(size);
+}
+static void TestBuildDiagnostics(const fs::path& root, const fs::path& clean) {
+    const auto base = root / "CUSA03173";
+    const auto update = root / "CUSA03173-UPDATE";
+    const auto patch = root / "CUSA03173-patch";
+    const auto exe = base / "eboot.bin";
+    const auto metadata = fs::path("sce_sys") / "param.sfo";
+    fs::create_directories(base / "sce_sys");
+    WriteParamSfo(base / metadata, "01.00");
+    auto rejection = [&]() -> std::string {
+        try {
+            CheckGameBuild(exe);
+        } catch (const std::runtime_error& error) {
+            return error.what();
+        }
+        throw std::runtime_error("unexpectedly accepted an unsupported game");
+    };
+    Check(rejection().find("Cannot read") != std::string::npos, "missing executable");
+    std::ofstream(exe, std::ios::binary) << "abc";
+    const auto short_file = rejection();
+    Check(short_file.find("too short") != std::string::npos &&
+              short_file.find("APP_VER 01.00") != std::string::npos &&
+              short_file.find("3 bytes") != std::string::npos, "short executable details");
+
+    fs::create_directories(patch / "sce_sys");
+    fs::copy_file(clean, patch / "eboot.bin");
+    WriteParamSfo(patch / metadata, "01.09", "CUSA00900");
+    Check(rejection().find("TITLE_ID") != std::string::npos, "reject a different title");
+    WriteParamSfo(patch / metadata, "01.09");
+    Check(CheckGameBuild(exe) == "01.09" && ResolveGameFiles(exe).source == "-patch",
+          "automatically validate the matching patch");
+    const auto archive = root / "CUSA03173-UPDATE.zar";
+    std::ofstream(archive, std::ios::binary).close();
+    Check(CheckGameBuild(exe) == "01.09", "empty archive does not hide a patch");
+    std::ofstream(archive, std::ios::binary) << "opaque";
+    Check(rejection().find(".zar") != std::string::npos, "do not guess through an archive");
+    fs::create_directories(update / "sce_sys");
+    Check(rejection().find("too short") != std::string::npos, "empty update hides patch");
+    fs::rename(patch / "eboot.bin", update / "eboot.bin");
+    WriteParamSfo(update / metadata, "01.09");
+    Check(CheckGameBuild(exe) == "01.09" && fs::file_size(exe) == 3 &&
+              ResolveGameFiles(exe).executable == update / "eboot.bin",
+          "resolve update without writing the base");
+    Check(CheckGameBuild(update / "eboot.bin") == "01.09", "manual update selection");
+    for (const char* area : {"m34_00_00_00", "m35_00_00_00", "m36_00_00_00"}) {
+        fs::create_directories(base / "dvdroot_ps4/map" / area);
+        const auto studio = update / "dvdroot_ps4/map/MapStudio";
+        fs::create_directories(studio);
+        std::ofstream(studio / (std::string(area) + ".msb.dcx")) << "map";
+    }
+    Check(BundledOldHunters(base) && BundledOldHunters(update), "DLC across base and update");
+    const auto mods = root / "CUSA03173-mods";
+    fs::create_directory(mods);
+    std::ofstream(mods / "eboot.bin", std::ios::binary) << "short";
+    Check(rejection().find("-mods/eboot.bin") != std::string::npos, "loose mods override update");
+    fs::remove(mods / "eboot.bin");
+    fs::remove(exe);
+    fs::rename(update / "eboot.bin", exe);
+    Check(CheckGameBuild(exe) == "01.09", "executable and metadata resolve independently");
+    std::ofstream(update / "eboot.bin", std::ios::binary) << "short";
+    Check(rejection().find("-UPDATE/eboot.bin") != std::string::npos, "bad update hides valid base");
+    fs::remove(update / "eboot.bin");
+    fs::remove(update / metadata);
+    Check(CheckGameBuild(exe) == "01.00", "valid merged game keeps selected metadata");
+    // All five old file offsets still match, but the code the loader would map has moved.
+    auto field = [&](std::streamoff at, uint64_t value) {
+        std::fstream file(exe, std::ios::binary | std::ios::in | std::ios::out);
+        file.seekp(at);
+        file.write(reinterpret_cast<const char*>(&value), sizeof(value));
+    };
+    field(72, 0x2000);
+    Throws([&] { CheckGameBuild(exe); }, "unmapped copies of the original bytes do not count");
+    field(72, 0x28eb0);
+    field(32, UINT64_MAX);
+    Throws([&] { CheckGameBuild(exe); }, "invalid program header offset");
+    field(32, 64);
+    auto edit = [&](std::uint32_t address, const char* bytes, std::streamsize size) {
+        std::fstream file(exe, std::ios::binary | std::ios::in | std::ios::out);
+        file.seekp(std::streamoff(0x28eb0) + address - 0x400000);
+        file.write(bytes, size);
+    };
+    edit(0x02434ADA, "\xe9\x9b\x00\x00\x00\x90", 6);
+    Check(rejection().find("known frame limiter") != std::string::npos, "known patch rejected");
+    edit(0x04D29558, "x", 1);
+    Check(rejection().find("does not match") != std::string::npos, "mixed edits stay unknown");
+}
+
 int main() {
     // BBVR_PREPARE_CHECK_DATA=<data folder>: the launch step on a copy of a player's data folder
     // (launcher.json + user/config.json): its DLC status, Prepare's plan and the config it writes.
@@ -256,6 +358,8 @@ int main() {
             Write(patch / module, "patch");
             fs::create_directory(base);
             Throws([&] { CheckGameLibrary(Mods::GameRoot(exe)); }, "-UPDATE hides -patch");
+            Write(root / "CUSA03173-mods.zar", "");
+            Throws([&] { CheckGameLibrary(base); }, "empty archive cannot supply the game library");
             Write(base / module, "base");
             CheckGameLibrary(Mods::GameRoot(exe));
             Write(update / module, "");
@@ -284,10 +388,11 @@ int main() {
             Write(root / "packed.zar", "fixture");
             CheckGameLibrary(root / "packed");
         }
-        // The audited frame-limiter bytes at their file offsets; zeros elsewhere.
+        // The audited frame-limiter bytes at their file offsets.
         const auto limiter_offset = std::streamoff(0x28eb0) + 0x02434ADA - 0x400000;
         {
             std::ofstream eboot(game_folder / "eboot.bin", std::ios::binary);
+            WriteGameHeader(eboot);
             const std::pair<std::uint32_t, std::string> sites[]{
                 {0x02434ADA, "\x0f\x84\x9a\x00\x00\x00"s},
                 {0x02434BAC, "\xe4\x47\x8f\x02"s},
@@ -299,6 +404,7 @@ int main() {
                 eboot.write(bytes.data(), std::streamsize(bytes.size()));
             }
         }
+        TestBuildDiagnostics(root / "build checks", game_folder / "eboot.bin");
         auto poke = [&](char byte) {
             std::fstream eboot(game_folder / "eboot.bin", std::ios::binary | std::ios::in | std::ios::out);
             eboot.seekp(limiter_offset);
@@ -701,12 +807,11 @@ int main() {
                       nv("NVIDIA GeForce RTX 5080", 16) == dlss_q &&
                       nv("NVIDIA GeForce RTX 5070 Ti", 16) == dlss_q &&
                       nv("NVIDIA GeForce RTX 5070", 12) == dlss_q &&
-                      nv("NVIDIA GeForce RTX 4090", 24) == dlss_q &&
-                      nv("NVIDIA GeForce RTX 4080 SUPER", 16) == dlss_q &&
-                      nv("NVIDIA GeForce RTX 4080", 16) == dlss_q,
-                  "RTX 5090 starts with DLSS Ultra Quality, RTX 5070 / 5080 / 4080 / 4090 with DLSS "
-                  "Quality");
-            Check(nv("NVIDIA GeForce RTX 4070 Ti SUPER", 16) == dlss_b &&
+                      nv("NVIDIA GeForce RTX 4090", 24) == dlss_q,
+                  "RTX 5090 starts with DLSS Ultra Quality, RTX 5070 / 5080 / 4090 with DLSS Quality");
+            Check(nv("NVIDIA GeForce RTX 4080 SUPER", 16) == dlss_b &&
+                      nv("NVIDIA GeForce RTX 4080", 16) == dlss_b &&
+                      nv("NVIDIA GeForce RTX 4070 Ti SUPER", 16) == dlss_b &&
                       nv("NVIDIA GeForce RTX 4070 SUPER", 12) == dlss_b &&
                       nv("NVIDIA GeForce RTX 3060", 12) == dlss_b &&
                       nv("NVIDIA GeForce RTX 4060 Ti", 16) == dlss_b &&
@@ -776,13 +881,14 @@ int main() {
                       fov("NVIDIA GeForce RTX 5080", 16, true) == 3 &&
                       fov("NVIDIA GeForce RTX 5070", 12, true) == 3 &&
                       fov("NVIDIA GeForce RTX 4090", 24, true) == 3 &&
-                      fov("NVIDIA GeForce RTX 4080 SUPER", 16, true) == 3 &&
                       fov("AMD Radeon RX 9070 XT", 16, false) == 3 &&
                       fov("AMD Radeon RX 7900 GRE", 16, false) == 3 &&
                       fov("AMD Radeon RX 7800 XT", 16, false) == 3 &&
                       fov("AMD Radeon RX 6800", 16, false) == 3,
                   "a new player's fast card starts on Light foveation");
-            Check(fov("NVIDIA GeForce RTX 4070 Ti SUPER", 16, true) == -1 &&
+            Check(fov("NVIDIA GeForce RTX 4080 SUPER", 16, true) == -1 &&
+                      fov("NVIDIA GeForce RTX 4080", 16, true) == -1 &&
+                      fov("NVIDIA GeForce RTX 4070 Ti SUPER", 16, true) == -1 &&
                       fov("NVIDIA GeForce RTX 3060", 12, true) == -1 &&
                       fov("NVIDIA GeForce RTX 5090 Laptop GPU", 24, true) == -1 &&
                       fov("NVIDIA GeForce RTX 4060", 8, true) == -1 &&
@@ -1135,8 +1241,22 @@ int main() {
             Check(diagnosed && Read(paths.Config()) == config_before,
                   "update alone is diagnosed before writing launch settings");
             Write(base / module, "base");
+            Check(GameExecutable(base) == update / "eboot.bin",
+                  "a base without its own executable can use its complete update");
             Check(!Prepare(split, paths).executable.empty(),
                   "paired update can launch with libc only in the base game");
+            Write(base / "eboot.bin", "base");
+            Check(GameExecutable(base / "eboot.bin") == GameExecutable(base),
+                  "an explicit eboot path can use metadata from the update");
+            Throws([&] { GameExecutable(base / module); }, "other files are never game selections");
+            fs::create_directories(base / "sce_sys");
+            WriteParamSfo(base / "sce_sys/param.sfo", "01.00");
+            split.game = PathText(base);
+            const auto plan = Prepare(split, paths);
+            Check(plan.game_support_info.find(GameSupportInfo(update / "eboot.bin")) == 0 &&
+                      plan.game_support_info.find("APP_VER 01.09") != std::string::npos &&
+                      Read(base / "eboot.bin") == "base",
+                  "launch, SFX and support information use the active sibling update");
         }
         {
             const auto base_game = root/"base game";
@@ -1403,6 +1523,28 @@ int main() {
                           flat_plan.command.find(L"--openxr") == std::wstring::npos,
                       "A flat screen launch starts no headset session and asks for our graphics");
                 LocalFree(args);
+                auto first = flat;
+                first.flat_first_person = true;
+                Check(Prepare(first, paths).command.find(
+                          L"--flat-graphics --flat-first-person --fullscreen true") != std::wstring::npos &&
+                          flat_plan.command.find(L"--flat-first-person") == std::wstring::npos,
+                      "Flat first person asks the game for it, the plain flat screen does not");
+                first.flat_screen = false;
+                Check(Prepare(first, paths).command.find(L"--flat") == std::wstring::npos,
+                      "A headset launch stays a headset launch");
+                // One view: a frame drawn for two eyes is half the frame rate at 4K. The rest of the
+                // renderer's switches stay.
+                for (const auto preset : {StereoPreset::Native, StereoPreset::Dibr}) {
+                    bool native = false;
+                    const auto env = environment(Prepare(flat, paths, preset));
+                    for (const auto &entry : env)
+                        native |= std::wstring_view(entry).starts_with(L"VR_NATIVE_") &&
+                                  !std::wstring_view(entry).starts_with(L"VR_NATIVE_VIEWS=");
+                    Check(!native && env.contains(L"VR_FAST_MUTEX=1"),
+                          "A flat screen launch draws one view, whatever the headset's stereo mode");
+                }
+                Check(environment(Prepare(profile, paths, StereoPreset::Native)).contains(L"VR_NATIVE_STEREO=1"),
+                      "A headset launch keeps native stereo");
                 const auto written = Read(paths.User() / "patches" / "bbvr_patch.xml");
                 Check(PatchFlatScreen(written, true) != written && written.find("Resolution Patch") != std::string::npos,
                       "A flat screen launch leaves the headset's render size patch to the game (it retargets it)");
@@ -1633,7 +1775,11 @@ int main() {
         profile.flat_screen = true;
         profile.Save(paths);
         Check(Profile::Load(paths).flat_screen, "Flat screen persists");
-        profile.flat_screen = false;
+        Check(!Profile::Load(paths).flat_first_person, "Flat first person defaults off");
+        profile.flat_first_person = true;
+        profile.Save(paths);
+        Check(Profile::Load(paths).flat_first_person, "Flat first person persists");
+        profile.flat_screen = profile.flat_first_person = false;
         profile.Save(paths);
         profile.non_aggro = false;
         profile.Save(paths);
@@ -1816,7 +1962,7 @@ int main() {
               "vr_grab_attacks",
               "two_hand_optimized_controls", "two_hand_trigger_hold", "weighted_weapons",
               "riposte_style", "color_contrast", "color_saturation", "color_gamma", "foveation",
-              "frame_overlap", "shadows_far", "water_reflections", "shadows_busy",
+              "frame_overlap", "shadows_far", "water_reflections", "shadows_busy", "skip_hidden",
               "light_shadow_detail", "canted_eyes", "cinematic", "first_person"})
             Check(keys.contains(key), "every in-game VR page setting is offered");
         auto row_of = [](const char *key) {
@@ -2024,7 +2170,7 @@ int main() {
                  {"lamp_travel", "On"}, {"physical_levers", "On"}, {"physical_summon_bell", "On"},
                  {"holster_haptics", "On"}, {"shoulder_vial", "On"}, {"shoulder_switch", "On"},
                  {"aa_mode", "SMAA"}, {"lod_bias", "Performance"}, {"eye_adaptation", "On"},
-                 {"shadows_far", "Reduced"}, {"shadows_busy", "Off"}, {"raised_bricks", "On"}, {"stone_detail", "Off"},
+                 {"shadows_far", "Reduced"}, {"shadows_busy", "Skip hidden"}, {"raised_bricks", "On"}, {"stone_detail", "Off"},
                  {"body_cutaway", "Fade"}, {"tp_view_follows_pitch", "Off"}, {"body_comfort", "Off"},
                  {"height_base", "As the hunter"}, {"body_mode", "Full"}}) {
             const auto row = row_of(key);
@@ -2414,6 +2560,25 @@ int main() {
             fs::create_directories(logs.User() / "cache" / "CUSA03173");
             std::ofstream(logs.User() / "cache" / "CUSA03173" / "profile.bin") << "x";
             Check(ShaderCacheReady(logs), "shader cache found");
+            // Native stereo, Simplified Rendering and the flat screen each build their own.
+            {
+                Profile headset, flat;
+                flat.flat_screen = true;
+                const auto native_kind = ShaderCacheKind(headset, StereoPreset::Native);
+                const auto dibr_kind = ShaderCacheKind(headset, StereoPreset::Dibr);
+                const auto flat_kind = ShaderCacheKind(flat, StereoPreset::Native);
+                Check(flat_kind == ShaderCacheKind(flat, StereoPreset::Dibr) &&
+                          ShaderCacheReady(logs, native_kind) && !ShaderCacheReady(logs, dibr_kind) &&
+                          !ShaderCacheReady(logs, flat_kind),
+                      "the headset's shaders are not the flat screen's");
+                const auto folder = logs.User() / "cache" / ("CUSA03173" + std::string(flat_kind));
+                fs::create_directories(folder);
+                std::ofstream(folder / "profile.bin") << "x";
+                Check(ShaderCacheReady(logs, flat_kind) && !ShaderCacheReady(logs, dibr_kind) &&
+                          ShaderCacheBytes(logs) == 2,
+                      "the flat screen's shaders are found and counted");
+                fs::remove_all(folder);
+            }
             // Clear shader cache: the game folders' shaders only, and all or nothing.
             const auto cache = logs.User() / "cache";
             std::ofstream(cache / "CUSA03173" / "0x1_0.spv") << "12345";

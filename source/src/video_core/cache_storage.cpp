@@ -12,11 +12,15 @@
 #include "common/polyfill_thread.h"
 #include "common/thread.h"
 #include "core/emulator_settings.h"
+#include "core/vr/shader_cache_name.h"
+#include "core/vr/vr_session.h"
 
 #include "video_core/cache_pack.h"
 #include "video_core/cache_storage.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+
+#include "video_core/native_stereo/native_stereo.h"
 
 #include <miniz.h>
 
@@ -400,14 +404,16 @@ void DataBase::Open() {
         return;
     }
 
-    const auto& game_info = Common::ElfInfo::Instance();
+    // Each kind of session (native stereo, DIBR, the flat screen) has its own folder.
+    std::string folder{Common::ElfInfo::Instance().GameSerial()};
+    folder += VR::ShaderCacheName::Suffix(NativeStereo::Enabled(), VR::HasHeadset());
 
     using namespace Common::FS;
     if (EmulatorSettings.IsPipelineCacheArchived()) {
         mz_zip_zero_struct(&zip_ar);
 
         cache_path = GetUserPath(PathType::CacheDir) /
-                     std::filesystem::path{game_info.GameSerial()}.replace_extension(".zip");
+                     std::filesystem::path{folder}.replace_extension(".zip");
 
         if (!mz_zip_reader_init_file(&zip_ar, cache_path.string().c_str(),
                                      MZ_ZIP_FLAG_READ_ALLOW_WRITING) ||
@@ -433,7 +439,7 @@ void DataBase::Open() {
             if (requested.is_absolute()) cache_root = requested;
         }
 #endif
-        cache_path = cache_root / game_info.GameSerial();
+        cache_path = cache_root / folder;
         if (!Common::PrepareShaderCacheDirectory(cache_path)) {
             LOG_BENCHMARK_WARNING(Render, "Pipeline cache directory unavailable; this session uses memory only");
             RENDER_DIAGNOSTIC_ONCE("Shader disk cache directory unavailable: {}", cache_path.string());

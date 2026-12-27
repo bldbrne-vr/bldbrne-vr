@@ -891,7 +891,8 @@ struct Window {
     bool committed{false}; // through the swing gate (an onset window until then)
     // Committed by its blade's contact alone, the swing gate not having called it a swing (yet). A
     // quick lean carries the weapon along and opens such a window (2026-12-21: about one quick
-    // dodge in three); its touch hits, but is no strike of the hunter's (BlocksLean).
+    // dodge in three). Touch alone doesn't block starting a lean (BlocksLean).
+    // Confirmed damage can still shorten an active lean via the melee event.
     bool touched{false};
     bool aborted{false};   // closed without committing: no stamina for it unless it hit
     bool interrupted{false}; // a context reset or swings disabled, even if already committed
@@ -908,6 +909,9 @@ struct Window {
     float tip_peak{0.0f};       // the window's peak so far
     float hand_peak{0.0f};      // m/s: the weapon hand's peak (head-relative) so far
     bool hand_tracking_lost{false}; // incomplete evidence for the weak-arm penalty
+    bool independent_hand{false}; // the hand alone reached OwnSpeed, or its tracking was lost
+    bool head_led{false};         // head supplied most of the opposing motion during this stroke
+    bool balancing{false};        // a light stroke carried by a lean, for dodge protection only
     float force_peak{0.0f};     // m/s: ... of its whole stroke so far, for its heavy (HitIsLight)
     // m/s: armed by the trigger as a heavy, the hand speed it still takes (TrackerInput::
     // armed_speed; 0: none). Its verdict is open until the hand has had that speed (then a
@@ -993,6 +997,46 @@ public:
     const Window& Current() const {
         return w;
     }
+
+    // A swing can start on the frame of the early lean, before the presenter
+    // grants it. Include that undecided stroke, never a previous paid attack.
+    std::uint32_t BeforeLean() const {
+        return w.open && !w.committed && !w.hit ? w.serial - 1u : w.serial;
+    }
+
+    // Called after Step for each hand. A sideways lean and a modest counter-motion can
+    // add up to a real commit in head space. Only change whether it cuts protection.
+    // Remember that verdict through the slow tail, or the next frame cuts it anyway.
+    bool StrikeBlocksLean(const TrackerOutput& out, const TrackerInput& in, V3 hand,
+                          bool leaning) {
+        if (!w.open && !out.committed) return false;
+        if (w.committed && !out.committed && !w.balancing) return out.BlocksLean(w);
+
+        constexpr float limit = SwingDetector::OwnSpeed;
+        const float speed2 = Dot(hand, hand);
+        if (!in.hand_tracked || !(speed2 < limit * limit)) w.independent_hand = true;
+        if ((!w.committed || (out.committed && in.fired)) && leaning && !w.independent_hand &&
+            in.hand_speed >= SwingDetector::FireSpeed) {
+            const V3 head = hand - in.hand_v;
+            const float opposed = -(hand.x * head.x + hand.z * head.z);
+            const float horizontal2 = head.x * head.x + head.z * head.z;
+            // The head may have slowed by the commit. It must have led this
+            // stroke, and the hand must still be moving against it now.
+            const bool against = opposed > 0.f && opposed * opposed >= 0.5f * horizontal2 * speed2;
+            constexpr float min_hand = SwingDetector::WorldFrac * SwingDetector::FireSpeed;
+            w.head_led |= against && horizontal2 >= speed2 && speed2 >= min_hand * min_hand;
+            if (out.committed) w.balancing = against && w.head_led;
+        }
+        if (w.balancing &&
+            (w.independent_hand || w.hand_tracking_lost || w.hit || w.heavy_hit ||
+             w.kind != MoveKind::Light || w.cocked || w.armed || w.powered || w.flick ||
+             w.rakuyo_rear || in.trigger || w.hand_peak >= StabSpeed || w.force_peak >= StabSpeed ||
+             w.arc_peak >= 45.0f * Deg)) {
+            w.balancing = false;
+        }
+        return !w.balancing && out.BlocksLean(w);
+    }
+
     std::uint32_t PreviousCompletedStroke() const {
         return previous_completed;
     }

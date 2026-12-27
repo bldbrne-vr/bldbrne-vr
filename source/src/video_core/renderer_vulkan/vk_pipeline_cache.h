@@ -93,6 +93,10 @@ struct Program {
         // first permutation's descriptor layout: a texture's descriptor read as a buffer's, a GPU
         // fault (2026-11-13, the headset's title-to-world crash). SameResources decides.
         std::shared_ptr<Shader::Info> info;
+        // What the preparation workers take `info` from, as the program's below (null: not
+        // published yet, or no own resources).
+        std::unique_ptr<const Shader::Info> prep_template;
+        std::optional<std::vector<ScratchDraw::SrtReadStep>> prep_walk;
     };
     static constexpr size_t MaxPermutations = 8;
     using ModuleList = boost::container::small_vector<Module, MaxPermutations>;
@@ -200,6 +204,10 @@ struct PipelineSelection {
     std::optional<u64> prepared_vertex_hash;
     // Preparation workers only: their camera (null: VR::DrawFrameRecord, as before).
     const VR::CameraRecord* camera{};
+    // A selection on the recording thread (PipelineCache::LateSelection): the key of the pipeline
+    // the command processor chose for this draw, and whether it had to be given up.
+    const GraphicsPipelineKey* late_base{};
+    bool stale{};
 
     void SetOutputs(Shader::Stage stage, Shader::LogicalStage logical, const ShaderOutputs& outputs) {
         if (logical == Shader::LogicalStage::Vertex) {
@@ -234,6 +242,7 @@ struct PrepWorker {
         explicit Inputs(const Shader::Info& source) : info(source) {}
     };
     std::unordered_map<const Shader::Info*, Inputs> inputs;
+    std::vector<u32> first_read; // PrepareProgramLocked: the tables the permutation came from
 };
 struct PrepProgramResult {
     u64 hash{};
@@ -424,6 +433,9 @@ public:
     const GraphicsPipeline* GetGraphicsPipeline(u32 view_mask, bool may_skip = false) {
         return SelectGraphicsPipeline(view_mask, may_skip ? AsyncWait::MaySkip : AsyncWait::Wait);
     }
+    // The recording thread's draw with another view mask than `base`, the pipeline it came with.
+    // Null: its tables are gone (LateSelection), the draw is left out.
+    const GraphicsPipeline* ReselectGraphicsPipeline(const GraphicsPipeline* base, u32 view_mask);
     // Stage A's draws, under the selection lock: GetGraphicsPipeline, with FAST_CPU_VIEW_PREDICT
     // (native stereo, `view_mask` 3) the mask PredictViewMask gives this draw's registers and its
     // fragment program (3 while that program was never translated and a colour target is bound).
@@ -534,12 +546,14 @@ public:
     // pipeline layout pushes VrPushData::End bytes and each draw pushes its projection, light
     // tiles, cut radii and motion buffers, which the shader permutations no longer bake in.
     bool UsesVrPushData() const;
+    // The cut radii come with the draw: native stereo's, and the flat screen's (one_view_push).
+    bool PushesVrCut() const;
     // The vr_cut value a cut variant is built and kept with: the cut itself, or with VrPushData
     // only its flag (one variant serves every radius).
     u32 VrCutVariant(u32 cut) const {
         if (Shader::VrCut::IsHone(cut)) return cut & 0xffffu;
         if (cut == Shader::VrCut::BladeMouth || Shader::VrCut::MonocularEye(cut) >= 0) return cut;
-        return cut != 0 && UsesVrPushData() ? 1u : cut;
+        return cut != 0 && PushesVrCut() ? 1u : cut;
     }
     // The vr_motion a motion variant is built and kept with: the motion buffers' addresses too,
     // or with VrPushData only its flag (one variant serves every allocation; the draw pushes
@@ -658,6 +672,45 @@ private:
     // A VR variant's pipeline still compiling (AsyncWait::Never): its job's state, the job kept
     // alive by it, so a later draw asks that alone instead of selecting the variant again.
     using AsyncInFlight = std::shared_ptr<const std::atomic<u32>>;
+    // A pipeline chosen on the recording thread, for a draw the command processor read long ago (a
+    // VR variant of its pipeline, another view mask). The game writes its descriptor tables into a
+    // ring of ~190 KB, used again after some 330 draws, and since FAST_CPU_CE_READS (2026-12-26)
+    // the command processor hardly ever waits before it does: what lies there now may belong to
+    // another draw. So a program whose tables the packet does not carry (a permutation with its
+    // own resources: the packet has that one's) takes its permutation from the one the draw came
+    // with, and nothing is translated, or bound, from tables that are no longer the draw's: the
+    // selection is `stale`, its caller goes on without it and asks again with a later draw.
+    // Costs nothing where nothing is chosen late. VR_LATE_SELECT=0: from the tables, as before;
+    // 'v': both ways while the tables hold, compared.
+    class LateSelection {
+    public:
+        LateSelection(PipelineSelection& selection_, const GraphicsPipeline* base)
+            : selection{selection_}, before{selection_.late_base} {
+            selection.late_base = On() && !ScratchDraw::active_inputs.empty() && base
+                                      ? &base->GetGraphicsKey()
+                                      : nullptr;
+        }
+        ~LateSelection() {
+            selection.late_base = before;
+        }
+        LateSelection(const LateSelection&) = delete;
+        LateSelection& operator=(const LateSelection&) = delete;
+        static bool On();
+
+    private:
+        PipelineSelection& selection;
+        const GraphicsPipelineKey* before;
+    };
+    // The guest's tables still hold what this draw's packet carries of them.
+    bool DrawTablesHeld();
+    std::vector<u32> held_tables; // DrawTablesHeld
+    enum LateCount : u32 { LateFromBase, LateStale, LateChecked, LateWrong, LateCounts };
+    std::array<u64, LateCounts> late_counts{};
+    void NoteLateSelection(LateCount what);
+    void VerifyLateSelection(Program& program, const Shader::ShaderParams& params,
+                             const Shader::RuntimeInfo& runtime_info,
+                             const Shader::Backend::Bindings& binding,
+                             const Shader::StageSpecialization& taken);
     // GetGraphicsPipeline; `in_flight` (optional) is set when AsyncWait::Never returned null for
     // a pipeline still compiling.
     const GraphicsPipeline* SelectGraphicsPipeline(u32 view_mask, AsyncWait wait,

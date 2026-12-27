@@ -8,6 +8,12 @@
 #include <algorithm>
 
 namespace Launcher::Benchmark {
+bool MatchesScanResolution(const Json &hardware, const Headset &current) {
+    // Above 100%, a lower swapchain limit can clamp the output even at the same eye size.
+    return hardware.at("eye_width") == current.width && hardware.at("eye_height") == current.height &&
+           hardware.at("max_eye_width") == current.max_width && hardware.at("max_eye_height") == current.max_height;
+}
+
 Profile AppliedProfile(Profile profile, const Candidate &candidate, int target_hz) {
     profile.stereo =
         candidate.stereo == StereoPreset::Native ? StereoChoice::Native : StereoChoice::Dibr;
@@ -86,6 +92,8 @@ std::vector<AppliedSetting> AppliedSettings(const Profile &before, const std::st
         if (edit.key == "upscale_focus")
             add("Foveated upscale", ShownChoice(edit.key, edit.value),
                 ShownChoice(edit.key, old));
+        else if (edit.key == "foveation")
+            add("Foveated rendering", ShownChoice(edit.key, edit.value), ShownChoice(edit.key, old));
         // The preset's own model, named only when a pinned one is replaced.
         else if (edit.key == "dlss_model" && old && !SameValue(*old, *edit.value))
             add("DLSS model", "The preset's own", *old);

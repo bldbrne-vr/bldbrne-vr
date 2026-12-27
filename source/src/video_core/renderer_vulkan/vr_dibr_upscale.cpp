@@ -504,6 +504,7 @@ VrDibrUpscale::Output VrDibrUpscale::Record(VideoCore::Image& color, VideoCore::
     s.previous_jitter = j;
     s.previous_facts = facts;
     VR::NoteTaaResolve(input.width, input.height, true);
+    DibrUpscale::reconstructed.fetch_add(1, std::memory_order_relaxed);
     VR::Graphics::PublishStatus(config, VR::Graphics::RunState::Active, {input.width, input.height},
                                 {output.width, output.height});
     if (!s.logged || ++s.resolved % 600 == 0) {

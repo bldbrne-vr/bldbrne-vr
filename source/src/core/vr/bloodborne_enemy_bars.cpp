@@ -264,6 +264,13 @@ void PS4_SYSV_ABI OnBossTag(u8* tag) {
     if (tag == nullptr) {
         return;
     }
+    if (VR::FlatFirstPerson()) { // (a screen: the bar stays at the bottom, where the game has it)
+        g_boss_seen_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count(),
+                             std::memory_order_relaxed);
+        return;
+    }
     alignas(16) u8 value[0x40]{};
     const auto get = Hook::Read<GetValueFn>(Hook::Read<u8*>(tag));
     get(value, tag);

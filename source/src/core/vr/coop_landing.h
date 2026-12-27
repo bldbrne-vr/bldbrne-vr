@@ -3,8 +3,12 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <span>
 
 namespace VR::CoopLanding {
 
@@ -43,6 +47,24 @@ constexpr bool InteractionMarker(int model, int npc) {
 
 using Position = std::array<float, 4>;
 
+// While a disconnected player's seat is reserved, all four guest seats
+// can appear occupied. We cannot tell which side is free from IDs alone.
+inline constexpr unsigned ReservedSeatOrder = 4;
+
+// Seats 2..4 get the first three orders. A returning guest can occupy seat 5.
+// Give that guest a vacant guest order, leaving the common fallback side free.
+// Use the room roster even before remote bodies are visible at the destination.
+constexpr unsigned OrderFor(unsigned member, std::span<const std::uint16_t> partners) {
+    if (member == 5) {
+        for (unsigned seat = 2; seat <= 4; ++seat) {
+            if (std::find(partners.begin(), partners.end(), seat) == partners.end())
+                return seat - 2;
+        }
+        return ReservedSeatOrder;
+    }
+    return (member + 2u) % 4u;
+}
+
 // Only a native map load can supply missing ground. Never warp the live
 // hunter onto an unverified position, even on the final attempt.
 enum class Fallback { Wait, Load, Host };
@@ -64,25 +86,33 @@ constexpr bool Overlap(const Position& a, const Position& b) {
 // For a fall revive or Regroup. Probe from the partner outwards, keeping the
 // landing on their side of walls and requiring support around both feet.
 template <class Floor, class Clear>
-bool Find(Position& pos, Floor floor, Clear clear, const Position* occupied = nullptr,
-          bool reverse = false, bool travel = false) {
+bool Find(Position& pos, Floor floor, Clear clear, std::span<const Position> occupied = {},
+          unsigned order = 0, bool travel = false) {
     const float x = pos[0], y = pos[1], z = pos[2];
-    // Opposite search orders keep simultaneous arrivals apart even if a
-    // wall blocks one or two directions before the guests see each other.
+    // Different search orders keep simultaneous arrivals apart before the
+    // guests see each other: each of the four begins on a side of its own, and
+    // the three guests share their second choice, the side none begins on. So
+    // one blocked side never puts two of them on one spot. (Two blocked sides
+    // can. The position check after the arrival moves one of them.)
+    constexpr unsigned orders[4][4] = {{0, 2, 1, 3}, {3, 2, 1, 0}, {1, 2, 0, 3}, {2, 1, 3, 0}};
     constexpr int dirs[][2] = {{1, 0}, {0, 1}, {0, -1}, {-1, 0}};
-    // A lamp can block the four direct approaches. For a map load only,
-    // try the corners last, with the same path, headroom and footing checks.
+    // Travel also allows diagonal positions, with the same clearances as the sides.
     constexpr int corners[][2] = {{1, -1}, {1, 1}, {-1, 1}, {-1, -1}};
-    // A narrow landing can support both feet closer to the anchor. Keep
-    // the usual positions first and never enter the 80 cm overlap radius.
+    // If the missing guest still holds a seat, try the normal travel corners
+    // before the sides. Keep both closer passes and manual regroup unchanged.
+    const bool corners_first = travel && order == ReservedSeatOrder;
+    const auto& directions = orders[order == ReservedSeatOrder ? 3 : order % 4];
     for (unsigned i = 0; i < (travel ? 16u : 4u); ++i) {
-        const auto& choices = i % 8 < 4 ? dirs : corners;
-        const auto& d = choices[reverse ? 3 - i % 4 : i % 4];
+        const bool use_corner = (corners_first && i < 8) ? i < 4 : i % 8 >= 4;
+        const auto& choices = use_corner ? corners : dirs;
+        const auto& d = choices[directions[i % 4]];
         const float offset = i < 8 ? 1.15f : (i < 12 ? 0.85f : 0.60f);
         const float px = x + offset * d[0], pz = z + offset * d[1];
         float ground{};
         if (!floor(px, y, pz, ground) || !(std::abs(ground - y) <= 0.4f) ||
-            (occupied && Overlap({px, ground, pz, 1.f}, *occupied)) || !clear(px, ground, pz)) {
+            std::any_of(occupied.begin(), occupied.end(),
+                        [&](const Position& other) { return Overlap({px, ground, pz, 1.f}, other); }) ||
+            !clear(px, ground, pz)) {
             continue;
         }
         bool supported = true;
@@ -102,12 +132,18 @@ bool Find(Position& pos, Floor floor, Clear clear, const Position* occupied = nu
     return false;
 }
 
-// Retry the other living hunter only when the first has no safe space.
-template <class Hunter, class Check>
-bool BesidePartner(Hunter& result, const std::array<Hunter, 2>& partners, unsigned count, Check check) {
-    for (unsigned i = 0; i < count && i < partners.size(); ++i) {
+// Retry the other living hunters only when the first has no safe space.
+template <class Hunter, std::size_t N, class Check>
+bool BesidePartner(Hunter& result, const std::array<Hunter, N>& partners, unsigned count, Check check) {
+    count = std::min<unsigned>(count, N);
+    for (unsigned i = 0; i < count; ++i) {
         auto candidate = partners[i];
-        if (check(candidate.pos, count > 1 ? &partners[1 - i].pos : nullptr)) {
+        std::array<Position, N> others{};
+        unsigned n = 0;
+        for (unsigned j = 0; j < count; ++j)
+            if (j != i)
+                others[n++] = partners[j].pos;
+        if (check(candidate.pos, std::span<const Position>(others).first(n))) {
             result = candidate;
             return true;
         }

@@ -137,18 +137,23 @@ public:
         if constexpr (enable)
             FastRender::WaitHostCopies(FastRender::CopyWait::Protection, dirty_addr, size);
         RegionBits& bits = GetRegionBits<type>();
+        // The bits first, their epoch after them (its increment publishes them), the protection
+        // last: whoever read the epoch and then found the pages clean, without the lock, holds
+        // either an epoch this one moves past or the pages' clean contents (mesh_binds.h).
         if constexpr (type == Type::GPU && enable) {
             // A GPU write marked again on pages already marked changes nothing (perf_copy_memo).
-            if (RegionBits(~bits, start_page, end_page).Any()) {
+            const bool marks = RegionBits(~bits, start_page, end_page).Any();
+            bits.SetRange(start_page, end_page);
+            if (marks) {
                 BumpEpochs(start_page, end_page);
             }
         } else {
+            if constexpr (enable) {
+                bits.SetRange(start_page, end_page);
+            } else {
+                bits.UnsetRange(start_page, end_page);
+            }
             BumpEpochs(start_page, end_page);
-        }
-        if constexpr (enable) {
-            bits.SetRange(start_page, end_page);
-        } else {
-            bits.UnsetRange(start_page, end_page);
         }
         if constexpr (type == Type::CPU) {
             UpdateProtection<!enable, false>();
@@ -193,8 +198,8 @@ public:
         FastRender::WaitHostCopies(FastRender::CopyWait::Protection,
                                    cpu_addr + start_page * TRACKER_BYTES_PER_PAGE,
                                    (end_page - start_page) * TRACKER_BYTES_PER_PAGE);
+        cpu |= add; // (then the epoch, as ChangeRegionState)
         BumpEpochs(start_page, end_page); // perf_copy_memo: these pages changed their CPU state
-        cpu |= add;
         UpdateProtection<false, false>();
     }
 

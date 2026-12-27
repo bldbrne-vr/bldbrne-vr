@@ -16,6 +16,7 @@
 #include "core/vr/melee_settings.h"
 #include "core/vr/mirror_world.h"
 #include "core/vr/native_views.h"
+#include "core/vr/shader_cache_name.h"
 #include "core/vr/quick_settings.h"
 #include "core/vr/soft_save_paths.h"
 #include "core/vr/trick_weapons.h"
@@ -197,9 +198,7 @@ fs::path NormalizeSaveHome(const fs::path &path) {
                                  "rather than an individual save.");
     return full;
 }
-// A PKG chosen as the game, or the folder it sits in (its own entries only, at most 64, the
-// answer kept for that path: this runs every frame), gets told what the launcher needs instead
-// (2026-10-26, the user). The launcher never unpacks a PKG: that needs decryption keys.
+// Keep the PKG hint bounded to the selected folder and cache it between setup checks.
 static bool PkgInstead(const fs::path &path) {
     const auto is_pkg = [](const fs::path &p) {
         return _wcsicmp(p.extension().c_str(), L".pkg") == 0;
@@ -223,8 +222,20 @@ static bool PkgInstead(const fs::path &path) {
     return found;
 }
 fs::path GameExecutable(const fs::path &path) {
-    const auto exe = fs::is_directory(path) ? path / "eboot.bin" : path;
-    if (!fs::is_regular_file(exe) || _wcsicmp(exe.filename().c_str(), L"eboot.bin") != 0) {
+    const bool folder = fs::is_directory(path);
+    const auto exe = folder ? path / "eboot.bin" : path;
+    // A selected base or update can be incomplete on its own. Use an existing
+    // launch argument within the same mount, never a missing file on the CLI.
+    const bool present = _wcsicmp(exe.filename().c_str(), L"eboot.bin") == 0 &&
+                         fs::is_regular_file(exe);
+    const bool metadata = present && fs::is_regular_file(exe.parent_path() / "sce_sys" / "param.sfo");
+    if (!metadata && (folder || present)) {
+        const auto files = ResolveGameFiles(exe);
+        if (fs::is_regular_file(files.executable) && fs::is_regular_file(files.metadata) &&
+            Mods::GameRoot(files.executable) == Mods::GameRoot(exe))
+            return files.executable;
+    }
+    if (!present) {
         if (!path.empty() && PkgInstead(path))
             throw std::runtime_error(
                 "That is a PKG file (or the folder it is in), not the game itself. Choose the "
@@ -232,7 +243,7 @@ fs::path GameExecutable(const fs::path &path) {
                 "Extract the PKG with a separate tool first, then choose that folder.");
         throw std::runtime_error("Choose the game folder containing eboot.bin.");
     }
-    if (!fs::is_regular_file(exe.parent_path() / "sce_sys" / "param.sfo"))
+    if (!metadata)
         throw std::runtime_error("The game folder is missing sce_sys / param.sfo.");
     return exe;
 }
@@ -326,22 +337,32 @@ std::string FileSha256(const fs::path &path) {
     return out;
 }
 std::string GameSupportInfo(const fs::path &eboot) {
+    const auto files = ResolveGameFiles(eboot);
     std::string out = "Game metadata";
     for (const auto *key : {"TITLE_ID", "APP_VER", "VERSION"}) {
         std::optional<std::string> value;
         try {
-            value = SfoText(eboot.parent_path() / "sce_sys" / "param.sfo", key);
+            value = SfoText(files.metadata, key);
         } catch (const std::exception &) {
         }
         out += " " + std::string(key) + " " + value.value_or("unavailable");
     }
     std::string hash = "unavailable";
     try {
-        hash = FileSha256(eboot);
+        hash = FileSha256(files.executable);
     } catch (const std::exception &) {
     }
     return out + "\nGame eboot.bin SHA-256 " + hash + "\n";
 }
+static bool ArgumentFitsCodePage(const std::wstring& text) {
+    if (GetACP() == CP_UTF8)
+        return true;
+    BOOL lossy = FALSE;
+    const int size = WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS, text.c_str(), -1,
+                                         nullptr, 0, nullptr, &lossy);
+    return size > 0 && !lossy;
+}
+
 std::wstring ArgumentPath(const fs::path &path) {
     const auto &text = path.native();
     if (std::all_of(text.begin(), text.end(), [](wchar_t c) { return c < 128; }))
@@ -354,10 +375,7 @@ std::wstring ArgumentPath(const fs::path &path) {
                                            [](wchar_t c) { return c < 128; }))
         return short_name;
     // Still fine when the system code page holds every character.
-    BOOL lossy = FALSE;
-    WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS, text.c_str(), int(text.size()), nullptr, 0,
-                        nullptr, &lossy);
-    if (!lossy)
+    if (ArgumentFitsCodePage(text))
         return text;
     throw std::runtime_error("The game cannot open " + PathText(path) +
                              ": its name has characters Windows passes on as '?'. Move it to a "
@@ -374,7 +392,7 @@ void CheckGameLibrary(const fs::path &game_root) {
         layer += suffix;
         if (!fs::is_directory(layer)) {
             layer += L".zar";
-            if (fs::is_regular_file(layer))
+            if (fs::is_regular_file(layer) && fs::file_size(layer) != 0)
                 return;
             continue;
         }
@@ -393,16 +411,33 @@ void CheckGameLibrary(const fs::path &game_root) {
     throw std::runtime_error("Bloodborne needs sce_module/libc.prx. Select a complete 1.09 game "
                              "folder in Setup. For a separate update, put the base and update "
                              "folders side by side (for example CUSA03173 and CUSA03173-UPDATE) "
-                             "and select the update folder.");
+                             "and select the base folder.");
 }
 std::wstring GameArgumentPath(const fs::path &game) {
-    // Shortening the whole path can turn CUSAxxxxx-UPDATE into CUSAxx~1,
-    // hiding the sibling base game from the runtime. Keep ASCII game names intact.
+    // A short name for the game folder can hide sibling overlays. Preserve its
+    // spelling whenever Windows can pass it to the runtime without conversion loss.
     const auto folder = game.parent_path();
     const auto name = folder.filename().native();
-    if (!name.empty() && std::all_of(name.begin(), name.end(), [](wchar_t c) { return c < 128; }))
+    if (!name.empty() && ArgumentFitsCodePage(name))
         return (fs::path(ArgumentPath(folder.parent_path())) / name / game.filename()).native();
-    return ArgumentPath(game);
+    const fs::path argument = ArgumentPath(game);
+    if (argument.parent_path().filename() != folder.filename()) {
+        const auto original = Mods::GameRoot(game);
+        const auto passed = Mods::GameRoot(argument);
+        bool same = fs::equivalent(original, passed);
+        for (const auto* suffix : {L"-mods", L"-UPDATE", L"-patch", L"-mods.zar", L"-UPDATE.zar", L"-patch.zar"}) {
+            auto a = original, b = passed;
+            a += suffix;
+            b += suffix;
+            const bool left = fs::exists(a), right = fs::exists(b);
+            if (left != right || (left && !fs::equivalent(a, b)))
+                same = false;
+        }
+        if (!same)
+            throw std::runtime_error("Windows short names hide your game or update folder. "
+                                     "Move it to a folder with a plain English name and keep the folders together.");
+    }
+    return argument.native();
 }
 fs::path ExecutableDirectory() {
     std::wstring path(32768, L'\0');
@@ -496,6 +531,7 @@ Profile Profile::Load(const Paths &paths) {
         out.intel_sfx_workaround = json.value("intel_sfx_workaround", true);
         out.non_aggro = json.value("non_aggro", false);
         out.flat_screen = json.value("flat_screen", false);
+        out.flat_first_person = json.value("flat_first_person", false);
         out.free_camera = json.value("free_camera", false);
         out.headset = json.value("headset", "");
         if(!ValidGameRefreshHz(out.refresh_hz))out.refresh_hz=90;
@@ -539,6 +575,7 @@ void Profile::Save(const Paths &paths) const {
                                 {"intel_sfx_workaround", intel_sfx_workaround},
                                 {"non_aggro", non_aggro},
                                 {"flat_screen", flat_screen},
+                                {"flat_first_person", flat_first_person},
                                 {"free_camera", free_camera},
                                 {"headset", headset},
                                 {"stereo", stereo == StereoChoice::Dibr ? "dibr"
@@ -567,7 +604,7 @@ void Profile::Save(const Paths &paths) const {
 // complete; they never prove the DLC for another edition.
 DlcStatus ResolveDlc(const Paths& paths, const Profile& profile) {
     const auto game = fs::absolute(GameExecutable(Path(profile.game))).parent_path();
-    const auto title = SfoText(game / "sce_sys" / "param.sfo", "TITLE_ID");
+    const auto title = SfoText(ResolveGameFiles(game / "eboot.bin").metadata, "TITLE_ID");
     if (!title || !Common::Addons::TitleId(*title))
         return {{}, "Cannot detect DLC: the game's TITLE_ID is missing or invalid.", false};
     fs::path configured;
@@ -1012,15 +1049,20 @@ std::vector<std::string> LogProblems(const Paths &paths, size_t max) {
         out.push_back(std::move(line));
     return out;
 }
-bool ShaderCacheReady(const Paths &paths) {
+bool ShaderCacheReady(const Paths &paths, std::optional<std::string_view> kind) {
     std::error_code error;
     for (const auto &entry : fs::directory_iterator(paths.User() / "cache", error))
-        if (entry.is_directory(error) && IsFile(entry.path() / "profile.bin"))
+        if (entry.is_directory(error) && IsFile(entry.path() / "profile.bin") &&
+            (!kind || VR::ShaderCacheName::IsFolder(entry.path().filename().string(), *kind)))
             return true;
     return false;
 }
-// A game's folder of compiled shaders: named by its title ID (CUSA03173), or holding the cache's
-// own profile.bin. The cache folder's other tenants (red-zone, zar_meta, vr-dlss) are not shaders
+std::string_view ShaderCacheKind(const Profile &profile, StereoPreset preset) {
+    return VR::ShaderCacheName::Suffix(preset == StereoPreset::Native && !profile.flat_screen,
+                                       !profile.flat_screen);
+}
+// A game's folder of compiled shaders: named by its title ID (CUSA03173, CUSA03173-flat: core/vr/
+// shader_cache_name.h), or holding the cache's own profile.bin. The cache folder's other tenants (red-zone, zar_meta, vr-dlss) are not shaders
 // and stay.
 static std::vector<fs::path> ShaderCacheFolders(const Paths &paths) {
     std::vector<fs::path> out;
@@ -1028,13 +1070,7 @@ static std::vector<fs::path> ShaderCacheFolders(const Paths &paths) {
     for (const auto &entry : fs::directory_iterator(paths.User() / "cache", error)) {
         if (!entry.is_directory(error))
             continue;
-        const auto name = entry.path().filename().string();
-        const bool title = name.size() == 9 &&
-            std::all_of(name.begin(), name.begin() + 4,
-                        [](unsigned char c) { return c >= 'A' && c <= 'Z'; }) &&
-            std::all_of(name.begin() + 4, name.end(),
-                        [](unsigned char c) { return c >= '0' && c <= '9'; });
-        if (title || IsFile(entry.path() / "profile.bin"))
+        if (VR::ShaderCacheName::IsFolder(entry.path().filename().string()) || IsFile(entry.path() / "profile.bin"))
             out.push_back(entry.path());
     }
     return out;
@@ -1480,12 +1516,13 @@ LaunchPlan Prepare(const Profile &profile, const Paths &paths, StereoPreset pres
     Mods::CheckForLaunch(Mods::GameRoot(game), runtime, bypass_mods);
     const auto home = NormalizeSaveHome(Path(profile.saves));
     const auto patch = PatchFile(runtime);
-    const auto version = CheckGameBuild(game);
     const auto game_argument = GameArgumentPath(game);
+    const auto files = ResolveGameFiles(game_argument);
+    const auto version = CheckGameBuild(files);
     // The runtime finds its sibling folders from the argument it actually receives.
     CheckGameLibrary(Mods::GameRoot(game_argument));
     auto launch_patch = PatchForVersion(Read(patch), version);
-    launch_patch = PatchIntelSfx(launch_patch, game, profile.intel_sfx_workaround);
+    launch_patch = PatchIntelSfx(launch_patch, files.executable, profile.intel_sfx_workaround);
     // Free camera brings its own non-aggro while it is on (bloodborne_camera.cpp): the patch is
     // only the player's own Non-aggro mode, so Y in a free camera launch gives aggro back.
     launch_patch = PatchNonAggro(launch_patch, profile.non_aggro);
@@ -1531,7 +1568,9 @@ LaunchPlan Prepare(const Profile &profile, const Paths &paths, StereoPreset pres
     // FPS + both eyes view starts fullscreen); the light 30 fps view stays in a window.
     // The flat screen: no headset session, the VR build's graphics, the game in its own fullscreen.
     plan.command = Quote(runtime_argument) +
-                   (profile.flat_screen ? L" --flat-graphics --fullscreen true"
+                   (profile.flat_screen ? std::wstring(L" --flat-graphics") +
+                                              (profile.flat_first_person ? L" --flat-first-person" : L"") +
+                                              L" --fullscreen true"
                                         : std::wstring(L" --openxr --fullscreen ") +
                                               (profile.stream_mirror ? L"true" : L"false")) +
                    L" -p bbvr_patch.xml --game " + Quote(game_argument);
@@ -1562,16 +1601,18 @@ LaunchPlan Prepare(const Profile &profile, const Paths &paths, StereoPreset pres
     if (!save_backup.empty())
         entries.push_back(L"VR_SOFT_SAVE_LAUNCHER_BACKUP=" + ArgumentPath(save_backup));
     if (profile.free_camera) entries.emplace_back(L"VR_FREE_CAMERA=1");
+    // The flat screen has one view: with native stereo the game would draw every frame for two eyes
+    // and show one of them (until 2026-12-24; half the frame rate at 4K).
+    const bool native_stereo = preset == StereoPreset::Native && !profile.flat_screen;
     for (const auto *entry : RendererEnvironment) {
         // Native flags are presence-based: '=0' would still turn stereo on.
-        if (preset == StereoPreset::Dibr && std::wstring_view(entry).starts_with(L"VR_NATIVE_"))
+        if (!native_stereo && std::wstring_view(entry).starts_with(L"VR_NATIVE_"))
             continue;
         entries.emplace_back(entry);
     }
-    if (preset == StereoPreset::Native)
+    if (native_stereo)
         entries.push_back(L"VR_NATIVE_IPD=" + NativeIpd(ini, profile.use_bundled_runtime));
-    // Native stereo's eyes, a DIBR launch's too: it only names the mode (no stereo of its own),
-    // and the runtime's shader cache then stays the same across DIBR and native sessions.
+    // Native stereo's eyes, named in every launch (no stereo of its own).
     if (const auto views = NativeViewsValue(profile.native_views); !views.empty())
         entries.push_back(L"VR_NATIVE_VIEWS=" + views);
     std::sort(entries.begin(), entries.end(),

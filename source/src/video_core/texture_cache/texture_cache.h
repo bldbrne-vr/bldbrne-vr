@@ -262,14 +262,18 @@ public:
     }
 
     /// Get the associated depth stencil image if it is still valid.
-    ImageId GetAssociatedDepth(Image& image) {
+    ImageId GetAssociatedDepth(Image& image, const ImageDesc* request = nullptr) {
         if (!image.depth_id) {
             return {};
         }
-        if (slot_images.is_allocated(image.depth_id)) {
+        if (image.CanAliasStencil() && slot_images.is_allocated(image.depth_id)) {
             auto& depth_image = slot_images[image.depth_id];
             if (depth_image.image_uid == image.depth_uid &&
                 depth_image.flags & ImageFlagBits::Registered) {
+                // Memo hits have already validated the exact texture descriptor.
+                if (request && !IsStencilView(*request, image.info, depth_image.info)) {
+                    return {};
+                }
                 return image.depth_id;
             }
         }
@@ -392,6 +396,9 @@ public:
     }
 
 private:
+    static bool IsStencilView(const ImageDesc& request, const ImageInfo& stencil,
+                              const ImageInfo& depth);
+
     /// Iterate over all page indices in a range
     template <typename Func>
     static void ForEachPage(PAddr addr, size_t size, Func&& func) {

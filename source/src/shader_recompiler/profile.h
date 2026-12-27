@@ -58,6 +58,12 @@ struct Profile {
     // Native stereo both-eye stages take the eye from vr_hud's sign bit and the last vertex stage
     // writes gl_Layer (NativeStereo::LayerDraws), instead of multiview's ViewIndex.
     bool native_layer_draws{};
+    // The flat screen with our graphics (one view): its graphics stages carry VrPushData too, for
+    // the raised brickwork's depth and the stone detail. (Until 2026-12-24 a flat session drew two
+    // eyes and had the block from native stereo.)
+    bool one_view_push{};
+    // Buffers read only at fixed places are uniform buffers (uniform_constants.h).
+    bool uniform_constants{};
 
     // Native stereo graphics: the per-draw VR values follow PushData in the push constants
     // (VrPushData) instead of being baked into each shader permutation. Derived from the limit

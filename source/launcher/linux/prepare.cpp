@@ -71,6 +71,7 @@ int main() try {
         choice.graphics = ParseGraphics(graphics);
         choice.stereo = request.at("native").get<bool>() ? StereoPreset::Native : StereoPreset::Dibr;
         choice.upscale_focus = request.at("focus");
+        choice.light_foveation = request.value("light_foveation", false);
         const int hz = request.at("hz");
         if (!ValidGameRefreshHz(hz) || GraphicsText(choice.graphics) != graphics ||
             choice.graphics[2] > 3 || choice.upscale_focus < 0 || choice.upscale_focus > 3)
@@ -90,22 +91,18 @@ int main() try {
     }
     if (action == "scan-config") {
         const std::string ini = request.at("ini");
-        std::vector<VR::Ini::Edit> edits;
-        for (const auto& [key, value] : Benchmark::PictureSettings(ini)) edits.push_back({key, value});
-        edits.push_back({"graphics_config", request.at("graphics").get<std::string>()});
-        edits.push_back({"dlss_model", "builtin"});
-        edits.push_back({"frame_hooks", VR::Ini::ValueOf(ini, "frame_hooks").value_or("1")});
-        edits.push_back({"upscale_focus", std::to_string(request.value("focus", 0))});
-        edits.push_back({"dynamic_resolution", "0"});
-        edits.push_back({"frame_cap", "off"});
-        edits.push_back({"refresh_hz", std::to_string(request.at("hz").get<int>())});
-        edits.push_back({"game_fps", "360"});
+        const int hz = request.at("hz").get<int>();
         const fs::path game = request.at("game").get<std::string>();
-        auto measured = LaunchIni("", request.at("native").get<bool>() ? StereoPreset::Native : StereoPreset::Dibr,
-                                  request.at("hz"), false, false);
-        std::cout << Json{{"ini", VR::Ini::ApplyEdits(measured, edits)},
+        const auto preset = request.at("native").get<bool>() ? StereoPreset::Native : StereoPreset::Dibr;
+        Benchmark::Candidate choice;
+        choice.light_foveation = request.value("light_foveation", false);
+        const auto picture = Benchmark::CandidatePicture(Benchmark::PictureSettings(ini), choice);
+        const auto measured = Benchmark::ScanIni(LaunchIni("", preset, hz), picture,
+                                                 Benchmark::ScanFrameHooks(ini), request.at("graphics").get<std::string>(),
+                                                 request.value("focus", 0), hz);
+        std::cout << Json{{"ini", measured},
             {"patch", Benchmark::UncapPatch(request.at("patch"))},
-            {"script", Benchmark::ScanInput()}, {"save_folder", SaveDataFolder(game / "sce_sys/param.sfo")}}.dump();
+            {"script", Benchmark::ScanInput()}, {"save_folder", SaveDataFolder(ResolveGameFiles(game / "eboot.bin").metadata)}}.dump();
         return 0;
     }
     if (action == "scan-result") {
@@ -130,8 +127,10 @@ int main() try {
             c.stereo = item.at("native").get<bool>() ? StereoPreset::Native : StereoPreset::Dibr;
             c.graphics = ParseGraphics(item.at("graphics").get<std::string>());
             c.upscale_focus = item.value("focus", 0);
+            c.light_foveation = item.value("light_foveation", false);
             c.model = item.value("model", std::string("builtin"));
-            c.quality = item.value("quality", Rank(c.stereo, c.graphics[1]+100, c.graphics[2], c.graphics[c.graphics[2]>=2?4:3]));
+            c.quality = item.value("quality", Rank(c.stereo, c.graphics[1]+100, c.graphics[2],
+                                                 c.graphics[c.graphics[2]>=2?4:3], c.light_foveation));
             candidates.push_back(std::move(c));
         }
         std::vector<Result> results;
@@ -175,13 +174,27 @@ int main() try {
         Json reply{{"results", output}, {"recommended", best ? Json(results[*best].candidate.id) : Json(nullptr)}};
         if (request.contains("thorough")) {
             const int hz = request.at("hz");
-            const auto next = request.at("thorough").get<bool>()
-                ? NextCandidate(system, system.nvidia, hw.value("fsr4",false), results, hz, hw.value("fsr31",false), &headset)
-                : NextQuickCandidate(system, system.nvidia, hw.value("fsr4",false), results, hz, request.value("screen",true), hw.value("fsr31",false), &headset);
+            const bool lighter = LighterFoveationPossible(request.value("ini", std::string{}));
+            std::optional<Candidate> next;
+            if (request.at("thorough").get<bool>()) {
+                const double elapsed = request.value("elapsed_seconds", 0.0);
+                const auto attempts = request.at("runs").size();
+                const double estimate = attempts && elapsed > 0 ? elapsed / attempts : 65.0;
+                if (attempts && !CanStartLongPairs(elapsed, estimate)) {
+                    reply["time_limited"] = true;
+                } else {
+                    next = NextCandidate(system, system.nvidia, hw.value("fsr4",false), results, hz,
+                                         hw.value("fsr31",false), &headset, lighter, LongScanOrder(elapsed, estimate));
+                }
+            } else {
+                next = NextQuickCandidate(system, system.nvidia, hw.value("fsr4",false), results, hz,
+                                          request.value("screen",true), hw.value("fsr31",false), &headset, lighter);
+            }
             reply["provisional"] = provisional ? Json(results[*provisional].candidate.id) : Json(nullptr);
             reply["next"] = nullptr;
             if (next) reply["next"] = {{"quality",next->quality}, {"model", next->model}, {"focus", FoveatedUpscaleAvailable(next->graphics,next->stereo)?ScanFoveatedUpscale:0}, {"id", next->id}, {"label", next->label}, {"graphics", GraphicsText(next->graphics)},
-                                       {"native", next->stereo == StereoPreset::Native}};
+                                       {"native", next->stereo == StereoPreset::Native},
+                                       {"light_foveation", next->light_foveation}};
         }
         std::cout << reply.dump();
         return 0;
@@ -291,12 +304,18 @@ int main() try {
         return 0;
     }
     if (action == "scan-timing") {
-        const auto hooks = VR::Ini::ValueOf(request.at("ini").get<std::string>(), "frame_hooks");
-        std::cout << Json(hooks != "0" && hooks != "false").dump();
+        std::cout << Json(Benchmark::ScanFrameHooks(request.at("ini").get<std::string>())).dump();
         return 0;
     }
     if (action == "picture-settings") {
         std::cout << Json(Benchmark::PictureSettings(request.at("ini"))).dump();
+        return 0;
+    }
+    if (action == "same-scan-picture") {
+        using namespace Benchmark;
+        std::cout << Json(SameScanPicture(request.at("measured").get<PictureLines>(),
+                                         request.at("current").get<PictureLines>(),
+                                         request.value("light_foveation", false))).dump();
         return 0;
     }
     if (action == "controls" || action == "diagram" || action == "guide") {
@@ -342,10 +361,17 @@ int main() try {
         return 0;
     }
     const fs::path game = request.at("game").get<std::string>();
+    if (!fs::is_directory(game))
+        throw std::runtime_error("Choose the extracted game folder first.");
     const auto exe = game / "eboot.bin";
+    if (action == "game-executable") {
+        std::cout << Json(ResolveGameFiles(exe).executable.string()).dump();
+        return 0;
+    }
     const auto root = Mods::GameRoot(exe);
     if (action != "play" && action != "inspect") {
-        if (!fs::is_regular_file(exe)) throw std::runtime_error("Choose the game folder first.");
+        if (!fs::is_regular_file(exe) && !fs::is_regular_file(ResolveGameFiles(exe).executable))
+            throw std::runtime_error("Choose the game folder first.");
         Json reply = Json::array();
         const bool detailed = request.value("details",false);
         std::optional<Mods::Package> selection;
@@ -412,8 +438,12 @@ int main() try {
         } else std::cout << reply.dump();
         return 0;
     }
-    const auto version = CheckGameBuild(exe);
-    const std::string title = Common::Addons::SfoText(game / "sce_sys/param.sfo", "TITLE_ID").value_or("");
+    const auto files = ResolveGameFiles(exe);
+    const auto version = CheckGameBuild(files);
+    // The CLI requires an existing path. Passing the directory lets the runtime
+    // resolve eboot.bin within the mount, including a sibling update or mixed case.
+    const auto launch_path = fs::is_regular_file(exe) ? exe : game;
+    const std::string title = Common::Addons::SfoText(files.metadata, "TITLE_ID").value_or("");
     const fs::path user = request.at("user").get<std::string>();
     const std::string config = request.at("config");
     const auto general = config.empty() ? Json::object() :
@@ -432,7 +462,9 @@ int main() try {
         });
     if (action == "inspect") {
         std::cout << Json{{"title", title}, {"version", version}, {"dlc_found", found},
-                          {"enabled_mods", Mods::EnabledCount(root)},
+                          {"launch_path", launch_path.string()}, {"source", files.source},
+                          {"executable", files.executable.string()},
+                          {"metadata", files.metadata.string()}, {"enabled_mods", Mods::EnabledCount(root)},
                           {"addon_root", dlc.scan.entries.empty() ? std::string{} : dlc.root.string()}}.dump();
         return 0;
     }
@@ -440,7 +472,7 @@ int main() try {
     Mods::CheckForLaunch(root, {}, bypass_mods);
     const int hz = request.at("hz");
     const bool native = request.at("native");
-    auto patch = PatchIntelSfx(PatchForVersion(request.at("patch"), version), exe, request.value("sfx", true));
+    auto patch = PatchIntelSfx(PatchForVersion(request.at("patch"), version), files.executable, request.value("sfx", true));
     patch = PatchNonAggro(patch, request.value("non_aggro", false));
     if (hz != 90) patch = PatchFrameRate(patch, hz);
     auto ini = LaunchIni(request.at("ini"), native ? StereoPreset::Native : StereoPreset::Dibr,
@@ -471,7 +503,7 @@ int main() try {
     if (!dlc.scan.entries.empty()) addons = dlc.root;
     std::cout << Json{{"env", env}, {"patch", patch}, {"ini", ini}, {"config",
         LaunchConfig(config, home.empty() ? user / "home" : fs::path(home), hz, addons)},
-        {"dlc_found", found}}.dump();
+        {"launch_path", launch_path.string()}, {"dlc_found", found}}.dump();
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

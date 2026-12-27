@@ -44,6 +44,7 @@ option(ENABLE_TESTS "Build unit tests (requires GTest)" OFF)
 option(ENABLE_SYSTEM_LIBRARIES "Enable building against system libraries" OFF)
 option(ENABLE_OPENXR "Enable experimental OpenXR headset presentation" ON)
 option(BBVR_NO_LOGS "Play build: compile out all logging and write no log file" OFF)
+option(BBVR_RENDER_STUDY "Private particle/light batch and post-filter GPU diagnostics" OFF)
 option(BBVR_MEMORY_WRITE_TRACE "Private memory write attribution diagnostics" OFF)
 
 # First, determine whether to use CMAKE_OSX_ARCHITECTURES or CMAKE_SYSTEM_PROCESSOR.
@@ -1121,6 +1122,10 @@ set(CORE src/core/aerolib/stubs.cpp
          src/core/vr/bloodborne_gpu_memory.h
          src/core/vr/bloodborne_movie.cpp
          src/core/vr/bloodborne_movie.h
+         src/core/vr/bloodborne_occlusion.cpp
+         src/core/vr/bloodborne_occlusion.h
+         src/core/vr/hidden_scenery.h
+         src/core/vr/hidden_view.h
          src/core/vr/bloodborne_render_jobs.cpp
          src/core/vr/bloodborne_render_jobs.h
          src/core/vr/bloodborne_frame_rate.cpp
@@ -1294,6 +1299,7 @@ set(CORE src/core/aerolib/stubs.cpp
          src/core/vr/vr_ini.h
          src/core/vr/vr_page.h
          src/core/vr/aa_mode.h
+         src/core/vr/auto_rate.h
          src/core/vr/aa_transition.h
          src/core/vr/vr_page_art.h
          src/core/vr/vr_page_draw.h
@@ -1442,6 +1448,8 @@ set(SHADER_RECOMPILER src/shader_recompiler/profile.h
                       src/shader_recompiler/ir/passes/particle_air_pass.cpp
                       src/shader_recompiler/ir/passes/wet_blood.h
                       src/shader_recompiler/ir/passes/wet_blood_pass.cpp
+                      src/shader_recompiler/ir/passes/uniform_constants_pass.cpp
+                      src/shader_recompiler/uniform_constants.h
                       src/shader_recompiler/ir/passes/screen_rect_pass.cpp
                       src/shader_recompiler/ir/passes/constant_propagation_pass.cpp
                       src/shader_recompiler/ir/passes/dead_code_elimination_pass.cpp
@@ -1510,9 +1518,13 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/amdgpu/tiling.cpp
                src/video_core/amdgpu/tiling.h
                src/video_core/buffer_cache/buffer.cpp
+               src/video_core/buffer_cache/active_slots.h
                src/video_core/buffer_cache/buffer.h
                src/video_core/buffer_cache/buffer_cache.cpp
                src/video_core/buffer_cache/buffer_cache.h
+               src/video_core/buffer_cache/copy_hash.cpp
+               src/video_core/buffer_cache/copy_hash.h
+               src/video_core/buffer_cache/known_copies.h
                src/video_core/buffer_cache/upload_staging.cpp
                src/video_core/buffer_cache/upload_staging.h
                src/video_core/buffer_cache/upload_staging_state.h
@@ -1549,6 +1561,8 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/renderer_vulkan/vk_gpu_crash.h
                src/video_core/renderer_vulkan/vk_gpu_pass_profiler.cpp
                src/video_core/renderer_vulkan/vk_gpu_pass_profiler.h
+               src/video_core/renderer_vulkan/vk_hidden_scenery.cpp
+               src/video_core/renderer_vulkan/vk_hidden_scenery.h
                src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
                src/video_core/renderer_vulkan/vk_graphics_pipeline.h
                src/video_core/renderer_vulkan/vk_instance.cpp
@@ -1969,16 +1983,19 @@ if(NOT BBVR_PGO STREQUAL "OFF")
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${BBVR_PGO_PROFILE}")
         file(SHA256 "${BBVR_PGO_PROFILE}" BBVR_PGO_SHA256)
         target_compile_definitions(shadps4 PRIVATE "BBVR_PGO_SHA256=\"${BBVR_PGO_SHA256}\"")
-        # Code the training never ran is built as without PGO (only placed apart from the hot
-        # code): no size optimization of it (pgso), no cold function attribute, and its calls
-        # inlined at the normal /O2 threshold, not the cold one (45). The same options again at
-        # link time, where ThinLTO's backend optimizes and generates the code.
+        # Code the training seldom ran is built as without PGO: no size optimization of it (pgso),
+        # no cold function attribute (a cold count of 0: only what never ran could be cold, and
+        # merge_pgo.py leaves that out of the profile), its calls inlined at the normal /O2
+        # threshold, not the cold one (45), and its callees brought over from other files as
+        # everyone's (by default ThinLTO imports nothing for a cold call). The same options again
+        # at link time, where ThinLTO's backend optimizes and generates the code.
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             # The LLVM link options below require LLD.
             target_link_options(shadps4 PRIVATE -fuse-ld=lld)
         endif()
         set(scratch_pgo_neutral -pgso=false -pgo-cold-func-opt=default
-            -inline-cold-callsite-threshold=225 -inlinecold-threshold=225)
+            -inline-cold-callsite-threshold=225 -inlinecold-threshold=225
+            -profile-summary-cold-count=0 -import-cold-multiplier=1)
         # A target's options are de-duplicated (SHELL: keeps each -mllvm pair); a source file's
         # are not, and take no SHELL: (it reached clang-cl as a file name): plain pairs there.
         set(scratch_pgo_options "-fprofile-use=${BBVR_PGO_PROFILE}")
@@ -2039,6 +2056,13 @@ target_compile_definitions(Dear_ImGui PRIVATE IMGUI_USER_CONFIG="${PROJECT_SOURC
 
 if (ENABLE_DISCORD_RPC)
     target_compile_definitions(shadps4 PRIVATE ENABLE_DISCORD_RPC)
+endif()
+
+if (BBVR_RENDER_STUDY)
+    if (BBVR_NO_LOGS)
+        message(FATAL_ERROR "BBVR_RENDER_STUDY needs -DBBVR_NO_LOGS=OFF")
+    endif()
+    target_compile_definitions(shadps4 PRIVATE BBVR_RENDER_STUDY=1)
 endif()
 
 if (BBVR_MEMORY_WRITE_TRACE)

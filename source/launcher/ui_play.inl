@@ -69,22 +69,26 @@
         ImGui::PopFont();
         RefreshPlayDlc();
         ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + field_width);
-        if (game_folder_needed && !profile.game.empty())
+        if (game_folder_needed && !profile.game.empty()) {
             ImGui::TextColored(gold, "%s", setup_issue.c_str());
-        else if (game_folder_needed)
+            if (!running && !Busy() && SmallButton("Copy error details"))
+                CopyGameError();
+        } else if (game_folder_needed)
             Hint("Choose the extracted Bloodborne 1.09 folder containing eboot.bin.");
         else {
             // No imported mods: no mods part at all (the user, 2026-12-13: "0 imported mods enabled"
             // should not show).
             const int count = PlayModCount();
             std::string line = PlayDlcFound() ? "The Old Hunters found" : "DLC not detected";
+            if (const auto& source = GameSource(); !source.empty())
+                line += "   /   Using " + source;
             if (count < 0)
                 line += "   /   Check Mods";
             else if (count > 0)
                 line += "   /   " + std::to_string(count) +
                         (count == 1 ? " imported mod enabled" : " imported mods enabled");
             line += std::string("   /   ") +
-                    (profile.flat_screen ? "Flat screen" : StereoLabel(profile.SelectedStereo(system)));
+                    (profile.flat_screen ? profile.flat_first_person ? "Flat screen, first person" : "Flat screen" : StereoLabel(profile.SelectedStereo(system)));
             ImGui::TextUnformatted(line.c_str());
         }
         if (previewing) {

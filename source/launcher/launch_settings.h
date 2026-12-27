@@ -19,7 +19,15 @@ bool BundledOldHunters(const fs::path &game);
 bool SearchFinds(const std::string &needle, const std::string &text);
 enum class StereoPreset { Native, Dibr };
 std::string LaunchIni(const std::string &text, StereoPreset preset = StereoPreset::Native, int refresh_hz = 90, bool follow_headset = false, bool stream_mirror = false);
-std::string CheckGameBuild(const fs::path &eboot);
+// The selected path stays unchanged. These are the files the runtime will see under /app0.
+struct GameFiles {
+    fs::path executable, metadata, base_metadata;
+    std::string source;
+    bool operator==(const GameFiles&) const = default;
+};
+GameFiles ResolveGameFiles(const fs::path& selected);
+std::string CheckGameBuild(const GameFiles& files);
+std::string CheckGameBuild(const fs::path& selected);
 // Adapt only the launch-time patch copy to the validated game metadata.
 std::string PatchFrameRate(const std::string& xml,int hz);
 std::string PatchForVersion(const std::string &xml, const std::string &version);

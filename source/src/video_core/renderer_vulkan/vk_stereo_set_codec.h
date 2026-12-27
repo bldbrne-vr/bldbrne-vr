@@ -32,6 +32,7 @@ enum class Kind : u8 { Buffer, Image, Other };
 inline Kind KindOf(vk::DescriptorType type) noexcept {
     switch (type) {
     case vk::DescriptorType::eStorageBuffer:
+    case vk::DescriptorType::eUniformBuffer: // the game's constants (uniform_constants.h)
         return Kind::Buffer;
     case vk::DescriptorType::eSampledImage:
     case vk::DescriptorType::eStorageImage:

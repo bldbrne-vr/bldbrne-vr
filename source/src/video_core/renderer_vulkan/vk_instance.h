@@ -4,11 +4,13 @@
 
 #pragma once
 
+#include <algorithm>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <unordered_map>
 
+#include "shader_recompiler/uniform_constants.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_residency.h"
 #include "video_core/renderer_vulkan/vr_foveation.h"
@@ -385,6 +387,19 @@ public:
         return properties.limits.minStorageBufferOffsetAlignment;
     }
 
+    /// Decided once at device creation for both shader compilation and buffer alignment.
+    bool UsesUniformConstants() const {
+        return uniform_constants;
+    }
+
+    /// Where our copy of a constant buffer starts: a place either kind of buffer may start at.
+    /// (Not for binding a storage buffer in place: its shader adds the rest of an offset only
+    /// where StorageMinAlignment asks for it, Profile::needs_buffer_offsets.)
+    vk::DeviceSize ConstantAlignment() const {
+        return UsesUniformConstants() ? std::max(StorageMinAlignment(), UniformMinAlignment())
+                                      : StorageMinAlignment();
+    }
+
     /// Returns the minimum alignemt required for accessing host-mapped device memory
     vk::DeviceSize NonCoherentAtomSize() const {
         return properties.limits.nonCoherentAtomSize;
@@ -632,6 +647,7 @@ private:
     bool sparse_buffers{};
     bool own_sparse_queue{};
     vk::Queue sparse_queue;
+    bool uniform_constants{};
     bool custom_border_color{};
     bool fragment_shader_barycentric{};
     bool amd_shader_explicit_vertex_parameter{};

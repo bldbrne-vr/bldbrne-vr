@@ -9,6 +9,7 @@
 // and meet the conditions of the licence you choose.
 
 #include "core/vr/assist_settings.h"
+#include "core/vr/auto_rate.h"
 #include "core/vr/coop_down.h"
 #include "core/vr/bloodborne_coop.h"
 #include "core/vr/graphics_settings.h"
@@ -10217,7 +10218,8 @@ struct OpenXRPresenter::Impl {
         // for that many ms of game time (no animation; physical evasion moves his hurtboxes as
         // before).
         // A physical counter can start with a fast hand during either gesture. Only a
-        // paid commit from either hand blocks new protection and resets both histories. A lean
+        // paid strike from either hand blocks new protection and resets both histories. A
+        // balance motion can lose protection on damage without restarting that block. A lean
         // under way when it came may still grow into the full one (as long as CounterEndS leaves).
         // Arcade mode: a full lean keeps growing into the long one too, a strike or not. Only the
         // lean already granted: it ends with its protection, so the swing's sway starts none.
@@ -10323,7 +10325,8 @@ struct OpenXRPresenter::Impl {
                 early_ms > 0 && VR::Bloodborne::IframesEarlyLeanGrant(early_ms, name);
             iframes_granted_t = input.t;
             iframes_granted_duck = false;
-            lean_attack.OnGrant(granted, blade_equipped);
+            lean_attack.BeginLean(granted, blade_equipped, melee_window_left.BeforeLean(),
+                                  melee_window.BeforeLean(), VR::Body::SteadyNowNs());
             iframes_early_t = input.t;
             iframes_early_ms = static_cast<s32>(early_ms);
             iframes_full_until = -1.0;
@@ -10406,7 +10409,8 @@ struct OpenXRPresenter::Impl {
             if (granted) lean_repeat.last = input.t;
             iframes_granted_t = input.t;
             iframes_granted_duck = false;
-            lean_attack.OnGrant(granted, blade_equipped);
+            lean_attack.BeginLean(granted, blade_equipped, melee_window_left.BeforeLean(),
+                                  melee_window.BeforeLean(), VR::Body::SteadyNowNs());
             iframes_full_until = granted ? input.t + lean_ms * 0.001 : -1.0;
             iframes_blade_variation = granted && blade_hit ? split : 0;
             iframes_long_bonus_ms = VR::DualBlades::RepeatBonusMs(
@@ -15824,7 +15828,7 @@ struct OpenXRPresenter::Impl {
         LogMeleeConfig(settings, gesture.grip_pose);
         const bool clutch = settings.right_grip_draw;
         if (VR::Melee::GetMeleeSettings().physical) {
-            HandleMeleeEvents();
+            HandleMeleeEvents(gesture.time);
         }
 
         // (Swings attack while an NPC is talking too: the talk guard that held them back is gone,
@@ -16585,7 +16589,8 @@ struct OpenXRPresenter::Impl {
             PublishMeleeWindowNow(); // the right swing it starved is paid now
         }
         if (!counter) {
-            if (to.BlocksLean(w)) CommittedLeanAttack(gesture);
+            CheckLeanAttack(gesture, melee_window_left, to, ti, left,
+                            left_single && !st.left_gun && !st.left_shield);
             // (Tuning the counter-motion window: a left swing kept soon after a right one.)
             const M::Window& rw = melee_window.Current();
             const s64 after_right = melee_left_open_ns - melee_open_ns;
@@ -16640,11 +16645,24 @@ struct OpenXRPresenter::Impl {
         return true;
     }
 
-    void CommittedLeanAttack(const GestureFrame& gesture) {
-        const double now = static_cast<double>(gesture.time) * 1e-9;
+    void CheckLeanAttack(const GestureFrame& gesture, VR::Melee::WindowTracker& tracker,
+                         const VR::Melee::TrackerOutput& out, const VR::Melee::TrackerInput& in,
+                         const HandState& hand, bool ordinary_swing) {
+        if (!tracker.Current().open && !out.committed) return;
+        const auto& head = gesture.head_velocity;
+        const bool leaning = ordinary_swing && gesture.head_velocity_ok &&
+                             lean_attack.WatchingLean() &&
+                             lean_iframes.Continuing(head.x, head.z);
+        const auto& v = hand.velocity;
+        if (!tracker.StrikeBlocksLean(out, in, {v.x, v.y, v.z}, leaning)) return;
+        ApplyLeanStrike(gesture.time, false);
+    }
+
+    void ApplyLeanStrike(XrTime time, bool damage_report) {
+        const double now = static_cast<double>(time) * 1e-9;
         const bool keep = lean_attack.ordinary && (VR::GetSettings().dodge_attack_iframes ||
                                                    VR::Assists::live.Arcade());
-        if (lean_attack.Commit(now, keep)) {
+        if (damage_report ? lean_attack.Cut(now, keep) : lean_attack.Commit(now, keep)) {
             VR::Bloodborne::IframesCutLean();
             // The same duck cannot resume as a sideways lean. Keep its cooldown timestamp. A lean's
             // early part may still become the full one (iframes_early_t), never a long one.
@@ -17592,7 +17610,7 @@ struct OpenXRPresenter::Impl {
 
     // The game's answers to the windows (physical melee): the hit thump, the wall clank, a refused
     // swing's double tick, the visceral's thrust. Drained every gameplay frame.
-    void HandleMeleeEvents() {
+    void HandleMeleeEvents(XrTime time) {
         namespace Cb = VR::Combat;
         auto& weapon_hand = haptics[1];
         const bool feel = VR::Melee::GetMeleeSettings().haptics;
@@ -17602,6 +17620,10 @@ struct OpenXRPresenter::Impl {
             const Cb::MeleeEvent& e = events[i];
             switch (e.kind) {
             case Cb::MeleeEventKind::Hit:
+                if (lean_attack.DamageDuringLean(false, e.serial, melee_window.Current().serial,
+                                                 e.a, e.ns)) {
+                    ApplyLeanStrike(time, true);
+                }
                 if (pick_hook_live) {
                     ++pick_enemy_hits; // (UpdatePickHook: a hit with the trigger held latches)
                 }
@@ -18032,6 +18054,10 @@ struct OpenXRPresenter::Impl {
                 break;
             }
             case Cb::MeleeEventKind::LeftHit: {
+                if (lean_attack.DamageDuringLean(true, e.serial, melee_window_left.Current().serial,
+                                                 e.a, e.ns)) {
+                    ApplyLeanStrike(time, true);
+                }
                 // A left swing's hit (melee_left): the impact in the left hand, as the right's.
                 namespace HC = VR::Haptics::Combat;
                 melee_left_hit_serial = std::max(melee_left_hit_serial, e.serial);
@@ -19383,7 +19409,7 @@ struct OpenXRPresenter::Impl {
                 to.paid_late = true;
             }
         }
-        if (to.BlocksLean(w)) CommittedLeanAttack(gesture);
+        CheckLeanAttack(gesture, melee_window, to, ti, right, !two_hand_combat && !whip_form);
         if (to.charge_full && ti.top == M::MoveKind::Charged) {
             // Fully charged: its ring (core/vr/charge_audio.h), with vibration on or off.
             VR::ChargeAudio::Play(now);
@@ -23457,19 +23483,13 @@ struct OpenXRPresenter::Impl {
     // ---- Frame cap (vr.ini frame_cap): a game frame every K refreshes ----
     // Frame thread. The emulated vblank follows the display (VR::PaceVblank: one vblank every K
     // XR frames) and the game flips at most once per vblank, so it renders at refresh / K fps in
-    // step with the display (no drift through it, no 1-3-1 holds). auto at 120 Hz: K = 2 (60 fps);
-    // 3 misses within 1 s (a game frame a refresh later than its K, not a long stall) step down to
-    // K = 3 (40 fps) for 8 s, then 60 is tried again for 2 s; 2 misses then go back to 40 and
-    // double the wait (up to 60 s).
+    // step with the display (no drift through it, no 1-3-1 holds). auto: K = 1, the headset's own
+    // rate, while the game holds it, else 2 (at 120 Hz then 3): core/vr/auto_rate.h.
     struct Pacing {
-        u32 k{0};      // refreshes per game frame being capped to (0 = not capping)
-        u32 auto_k{2}; // auto at 120 Hz: 2 (60 fps) or 3 (40 fps)
-        s64 pending_miss_ns{0};      // a frame was due and not ready (confirmed when it comes)
-        std::array<s64, 3> misses{}; // the last miss times (steady ns), newest last
-        u32 miss_count{0};           // since the last log
-        s64 hold_until_ns{0};        // auto: no step up before this
-        s64 probe_until_ns{0};       // auto: 60 fps being tried again until this
-        double probe_wait_s{8.0};
+        u32 k{0};               // refreshes per game frame being capped to (0 = not capping)
+        VR::AutoRate::Governor rate; // auto's
+        s64 pending_miss_ns{0}; // a frame was due and not ready (confirmed when it comes)
+        u32 miss_count{0};      // since the last log
         s64 last_log_ns{0};
     };
     Pacing pacing{};
@@ -23483,10 +23503,12 @@ struct OpenXRPresenter::Impl {
 
     // AdoptStereo, when a frame goes up: a frame one refresh late is a miss of the cadence; a
     // later one is a stall (a shader compile, loading), which says nothing about the frame rate.
+    // (A frame every refresh: up to four late are misses too, a PC at 20 to 45 fps.)
     void ConfirmPacingMiss(u32 held) {
         auto& p = pacing;
-        if (p.pending_miss_ns != 0 && held == MinHold() + 1) {
-            p.misses = {p.misses[1], p.misses[2], p.pending_miss_ns};
+        const u32 hold = MinHold();
+        if (p.pending_miss_ns != 0 && held > hold && held <= hold + (hold == 1 ? 4 : 1)) {
+            p.rate.Late(SteadyNs());
             ++p.miss_count;
         }
         p.pending_miss_ns = 0;
@@ -23539,57 +23561,46 @@ struct OpenXRPresenter::Impl {
         }
         const double hz = 1e9 / static_cast<double>(period);
         const s64 now = SteadyNs();
-        // Auto at 120 Hz: step down after 3 misses within 1 s, try 60 again after the wait.
-        if (!native_stereo && s.frame_cap < 0 && hz > 110.0) {
-            const bool burst = p.misses[0] != 0 && now - p.misses[0] < 1'000'000'000;
-            const bool probing = p.probe_until_ns != 0;
-            if (p.auto_k == 2 && burst && VR::IsImmersive()) {
-                p.auto_k = 3;
-                if (probing) {
-                    p.probe_wait_s = std::min(p.probe_wait_s * 2.0, 60.0);
-                }
-                p.probe_until_ns = 0;
-                p.hold_until_ns = now + static_cast<s64>(p.probe_wait_s * 1e9);
-                p.misses = {};
-                LOG_INFO(Render_Vulkan,
-                         "VR pacing: 60 fps not held (3 game frames late within 1 s): 40 fps "
-                         "(3 refreshes each) for {:.0f} s",
-                         p.probe_wait_s);
-            } else if (p.auto_k == 3 && now >= p.hold_until_ns && VR::IsImmersive()) {
-                p.auto_k = 2;
-                p.probe_until_ns = now + 2'000'000'000;
-                p.misses = {};
-                LOG_INFO(Render_Vulkan, "VR pacing: trying 60 fps again");
-            } else if (probing && now >= p.probe_until_ns) {
-                p.probe_until_ns = 0;
-                p.probe_wait_s = 8.0; // 60 held: the next step down waits 8 s again
-            }
-            if (probing && p.auto_k == 2 && p.misses[1] != 0 && p.misses[1] >= now - 2'000'000'000) {
-                // 2 misses while trying 60: back to 40 at once, the wait doubled.
-                p.auto_k = 3;
-                p.probe_until_ns = 0;
-                p.probe_wait_s = std::min(p.probe_wait_s * 2.0, 60.0);
-                p.hold_until_ns = now + static_cast<s64>(p.probe_wait_s * 1e9);
-                p.misses = {};
-                LOG_INFO(Render_Vulkan, "VR pacing: 60 fps still not held: 40 fps for {:.0f} s",
-                         p.probe_wait_s);
-            }
-        }
+        // frame_hooks (bloodborne_frame_rate.h): the game's own pacer holds game_fps (0 = the
+        // headset's refresh); without them the game ends at 60.
+        const bool hooks = VR::Bloodborne::FrameHooksActive();
+        const int target = !hooks           ? 60
+                           : s.game_fps > 0 ? s.game_fps
+                                            : static_cast<int>(std::lround(SessionRefreshHz(hz)));
         u32 k = 0;
         if (s.frame_cap > 0) {
             k = static_cast<u32>(std::max<long>(std::lround(hz / s.frame_cap), 1));
+        } else if (s.frame_cap < 0 && native_stereo) {
+            k = 1;
         } else if (s.frame_cap < 0) {
-            k = native_stereo ? 1u : hz > 110.0 ? p.auto_k : hz > 77.0 ? 2u : 0u;
+            // Auto: the headset's rate while the PC holds it (core/vr/auto_rate.h).
+            using Change = VR::AutoRate::Change;
+            if (slot_step >= 2 && p.rate.Level() == 1) {
+                p.rate.Late(now); // the headset loop itself missed a refresh: too much at once
+            }
+            auto levels = VR::AutoRate::LevelsFor(hz, target);
+            if (VR::GetStereo().mode != 2) {
+                levels.best = std::min(std::max(levels.best, 2u), levels.worst);
+                // (AdoptStereo counts late frames only for DIBR's pairs: half the rate, as ever.)
+            }
+            const Change change = p.rate.Step(now, hz, levels, VR::IsImmersive());
+            k = p.rate.Level();
+            if (change != Change::None) {
+                LOG_INFO(Render_Vulkan, "VR pacing: {} {:.0f} fps ({} refreshes per game frame){}",
+                         change == Change::Up     ? "trying"
+                         : change == Change::Back ? "not held yet, back to"
+                                                  : "game frames late, down to",
+                         hz / k, k,
+                         change == Change::Up
+                             ? std::string{}
+                             : fmt::format("; tried again in {:.0f} s", p.rate.WaitS()));
+            }
         }
-        // frame_hooks (bloodborne_frame_rate.h): the game's own pacer holds game_fps (0 = this
-        // refresh). The game flips at most once a vblank, so a free vblank timer slower than that
+        // The game flips at most once a vblank, so a free vblank timer slower than game_fps
         // (config.json vblank_frequency, 60 by default) hands the vblank to the headset; the
         // launcher and the perf scan set it to the refresh or above, which keeps the timer.
         VR::Bloodborne::FrameTraceTick(); // VR_FRAME_TRACE (tests)
-        const bool hooks = VR::Bloodborne::FrameHooksActive();
         if (hooks) {
-            const int target =
-                s.game_fps > 0 ? s.game_fps : static_cast<int>(std::lround(SessionRefreshHz(hz)));
             VR::Bloodborne::SetGameFrameRate(target);
             static const u32 vblank_hz = EmulatorSettings.GetVblankFrequency();
             if (k == 0 && target > static_cast<int>(vblank_hz)) {

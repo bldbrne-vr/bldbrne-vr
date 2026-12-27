@@ -8,6 +8,7 @@
 
 #include "core/vr/coop_boss.h"
 #include "core/vr/coop_health.h"
+#include "core/vr/coop_turn.h"
 #include "core/vr/coop_stagger.h"
 #include "core/memory.h"
 #include <algorithm>
@@ -152,6 +153,7 @@ bool g_hp_arcade = false;
 alignas(8) std::atomic<u32> g_coop_hp_on{0};
 Coop::HpRates g_coop_rates;
 Coop::Boss::PartRates g_part_rates; // pose thread only, cleared before every 2 Hz scan
+bool g_coop_turn_layout = false;
 
 // Same active SpEffect node layout and skip mask as bloodborne_held.cpp.
 // Ambiguous or malformed chains are unsafe to normalize during a phase change.
@@ -359,8 +361,53 @@ void NoteHitDirection(u8* res, u8* player, u8* attacker) {
                      : std::string{"unknown"});
 }
 
+// Inspect only a co-op hit on the player. If the world is changing or an
+// actor is no longer readable, leave the game's damage alone.
+Coop::Hitter CoopAttacker(const u8* attacker) {
+    namespace T = Coop::Turn;
+    using Coop::Hitter;
+    Hitter by = Hitter::Other;
+    const auto base = reinterpret_cast<uintptr_t>(g_base);
+    Core::Memory::Instance()->TryVisitCpuRanges([&](auto read, auto) {
+        const auto chr = T::Object(read, reinterpret_cast<uintptr_t>(attacker), T::NpcParam + 8);
+        if (T::Read<uintptr_t>(chr, 0) != base + CoopEnemyInsVtableRva)
+            return false;
+        if (Coop::Stagger::MappedBoss(T::Read<u32>(chr, 0x70))) {
+            by = Hitter::Boss;
+            return true;
+        }
+        const u32 handle = T::Read<u32>(chr, 8);
+        const auto slot = T::Object(read, base + BossTarget::MenuRva, 8);
+        if (slot.empty())
+            return false;
+        if (const auto menu = T::Read<uintptr_t>(slot, 0); handle && menu) {
+            const auto bars = T::Object(read, menu, 0x165c + 2 * 0x14 + sizeof(u32));
+            if (bars.empty())
+                return false;
+            for (u32 i = 0; i < 3; ++i) {
+                if (T::Read<u32>(bars, 0x165c + i * 0x14) == handle) {
+                    by = Hitter::Boss;
+                    return true;
+                }
+            }
+        }
+        if (!g_coop_turn_layout)
+            return false;
+        const auto param = T::Object(read, T::Read<uintptr_t>(chr, T::NpcParam), T::ParamRow + 8);
+        const auto row = T::Object(read, T::Read<uintptr_t>(param, T::ParamRow),
+                                   Coop::Stagger::RewardFlags + 1, 4);
+        if (row.empty())
+            return false;
+        // Hostile hunters can have the reward flag too.
+        by = row[Coop::Stagger::Team] == 23 && (row[Coop::Stagger::RewardFlags] & 0x10)
+                 ? Hitter::Boss : Hitter::Enemy;
+        return true;
+    });
+    return by;
+}
+
 void PS4_SYSV_ABI OffhandDamageHook(u8* res, u8* saved_ymm, u8* attacker) {
-    if (g_flat_damage_only && !Coop::CurrentDifficulty().damage)
+    if (g_flat_damage_only && !Coop::CurrentDifficulty().RaisesDamage())
         return;
     u8* const player = MainPlayer();
     if (player == nullptr) {
@@ -370,8 +417,8 @@ void PS4_SYSV_ABI OffhandDamageHook(u8* res, u8* saved_ymm, u8* attacker) {
     u8* const target = Read<u8*>(res + ResTarget);
     if (target == player) {
         const auto policy = Coop::CurrentDifficulty();
-        if (policy.damage && Plausible(attacker) && Read<u8*>(attacker) == g_base + CoopEnemyInsVtableRva)
-            *damage = Coop::IncomingDamage(*damage, true, policy);
+        if (policy.RaisesDamage() && Plausible(attacker))
+            *damage = Coop::IncomingDamage(*damage, CoopAttacker(attacker), policy);
     }
     if (g_flat_damage_only)
         return; // Flat co-op never invokes VR weapon, blocking or hit feedback code.
@@ -983,9 +1030,10 @@ void CoopHpSetup(u8* module, u64 size) {
     }
     done = true;
     g_coop_boss_layout = BossTarget::Verified(module, size);
-    // Classic is the game's own co-op scaling (the user, 2026-12-18): no bonus of ours, also when
-    // a group falls back to it. The old vr.ini coop_boss_hp_pct / coop_enemy_hp_pct are retired.
-    // VR_COOP_HP=<boss %>,<enemy %> for tests.
+    g_coop_turn_layout = Coop::Turn::Verified(module, size);
+    // The v1 hello's bonuses, for older builds: none (coop_difficulty.h has the numbers of ours). The
+    // old vr.ini coop_boss_hp_pct / coop_enemy_hp_pct are retired. VR_COOP_HP=<boss %>,<enemy %> for
+    // tests.
     int boss = 0, enemy = 0;
     if (const char* env = std::getenv("VR_COOP_HP")) {
         int b, e;
@@ -1013,18 +1061,47 @@ Coop::HpPolicy LocalCoopHpPolicy(std::size_t confirmed_guests) {
     return Coop::PartyHp(g_local_policy, confirmed_guests, per_guest);
 }
 
-void CoopStaggerTick(unsigned guests) {
+namespace {
+// Ordinary enemies, on the same 2 Hz tick as health. A busy mapping lock
+// or an unavailable world does not consume a restoration pass.
+void CoopTurnTick(unsigned percent) {
+    namespace T = Coop::Turn;
+    static T::Restoration restore;
+    static int told = -1;
+    if (!g_coop_turn_layout || !g_base || !restore.Needed(percent))
+        return;
+    T::Counts counts;
+    const auto base = reinterpret_cast<uintptr_t>(g_base);
+    const bool scanned = Core::Memory::Instance()->TryVisitCpuRanges([&](auto read, auto write) {
+        return T::Scan(base, base + WorldChrManRva, base + CoopEnemyInsVtableRva, percent, counts,
+                       read, write);
+    });
+    restore.Finish(percent, scanned, counts.written);
+    if (counts.written && told != static_cast<int>(percent)) {
+        told = static_cast<int>(percent);
+        LOG_INFO(Core, "VR coop: enemies turn at {}% ({} awake, {} changed, {} left alone)",
+                 percent, counts.awake, counts.written, counts.other);
+    }
+}
+} // namespace
+
+void CoopStaggerTick(unsigned classic_guests) {
     static Coop::Stagger::Table table;
-    const auto difficulty = Coop::CurrentDifficulty();
+    auto difficulty = Coop::CurrentDifficulty();
+    if (!difficulty.guests && classic_guests) {
+        difficulty = Coop::PolicyFor(Coop::Difficulty::Custom, classic_guests);
+    }
+    const unsigned guests = difficulty.guests;
     static Coop::DifficultyPolicy last{};
     if (last.preset != difficulty.preset || last.guests != difficulty.guests) {
-        constexpr const char* names[] = {"Classic (the game's own)", "Normal", "Hard", "Nightmare"};
+        constexpr const char* names[] = {"Classic", "Normal", "Hard", "Nightmare"};
         Common::RenderDiagnostic::WriteCoop(fmt::format(
             "difficulty {} ({} confirmed guests)", names[static_cast<unsigned>(difficulty.preset)],
             difficulty.guests));
         last = difficulty;
     }
     Coop::Boss::Tick(g_base, CanApplyCoopHp(), difficulty, g_part_rates);
+    CoopTurnTick(CanApplyCoopHp() ? difficulty.turning : 100);
     if ((!guests && !table.Active()) || !CanApplyCoopHp() || !g_base) return;
     // SoloParamRepository, as in bloodborne_lamps.cpp. Read the live table
     // again on each co-op health tick. Contention/loading retries next tick.
@@ -1072,7 +1149,7 @@ void CoopEnemyHpTick(const Coop::HpPolicy* policy) {
     history.SetWorld(reinterpret_cast<u64>(mgr));
     const auto next = on ? *policy : Coop::HpPolicy{};
     scaling.Remember(next);
-    const bool normalize = scaling.latest.normalize_native || scaling.previous.normalize_native;
+    const bool normalize = scaling.Normalizes();
     if (on)
         g_coop_rates.Begin();
     std::array<u32, 3> boss{};

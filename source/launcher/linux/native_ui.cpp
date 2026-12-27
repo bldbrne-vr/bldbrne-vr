@@ -64,6 +64,9 @@ struct Pages {
             {"hz",p.follow_headset?"Auto":std::to_string(p.refresh_hz)},{"headset",p.headset},
             {"free_camera",p.free_camera},{"non_aggro",p.non_aggro},{"sfx",p.intel_sfx_workaround}});
     }
+    void CopyGameError() {
+        Send("copy-game-error", {{"game",profile.game}, {"error",setup_issue}});
+    }
     void ChooseGameFolder() { Send("browse","game"); }
     void SaveChange() { Send("profile",{{"game",profile.game}}); profile_pending=false; }
     void ValidatePlaySetup() {
@@ -104,6 +107,7 @@ struct Pages {
     }
     void RefreshPlayDlc() {} // The host validates DLC whenever the game or DLC path changes.
     bool PlayDlcFound() const { return state.value("dlc_found", false); }
+    std::string GameSource() const { return state.value("game_source", std::string{}); }
     int PlayModCount() const { return state.value("enabled_mods", -1); }
     const char* ScannedHeadset() const {
         return benchmark_headset && known ? known->system.c_str() : nullptr;
@@ -169,12 +173,7 @@ struct Pages {
         if (!state.value("scan_files",false)) return "The benchmark files are missing from this installation.";
         return nullptr;
     }
-    bool ScanSuggestionInUse() const {
-        if(!benchmark_report) return false;
-        const auto& r=*benchmark_report;
-        const auto i=r.recommended ? r.recommended : r.provisional;
-        return i && Benchmark::SettingsInUse(profile,ini,r.results[*i].candidate,r.target_hz);
-    }
+
     void OpenReportFolder(const fs::path&) { Send("open-report"); }
     void ApplyScanReport(const Benchmark::Report& r,const Benchmark::Candidate& c) {
         before_apply=AppliedScan{r.folder,c.id,profile,ini};
@@ -188,13 +187,22 @@ struct Pages {
         Benchmark::Report report;
         report.target_hz=data.at("hz"); report.cancelled=data.at("cancelled"); report.folder=data.at("folder").get<std::string>();
         report.picture=data.at("picture").get<Benchmark::PictureLines>(); report.time_limited=data.value("time_limited",false);
+        report.frame_hooks=data.value("frame_hooks",true);
+        report.intel_sfx_workaround=data.value("sfx",true);
+        const auto views=data.value("views",std::string("auto"));
+        report.native_views=views=="layers"?NativeViews::Layers:views=="multiview"?NativeViews::Multiview:NativeViews::Auto;
         for(auto& item:data.at("rows")) {
             Benchmark::Result r;
             auto& c=r.candidate; c.label=item.value("label",std::string{}); c.id=item.value("id",std::string{});
             c.graphics=ParseGraphics(item.value("graphics",std::string{}));
             c.stereo=item.value("stereo",std::string{})=="dibr"?StereoPreset::Dibr:StereoPreset::Native;
             c.upscale_focus=item.value("upscale_focus",0);
+            c.light_foveation=item.value("light_foveation",false);
             r.fps=item.value("fps",0.0); r.gpu_ms=item.value("gpu_ms",0.0);
+            r.target_hz=report.target_hz;
+            r.near_target=item.value("near_target",false);
+            r.suggested_hz=item.value("suggested_hz",0);
+            r.long_hitch=item.value("long_hitch",false);
             r.reliable=item.value("reliable",false); r.provisional=item.value("provisional",false);
             r.meets_target=item.value("meets_target",false); r.reason=item.value("reason",std::string{});
             for(auto& entry:item.value("repeats",Json::array())) {
@@ -217,10 +225,12 @@ struct Pages {
         if(benchmark_task.active || !benchmark_report || Header("Headset and scan setup")) {
             if(benchmark_headset) {
                 ImGui::PushFont(brand_font); ImGui::TextColored(gold,"Headset: %s",h.at("name").get_ref<const std::string&>().c_str()); ImGui::PopFont();
-                if(const double hz=h.value("refresh_hz",0.); hz>0)
-                    ImGui::Text("Active headset refresh: %.0f Hz",hz);
-                else Hint(benchmark_auto_hz ? "Headset refresh rate unknown: aiming for 90 FPS."
-                                            : "Headset refresh rate unknown: using the selected target FPS.");
+                if(!benchmark_task.active) {
+                    if(const double hz=h.value("refresh_hz",0.); hz>0)
+                        ImGui::Text("Last detected refresh rate: %.0f Hz",hz);
+                    else Hint(benchmark_auto_hz ? "Headset refresh rate unknown. Using 90 FPS."
+                                                : "Headset refresh rate unknown. Using the selected target FPS.");
+                }
                 ImGui::Text("Headset-requested resolution per eye: left %u x %u, right %u x %u",
                     h["width"][0].get<unsigned>(),h["height"][0].get<unsigned>(),h["width"][1].get<unsigned>(),h["height"][1].get<unsigned>());
             } else Hint(state.value("detecting",false)?"Detecting VR headset...":"Connect your headset and set its OpenXR runtime, then retry.");

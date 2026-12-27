@@ -36,6 +36,7 @@
 #include "shader_recompiler/ir/passes/moon_shafts.h"
 #include "shader_recompiler/ir/passes/specular_aa.h"
 #include "shader_recompiler/ir/passes/wet_blood.h"
+#include "video_core/buffer_cache/buffer.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/cache_storage.h"
 #include "video_core/startup_compile.h"
@@ -78,7 +79,7 @@ using Shader::Stage;
 constexpr static auto SpirvVersion1_6 = 0x00010600U;
 
 constexpr static std::array DescriptorHeapSizes = {
-    vk::DescriptorPoolSize{vk::DescriptorType::eUniformBuffer, 512},
+    vk::DescriptorPoolSize{vk::DescriptorType::eUniformBuffer, 8192},
     vk::DescriptorPoolSize{vk::DescriptorType::eStorageBuffer, 8192},
     vk::DescriptorPoolSize{vk::DescriptorType::eSampledImage, 8192},
     vk::DescriptorPoolSize{vk::DescriptorType::eStorageImage, 1024},
@@ -472,7 +473,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
         // shadows/ao/bounce/fog etc work in flat properly (without perf hit anywhere else)"; their
         // lamps are chosen by the flat flip's VrEndFrame, vk_presenter.cpp). The headset never
         // reaches this: its light rectangles are multiview, the rule above.
-        if (stage == Stage::Fragment && !info.native_multiview && VR::GraphicsOn() && !VR::IsEnabled()) {
+        if (stage == Stage::Fragment && !info.native_multiview && VR::FlatScreen()) {
             const auto* vs = regs.ProgramForStage(u32(Stage::Vertex));
             if (vs && vs->Address<u32*>() &&
                 NativeProjection::LightRectangleShader(selection.prepared_vertex_hash
@@ -724,8 +725,17 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .needs_unorm_fixup = instance.GetDriverID() == vk::DriverId::eMesaKosmickrisp,
         .needs_clip_distance_emulation = instance.GetDriverID() == vk::DriverId::eNvidiaProprietary,
         .supports_shader_stencil_export = instance_.IsShaderStencilExportSupported(),
-        .native_layer_draws = NativeStereo::LayerDrawsMode(),
+        // (Of native stereo only: one view's shaders do not change with the eyes' choice.)
+        .native_layer_draws = NativeStereo::Enabled() && NativeStereo::LayerDrawsMode(),
+        .one_view_push = !NativeStereo::Enabled() && VR::FlatScreen(),
+        .uniform_constants = instance_.UsesUniformConstants(),
     };
+    if (profile.uniform_constants) {
+        // (Before the first buffer is bound: what makes the card's writes visible to shaders.)
+        VideoCore::g_shader_read_access |= vk::AccessFlagBits2::eUniformRead;
+    }
+    // (Before the game's code is patched: memory_patcher.cpp ApplyHeadsetResolution reads it.)
+    VR::Graphics::fine_light_tiles.store(UsesVrPushData(), std::memory_order_relaxed);
     if (NativeStereo::Enabled()) {
         if (UsesVrPushData()) {
             LOG_INFO(Render_Vulkan,
@@ -774,10 +784,44 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
 
 // The preparation implementation stops its workers before destroying program metadata.
 
+// VR_LATE_SELECT (LateSelection): on unless '0'; 'v' compares.
+static const char g_late_select = [] {
+    const char* const value = std::getenv("VR_LATE_SELECT");
+    return value && (value[0] == '0' || value[0] == 'v') ? value[0] : '1';
+}();
+
+bool PipelineCache::LateSelection::On() {
+    return g_late_select != '0';
+}
+
+bool PipelineCache::DrawTablesHeld() {
+    for (const auto& input : ScratchDraw::active_inputs) {
+        const auto& srt = static_cast<const Shader::Info*>(input.owner)->srt_info;
+        if (!srt.walker_func) {
+            continue; // nothing but its registers
+        }
+        held_tables.assign(srt.flattened_bufsize_dw, 0);
+        std::memcpy(held_tables.data(), input.user.data(), input.user.size_bytes());
+        srt.walker_func(input.user.data(), held_tables.data());
+        if (!std::ranges::equal(held_tables, input.flat)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+const GraphicsPipeline* PipelineCache::ReselectGraphicsPipeline(const GraphicsPipeline* base,
+                                                                u32 view_mask) {
+    const auto selection_lock = LockSelection();
+    const LateSelection late{selection, base};
+    return GetGraphicsPipeline(view_mask);
+}
+
 const GraphicsPipeline* PipelineCache::SelectGraphicsPipeline(u32 view_mask, AsyncWait wait,
                                                               AsyncInFlight* in_flight) {
     const auto selection_lock = LockSelection();
     selection.regs = &ScratchDraw::Registers(liverpool);
+    selection.stale = false;
     ScratchProfile::Cpu scratch_cpu(20,"PipelineCache::GetGraphicsPipeline");
     if (!RefreshGraphicsKey(selection, view_mask)) {
         return nullptr;
@@ -869,6 +913,10 @@ bool PipelineCache::UsesVrPushData() const {
     return NativeStereo::Enabled() && profile.SupportsVrPushData();
 }
 
+bool PipelineCache::PushesVrCut() const {
+    return (NativeStereo::Enabled() || profile.one_view_push) && profile.SupportsVrPushData();
+}
+
 const GraphicsPipeline* PipelineCache::GetVrCutPipeline(const GraphicsPipeline* base, u32 cut,
                                                         bool wait) {
     const auto selection_lock = LockSelection();
@@ -901,9 +949,15 @@ const GraphicsPipeline* PipelineCache::GetVrCutPipeline(const GraphicsPipeline* 
         // runtime info: a permutation of that program, so a pipeline of its own.
         selection.vr_fs_cut = cut;
         AsyncInFlight in_flight;
-        variant = SelectGraphicsPipeline(base->GetGraphicsKey().probe_view_mask,
-                                         wait ? AsyncWait::Wait : AsyncWait::Never, &in_flight);
+        {
+            const LateSelection late{selection, base};
+            variant = SelectGraphicsPipeline(base->GetGraphicsKey().probe_view_mask,
+                                             wait ? AsyncWait::Wait : AsyncWait::Never, &in_flight);
+        }
         selection.vr_fs_cut = 0;
+        if (selection.stale) {
+            return nullptr; // not remembered: a later draw asks again
+        }
         if (in_flight) {
             // Still compiling: not remembered; later draws ask its job, then install it.
             vr_cut_pending.insert_or_assign(key, std::move(in_flight));
@@ -919,7 +973,7 @@ const GraphicsPipeline* PipelineCache::GetVrCutPipeline(const GraphicsPipeline* 
                                       "mask)";
     if (Shader::VrCut::IsHone(cut)) {
         LOG_INFO(Render_Vulkan, "VR honed steel: native material for part {}: {}", cut & 3u, outcome);
-    } else if (UsesVrPushData()) {
+    } else if (PushesVrCut()) {
         LOG_INFO(Render_Vulkan,
                  "VR cut: pipeline {:#x} with the body cutaway (every cut, its radii pushed per "
                  "draw): {}",
@@ -995,10 +1049,20 @@ const GraphicsPipeline* PipelineCache::GetVrMotionPipeline(const GraphicsPipelin
     // warm-up preloaded them, and GetGraphicsPipeline finds that pipeline without a compile.
     selection.vr_motion = variant_motion;
     AsyncInFlight in_flight;
-    const auto* variant = SelectGraphicsPipeline(
-        key.probe_view_mask, wait ? AsyncWait::Wait : AsyncWait::Never, &in_flight);
+    const auto* variant = [&] {
+        const LateSelection late{selection, base};
+        return SelectGraphicsPipeline(key.probe_view_mask,
+                                      wait ? AsyncWait::Wait : AsyncWait::Never, &in_flight);
+    }();
     selection.vr_motion = {};
     selection.vr_fs_cut = saved_cut;
+    if (selection.stale) {
+        // Not remembered: a later draw asks again (this one goes with the camera's motion only).
+        if (deferred != nullptr) {
+            *deferred = true;
+        }
+        return nullptr;
+    }
     if (in_flight) {
         // Still compiling: not remembered; later draws ask its job, then install it.
         vr_motion_pending.insert_or_assign(base,
@@ -1055,10 +1119,15 @@ const GraphicsPipeline* PipelineCache::GetVrCapturePipeline(const GraphicsPipeli
     selection.vr_fs_cut = 0;
     selection.vr_motion = Shader::VrMotion::CaptureVariant();
     AsyncInFlight in_flight;
-    const auto* variant =
-        SelectGraphicsPipeline(key.probe_view_mask, AsyncWait::Never, &in_flight);
+    const auto* variant = [&] {
+        const LateSelection late{selection, base};
+        return SelectGraphicsPipeline(key.probe_view_mask, AsyncWait::Never, &in_flight);
+    }();
     selection.vr_motion = {};
     selection.vr_fs_cut = saved_cut;
+    if (selection.stale) {
+        return nullptr;
+    }
     if (in_flight) {
         vr_capture_pending.insert_or_assign(base, std::move(in_flight));
         return nullptr;
@@ -1337,8 +1406,11 @@ const GraphicsPipeline* PipelineCache::GetForegroundProbePipeline(const Graphics
     const VrCutKey key{base, mode};
     if (auto it = probe_pipelines.find(key); it != probe_pipelines.end()) return it->second;
     selection.vr_probe_mode = mode;
-    const auto* result = GetGraphicsPipeline(base->GetGraphicsKey().probe_view_mask);
+    const auto* result = ReselectGraphicsPipeline(base, base->GetGraphicsKey().probe_view_mask);
     selection.vr_probe_mode = 0;
+    if (selection.stale) {
+        return nullptr;
+    }
     probe_pipelines.emplace(key, result);
     return result;
 }
@@ -1470,6 +1542,7 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& selection, u32 view
     }
 
     if (prep && prep->failed) return false;
+    if (selection.stale) return false; // (LateSelection)
     const auto* vs_info = selection.infos[static_cast<u32>(Shader::LogicalStage::Vertex)];
     std::optional<ScratchDraw::Inputs> vertex_input;
     std::optional<ScratchDraw::Scope> vertex_scope;
@@ -1481,7 +1554,8 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& selection, u32 view
                                            owned->info.pgm_base, owned->register_reads};
         vertex_scope.emplace(std::span<const ScratchDraw::Inputs>{&*vertex_input, 1});
     }
-    if (vs_info && selection.fetch_shader) {
+    // (A late selection: the draw came with a pipeline, so it has them.)
+    if (vs_info && selection.fetch_shader && !selection.late_base) {
         // A vertex buffer the game gave no table for (its table pointer is null, so its V# reads as
         // zeros: info.h ReadUdReg): there is nothing to draw from, and drawing it lost the GPU
         // device (the Laurence fight's shadow pass, 2026-11-18). No pipeline, so no draw, as for
@@ -1626,6 +1700,7 @@ bool SameResources(const Shader::Info& a, const Shader::Info& b) {
         if (x.sharp_idx != y.sharp_idx || x.used_types != y.used_types ||
             x.buffer_type != y.buffer_type || x.instance_attrib != y.instance_attrib ||
             x.is_written != y.is_written || x.is_formatted != y.is_formatted ||
+            x.uniform_dwords != y.uniform_dwords ||
             std::memcmp(&x.inline_cbuf, &y.inline_cbuf, sizeof(x.inline_cbuf)) != 0) {
             return false;
         }
@@ -1730,6 +1805,17 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& selection,
     ScratchProfile::Cpu scratch_cpu(21,"PipelineCache::GetProgram");
     auto runtime_info = BuildRuntimeInfo(selection, stage, l_stage, view_mask);
     const auto selection_start = binding;
+    // LateSelection. A motion variant is only drawn with: its draw's resources are bound by then,
+    // with the pipeline it came with (without dynamic vertex input its creation reads the vertex
+    // descriptors). Any other pipeline is bound with, from the tables.
+    bool late_variant =
+        selection.late_base && selection.vr_motion.enabled &&
+        (stage == Stage::Fragment || instance.IsVertexInputDynamicState());
+    const auto give_up = [&]() -> Result {
+        selection.stale = true;
+        NoteLateSelection(LateStale);
+        return {};
+    };
     const auto finish = [&](Program& program, size_t index) -> Result {
         if (PrepVerifyInterval() || FastRender::On(GraphicsPrepBit))
             OnProgramSelected(program, index, runtime_info, selection_start);
@@ -1740,10 +1826,13 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& selection,
         Shader::Info* stage_info = &program.info;
         if (module.info) [[unlikely]] {
             stage_info = module.info.get();
-            if (!ScratchDraw::Find(stage_info)) {
+            if (!ScratchDraw::Find(stage_info) && !late_variant) {
                 stage_info->pgm_base = params.Base();
                 stage_info->user_data = params.user_data;
                 stage_info->RefreshFlatBuf();
+                if (selection.late_base && !DrawTablesHeld()) {
+                    return give_up();
+                }
             }
         }
         // The stage hash: the permutation's name (its id with FAST_CPU_PERM_IDS, else
@@ -1799,7 +1888,21 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& selection,
     }
     // A recording packet already owns this program's user data and flattened tables.
     // Rare view-mask/cutaway re-selection must not walk its guest pointers again.
-    if (!ScratchDraw::Find(&info)) {
+    const Program::Module* came_with = nullptr; // the draw's own permutation (LateSelection)
+    const bool owned = ScratchDraw::Find(&info) != nullptr;
+    if (!owned && selection.late_base && l_stage != LogicalStage::TessellationControl &&
+        l_stage != LogicalStage::TessellationEval) {
+        const u64 id = selection.late_base->stage_hashes[u32(l_stage)];
+        const auto found = std::ranges::find_if(program->modules, [&](const auto& m) {
+            return m.id == id && m.spec.Valid();
+        });
+        came_with = found != program->modules.end() ? &*found : nullptr;
+    }
+    // (How many bindings a written image takes is in its descriptor.)
+    late_variant = late_variant && std::ranges::none_of(info.images, [](const auto& image) {
+        return image.is_written;
+    });
+    if (!owned && !(came_with && late_variant)) {
         info.pgm_base = params.Base(); // Inline cbuffer address fixup on the producer.
         info.user_data = params.user_data;
         ScratchProfile::Cpu scratch_flat(22, "Shader::RefreshFlatBuf");
@@ -1810,7 +1913,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& selection,
     // equal specialization, so the permutation that use resolved to is this one too. Not for the
     // tessellation stages (their specialization also reads the tessellation constants in memory)
     // nor the geometry stage.
-    const bool memo = PerfMemo::g_switches.Get().spec_memo &&
+    const bool memo = !came_with && PerfMemo::g_switches.Get().spec_memo &&
                       l_stage != LogicalStage::TessellationControl &&
                       l_stage != LogicalStage::TessellationEval && l_stage != LogicalStage::Geometry;
     PerfMemo::Projection proj;
@@ -1831,8 +1934,25 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& selection,
     }
     auto spec = [&] {
         ScratchProfile::Cpu scratch_spec(35,"PipelineCache::BuildSpecialization");
+        if (came_with) {
+            // The same draw, so the same resources, fetch shader and bindings before it: only
+            // what the variant is compiled for differs.
+            NoteLateSelection(LateFromBase);
+            auto same = came_with->spec;
+            same.info = &info;
+            same.runtime_info = runtime_info;
+            same.start = binding;
+            return same;
+        }
         return Shader::StageSpecialization(info, runtime_info, profile, binding);
     }();
+    if (came_with && g_late_select == 'v') [[unlikely]] {
+        VerifyLateSelection(*program, params, runtime_info, binding, spec);
+    }
+    // Bound from the tables as they are now (or chosen from them): only if they are the draw's.
+    if (selection.late_base && !owned && !(came_with && late_variant) && !DrawTablesHeld()) {
+        return give_up();
+    }
 
     size_t perm_idx = program->modules.size();
 
@@ -1860,6 +1980,19 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& selection,
     if (memo) {
         memo_fs = spec.fetch_shader_data;
     }
+    // A translation reads the tables again, whoever owns them for the draw.
+    const bool translates = it == program->modules.end() || !it->module;
+    if (translates && selection.late_base && !DrawTablesHeld()) {
+        return give_up();
+    }
+    // True: they changed under it, and what it made is dropped.
+    const auto spoiled = [&](vk::ShaderModule made) {
+        if (!selection.late_base || DrawTablesHeld()) {
+            return false;
+        }
+        instance.GetDevice().destroyShaderModule(made);
+        return true;
+    };
     if (it == program->modules.end()) {
         bool cacheable = true;
         const u64 perm_id =
@@ -1870,6 +2003,9 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& selection,
         std::vector<u32> spv;
         module = CompileModule(new_info, runtime_info, params.code, perm_idx, perm_id, binding,
                                spv, &program->modules, &spec);
+        if (spoiled(module)) {
+            return give_up();
+        }
         ShaderRecord::Commit(perm_id); // VR_SHADER_RECORD
         const ShaderOutputs outputs{new_info};
         auto own = OwnResources(std::move(new_info), info, perm_idx);
@@ -1893,6 +2029,9 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& selection,
         std::vector<u32> spv;
         module = CompileModule(new_info, runtime_info, params.code, perm_idx, perm_id, binding,
                                spv, &program->modules, &spec);
+        if (spoiled(module)) {
+            return give_up();
+        }
         ShaderRecord::Commit(perm_id); // VR_SHADER_RECORD
         const ShaderOutputs outputs{new_info};
         auto own = OwnResources(std::move(new_info), info, perm_idx);
@@ -1913,6 +2052,48 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& selection,
         StoreSpecMemo(selection, *program, stage, l_stage, start, memo_fs, proj, proj_valid, u32(perm_idx));
     }
     return finish(*program, perm_idx);
+}
+
+void PipelineCache::NoteLateSelection(LateCount what) {
+    if constexpr (Common::Log::Enabled) {
+        ++late_counts[what];
+        const u64 all = late_counts[LateFromBase] + late_counts[LateStale];
+        if ((all & (all - 1)) == 0) { // the 1st, 2nd, 4th, ...
+            LOG_INFO(Render_Vulkan,
+                     "VR_LATE_SELECT: {} permutations taken from the draw's own, {} selections "
+                     "given up (tables gone); checked {} wrong {}",
+                     late_counts[LateFromBase], late_counts[LateStale], late_counts[LateChecked],
+                     late_counts[LateWrong]);
+        }
+    }
+}
+
+// VR_LATE_SELECT=v: the permutation the tables give, while they are still the draw's, against the
+// one taken from the draw's own.
+void PipelineCache::VerifyLateSelection(Program& program, const Shader::ShaderParams& params,
+                                        const Shader::RuntimeInfo& runtime_info,
+                                        const Shader::Backend::Bindings& binding,
+                                        const Shader::StageSpecialization& taken) {
+    Shader::Info read = program.info;
+    read.pgm_base = params.Base();
+    read.user_data = params.user_data;
+    read.RefreshFlatBuf();
+    const Shader::StageSpecialization full(read, runtime_info, profile, binding);
+    if (!DrawTablesHeld()) {
+        return;
+    }
+    const auto place = [&](const Shader::StageSpecialization& spec) {
+        return std::ranges::find(program.modules, spec, &Program::Module::spec) -
+               program.modules.begin();
+    };
+    NoteLateSelection(LateChecked);
+    if (place(full) != place(taken)) {
+        NoteLateSelection(LateWrong);
+        LOG_ERROR(Render_Vulkan,
+                  "VR_LATE_SELECT=v: program {:#x}: permutation {} from the tables, {} from the "
+                  "draw's own, of {}",
+                  params.hash, place(full), place(taken), program.modules.size());
+    }
 }
 
 int PipelineCache::FindSpecMemo(PipelineSelection& selection, Program& program, Stage stage, LogicalStage l_stage,

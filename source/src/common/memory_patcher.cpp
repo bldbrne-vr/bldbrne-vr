@@ -225,7 +225,7 @@ static bool DibrProviderCanStart(const VR::Graphics::Config& config) {
 // light grid follow the size). With no size the template is left out in memory, so the game
 // renders its own 1920x1080 whatever the patch file has enabled (the launcher need not edit it).
 static bool ApplyFlatResolution(pugi::xml_document& doc, std::string_view version) {
-    if (!VR::GraphicsOn() || VR::IsEnabled() || (version != "01.00" && version != "01.09"))
+    if (!VR::FlatScreen() || (version != "01.00" && version != "01.09"))
         return false;
     unsigned w = 0, h = 0;
     bool sized = VR::FlatRes(w, h);
@@ -296,7 +296,7 @@ static bool ApplyFlatResolution(pugi::xml_document& doc, std::string_view versio
 // copy of the patch file the game's own APP_VER).
 static void ApplyHeadsetResolution(pugi::xml_document& doc, std::string_view version) {
     if (ApplyFlatResolution(doc, version)) return;
-    const bool dibr = VR::IsEnabled() && !std::getenv("VR_NATIVE_STEREO");
+    const bool dibr = VR::HasHeadset() && !std::getenv("VR_NATIVE_STEREO");
     if ((!NativeStereo::AsymmetricProjection() && !dibr) ||
         (version != "01.00" && version != "01.09"))
         return;
@@ -334,6 +334,16 @@ static void ApplyHeadsetResolution(pugi::xml_document& doc, std::string_view ver
         return;
     }
     const auto target = s1 ? VR::Graphics::WholeFrameResolution(output, config) : output;
+    auto light_tiles = VR::Graphics::LightTiles();
+    if constexpr (Common::Log::Enabled) {
+        // Measurements only: VR_LIGHT_TILES=2x2.
+        unsigned x = 0, y = 0;
+        if (const char* env = std::getenv("VR_LIGHT_TILES");
+            env && std::sscanf(env, "%ux%u", &x, &y) == 2 && x >= 1 && x <= 16 && y >= 1 && y <= 16)
+            light_tiles = {x, y};
+    }
+    LOG_INFO(Core, "VR light tiles: {}x{} of {}x{}", light_tiles.width,
+             light_tiles.height, target.width, target.height);
     std::vector<std::pair<pugi::xml_node, std::string>> edits;
     std::set<uint32_t> addresses;
     pugi::xml_attribute heap1, heap2;
@@ -366,7 +376,7 @@ static void ApplyHeadsetResolution(pugi::xml_document& doc, std::string_view ver
                 heap = attr;
             }
             const auto value = VR::Graphics::ResolutionPatchValue(offset,
-                line.attribute("Value").value(), target);
+                line.attribute("Value").value(), target, light_tiles);
             if (!value) continue;
             const std::string_view type = line.attribute("Type").value();
             if (type != (value->starts_with("0x") ? "bytes32" : "bytes") ||

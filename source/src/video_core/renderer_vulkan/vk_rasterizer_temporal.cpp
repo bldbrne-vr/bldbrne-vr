@@ -635,7 +635,7 @@ void VrTemporalCapture::RetireS1() {
         ui_ds_targets.clear();
         ui_ds_view.reset();
         ui_ds.Destroy();
-        color.Destroy();
+        color.reset();
         depth.Destroy();
         encode.Destroy();
         download.reset();
@@ -665,8 +665,8 @@ bool VrTemporalCapture::S1Color(const VideoCore::Image& x) {
         return false;
     }
     RetireS1();
-    s.color = VideoCore::UniqueImage(instance.GetDevice(), instance.GetAllocator());
-    s.color.Create(vk::ImageCreateInfo{
+    s.color = std::make_shared<VideoCore::UniqueImage>(instance.GetDevice(), instance.GetAllocator());
+    const vk::ImageCreateInfo ci{
         .flags = vk::ImageCreateFlagBits::eMutableFormat,
         .imageType = vk::ImageType::e2D,
         .format = format,
@@ -677,7 +677,27 @@ bool VrTemporalCapture::S1Color(const VideoCore::Image& x) {
         .tiling = vk::ImageTiling::eOptimal,
         .usage = vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst |
                  vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled,
-        .initialLayout = vk::ImageLayout::eUndefined});
+        .initialLayout = vk::ImageLayout::eUndefined};
+    // The reconstructed pair is separate from the upscaler's history. Allow the UI veil
+    // to write it only when the complete image usage is supported. Probe once at creation.
+    static const bool share = [] {
+        const char* value = std::getenv("VR_SHARE_S1_SCENE");
+        return !value || value[0] != '0';
+    }();
+    if (share && format == vk::Format::eR8G8B8A8Unorm) {
+        auto shared = ci;
+        shared.usage |= vk::ImageUsageFlagBits::eStorage;
+        const auto [result, props] = instance.GetPhysicalDevice().getImageFormatProperties(
+            format, shared.imageType, shared.tiling, shared.usage, shared.flags);
+        if (result == vk::Result::eSuccess && props.maxExtent.width >= s.width &&
+            props.maxExtent.height >= s.height && props.maxArrayLayers >= 2 &&
+            (props.sampleCounts & vk::SampleCountFlagBits::e1) && s.color->TryCreate(shared)) {
+            LOG_INFO(Render_Vulkan, "VR S1: sharing the output with the UI at {}x{}", s.width, s.height);
+        }
+    }
+    if (!*s.color) {
+        s.color->Create(ci);
+    }
     s.color_format = format;
     s.color_layout = vk::ImageLayout::eUndefined;
     LOG_INFO(Render_Vulkan, "VR temporal S1: output scene {}x{} x2 {}", s.width, s.height,
@@ -989,7 +1009,7 @@ bool VrTemporalCapture::S1SrgbViews(vk::Format srgb) {
     for (uint32_t eye = 0; eye < 2; ++eye) {
         auto result = instance.GetDevice().createImageViewUnique({
             .pNext = &usage,
-            .image = s.color.image,
+            .image = s.color->image,
             .viewType = vk::ImageViewType::e2D,
             .format = srgb,
             .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, eye, 1}});
@@ -1043,7 +1063,7 @@ void VrTemporalCapture::S1ColorTo(vk::ImageLayout layout, vk::PipelineStageFlags
         .newLayout = layout,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .image = s.color.image,
+        .image = s.color->image,
         .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 2}};
     scheduler.Commands().pipelineBarrier2(
         vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
@@ -1116,7 +1136,7 @@ void VrTemporalCapture::S1Verify(const VideoCore::Image& x, uint64_t frame) {
             .bufferOffset = 2 * x_bytes + o_bytes * eye,
             .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, eye, 1},
             .imageExtent = {s.width, s.height, 1}};
-        cmd.copyImageToBuffer(s.color.image, vk::ImageLayout::eTransferSrcOptimal, buffer,
+        cmd.copyImageToBuffer(s.color->image, vk::ImageLayout::eTransferSrcOptimal, buffer,
                               from_output);
     }
     // X's next writer (the UI draws) after these reads; the host after the copies.
@@ -1967,7 +1987,7 @@ void Rasterizer::VrS1Reconstruct() {
     t.S1ColorTo(vk::ImageLayout::eTransferDstOptimal,vk::PipelineStageFlagBits2::eTransfer,
                 vk::AccessFlagBits2::eTransferWrite);
     // DLSS 5: blit (encode) into the sRGB twin, then copy its bytes into the output scene.
-    const vk::Image blit_target=neural ? s.encode.image : s.color.image;
+    const vk::Image blit_target=neural ? s.encode.image : s.color->image;
     const auto encode_to=[&](vk::ImageLayout from, vk::ImageLayout to, vk::AccessFlags2 src,
                              vk::AccessFlags2 dst) {
         const vk::ImageMemoryBarrier2 barrier{
@@ -1999,7 +2019,7 @@ void Rasterizer::VrS1Reconstruct() {
         const vk::ImageCopy copy{.srcSubresource={vk::ImageAspectFlagBits::eColor,0,0,2},
                                  .dstSubresource={vk::ImageAspectFlagBits::eColor,0,0,2},
                                  .extent={s.width,s.height,1}};
-        cmd.copyImage(s.encode.image,vk::ImageLayout::eTransferSrcOptimal,s.color.image,
+        cmd.copyImage(s.encode.image,vk::ImageLayout::eTransferSrcOptimal,s.color->image,
                       vk::ImageLayout::eTransferDstOptimal,copy);
     }
     t.S1Verify(*x,s.reconstructed); // FAST_S1_VERIFY=N only

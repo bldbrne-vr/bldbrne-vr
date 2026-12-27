@@ -58,6 +58,15 @@ def check_headset(h):
         raise ValueError("The headset reported an invalid refresh rate.")
 
 
+def check_rescan(previous, current):
+    # A fresh scan measures the new rate. Applying a saved result still uses same_setup.
+    check_headset(current)
+    if not previous or current != dict(previous, refresh_hz=current["refresh_hz"]):
+        raise ValueError("Headset or resolution changed. Detect the headset again.")
+    if (previous["refresh_hz"] or current["refresh_hz"]) and not 30 <= current["refresh_hz"] <= 240:
+        raise ValueError("Could not confirm the headset refresh rate. Check the connection and retry.")
+
+
 def cpu(pid, size):
     # Process and system busy time are both cumulative ticks, sampled together.
     try:
@@ -105,7 +114,8 @@ def run(package, data, options, headset, prepare, cancelled, progress, thorough)
     candidates = {}
     runs = []
     gpu_name = hardware["gpu"] or None
-    query = dict(action="scan-result", runs=runs, headset=headset, hz=hz, hardware=hardware, thorough=thorough)
+    query = dict(action="scan-result", runs=runs, headset=headset, hz=hz, hardware=hardware,
+                 thorough=thorough, ini=ini)
     result = prepare(query)
     began=time.monotonic()
     limited=False
@@ -115,9 +125,9 @@ def run(package, data, options, headset, prepare, cancelled, progress, thorough)
         candidates[c["id"]] = c
         repeat = sum(run["id"] == c["id"] for run in runs)
         remaining = timeout - time.monotonic()
-        if not repeat and estimates and remaining < 2.2 * max(estimates[-2:]):
+        if not thorough and not repeat and estimates and remaining < 2.2 * max(estimates[-2:]):
             key = result.get("provisional")
-            if thorough or not key or remaining < max(estimates[-2:]):
+            if not key or remaining < max(estimates[-2:]):
                 limited=True
                 break
             c = candidates[key]
@@ -139,7 +149,8 @@ def run(package, data, options, headset, prepare, cancelled, progress, thorough)
                                 views=options.get("views", "auto"), sfx=options.get("sfx", True),
                                 dlc=signature["dlc"] or options.get("dlc", "")))
             scan = prepare(dict(action="scan-config", game=str(game), ini=ini, patch=plan["patch"],
-                                graphics=c["graphics"], native=c["native"], focus=c.get("focus",0), hz=hz))
+                                graphics=c["graphics"], native=c["native"], focus=c.get("focus",0),
+                                light_foveation=c["light_foveation"], hz=hz))
             copy_fixture(bench, user / "home", scan["save_folder"])
             conf = json.loads(plan["config"])
             config_file=data/"user/config.json"
@@ -176,7 +187,7 @@ def run(package, data, options, headset, prepare, cancelled, progress, thorough)
                 env["MOCKXR_GPU_UUID"] = hardware["gpu_uuid"]
             log = user / "log/shad_log.txt"
             proc = subprocess.Popen([package / "shadps4", "--openxr", "--fullscreen", "false",
-                "-p", "bbvr_patch.xml", "--game", game / "eboot.bin"], cwd=work, env=env,
+                "-p", "bbvr_patch.xml", "--game", plan["launch_path"]], cwd=work, env=env,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
             started = time.monotonic()
             gameplay = None
@@ -238,8 +249,12 @@ def run(package, data, options, headset, prepare, cancelled, progress, thorough)
             if not mock.exists() or b"ERROR" in mock.read_bytes():
                 completed = False
             runs.append(dict(id=c["id"], candidate=c, log=str(measured), cpu=samples, completed=completed))
-            estimates.append(time.monotonic() - started)
-            query["screen"]=time.monotonic()-began+2.2*max(estimates[-2:])<175
+            if thorough:
+                # The shared selector budgets pairs using all attempts, including retries.
+                query["elapsed_seconds"] = time.monotonic() - began
+            else:
+                estimates.append(time.monotonic() - started)
+                query["screen"]=time.monotonic()-began+2.2*max(estimates[-2:])<175
             result = prepare(query)
             # The long search expects the runner to confirm each result before
             # asking it to choose the next scale. Quick search schedules its own confirmation.
@@ -249,6 +264,8 @@ def run(package, data, options, headset, prepare, cancelled, progress, thorough)
             if thorough and (repeat == 0 or (repeat < 3 and not current.get("reliable")
                     and any(r.get("valid") for r in current.get("repeats",[])))):
                 result["next"] = c
+            elif thorough and result.get("time_limited"):
+                limited = True
             (report / "results.json").write_text(json.dumps(result["results"], indent=2))
     if cancelled():
         result["recommended"] = None
@@ -282,7 +299,7 @@ def identity(package, data, options, headset, hardware, ini, prepare):
                 gpu_uuid=hardware["gpu_uuid"],
                 dlc=info["addon_root"],
                 headset={k: headset[k] for k in ("name","width","height","max_width","max_height","refresh_hz")},
-                game=str(game), eboot=digest(game/"eboot.bin"), metadata=digest(game/"sce_sys/param.sfo"),
+                game=str(game), eboot=digest(Path(info["executable"])), metadata=digest(Path(info["metadata"])),
                 patch=digest(package/"bbvr_patch.xml"), runtime=digest(package/"shadps4"),
                 providers=providers, picture=prepare(dict(action="picture-settings", ini=ini)),
                 views=options.get("views","auto"), sfx=options.get("sfx",True))
@@ -359,6 +376,8 @@ def validated_choice(summary,hardware,results,kind):
                 and row.get("target_hz") == hz and row.get("id") == choice.get("id")
                 and row.get("graphics") == choice.get("graphics")
                 and row.get("dlss_model") == choice.get("model") and row.get("upscale_focus") == choice.get("focus")
+                and type(choice.get("light_foveation", False)) is bool
+                and row.get("light_foveation", False) is choice.get("light_foveation", False)
                 and type(choice.get("native")) == bool and row.get("label") == choice.get("label")
                 and row.get("stereo") == ("native" if choice["native"] else "dibr")):
             return choice
@@ -366,12 +385,23 @@ def validated_choice(summary,hardware,results,kind):
 
 
 
-def same_setup(current, saved):
+def same_setup(current, saved, prepare=None, light_foveation=False):
     if not isinstance(saved.get("headset"), dict):
         return False
     # XR runtimes can round the same nominal refresh rate differently.
     old_hmd, new_hmd = saved["headset"].copy(), current["headset"].copy()
     old_rate, new_rate = old_hmd.pop("refresh_hz", None), new_hmd.pop("refresh_hz", None)
-    return (type(old_rate) in (float, int) and type(new_rate) in (float, int) and
-            abs(old_rate - new_rate) < 0.5 and
-            dict(saved, headset=old_hmd) == dict(current, headset=new_hmd))
+    if not (type(old_rate) in (float, int) and type(new_rate) in (float, int) and
+            abs(old_rate - new_rate) < 0.5):
+        return False
+    old, new = dict(saved, headset=old_hmd), dict(current, headset=new_hmd)
+    measured, picture = old.pop("picture", None), new.pop("picture", None)
+    if old != new:
+        return False
+    if measured == picture:
+        return True
+    # Keep the final Apply check in sync with the shared report UI, including old reports.
+    if prepare is None or not isinstance(measured, list) or not isinstance(picture, list):
+        return False
+    return prepare(dict(action="same-scan-picture", measured=measured, current=picture,
+                        light_foveation=light_foveation)) is True

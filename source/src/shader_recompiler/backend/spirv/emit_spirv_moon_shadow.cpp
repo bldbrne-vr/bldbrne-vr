@@ -27,6 +27,7 @@
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_light_common.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
+#include "shader_recompiler/eye_spec.h"
 #include "shader_recompiler/ir/passes/moon_shadow.h"
 
 namespace Shader::Backend::SPIRV {
@@ -95,7 +96,7 @@ struct MoonMath {
 };
 
 Id MoonRead(EmitContext& ctx, u32 handle, Id index) {
-    return ctx.OpBitcast(ctx.F32[1], EmitReadConstBuffer(ctx, handle, index));
+    return ctx.OpBitcast(ctx.F32[1], ReadBufferDword(ctx, handle, index));
 }
 
 Id MoonPrivate(EmitContext& ctx, Id type) {
@@ -170,13 +171,8 @@ std::array<float, 2> Spiral(u32 i, u32 n, float turn) {
     return {radius * std::cos(angle), radius * std::sin(angle)};
 }
 
-} // namespace
-
-Id EmitVrMoonShadow(EmitContext& ctx, Id ndc, Id uv, Id depth) {
+Id MoonVisibility(EmitContext& ctx, Id ndc, Id uv, Id depth) {
     const auto& mi = ctx.info.vr_moon_shadow;
-    if (!mi.on) {
-        return ctx.ConstF32(1.0f);
-    }
     const MoonMath o{ctx};
     const Id zero = o.F(0.0f), one = o.F(1.0f);
     const float sigma = mi.reversed ? -1.0f : 1.0f;
@@ -628,6 +624,39 @@ Id EmitVrMoonShadow(EmitContext& ctx, Id ndc, Id uv, Id depth) {
                             eyes == 2 ? zero : (eyes == 4 ? moon_lit : ours));
     }
     return ours;
+}
+
+} // namespace
+
+Id EmitVrMoonShadow(EmitContext& ctx, Id ndc, Id uv, Id depth) {
+    if (!ctx.info.vr_moon_shadow.on) {
+        return ctx.ConstF32(1.0f);
+    }
+    if (!ctx.runtime_info.native_stereo || !ctx.runtime_info.native_multiview ||
+        ctx.NativeLayerDraws() || !Tune::SplitEyes() || Sirit::ValidId(ctx.eye_override) ||
+        EyeSpec::ExperimentWord() != 0) {
+        return MoonVisibility(ctx, ndc, uv, depth);
+    }
+
+    // ViewIndex is flat across each primitive, including its derivative quads. Keep the
+    // guest prologue, depth read and exports shared. Only the mask selects a literal
+    // descriptor slot per arm. Both paths still honor the per-binding EyeSpec flags.
+    const Id left = ctx.OpLabel(), right = ctx.OpLabel(), join = ctx.OpLabel();
+    const Id first = ctx.OpIEqual(ctx.U1[1], ctx.NativeEyeIndex(), ctx.u32_zero_value);
+    ctx.OpSelectionMerge(join, spv::SelectionControlMask::DontFlatten);
+    ctx.OpBranchConditional(first, left, right);
+    const auto emit_eye = [&](Id label, Id eye) {
+        ctx.AddLabel(label);
+        ctx.eye_override = eye;
+        const Id value = MoonVisibility(ctx, ndc, uv, depth);
+        ctx.eye_override = Id{};
+        ctx.OpBranch(join);
+        return std::pair{value, ctx.last_label};
+    };
+    const auto [a, parent_a] = emit_eye(left, ctx.u32_zero_value);
+    const auto [b, parent_b] = emit_eye(right, ctx.u32_one_value);
+    ctx.AddLabel(join);
+    return ctx.OpPhi(ctx.F32[1], a, parent_a, b, parent_b);
 }
 
 } // namespace Shader::Backend::SPIRV

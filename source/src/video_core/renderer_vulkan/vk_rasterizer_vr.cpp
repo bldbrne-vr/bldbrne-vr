@@ -1606,12 +1606,21 @@ void Rasterizer::VrUiArm(s32 mode) {
         // extent). Mode 1 only: the check (mode 2) compares X with this copy texel for texel.
         bool captured = false;
         if (whole) {
-            vr_temporal->S1ColorTo(vk::ImageLayout::eTransferSrcOptimal,
-                                   vk::PipelineStageFlagBits2::eTransfer,
-                                   vk::AccessFlagBits2::eTransferRead);
-            captured = vr_ui_layer->CaptureScene(scheduler.Commands(), whole->color.image,
-                                                 vk::ImageLayout::eTransferSrcOptimal, format,
-                                                 {whole->width, whole->height}, components, 2);
+            if (whole->color->image_ci.usage & vk::ImageUsageFlagBits::eStorage) {
+                // The items are already drawn. The next reconstruction replaces every pixel
+                // after all prior uses, including the UI veil and the presenter's eye reads.
+                vr_temporal->S1ColorTo(vk::ImageLayout::eShaderReadOnlyOptimal,
+                                       vk::PipelineStageFlagBits2::eAllCommands,
+                                       vk::AccessFlagBits2::eMemoryRead);
+            } else {
+                vr_temporal->S1ColorTo(vk::ImageLayout::eTransferSrcOptimal,
+                                       vk::PipelineStageFlagBits2::eTransfer,
+                                       vk::AccessFlagBits2::eTransferRead);
+            }
+            captured = vr_ui_layer->CaptureScene(scheduler.Commands(), whole->color->image,
+                                                 whole->color_layout, format,
+                                                 {whole->width, whole->height}, components, 2, 0,
+                                                 whole->color);
             whole->ui_scene += captured ? 1 : 0;
             // The native turn warp: the depth at the render's (input) size; the eyes come at the
             // reconstruction's size (vr_native_turn.h scales between them).

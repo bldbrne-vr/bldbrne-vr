@@ -431,6 +431,8 @@ bool BindNeutral(RecorderOpcode opcode) {
     case RecorderOpcode::clearDepthStencilImage:
     case RecorderOpcode::resetQueryPool:
     case RecorderOpcode::writeTimestamp2:
+    case RecorderOpcode::beginQuery:
+    case RecorderOpcode::endQuery:
     // A pass begin or end leaves every bind in place (the ring's own never resets them either).
     case RecorderOpcode::BeginRendering:
     case RecorderOpcode::endRendering:

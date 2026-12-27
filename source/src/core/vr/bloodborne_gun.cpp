@@ -1326,6 +1326,8 @@ void NoteShot(const B::Vec3& start, const B::Vec3& ray) {
     QuickItemsGunShot(from.data(), along.data());
 }
 
+void PublishFlatGunWake(s64 now, G::Family family, B::Vec3 start, B::Vec3 dir);
+
 void PS4_SYSV_ABI GunEmitterHook(u8* out, u8* /*saved_ymm*/, u8* launcher) {
     u8* const player = MainPlayer();
     const bool own = player != nullptr && out != nullptr && Plausible(launcher) &&
@@ -1361,8 +1363,8 @@ void PS4_SYSV_ABI GunEmitterHook(u8* out, u8* /*saved_ymm*/, u8* launcher) {
     const auto& gs = G::GetGunSettings();
     auto* const rows = reinterpret_cast<float*>(out);
     const s64 now = NowNs();
-    const float index_f = Read<float>(out + ShotIndexFromOut);
-    const s32 idx = std::isfinite(index_f) ? static_cast<s32>(index_f) : 0;
+    // Only zero (first pellet) and positive (remaining pellets) matter. No integer conversion.
+    const float idx = Read<float>(out + ShotIndexFromOut);
     const s32 bullet = Read<s32>(launcher + OffsetLauncherBullet);
     B::Vec3 start{rows[3], rows[7], rows[11]};
     const B::Vec3 vanilla = G::FlightOfRows(rows);
@@ -1434,8 +1436,17 @@ void PS4_SYSV_ABI GunEmitterHook(u8* out, u8* /*saved_ymm*/, u8* launcher) {
             NoteShot(start, vanilla);
             // A shot at a Chalice lever along the game's own aim (lever_smack.h); a flame is no
             // shot.
-            if (info.family != G::Family::Sprayer)
+            if (info.family != G::Family::Sprayer) {
                 VR::Lever::Smack::Posted().PostShot({start, vanilla, now});
+                // Flat first person uses this hook with the game's aim. Use its emitter
+                // directly, once per shot. The flash is independent of the fog's rate limit.
+                if (VR::FlatFirstPerson() && B::IsFinite(start) && B::LengthSq(vanilla) > 0.0f) {
+                    MuzzleFlash::Publish(start.x, start.y, start.z);
+                    if (FogImpulse::combat.Ready(now)) {
+                        PublishFlatGunWake(now, info.family, start, vanilla);
+                    }
+                }
+            }
         }
         if (idx == 0 && LineAllowed()) {
             LOG_INFO(Core,
@@ -2562,7 +2573,7 @@ void PS4_SYSV_ABI FlatGunFogHook(u8* out, u8* /*saved_ymm*/, u8* launcher) {
         return; // not the hunter's gun (NPCs' shots never parted the fog in VR either)
     }
     const float index_f = Read<float>(out + ShotIndexFromOut);
-    if (!std::isfinite(index_f) || static_cast<s32>(index_f) != 0) {
+    if (index_f != 0.0f) {
         return; // a fan's later bullets: one wake a shot
     }
     const G::GunInfo info = G::GunOfBehavior(Read<s32>(launcher + OffsetLauncherBid));
@@ -2575,12 +2586,16 @@ void PS4_SYSV_ABI FlatGunFogHook(u8* out, u8* /*saved_ymm*/, u8* launcher) {
     }
     const auto* const rows = reinterpret_cast<const float*>(out);
     const B::Vec3 dir = G::FlightOfRows(rows);
-    const std::array<float, 3> at{rows[3], rows[7], rows[11]};
-    if (!std::isfinite(at[0]) || !std::isfinite(at[1]) || !std::isfinite(at[2]) ||
-        !std::isfinite(dir.x) || !std::isfinite(dir.y) || !std::isfinite(dir.z)) {
-        return;
+    const B::Vec3 start{rows[3], rows[7], rows[11]};
+    if (B::IsFinite(start) && B::LengthSq(dir) > 0.0f) {
+        PublishFlatGunWake(now, info.family, start, dir);
     }
-    const bool cannon = info.family == G::Family::Cannon || info.family == G::Family::ChurchCannon;
+}
+
+// Both flat modes, after the fog listener and first-pellet checks.
+void PublishFlatGunWake(s64 now, G::Family family, B::Vec3 start, B::Vec3 dir) {
+    const std::array<float, 3> at{start.x, start.y, start.z};
+    const bool cannon = family == G::Family::Cannon || family == G::Family::ChurchCannon;
     // A little stronger than in VR (the user, 12-14, in flat: "a little stronger"): a wider
     // split, and the shot's push up to full.
     auto puff = FogImpulse::Gun(at, {dir.x, dir.y, dir.z}, cannon);

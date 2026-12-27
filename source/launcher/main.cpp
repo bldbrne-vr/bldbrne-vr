@@ -451,9 +451,13 @@ struct App {
     std::string xr_runtime;
     bool shaders_ready{};
     // Recheck the build when either its executable or version metadata changes.
-    std::string build_issue;
+    std::string build_selection, checked_saves, checked_runtime;
+    int checked_refresh{};
     fs::path build_checked;
-    fs::file_time_type build_time{}, build_sfo_time{};
+    GameFiles build_files;
+    fs::file_time_type build_time{}, build_sfo_time{}, build_base_time{};
+    ULONGLONG build_poll{};
+    const std::string& GameSource() const { return build_files.source; }
     std::vector<SaveBackup> backups;
     std::optional<fs::path> restore_target;
     bool show_backups{}, show_crash{};
@@ -827,6 +831,8 @@ struct App {
         if(benchmark_task.valid()) {
             if(benchmark_task.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
                 benchmark_report=benchmark_task.get();
+                if (benchmark_headset && benchmark_report->detected_hz > 0)
+                    benchmark_headset->refresh_hz = benchmark_report->detected_hz;
                 if(!benchmark_report->error.empty()) status=benchmark_report->error;
                 else if(benchmark_report->cancelled) status="Benchmark cancelled. Your settings were not changed.";
                 else status="Scan done. Open PERF SCAN to review.";
@@ -990,36 +996,49 @@ struct App {
     }
 #endif
     void ValidatePlaySetup() {
+        // Poll file changes at most once per second, including on errors. Edits
+        // take effect immediately and Prepare always validates again at launch.
+        const auto now = GetTickCount64();
+        if (now < build_poll && profile.game == build_selection && profile.saves == checked_saves &&
+            profile.runtime == checked_runtime && profile.refresh_hz == checked_refresh)
+            return;
+        build_selection = profile.game;
+        checked_saves = profile.saves;
+        checked_runtime = profile.runtime;
+        checked_refresh = profile.refresh_hz;
+        build_poll = now + 1000;
         setup_issue.clear();
         game_folder_needed = true;
         try {
             if (profile.game.empty())
                 throw std::runtime_error("Choose the extracted Bloodborne 1.09 folder containing eboot.bin.");
             const auto game = GameExecutable(Path(profile.game));
-            const auto time = fs::last_write_time(game);
-            // Let CheckGameBuild explain missing or unsupported metadata.
-            std::error_code sfo_error;
-            const auto sfo_time =
-                fs::last_write_time(game.parent_path() / "sce_sys" / "param.sfo", sfo_error);
-            if (game != build_checked || time != build_time || sfo_time != build_sfo_time) {
+            GameArgumentPath(game);
+            const auto files = ResolveGameFiles(game);
+            std::error_code ec;
+            const auto time = fs::last_write_time(files.executable, ec);
+            const auto sfo_time = fs::last_write_time(files.metadata, ec);
+            const auto base_time = files.base_metadata == files.metadata ? sfo_time
+                : fs::last_write_time(files.base_metadata, ec);
+            if (game != build_checked || files != build_files || time != build_time ||
+                sfo_time != build_sfo_time || base_time != build_base_time) {
                 build_checked = game;
+                build_files = files;
                 build_time = time;
                 build_sfo_time = sfo_time;
-                build_issue.clear();
-                try {
-                    CheckGameBuild(game);
-                } catch (const std::exception &ex) {
-                    build_issue = ex.what();
-                }
-            }
-            if (!build_issue.empty()) {
-                setup_issue = build_issue;
-                return;
+                build_base_time = base_time;
+                dlc_checked = false;
+                CheckGameBuild(files);
             }
             game_folder_needed = false;
             ValidateSetup(profile);
         } catch (const std::exception &ex) {
             setup_issue = ex.what();
+            if (game_folder_needed) {
+                build_checked.clear();
+                build_files = {};
+                dlc_checked = false;
+            }
         }
     }
     void HuntStatus() {
@@ -1054,10 +1073,25 @@ struct App {
         DrawHuntStatus(ready, message, BBVR_VERSION);
     }
 #include "ui_hunt_status.inl"
+    void CopyGameError() {
+        // Only hash on request. The Play panel is drawn every frame.
+        std::string hash = "unavailable";
+        try {
+            const auto exe = ResolveGameFiles(GameExecutable(Path(profile.game))).executable;
+            if (fs::file_size(exe) <= 256 * 1024 * 1024)
+                hash = FileSha256(exe);
+        } catch (const std::exception&) {
+            // Keep the original error even if the file is unavailable.
+        }
+        ImGui::SetClipboardText((setup_issue + "\nGame eboot.bin SHA-256 " + hash).c_str());
+        status = "Game folder error details copied.";
+    }
     void ChooseGameFolder() {
         Try([&] {
             if (const auto folder = PickPath(window_handle, true, L"Game folder", L"*.*")) {
                 profile.game = PathText(*folder);
+                build_checked.clear(); // Recheck even if the same folder was chosen.
+                build_poll = 0;
                 dlc_checked = false;
                 ValidatePlaySetup();
                 SaveProfile();
@@ -1218,8 +1252,10 @@ struct App {
     }
     void LaunchGame(const Profile& launch_profile, bool bypass_mods) {
         dlc_checked = false; // Refresh the picker/status even if a removed DLC folder aborts launch.
-        auto plan = Prepare(launch_profile, paths, launch_profile.SelectedStereo(ReadSystem()), bypass_mods);
+        const auto preset = launch_profile.SelectedStereo(ReadSystem());
+        auto plan = Prepare(launch_profile, paths, preset, bypass_mods);
         Reload();
+        shaders_ready = ShaderCacheReady(paths, ShaderCacheKind(launch_profile, preset));
         game_process = Launch(plan);
         session_game_info = std::move(plan.game_support_info);
         last_exit.reset();
@@ -1503,8 +1539,11 @@ struct App {
             ImGui::PushFont(brand_font);
             ImGui::TextColored(gold,"Headset: %s",h.name.c_str());
             ImGui::PopFont();
-            if(h.refresh_hz>0) ImGui::Text("FPS cap (active headset refresh): %.0f FPS",h.refresh_hz);
-            else Hint("Headset refresh rate unknown: aiming for 90 FPS.");
+            if(!benchmark_task.valid()) {
+                if(h.refresh_hz>0) ImGui::Text("Last detected refresh rate: %.0f Hz",h.refresh_hz);
+                else Hint(benchmark_auto_hz ? "Headset refresh rate unknown. Using 90 FPS."
+                                            : "Headset refresh rate unknown. Using the selected target FPS.");
+            }
             ImGui::Text("Headset-requested resolution per eye: left %u x %u, right %u x %u",h.width[0],h.height[0],h.width[1],h.height[1]);
         } else {
             ImGui::TextUnformatted("No headset detected");
@@ -1586,9 +1625,8 @@ struct App {
             benchmark_task=std::async(std::launch::async,[this,request]() mutable {
                 try {
                     const auto current=Benchmark::ScanHeadset(Path(request.profile.runtime),&benchmark_cancel);
-                    if(current.name!=request.headset.name || current.width!=request.headset.width || current.height!=request.headset.height ||
-                       std::abs(current.refresh_hz-request.headset.refresh_hz)>.5f)
-                        throw std::runtime_error("Headset settings changed. Detect the headset again before running the scan.");
+                    if(const auto* error=Benchmark::RescanError(request.headset,current))
+                        throw std::runtime_error(error);
                     request.headset=current;
                     {std::lock_guard lock(benchmark_mutex);benchmark_run_start=std::chrono::steady_clock::now();}
                     return Benchmark::Run(request,benchmark_cancel,[this](const std::string& message) {
@@ -1605,11 +1643,7 @@ struct App {
         const auto at=r.recommended ? r.recommended : r.provisional;
         return at ? &r.results[*at] : nullptr;
     }
-    // Whether the saved settings already hold it: Apply would change nothing.
-    bool ScanSuggestionInUse() const {
-        const auto* s=ScanSuggestion();
-        return s && Benchmark::SettingsInUse(profile,ini,s->candidate,benchmark_report->target_hz);
-    }
+
     // A tick in the launcher's ready green (the Play page's ready light), a line of `font` tall,
     // before the heading on its right.
 #include "ui_scan_results.inl"
@@ -1618,13 +1652,17 @@ struct App {
     void ApplyScanReport(const Benchmark::Report& report,const Benchmark::Candidate& c) {
         Try([&] {
                 RequireStopped();
+                if (const char* changed = Benchmark::ScanMismatch(report, profile, ini))
+                    throw std::runtime_error(std::string(changed) + " Run Perf Scan again before applying.");
                 const auto hardware=Json::parse(Read(report.folder/"hardware.json"));
                 if (hardware.value("intel_sfx_workaround", Json{}) !=
                     Json(profile.intel_sfx_workaround))
                     throw std::runtime_error("Effects protection differs from this scan or was "
                                              "not recorded. Run a fresh benchmark.");
                 const auto runtime=RuntimePath(), game=Path(profile.game);
-                PendingBenchmarkApply pending{c,hardware.at("target_hz").get<int>(),ini,Read(paths.Profile()),
+                if (hardware.at("target_hz").get<int>() != report.target_hz)
+                    throw std::runtime_error("The saved scan target changed. Run Perf Scan again.");
+                PendingBenchmarkApply pending{c,report.target_hz,ini,Read(paths.Profile()),
                                               report.folder,profile};
                 benchmark_cancel=false;
                 benchmark_apply_task=std::async(std::launch::async,[this,runtime,game,hardware] {
@@ -1639,11 +1677,13 @@ struct App {
                     const auto headset=Benchmark::ScanHeadset(runtime,&benchmark_cancel);
                     if(headset.name!=hardware.at("headset").get<std::string>())
                         throw std::runtime_error("Headset changed. Run a fresh benchmark.");
-                    if(Json(headset.width)!=hardware.at("eye_width") || Json(headset.height)!=hardware.at("eye_height"))
+                    if(!Benchmark::MatchesScanResolution(hardware, headset))
                         throw std::runtime_error("Headset resolution changed. Run a fresh benchmark.");
-                    if(hardware.value("headset_refresh_hz",0.0f)>0 && headset.refresh_hz>0 &&
-                       std::abs(hardware.at("headset_refresh_hz").get<float>()-headset.refresh_hz)>.5f)
-                        throw std::runtime_error("Headset refresh rate changed. Run a fresh benchmark.");
+                    const auto measured_hz = hardware.at("headset_refresh_hz").get<float>();
+                    if (measured_hz > 0 && headset.refresh_hz == 0)
+                        throw std::runtime_error("Could not confirm the headset refresh rate. Check the connection and retry Apply.");
+                    if (!Benchmark::MatchesScanRate(measured_hz, headset.refresh_hz))
+                        throw std::runtime_error("Headset refresh rate changed. Run Perf Scan again.");
                     return headset;
                 });
                 pending_benchmark_apply=std::move(pending);
@@ -2785,8 +2825,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                             result.target_hz=item.value("target_hz",90);report.target_hz=result.target_hz;
                             result.candidate.graphics=ParseGraphics(item.at("graphics").get<std::string>());
                             result.candidate.upscale_focus=item.value("upscale_focus",0);
+                            result.candidate.light_foveation=item.value("light_foveation",false);
                             result.candidate.stereo=item.at("stereo")=="native"?StereoPreset::Native:StereoPreset::Dibr;
                             result.gpu_ms=item.at("gpu_ms");
+                            result.suggested_hz=item.value("suggested_hz",0);
+                            result.long_hitch=item.value("long_hitch",false);
                             result.candidate.model=item.value("dlss_model",std::string("builtin"));
                             result.fps=item.at("fps");result.reliable=item.at("reliable");
                             result.provisional=item.value("provisional",false);
@@ -2805,6 +2848,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                         report.recommended=Benchmark::Recommend(report.results);
                         if(!report.recommended) report.provisional=Benchmark::Recommend(report.results,true);
                         report.picture=Benchmark::PictureSettings(app.ini); // measured as the preview's
+                        report.frame_hooks=Benchmark::ScanFrameHooks(app.ini);
+                        report.native_views=app.profile.native_views;
+                        report.intel_sfx_workaround=app.profile.intel_sfx_workaround;
                         app.benchmark_report=std::move(report);
                         app.benchmark_headset=Benchmark::Headset{"Quest 3 (preview)",{1840,1840},{2016,2016},3680,4032,90};
                         app.open_perf_scan=true;

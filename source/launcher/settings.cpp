@@ -77,9 +77,8 @@ StartupUpscale StartupUpscaler(const SystemInfo &system) {
         const int tier = (n / 10) % 10; // 5090 -> 9
         if (!laptop && n / 1000 == 5 && tier == 9)
             return {1, 4}; // Ultra Quality
-        // Quality: RTX 5070 / 5080, and the RTX 4080 / 4090 (as fast as them or faster).
-        if (!laptop && ((n / 1000 == 5 && (tier == 7 || tier == 8)) ||
-                        (n / 1000 == 4 && (tier == 8 || tier == 9))))
+        // Quality: RTX 5070 / 5080 and the RTX 4090. The RTX 4080 is on Balanced by choice.
+        if (!laptop && ((n / 1000 == 5 && (tier == 7 || tier == 8)) || (n / 1000 == 4 && tier == 9)))
             return {1, 2};
         return {1, 1}; // Balanced
     }
@@ -338,7 +337,8 @@ std::optional<std::string> CodeDefault(const std::string &key) {
             {"lod_bias", std::to_string(s.lod_bias)},
             {"eye_adaptation", flag(s.eye_adaptation)},
             {"shadows_far", s.shadows_far_reduced ? "reduced" : "full"},
-            {"shadows_busy", flag(s.shadows_busy)},
+            {"shadows_busy", flag(s.shadows_busy.Load())},
+            {"skip_hidden", flag(s.skip_hidden.Load())},
             {"raised_bricks", flag(s.raised_bricks)},
             {"stone_detail", flag(s.stone_detail.Load())},
             {"frame_overlap", flag(s.frame_overlap)},
@@ -789,10 +789,10 @@ const RowNote Notes[]{
      "memory (water from 12 GB, wet streets from 13.8 GiB).",
      "water reflection reflections mirror ssr wet puddles wetness performance fps"},
     {"shadows_busy",
-     "Off (the default): only Far shadows decides. On: while a view is very busy, the "
-     "next-farthest shadows are left out too, and they come back once the frame rate recovers. "
-     "Helps a graphics card that is close to its limit.",
-     "shadow shadows busy performance fps"},
+     "Skip hidden (the default for native stereo and the flat screen) avoids drawing scenery behind walls. "
+     "Scenery may appear a few frames late around corners. Choose Fewer shadows to reduce distant "
+     "shadows in busy views, Both to use both options, or Off to disable them.",
+     "shadow shadows busy hidden occlusion culling scenery draws performance fps"},
     // New graphics (2026-11-10): the lighting the mod adds; with DLSS or FSR or without (since
     // 2026-11-19, the user: "we need to make these work with upscaling off as well").
     {"new_shadows",

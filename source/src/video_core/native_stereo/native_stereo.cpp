@@ -1629,7 +1629,7 @@ void PairDescriptors(Vulkan::Scheduler& s,const Vulkan::Pipeline& pipeline,std::
     vk::Buffer memo_left{}, memo_right{};
     bool memo_valid = false;
     for(auto w:original) {
-        if(w.descriptorType==vk::DescriptorType::eStorageBuffer) {
+        if(w.descriptorType==vk::DescriptorType::eStorageBuffer||w.descriptorType==vk::DescriptorType::eUniformBuffer) {
             const bool written = reuse ? (w.dstBinding < cached.size() && cached[w.dstBinding]) : (*writable)[w.dstBinding];
             const auto first=out.buffers.size();
             for(u32 i=0;i<w.descriptorCount;++i) {
@@ -1784,7 +1784,8 @@ struct CarriedOps {
     };
     static Fused::Kind KindOf(const vk::WriteDescriptorSet& w) {
         switch (w.descriptorType) {
-        case vk::DescriptorType::eStorageBuffer: return Fused::Kind::Buffer;
+        case vk::DescriptorType::eStorageBuffer:
+        case vk::DescriptorType::eUniformBuffer: return Fused::Kind::Buffer;
         case vk::DescriptorType::eSampledImage:
         case vk::DescriptorType::eStorageImage: return Fused::Kind::Image;
         case vk::DescriptorType::eSampler: return Fused::Kind::Sampler;

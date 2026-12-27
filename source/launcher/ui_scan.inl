@@ -55,10 +55,10 @@
         if (ImGui::BeginChild("scan-body", {-1,0},
                 ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysAutoResize,
                 ImGuiWindowFlags_NoBackground)) {
-            Hint(ScanSuggestionInUse() ? "These settings are saved. The game uses them the next time you play."
-                 : benchmark_report ? "Review the measured settings. Nothing changes until you press Apply."
-                                    : "Finds smooth settings in 3-6 minutes. Nothing changes until you press Apply.");
-            ImGui::Separator();
+            if (!benchmark_report) {
+                Hint("Finds smooth settings in 3-6 minutes. Nothing changes until you press Apply.");
+                ImGui::Separator();
+            }
             ScanBody();
         }
         ImGui::EndChild();

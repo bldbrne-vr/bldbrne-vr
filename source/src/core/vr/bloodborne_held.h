@@ -69,6 +69,8 @@ void HeldRenderTick(u64 record_id, const float* rows, const float* position);
 
 // The left weapon was hidden by the last update (the body's gun check skips it then).
 [[nodiscard]] bool HeldLeftHidden();
+// The last update hid the off-hand blade for a vial. Skip its cached collision shape too.
+[[nodiscard]] bool HeldSplitBladeHidden();
 
 // vial_inject_drain (core/vr/vial_drain.h): the last update made the vial in the hunter's hand
 // ours (the game's effect not refreshed): the in-frame renderer draws it with the level of

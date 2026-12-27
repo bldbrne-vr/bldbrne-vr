@@ -59,3 +59,5 @@
     void endDebugUtilsLabelEXT() const;
     void resetQueryPool(vk::QueryPool pool, u32 firstQuery, u32 queryCount) const;
     void writeTimestamp2(vk::PipelineStageFlags2 stage, vk::QueryPool pool, u32 query) const;
+    void beginQuery(vk::QueryPool pool, u32 query, vk::QueryControlFlags flags) const;
+    void endQuery(vk::QueryPool pool, u32 query) const;

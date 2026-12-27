@@ -231,7 +231,7 @@ inline const std::vector<Row>& Rows() {
         // start; a new password also moves a co-op run to its room at once. The launcher has its
         // own Online tab, so this tab is the game's only (launcher/settings.cpp GameOnlyTab).
         r.push_back({"friends_coop", "Co-op with friends",
-                     "Play with friends who type the same password. No server, no account.",
+                     "Play with up to three friends who type the same password. No server, no account.",
                      Widget::Choice, {"friends_coop", nullptr},
                      {{"On", {"1", nullptr}}, {"Off", {"0", nullptr}}},
                      0, 10, 1, nullptr, "", 0, 1.0f, true});
@@ -531,13 +531,19 @@ inline const std::vector<Row>& Rows() {
                      Widget::Choice,
                      {"canted_eyes", nullptr},
                      {{"Off", {"0", nullptr}}, {"On", {"1", nullptr}}}});
-        // Graphics (2026-10-24): the next cascade too while frames are busy (shadows_busy).
+        // Two ways to draw less, live. Graphics (2026-10-24): the next cascade too while frames are
+        // busy (shadows_busy; its own row until 2026-12-23). Skip hidden (2026-12-23, the user:
+        // "bundle it as an optimization like the one we have where we cap the number of draws ...
+        // add another value in that dropdown"): scenery behind walls (skip_hidden).
         r.push_back({"shadows_busy",
-                     "Fewer shadows when busy",
-                     "In very busy views also skips the next-farthest shadows, then brings them back.",
+                     "Draw less",
+                     "Skip hidden: scenery you can't see. Fewer shadows: far ones, in busy views.",
                      Widget::Choice,
-                     {"shadows_busy", nullptr},
-                     {{"On", {"1", nullptr}}, {"Off", {"0", nullptr}}}});
+                     {"shadows_busy", "skip_hidden"},
+                     {{"Off", {"0", "0"}},
+                      {"Skip hidden", {"0", "1"}},
+                      {"Fewer shadows", {"1", "0"}},
+                      {"Both", {"1", "1"}}}});
         // Picture > Performance > Shadows (2026-11-17, the user: "I want to add a high setting
         // available in settings"): the lamp shadows' detail (light_shadow.h High), in the light
         // shaders.

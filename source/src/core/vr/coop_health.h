@@ -54,15 +54,21 @@ struct HpRate {
         const auto effect = live == product ? native : scan();
         return HpMultiplier(effect == NativePartyHp::None ? bonus : boss_bonus, effect);
     }
+    // The two bonuses and flags fit in the low word. Keep the product in the high word.
+    static constexpr unsigned NativeShift = 2 * HpBonusBits;
+    static constexpr unsigned NormalizeShift = NativeShift + 2;
+    static_assert(NormalizeShift < 32);
     constexpr std::uint64_t Pack() const {
         return (std::uint64_t{std::bit_cast<std::uint32_t>(product)} << 32) |
-               (std::uint64_t{normalize} << 20) | (static_cast<std::uint64_t>(native) << 18) |
-               (std::uint64_t{boss_bonus} << 9) | bonus;
+               (std::uint64_t{normalize} << NormalizeShift) |
+               (static_cast<std::uint64_t>(native) << NativeShift) |
+               (std::uint64_t{boss_bonus} << HpBonusBits) | bonus;
     }
     static constexpr HpRate Unpack(std::uint64_t word) {
         return {std::bit_cast<float>(static_cast<std::uint32_t>(word >> 32)),
-                static_cast<std::uint16_t>(word & 511), static_cast<std::uint16_t>((word >> 9) & 511),
-                static_cast<NativePartyHp>((word >> 18) & 3), bool(word & (1u << 20))};
+                static_cast<std::uint16_t>(word & MaxPresetBonus),
+                static_cast<std::uint16_t>((word >> HpBonusBits) & MaxPresetBonus),
+                static_cast<NativePartyHp>((word >> NativeShift) & 3), bool(word & (1u << NormalizeShift))};
     }
 };
 
@@ -78,7 +84,7 @@ public:
         used = 0;
     }
     bool Insert(std::uint64_t manager, HpRate rate) {
-        if (!manager || used == Limit || rate.bonus > MaxHpBonus || rate.boss_bonus > MaxHpBonus ||
+        if (!manager || used == Limit || rate.bonus > MaxPresetBonus || rate.boss_bonus > MaxPresetBonus ||
             rate.native == NativePartyHp::Unknown || !(rate.product > 0.f) || !std::isfinite(rate.product))
             return false;
         auto& bank = banks[(writing + 1) & 1];
@@ -132,10 +138,13 @@ private:
     std::size_t used{};
 };
 
-inline float IncomingDamage(float value, bool enemy, DifficultyPolicy policy) {
-    if (!enemy || !policy.guests || !policy.damage || !std::isfinite(value) || value <= 0.f)
+// Who hits the hunter: another hunter or himself, an ordinary enemy, a boss.
+enum class Hitter { Other, Enemy, Boss };
+inline float IncomingDamage(float value, Hitter by, DifficultyPolicy policy) {
+    const unsigned bonus = by == Hitter::Boss ? policy.boss_damage : by == Hitter::Enemy ? policy.enemy_damage : 0;
+    if (!policy.guests || !bonus || !std::isfinite(value) || value <= 0.f)
         return value;
-    return std::min(2.0e9f, value * (1.f + policy.damage / 100.f));
+    return std::min(2.0e9f, value * (1.f + bonus / 100.f));
 }
 
 struct EnemyHealth {
@@ -198,15 +207,21 @@ inline bool ReplaceHealth(void* address, EnemyHealth before, EnemyHealth after) 
 }
 
 struct EnemyHpScaling {
-    HpPolicy latest{}, previous{};
-
     // An enemy can sleep through the first scan after a join or departure.
-    // Keep the two distinct active policies, including during restoration.
+    // Keep the last active policies, the newest first, including during
+    // restoration: a preset for four, Classic while a seat is empty, the
+    // preset for three, Classic again, and the same for two.
+    std::array<HpPolicy, 7> known{};
+
     void Remember(HpPolicy policy) {
-        if (policy != latest && (policy.boss || policy.enemy)) {
-            previous = latest;
-            latest = policy;
-        }
+        if (!policy.boss && !policy.enemy)
+            return;
+        const auto at = std::find(known.begin(), known.end() - 1, policy);
+        std::move_backward(known.begin(), at, at + 1);
+        known.front() = policy;
+    }
+    bool Normalizes() const {
+        return std::any_of(known.begin(), known.end(), [](const auto& p) { return p.normalize_native; });
     }
 
     std::optional<EnemyHealth> Plan(std::int32_t base, float product, EnemyHealth live,
@@ -226,6 +241,7 @@ struct EnemyHpScaling {
                 return 0;
             return std::max(1, static_cast<std::int32_t>(value));
         };
+        const auto& latest = known.front();
         const auto target = enabled ? maximum(boss ? latest.boss : latest.enemy, latest.normalize_native)
                                     : maximum(0);
         if (!target)
@@ -233,11 +249,11 @@ struct EnemyHpScaling {
         if (target == live.max)
             return live;
         // The same character may gain or lose its boss bar between scans.
-        const auto matches = [&](HpPolicy p) {
+        const auto matches = [&](const HpPolicy& p) {
             return live.max == maximum(p.enemy, p.normalize_native) ||
                    live.max == maximum(p.boss, p.normalize_native);
         };
-        if (!confirmed_write && live.max != maximum(0) && !matches(latest) && !matches(previous))
+        if (!confirmed_write && live.max != maximum(0) && std::none_of(known.begin(), known.end(), matches))
             return std::nullopt;
         const auto scaled = (std::int64_t{live.hp} * target + live.max / 2) / live.max;
         return EnemyHealth{static_cast<std::int32_t>(std::clamp<std::int64_t>(scaled, 1, target)),

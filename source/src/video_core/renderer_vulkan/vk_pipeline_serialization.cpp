@@ -41,6 +41,7 @@
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_shader_record.h"
 #include "shader_recompiler/eye_spec.h"
+#include "shader_recompiler/ir/passes/moon_shadow.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
 namespace Serialization {
@@ -114,7 +115,9 @@ static u32 ShaderBinaryVersionOf(const Shader::RuntimeInfo& runtime_info) {
     return ShaderBinaryVersion(
                ScopeOf(epilogue, fragment, fragment ? runtime_info.fs_info.vr_cut : 0u), lamp,
                fog_composite, unrolled_ao, moon_shadow,
-               fragment && (runtime_info.vr_composite_light & Shader::RuntimeInfo::VrCompositeBounce)) ^
+               fragment && (runtime_info.vr_composite_light & Shader::RuntimeInfo::VrCompositeBounce),
+               moon_shadow && runtime_info.native_stereo && runtime_info.native_multiview &&
+                   Shader::Optimization::MoonShadow::SplitEyes()) ^
            (eye_spec ? 0x8000'0000u : 0u) ^ (edges_in_shader ? 0x2000'0000u : 0u) ^
            // (The flat screen's mask writers: another march, light_shadow.h FlatMask. Never set
            // with a headset: its words are unchanged.)
@@ -687,6 +690,20 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
         return false;
     }
 
+    // A lamp program (the one kind that reads the shadow mask) declares the edge pass's bits in
+    // every permutation since 2026-12-24 (light_shadow_pass.cpp): one written before without the
+    // lamp shadows has a buffer fewer.
+    if (Shader::Optimization::LightShadow::SceneMaps::EdgePass() &&
+        std::ranges::any_of(program->info.buffers, [](const Shader::BufferResource& buffer) {
+            return buffer.buffer_type == Shader::BufferType::VrShadowMask && !buffer.is_written;
+        }) &&
+        std::ranges::none_of(program->info.buffers, [](const Shader::BufferResource& buffer) {
+            return buffer.buffer_type == Shader::BufferType::VrShadowEdges;
+        })) {
+        load_reject = Reject::StageStale;
+        return false;
+    }
+
     // Device addresses are never valid across executions: a motion permutation is cached only
     // with VrPushData, as its flag alone (the draw pushes the addresses).
     if (spec.runtime_info.vr_motion.Baked() ||
@@ -694,12 +711,17 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
         load_reject = Reject::Corrupt;
         return false;
     }
-    // Flat and native stereo share the cache (NativeStereo::Enabled() is fixed per process). The
-    // other mode's permutation still takes its index here, so the ones this session adds never
-    // reuse it, but its pipeline is not built: it can never be selected, and its push range
-    // would be this session's.
-    if (spec.runtime_info.native_stereo != NativeStereo::Enabled() ||
-        spec.runtime_info.billboard_face_eye != Shader::Optimization::BillboardFaceEye::Enabled(
+    // Each kind of session has its own cache folder (core/vr/shader_cache_name.h). Until
+    // 2026-12-24 DIBR and native stereo shared one: what is left of the other's there goes. It
+    // could never be selected, and as a program's first permutation it hid this session's own
+    // (GetProgram looks them up by the first one's resources), so they were built again in play.
+    if (spec.runtime_info.native_stereo != NativeStereo::Enabled()) {
+        load_reject = Reject::StageStale;
+        return false;
+    }
+    // A permutation made with other settings still takes its index here, so the ones this session
+    // adds never reuse it, but its pipeline is not built: it can never be selected now.
+    if (spec.runtime_info.billboard_face_eye != Shader::Optimization::BillboardFaceEye::Enabled(
             NativeStereo::Enabled(), VR::GraphicsOn(), std::getenv("VR_BILLBOARD_FACE_EYE"))) {
         load_other_mode = true;
     }

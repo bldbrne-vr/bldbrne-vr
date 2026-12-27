@@ -12,6 +12,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 
 // The optional quickstep requires sustained speed and sends a stick direction and Circle.
 // In-place protection starts with a short lean and can grow into a full or long lean.
@@ -90,17 +91,50 @@ struct Counterattack {
     double blocked_until{-1.0};
     double struck{-1.0}; // the strike that cut the running gesture (-1: none)
     bool ordinary{};
+    std::int64_t begun_ns{}; // same steady clock as the game's melee events, zero when not watching
+    std::uint32_t left_before{}, right_before{};
     // `promotion`: a later stage of the same gesture. Its strike still counts.
     void OnGrant(bool granted, bool blade_equipped, bool promotion = false) {
-        if (!promotion) struck = -1.0;
+        if (!promotion) {
+            struck = -1.0;
+            begun_ns = 0;
+        }
         ordinary = granted && !blade_equipped && struck < 0.0;
+    }
+    // Each hand numbers its own swing windows. Remember the boundary through
+    // early -> full -> long, even if another window replaces the one that hit.
+    void BeginLean(bool granted, bool blade_equipped, std::uint32_t left, std::uint32_t right,
+                   std::int64_t now_ns) {
+        OnGrant(granted, blade_equipped);
+        begun_ns = ordinary ? now_ns : 0;
+        left_before = left;
+        right_before = right;
+    }
+    // A duck can turn into a sideways lean. It keeps the duck's normal
+    // strike rules throughout, since it never started watching swing IDs.
+    bool WatchingLean() const { return ordinary && begun_ns != 0; }
+    bool DamageDuringLean(bool left, std::uint32_t serial, std::uint32_t latest, float damage,
+                          std::int64_t hit_ns) const {
+        if (!WatchingLean() || hit_ns < begun_ns || !serial ||
+            !(damage > 0.f) || !std::isfinite(damage)) {
+            return false;
+        }
+        const auto before = left ? left_before : right_before;
+        // Unsigned distances also work across a serial wrap.
+        return serial != before && serial - before <= latest - before;
+    }
+    // Late damage can only shorten this gesture. Only a live strike renews
+    // the guard against starting a new one.
+    bool Cut(double now, bool keep_iframes) {
+        const bool cut = ordinary && !keep_iframes;
+        ordinary = false;
+        begun_ns = 0;
+        if (cut) struck = now;
+        return cut;
     }
     bool Commit(double now, bool keep_iframes) {
         blocked_until = now + StrikeBlockS;
-        const bool cut = ordinary && !keep_iframes;
-        ordinary = false;
-        if (cut) struck = now;
-        return cut;
+        return Cut(now, keep_iframes);
     }
     bool Blocks(double now) const { return now < blocked_until; }
     // What a later stage's `ms` may still give at `now` to the gesture begun at `start`: all of it,
@@ -384,6 +418,12 @@ public:
         out.stick_x = sx;
         out.stick_y = sy;
         return out;
+    }
+
+    // Melee runs before Update. Check this frame's motion too, so the first
+    // frame back toward centre cannot borrow the previous frame's lean.
+    bool Continuing(float vx, float vz) const {
+        return (early_fired || fired) && vx * lean_x + vz * lean_z > 0.f;
     }
 
     // A lean under way that has had its early part and may still become a full one.

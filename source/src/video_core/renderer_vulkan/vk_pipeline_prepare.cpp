@@ -223,32 +223,44 @@ std::optional<PrepProgramResult> PipelineCache::PrepareProgramLocked(
     const auto& program = *it->second;
     const auto& prototype = *program.prep_template;
     if (prototype.stage != request.stage || prototype.l_stage != request.logical_stage) return {};
-    auto [private_it, inserted] = worker.inputs.try_emplace(&prototype, prototype);
-    auto& owned = private_it->second;
-    auto& info = owned.info;
-    owned.user = request.user;
-    info.user_data = owned.user;
-    info.pgm_base = request.program_base;
     // Hide any unrelated render-thread input scope even when called synchronously.
     ScratchDraw::Scope private_scope{{}};
-    if (request.frozen) {
-        info.flattened_ud_buf = request.frozen->flat;
-    } else {
-        if (info.srt_info.flattened_bufsize_dw < owned.user.size()) return {};
-        info.flattened_ud_buf.resize(info.srt_info.flattened_bufsize_dw);
-        if (!program.prep_walk || owned.user.size() != Shader::NUM_USER_DATA_REGS) return {};
-        struct Walk {
-            std::span<const ScratchDraw::SrtReadStep> plan;
-            std::span<const u32> user;
-            u32* flat;
-        } walk{*program.prep_walk, owned.user, info.flattened_ud_buf.data()};
-        if (!ReadRaw([](void* p) {
-            const auto& w = *static_cast<Walk*>(p);
-            std::memcpy(w.flat, w.user.data(), w.user.size_bytes());
-            ScratchDraw::ExecuteSrtReadPlan(w.plan, w.user.data(), w.flat);
-        }, &walk)) return {};
-    }
-    if (!ValidFlat(info)) return {};
+    // The worker's own copy of a resource list, with this draw's user data and tables in it.
+    const auto fill = [&](const Shader::Info& from,
+                          const std::optional<std::vector<ScratchDraw::SrtReadStep>>& steps)
+        -> PrepWorker::Inputs* {
+        auto& owned = worker.inputs.try_emplace(&from, from).first->second;
+        auto& info = owned.info;
+        owned.user = request.user;
+        info.user_data = owned.user;
+        info.pgm_base = request.program_base;
+        if (request.frozen) {
+            info.flattened_ud_buf = request.frozen->flat;
+        } else {
+            if (info.srt_info.flattened_bufsize_dw < owned.user.size() || !steps ||
+                owned.user.size() != Shader::NUM_USER_DATA_REGS) {
+                return nullptr;
+            }
+            info.flattened_ud_buf.resize(info.srt_info.flattened_bufsize_dw);
+            struct Walk {
+                std::span<const ScratchDraw::SrtReadStep> plan;
+                std::span<const u32> user;
+                u32* flat;
+            } walk{*steps, owned.user, info.flattened_ud_buf.data()};
+            if (!ReadRaw([](void* p) {
+                const auto& w = *static_cast<Walk*>(p);
+                std::memcpy(w.flat, w.user.data(), w.user.size_bytes());
+                ScratchDraw::ExecuteSrtReadPlan(w.plan, w.user.data(), w.flat);
+            }, &walk)) {
+                return nullptr;
+            }
+        }
+        return ValidFlat(info) ? &owned : nullptr;
+    };
+    auto* const filled = fill(prototype, program.prep_walk);
+    if (!filled) return {};
+    auto& owned = *filled;
+    auto& info = owned.info;
     std::optional<Shader::Gcn::FetchShaderData> fetch;
     std::shared_ptr<const Shader::Gcn::FetchShaderSnapshot> fetch_source;
     if (info.has_fetch_shader) {
@@ -308,16 +320,34 @@ std::optional<PrepProgramResult> PipelineCache::PrepareProgramLocked(
     // Match the same direction and first-permutation order as the ordinary selector.
     const auto module = std::ranges::find(program.modules, spec, &Program::Module::spec);
     if (module == program.modules.end()) return {};
-    // Its own resources (Program::Module::info): prepared from the program's, they would not be
-    // its; the draw selects it the ordinary way.
-    if (module->info) return {};
+    // Its own resources (Program::Module::info): the draw's inputs from those, not the program's.
+    // (2026-12-26: such a permutation was left to the ordinary selection. The scenery's programs
+    // have one for each graphics setting that adds a texture to them, so whoever had played with
+    // another setting before had two of three draws selected on the reading thread, for good: the
+    // shader folder remembers which came first. Flat, original graphics: 28% prepared, not 86%.)
+    const Shader::Info* identity = &program.info;
+    auto* inputs = &owned;
+    if (module->info) {
+        if (!module->prep_template || request.frozen) return {};
+        // The draw is compared with this second read alone (TryPreparedGraphics), but the
+        // permutation came from the first one: it still has to be what the tables say.
+        auto& before = worker.first_read;
+        before.assign(info.flattened_ud_buf.begin(), info.flattened_ud_buf.end());
+        inputs = fill(*module->prep_template, module->prep_walk);
+        if (!inputs || !fill(prototype, program.prep_walk) ||
+            !std::ranges::equal(before, info.flattened_ud_buf)) {
+            return {};
+        }
+        inputs->register_reads = owned.register_reads;
+        identity = module->info.get();
+    }
     // Copy directly into the worker's selection while the module is locked.
     // The verification-only caller needs just the result, and fragments have no position inputs.
     if (selected && request.stage != Shader::Stage::Fragment) {
         selected->SetOutputs(request.stage, request.logical_stage, module->outputs);
     }
     return PrepProgramResult{module->id, // the permutation's id, as GetProgram returns it
-                             &program.info, &owned, module->module, module->spec.fetch_shader_data,
+                             identity, inputs, module->module, module->spec.fetch_shader_data,
                              std::move(fetch_source)};
 }
 
@@ -1501,17 +1531,24 @@ void PipelineCache::OnProgramSelected(Program& program, size_t perm_idx,
     if (selected.spec.fetch_shader_data && !selected.fetch_snapshot && info.has_fetch_shader &&
         (selected.fetch_snapshot_tries++ & 63) == 0)
         snapshot = Shader::Gcn::FindFetchShaderSnapshot(info, *selected.spec.fetch_shader_data);
-    if (!program.prep_template || snapshot) {
+    const bool own = selected.info && !selected.prep_template;
+    if (!program.prep_template || own || snapshot) {
         // Bit 31 workers hold the shared side at idle priority: never wait for them here.
         std::unique_lock lock(programs_mutex, std::try_to_lock);
         if (lock) {
-            if (!program.prep_template) {
-                auto prototype = std::make_unique<Shader::Info>(info);
+            const auto publish = [](const Shader::Info& from, auto& steps, auto& to) {
+                auto prototype = std::make_unique<Shader::Info>(from);
                 prototype->user_data = {};
                 prototype->flattened_ud_buf.clear();
                 prototype->pgm_base = 0;
-                program.prep_walk = MakeReadPlan(info);
-                program.prep_template = std::move(prototype);
+                steps = MakeReadPlan(from);
+                to = std::move(prototype);
+            };
+            if (!program.prep_template) {
+                publish(info, program.prep_walk, program.prep_template);
+            }
+            if (own) {
+                publish(*selected.info, selected.prep_walk, selected.prep_template);
             }
             if (snapshot)
                 selected.fetch_snapshot = std::move(snapshot);

@@ -5,9 +5,12 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <span>
+
+#include "core/vr/coop_difficulty.h"
 
 namespace VR::Coop::Walls {
 
@@ -30,7 +33,9 @@ struct Guests {
             return false;
         const auto bit = 1u << (member - 1);
         supported = ((supported & ~bit) | (enabled ? bit : 0u)) & occupied;
-        return (occupied == 1 || occupied == 3 || occupied == 5 || occupied == 7) &&
+        // (By how many, not by which seats: the room has five, and a guest who
+        // comes back can get any free one.)
+        return static_cast<unsigned>(std::popcount(occupied)) <= MaxGuests + 1 &&
                occupied == (supported | 1u);
     }
 };

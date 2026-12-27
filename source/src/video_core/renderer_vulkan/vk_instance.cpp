@@ -16,6 +16,7 @@
 #include "core/vr/vr_session.h"
 #include "imgui/renderer/imgui_core.h"
 #include "sdl_window.h"
+#include "shader_recompiler/resource.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/openxr_presenter.h"
 #include "video_core/renderer_vulkan/vk_gpu_crash.h"
@@ -482,7 +483,7 @@ bool Instance::CreateDevice() {
                 }
             }
         }
-        LOG_INFO(Render_Vulkan,
+        LOG_BENCHMARK_INFO(Render_Vulkan, // (a Perf Scan suggests Light only where it works)
                  "VR foveation: {} (attachment rates {}, texel {}x{}, layered {}, 4x4 {}, coarse "
                  "with shader depth/stencil {}, with shader sample mask {}, SSR 2x1 {}); at the start {} "
                  "(inner {:.2f}, outer {:.2f}){}",
@@ -641,7 +642,7 @@ bool Instance::CreateDevice() {
     // (DLSS in the headset only, as in vk_platform.cpp: a flat screen run died at boot.)
     VrDlssRuntime::Get().PrepareDevice(
         *instance, physical_device, enabled_extensions,
-        VR::IsEnabled() && VR::Graphics::Accepted().upscaler == VR::Graphics::Upscaler::Dlss);
+        VR::HasHeadset() && VR::Graphics::Accepted().upscaler == VR::Graphics::Upscaler::Dlss);
 
     // FSR 4.1 (AMD's FSR SDK 2.4.0 upscaler, the fsr41 bridge): what AMD's Vulkan backend and its
     // FP8 / INT8 models use (the extensions its upscaler DLL names), enabled for an FSR 4.1
@@ -650,7 +651,7 @@ bool Instance::CreateDevice() {
     // memory-requirements command whenever the card offers them, so those are enabled too.
     // (In the headset only, as DLSS above: the flat screen has no upscaler.)
     const bool fsr41 =
-        VR::IsEnabled() && VR::Graphics::Accepted().upscaler == VR::Graphics::Upscaler::Fsr41;
+        VR::HasHeadset() && VR::Graphics::Accepted().upscaler == VR::Graphics::Upscaler::Fsr41;
     const auto available = [&](std::string_view extension) {
         return std::ranges::find(available_extensions, extension) != available_extensions.end();
     };
@@ -705,6 +706,16 @@ bool Instance::CreateDevice() {
     const auto vk11_features = feature_chain.get<vk::PhysicalDeviceVulkan11Features>();
     vk12_features = feature_chain.get<vk::PhysicalDeviceVulkan12Features>();
     vk13_features = feature_chain.get<vk::PhysicalDeviceVulkan13Features>();
+    static_assert(Shader::UniformConstants::MaxBindings == Shader::NUM_BUFFERS);
+    const auto& limits = properties.limits;
+    uniform_constants =
+        Shader::UniformConstants::FitsLimits(limits.maxUniformBufferRange,
+                                             limits.maxPerStageDescriptorUniformBuffers,
+                                             limits.maxDescriptorSetUniformBuffers,
+                                             NativeStereo::Enabled()) &&
+        features.shaderUniformBufferArrayDynamicIndexing &&
+        vk12_features.shaderUniformBufferArrayNonUniformIndexing &&
+        Shader::UniformConstants::Wanted(driver_id == vk::DriverId::eNvidiaProprietary);
     vr_fsr4_supported = derivatives.computeDerivativeGroupLinear && features.shaderInt16 &&
         features.shaderStorageImageExtendedFormats && vk11_features.storageBuffer16BitAccess &&
         vk12_features.storageBuffer8BitAccess && vk12_features.shaderInt8 &&
@@ -755,6 +766,7 @@ bool Instance::CreateDevice() {
                 .shaderImageGatherExtended = features.shaderImageGatherExtended,
                 .shaderStorageImageExtendedFormats = features.shaderStorageImageExtendedFormats,
                 .shaderStorageImageMultisample = features.shaderStorageImageMultisample,
+                .shaderUniformBufferArrayDynamicIndexing = features.shaderUniformBufferArrayDynamicIndexing,
                 .shaderSampledImageArrayDynamicIndexing = features.shaderSampledImageArrayDynamicIndexing,
                 .shaderStorageBufferArrayDynamicIndexing = features.shaderStorageBufferArrayDynamicIndexing,
                 .shaderStorageImageArrayDynamicIndexing = features.shaderStorageImageArrayDynamicIndexing,
@@ -784,7 +796,7 @@ bool Instance::CreateDevice() {
             .shaderInt8 = vk12_features.shaderInt8,
             // FSR 4.1: the descriptor indexing its backend names (VK_EXT_descriptor_indexing).
             .descriptorIndexing = fsr41 && vk12_features.descriptorIndexing,
-            .shaderUniformBufferArrayNonUniformIndexing = fsr41 && vk12_features.shaderUniformBufferArrayNonUniformIndexing,
+            .shaderUniformBufferArrayNonUniformIndexing = (NativeStereo::Enabled() || fsr41) && vk12_features.shaderUniformBufferArrayNonUniformIndexing,
             .shaderSampledImageArrayNonUniformIndexing = (NativeStereo::Enabled() || fsr41) && vk12_features.shaderSampledImageArrayNonUniformIndexing,
             .shaderStorageBufferArrayNonUniformIndexing = (NativeStereo::Enabled() || fsr41) && vk12_features.shaderStorageBufferArrayNonUniformIndexing,
             .shaderStorageImageArrayNonUniformIndexing = (NativeStereo::Enabled() || fsr41) && vk12_features.shaderStorageImageArrayNonUniformIndexing,

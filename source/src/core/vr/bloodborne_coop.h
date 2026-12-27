@@ -6,6 +6,7 @@
 #include "common/types.h"
 
 namespace VR::Coop { struct HunterRoutes; }
+namespace VR::CoopVial { struct Sent; }
 
 // Co-op (the game's own online play, through shadNet and the game's own server protocol): what
 // this build adds on top of the game's netcode.
@@ -22,7 +23,7 @@ void CoopTick(u8* chr);
 // camera stays).
 [[nodiscard]] bool CoopInSession();
 Coop::HunterRoutes CoopHunterRoutes(s64 now);
-void CoopVialGlow(u32 hunter, u64 endpoint, s64 route_since, s64 now, bool delayed_cut);
+void CoopVialGlow(const CoopVial::Sent& sent, s64 now, bool delayed_cut);
 
 // A throw as the VR player threw it (bloodborne_quickitems.cpp). The game's netcode has the
 // other players' games make the projectile again from the thrower's hunter, with the game's own

@@ -81,6 +81,8 @@
             if (candidate.upscale_focus == Benchmark::ScanFoveatedUpscale)
                 ImGui::TextUnformatted("Foveated upscale: Medium");
         }
+        if (candidate.light_foveation)
+            ImGui::TextUnformatted("Foveated rendering: Light");
         for (const auto& sample : winner.repeats) {
             if (!sample.valid || !sample.input_width)
                 continue;
@@ -99,8 +101,37 @@
         }
         ImGui::Text("Target cap: %d FPS | AA: %s", target_hz,
                     upscaler ? "temporal upscaler (yours is bypassed)" : "yours, from Graphics / Picture & effects");
-        ImGui::Text("Slower repeat: %.1f FPS | GPU: %.2f ms | FPS reserve: %+.1f%%",
-                    winner.fps, winner.gpu_ms, 100.0*(winner.fps/target_hz-1.0));
+        if (candidate.stereo == StereoPreset::Dibr)
+            Hint("The scan measures uncapped FPS. During play, Simplified Rendering can switch to a lower rate.");
+        const auto peaks=Benchmark::Peaks(winner);
+        ImGui::Text("GPU time %.2f ms  |  Frame budget %.2f ms",winner.gpu_ms,1000.0/target_hz);
+        if(peaks.frame_p99>0) ImGui::Text("Frame p99 %.1f ms",peaks.frame_p99);
+        Hint("The scan checks frame pacing, free video memory and a 13.8% performance margin.");
+    }
+    void ScanWarning(const Benchmark::Result& result) {
+        for(const auto& sample:result.repeats) {
+            if(sample.valid && !sample.warning.empty()) {
+                Hint(sample.warning.c_str());
+                break;
+            }
+        }
+    }
+    bool ScanRateHint(const Benchmark::Result& result, bool offer_rerun) {
+        if(!result.reliable || result.meets_target || result.suggested_hz<=0 ||
+           result.suggested_hz>=result.target_hz) return false;
+        ImGui::TextWrapped("Try %d Hz on your headset if available.", result.suggested_hz);
+        if(!benchmark_auto_hz) {
+            Hint("Your FPS target is manual. Select Use headset refresh rate under Headset and scan setup to test the new rate.");
+            return false;
+        }
+        Hint("Re-run Perf Scan to check the new rate automatically.");
+        if(!offer_rerun) return false;
+        const auto* blocked=ScanBlocked();
+        ImGui::BeginDisabled(blocked!=nullptr);
+        const bool clicked=Button("Re-run PERF SCAN##rate",{S(190),S(38)});
+        ImGui::EndDisabled();
+        if(blocked) Hint(blocked);
+        return clicked;
     }
     void BenchmarkResults() {
         if(!benchmark_report)return;
@@ -111,12 +142,20 @@
         // The applied box's Re-run, pressed this frame: the scan starts after this report is drawn
         // (StartScan frees the report that `report`, `winner` and `c` refer to).
         bool rerun=false;
-        if(!report.cancelled && report.error.empty())
-            ImGui::ProgressBar(1.0f,{-1,S(20)},"100% - Scan complete");
+        const bool complete=!report.cancelled && report.error.empty();
+        const char* changed=complete ? Benchmark::ScanMismatch(report,profile,ini) : nullptr;
         if(!report.error.empty())ImGui::TextWrapped("%s",report.error.c_str());
         if(report.cancelled)Hint("Cancelled. Nothing applied.");
-        ImGui::Text("Measured target: %d FPS",report.target_hz);
-        if(suggestion && !report.cancelled && report.error.empty()) {
+        if(changed) {
+            ImGui::TextColored(gold,"OUTDATED SCAN");
+            ImGui::TextWrapped("%s Run a new scan before applying settings.",changed);
+            const auto* blocked=ScanBlocked();
+            ImGui::BeginDisabled(blocked!=nullptr);
+            if(Button("Re-run PERF SCAN##outdated",{S(190),S(38)})) rerun=true;
+            ImGui::EndDisabled();
+            if(blocked) Hint(blocked);
+        }
+        if(suggestion && complete && !changed) {
             const auto& winner=report.results[*suggestion];
             const auto& c=winner.candidate;
             // Once the saved settings hold it, the box says so and lists them (2026-11-25, the user:
@@ -141,7 +180,7 @@
                 ImGui::TextColored(ready_green,"%s",applied_here?"SETTINGS APPLIED":"ALREADY IN USE");
                 ImGui::PopFont();
             } else
-                ImGui::TextColored(gold,provisional?"PROVISIONAL SETTINGS - NOT YET CONFIRMED":winner.meets_target?"RECOMMENDED SETTINGS":"LIMITED HEADROOM - FALLBACK ONLY");
+                ImGui::TextColored(gold,provisional?"PROVISIONAL SETTINGS":winner.meets_target?"RECOMMENDED SETTINGS":"LIMITED HEADROOM");
             {
                 std::string summary = StereoLabel(c.stereo);
                 if(c.graphics[2]) summary+=std::string(", ")+(c.graphics[2]==1?"DLSS":c.graphics[2]==2?"FSR 4":"FSR 3.1.5")+" "+PresetName(c.graphics[c.graphics[2]==1?3:4]);
@@ -149,11 +188,19 @@
                 ImGui::PushFont(heading_font);
                 ImGui::TextWrapped("%s",summary.c_str());
                 ImGui::PopFont();
-                ImGui::Text("%.1f FPS on a %d FPS target (%+.1f%% reserve)",winner.fps,report.target_hz,100.0*(winner.fps/report.target_hz-1.0));
-                // The scan measured the player's own picture (Benchmark::PictureSettings).
-                Hint(report.picture==Benchmark::PictureSettings(ini)
-                         ? "Measured with your Picture settings: shadows, fog, ambient occlusion and the rest."
-                         : "Your Picture settings changed since this scan. Re-run it to match them.");
+                ImGui::TextColored(winner.reliable && winner.meets_target ? ready_green : gold,
+                                   "Estimated stability   %s", Benchmark::Stability(winner));
+                ImGui::TextWrapped("%.1f FPS measured  |  %d FPS target  |  %+.1f%% headroom",
+                                   winner.fps,report.target_hz,100.0*(winner.fps/report.target_hz-1.0));
+                if(!winner.meets_target) {
+                    ImGui::TextWrapped("%s",winner.reason.c_str());
+                    rerun=ScanRateHint(winner,!in_use);
+                    if(winner.suggested_hz && !in_use)
+                        ImGui::TextWrapped("Apply keeps the tested %d FPS target.",report.target_hz);
+                } else if(!provisional) {
+                    Hint("Confirmed with your picture settings. Busy areas and headset streaming can be slower.");
+                }
+                ScanWarning(winner);
             }
             if(in_use) {
                 AppliedSettingsTable(Benchmark::AppliedSettings(applied_here ? benchmark_applied->before : profile,
@@ -181,16 +228,14 @@
                 if(loud) {
                     HunterTheme::PushAccent();
                 }
-                apply=Button(provisional?"APPLY PROVISIONAL SETTINGS":winner.meets_target?"APPLY RECOMMENDATION":"APPLY LIMITED-HEADROOM FALLBACK",
+                apply=Button(provisional?"APPLY PROVISIONAL SETTINGS":winner.meets_target?"APPLY RECOMMENDATION":"APPLY FALLBACK SETTINGS",
                     loud?ImVec2{S(340),S(44)}:ImVec2{0,0});
                 if(loud) ImGui::PopStyleColor(4);
                 ImGui::EndDisabled();
                 if(!can_apply && running) Hint("Close the game to apply.");
                 else if(!can_apply && HasUiEdits()) Hint("Save or discard your setting changes to apply.");
             }
-            if(!winner.meets_target) Hint("Not confirmed smooth. Try a longer scan or a lower refresh rate.");
-            if(provisional) Hint(in_use ? "One run passed. Re-run the scan to confirm it."
-                                        : "One run passed. Run again to confirm, or try it now.");
+            if(provisional) Hint("Run the scan again to confirm these settings.");
             if (Header("Render and timing details")) {
                 BenchmarkRecommendationDetails(winner,report.target_hz);
             }
@@ -198,19 +243,31 @@
             ImGui::EndChild();
             ImGui::PopStyleColor(2);
         }
-        if(!suggestion && !report.cancelled && report.error.empty()) {
+        if(!suggestion && complete && !changed) {
             ImGui::TextColored(gold,"NO CONFIRMED RECOMMENDATION");
-            Hint("Excluded runs are shown but not used.");
-            for(const auto& r:report.results) if(!r.reason.empty()) ImGui::TextWrapped("%s: %s",r.candidate.label.c_str(),r.reason.c_str());
+            const Benchmark::Result* alternative=nullptr;
+            for(const auto& r:report.results)
+                if(r.reliable && r.suggested_hz>0 && (!alternative || r.suggested_hz>alternative->suggested_hz))
+                    alternative=&r;
+            if(alternative) {
+                ImGui::TextWrapped("Best lower-rate option   %s",alternative->candidate.label.c_str());
+                rerun=ScanRateHint(*alternative,true);
+            } else Hint("Nothing applied. Check the results below before scanning again.");
         }
-        if(suggestion && !report.cancelled && report.error.empty()) {
-            const auto& c=report.results[*suggestion].candidate;
-            if(apply) ApplyScanReport(report,c);
-        } else if(!report.cancelled && report.error.empty() && !report.results.empty())
-            Hint("Nothing applied. Excluded runs don't mean your PC is too slow.");
-        ImGui::TextUnformatted("FPS REPORT AND TESTED SETTINGS");
-        if(ImGui::BeginTable("benchmark_results",5,ImGuiTableFlags_Borders|ImGuiTableFlags_RowBg)) {
-            ImGui::TableSetupColumn("Configuration",ImGuiTableColumnFlags_WidthStretch,2);ImGui::TableSetupColumn("Game FPS");ImGui::TableSetupColumn("Frame p99");ImGui::TableSetupColumn("Game GPU memory");ImGui::TableSetupColumn("Result",ImGuiTableColumnFlags_WidthStretch,2);ImGui::TableHeadersRow();
+        if(apply && !rerun && suggestion && !changed) ApplyScanReport(report,report.results[*suggestion].candidate);
+        const bool show_table=!suggestion || changed || Header("All tested settings");
+        if(show_table && !report.results.empty()) {
+            ImGui::Text("Tested at %d FPS",report.target_hz);
+            Hint("Frame p99 and video memory show the highest values from valid runs only.");
+        }
+        if(show_table && !report.results.empty() &&
+           ImGui::BeginTable("benchmark_results",5,ImGuiTableFlags_Borders|ImGuiTableFlags_RowBg)) {
+            ImGui::TableSetupColumn("Configuration",ImGuiTableColumnFlags_WidthStretch,2);
+            ImGui::TableSetupColumn("Game FPS");
+            ImGui::TableSetupColumn("Frame p99");
+            ImGui::TableSetupColumn("Peak VRAM");
+            ImGui::TableSetupColumn("Result",ImGuiTableColumnFlags_WidthStretch,2);
+            ImGui::TableHeadersRow();
             for(auto& r:report.results) {
                 ImGui::TableNextRow();ImGui::TableNextColumn();ImGui::TextWrapped("%s",r.candidate.label.c_str());
                 ImGui::TextWrapped("%s | output %d%% | %s",StereoLabel(r.candidate.stereo),100+r.candidate.graphics[1],r.candidate.graphics[2]==1?"DLSS":r.candidate.graphics[2]==3?"FSR 3.1.5":r.candidate.graphics[2]==2?"FSR 4":"Upscaler off");
@@ -219,31 +276,32 @@
                     ImGui::Text("%s",PresetName(preset));
                     if(r.candidate.graphics[2]==1) ImGui::Text("Model %s",PresetDlssModel(preset));
                 }
-                for(const auto& sample:r.repeats)if(sample.input_width) {
+                for(const auto& sample:r.repeats)if(sample.valid && sample.input_width) {
                     ImGui::TextWrapped("Internal: %u x %u",sample.input_width,sample.input_height);
                     ImGui::TextWrapped("Output: %u x %u per eye",sample.output_width,sample.output_height);break;
                 }
                 ImGui::TableNextColumn();
-                if(r.reliable) ImGui::Text("%.1f confirmed",r.fps);
+                if(r.reliable) ImGui::Text("%.1f FPS",r.fps);
                 for(size_t i=0;i<r.repeats.size();++i) {
                     const auto& sample=r.repeats[i];
                     if(sample.fps>0) ImGui::TextWrapped("Run %u: %.1f%s",unsigned(i+1),sample.fps,sample.valid?"":" (excluded)");
                     else ImGui::Text("Run %u: no data",unsigned(i+1));
                 }
                 ImGui::TableNextColumn();
-                double pacing=0;for(const auto& sample:r.repeats)if(sample.frame_p99>0)pacing=std::max(pacing,sample.frame_p99);
-                if(pacing>0)ImGui::Text("%.1f ms",pacing);else ImGui::TextUnformatted("--");
+                const auto peaks=Benchmark::Peaks(r);
+                if(peaks.frame_p99>0) ImGui::Text("%.1f ms",peaks.frame_p99);
+                else ImGui::TextUnformatted("--");
                 ImGui::TableNextColumn();
-                double memory=0;for(const auto& sample:r.repeats)if(sample.peak_device_heap_mib>0)memory=std::max(memory,sample.peak_device_heap_mib);
-                if(memory>0)ImGui::Text("%.0f MiB",memory);else ImGui::TextUnformatted("--");
-                ImGui::TableNextColumn();ImGui::TextWrapped("%s",r.provisional ? r.reason.c_str() : r.meets_target ? "Target + headroom" : r.reason.c_str());
-                for(const auto& sample:r.repeats) if(!sample.warning.empty()) ImGui::TextWrapped("Warning: %s",sample.warning.c_str());
+                if(peaks.memory_mib>0) ImGui::Text("%.0f MiB",peaks.memory_mib);
+                else ImGui::TextUnformatted("--");
+                ImGui::TableNextColumn();
+                ImGui::TextColored(r.reliable && r.meets_target ? ready_green : gold,"%s",Benchmark::Stability(r));
+                if(!r.reason.empty()) ImGui::TextWrapped("%s",r.reason.c_str());
+                ScanWarning(r);
             }
             ImGui::EndTable();
         }
-        if(report.time_limited) Hint("Time limit reached: single-run results are unconfirmed.");
-        Hint("Best confirmed option of the settings tested.");
-        Hint("Measured in a test scene: busy areas can be slower. Check the look in VR.");
+        if(report.time_limited) Hint("Time limit reached. Single-run results are unconfirmed.");
         if(!report.folder.empty() && Button("Open benchmark report"))OpenReportFolder(report.folder);
         if(rerun) StartScan(); // last: nothing of the old report is read after this
     }

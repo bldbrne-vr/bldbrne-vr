@@ -54,6 +54,8 @@
 #include "core/memory.h"
 #include "core/vr/aa_mode.h"
 #include "core/vr/game_area.h"
+#include "core/vr/hidden_scenery.h"
+#include "core/vr/hidden_view.h"
 #include "core/vr/map_objects.h"
 #include "core/vr/muzzle_flash.h"
 #include "core/vr/tonitrus_charge.h"
@@ -73,10 +75,14 @@
 #include "video_core/fast_render.h"
 #include "video_core/fast/drain_audit.h"
 #include "video_core/native_stereo/diag_skip.h"
+#include "video_core/renderer_vulkan/copy_shader_bounds.h"
 #include "video_core/renderer_vulkan/image_copy_tail.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_draw_pipe.h"
 #include "video_core/renderer_vulkan/vk_gpu_pass_profiler.h"
+#ifdef BBVR_RENDER_STUDY
+#include "video_core/renderer_vulkan/vr_render_study.h"
+#endif
 #include "video_core/renderer_vulkan/vk_constant_ring.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_gpu_crash.h"
@@ -90,6 +96,7 @@
 #include "video_core/renderer_vulkan/vk_prepared_bindings.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
+#include "video_core/renderer_vulkan/vk_hidden_scenery.h"
 #include "video_core/renderer_vulkan/vr_half_tan_memo.h"
 #include "video_core/renderer_vulkan/vr_inframe.h"
 #include "video_core/renderer_vulkan/vr_perf.h"
@@ -194,6 +201,14 @@ const bool g_guard_verify = [] {
 }();
 // The old guard's image footprints (DrawPacket::constant_images) are read by it alone.
 const bool g_constant_images = !g_guard || g_guard_verify;
+// FAST_CPU_CE_READS (on unless '0', 2026-12-26): a dump of the constant engine waits only for
+// queued work that may read the dumped bytes. The game's copy shader (it names all of memory and
+// copies a few KB, ~35 dispatches a frame), draws left out and the frame's end counted as readers
+// of everything: the command processor waited 0.42 ms a frame for stage B in Central Yharnam.
+const bool g_ce_exact_reads = [] {
+    const char* value = std::getenv("FAST_CPU_CE_READS");
+    return !value || value[0] != '0';
+}();
 // FAST_CPU_GUARD_CE (on unless '0'; with FAST_CPU_GUARD only): a CE dump (CeDumpWait) asks the
 // new rule too, so a dump that only the old ranges covered takes bit 16's targeted wait instead
 // of a full drain and guest signal flush. Off: every covered dump drains in full, as the old
@@ -540,20 +555,16 @@ struct Rasterizer::DrawPacket {
     void AddWrite(VAddr at, u64 length) {
         if (at && length) constant_writers.push_back({at, length});
     }
-    // FAST_CPU_COPY_WRITES: the game's copy shader (vk_shader_hle.cpp COPY_SHADER_HASH, run as
-    // buffer copies on B) writes only its copies' destinations, which its control buffer lists
-    // ({dst_idx, src_idx, end} per group, the HLE's own arithmetic); its destination descriptor
-    // covers ~4 GB, which made every constant-engine dump wait for B to drain (2026-10-24).
-    // False: not that shader's destination, or a list that cannot be read (the descriptor then).
-    bool AddCopyShaderWrites(const Shader::Info& stage, const Shader::BufferResource& desc) {
+    struct CopyControl {
+        u32 dst_idx, src_idx, end;
+    };
+    // The list of the copy shader's copies (empty: another shader, or a list that cannot be read).
+    std::span<const CopyControl> CopyShaderCopies(const Shader::Info& stage) const {
         static constexpr u64 CopyShaderHash = 0xfefebf9f;
-        if (!g_copy_writes || stage.pgm_hash != CopyShaderHash ||
-            stage.l_stage != Shader::LogicalStage::Compute || stage.buffers.size() < 3 ||
-            &desc != &stage.buffers[2])
-            return false;
-        struct Control {
-            u32 dst_idx, src_idx, end;
-        };
+        using Control = CopyControl;
+        if (!g_copy_writes || stage.pgm_hash != CopyShaderHash || kind != PacketKind::Dispatch ||
+            stage.l_stage != Shader::LogicalStage::Compute || stage.buffers.size() < 3)
+            return {};
         const auto ctl = stage.buffers[0].GetSharp(stage);
         const auto dst = stage.buffers[2].GetSharp(stage);
         const u32 stride = dst.GetStride();
@@ -568,13 +579,28 @@ struct Rasterizer::DrawPacket {
                          "FAST_CPU_COPY_WRITES: list not taken: ctl stride {} base {:#x} dst stride "
                          "{} base {:#x} groups {}",
                          ctl.GetStride(), ctl.base_address, stride, dst.base_address, count);
-            return false;
+            return {};
         }
+        return {reinterpret_cast<const Control*>(ctl.base_address), count};
+    }
+    // FAST_CPU_COPY_WRITES: the game's copy shader (vk_shader_hle.cpp COPY_SHADER_HASH, run as
+    // buffer copies on B) writes only its copies' destinations, which its control buffer lists
+    // ({dst_idx, src_idx, end} per group, the HLE's own arithmetic); its destination descriptor
+    // covers ~4 GB, which made every constant-engine dump wait for B to drain (2026-10-24).
+    // False: not that shader's destination, or a list that cannot be read (the descriptor then).
+    bool AddCopyShaderWrites(const Shader::Info& stage, const Shader::BufferResource& desc) {
+        if (stage.buffers.size() < 3 || &desc != &stage.buffers[2])
+            return false;
+        const auto list = CopyShaderCopies(stage);
+        if (list.empty())
+            return false;
+        const auto dst = stage.buffers[2].GetSharp(stage);
+        const u32 stride = dst.GetStride();
+        const u32 count = static_cast<u32>(list.size());
         static u32 taken = 0;
         if (taken++ < 4)
             LOG_INFO(Render_Vulkan, "FAST_CPU_COPY_WRITES: {} copies to {:#x}+", count,
                      dst.base_address);
-        const auto* list = reinterpret_cast<const Control*>(ctl.base_address);
         // The copies' destinations, sorted and merged where less than a page apart (the guards
         // compare by page at the finest), so a list scattered over gigabytes stays a few ranges.
         static thread_local std::vector<std::pair<u64, u64>> ranges;
@@ -646,6 +672,26 @@ struct Rasterizer::DrawPacket {
         }
         if (end)
             AddWrite(begin, end - begin);
+        return true;
+    }
+    // The copy shader's own copies near the constant-engine dumps [lo, hi): what each reads and
+    // writes there (`add`). False: not that shader, or a list that cannot be read.
+    template <class Add>
+    bool AddCopyShaderReads(const Shader::Info& stage, VAddr lo, VAddr hi, Add&& add) const {
+        const auto list = CopyShaderCopies(stage);
+        if (list.empty())
+            return false;
+        const auto src = stage.buffers[1].GetSharp(stage);
+        const auto dst = stage.buffers[2].GetSharp(stage);
+        const u32 stride = dst.GetStride();
+        for (const auto& copy : list) {
+            const u32 size = (copy.end + 1) * stride; // u32, as ExecuteCopyShaderHLE
+            for (const VAddr at : {src.base_address + u32(copy.src_idx * stride),
+                                   dst.base_address + u32(copy.dst_idx * stride)}) {
+                if (at < hi && lo < at + size)
+                    add(at, size);
+            }
+        }
         return true;
     }
     // An image's footprint as a writer; FAST_CPU_GUARD skips these (bit i: constant_writers[i],
@@ -1399,7 +1445,10 @@ struct Rasterizer::DrawPacket {
     void CollectCeReads(AmdGpu::Liverpool& live, const Pipeline* pipeline, VAddr lo, VAddr hi) {
         ScratchProfile::Cpu scratch_ce(50, "Packet::CollectCeReads");
         ce_reads.clear();
-        ce_untracked = pipeline ? 0 : 1;
+        // (A draw that is left out reads its targets at most: Rasterizer::FilterDraw. They are
+        // listed below, but for a depth copy's destination.)
+        const bool left_out = kind == PacketKind::FilteredDraw && g_ce_exact_reads;
+        ce_untracked = pipeline || left_out ? 0 : 1;
         const auto add = [&](VAddr at, u64 bytes) {
             if (at && bytes && at < hi && lo < at + bytes)
                 ce_reads.push_back({at, bytes});
@@ -1419,19 +1468,30 @@ struct Rasterizer::DrawPacket {
                 else
                     add(meta, meta_bound);
         };
+        size_t input = 0; // the stage's place in `resources`: Build's order
         if (pipeline)
             for (const auto* stage : pipeline->GetStages()) {
                 if (!stage)
                     continue;
+                // The descriptors B binds, already read by Build.
+                const PreparedResources* const known =
+                    resources_prepared ? &resources[input] : nullptr;
+                ++input;
                 ce_untracked |= stage->uses_dma ? 2 : 0;
+                const bool copies = g_ce_exact_reads &&
+                                    AddCopyShaderReads(*stage, lo, hi, add);
                 for (const auto& desc : stage->buffers) {
                     if (desc.IsSpecial())
                         continue;
-                    const auto sharp = desc.GetSharp(*stage);
+                    if (copies && (&desc == &stage->buffers[1] || &desc == &stage->buffers[2]))
+                        continue; // each covers gigabytes; what is copied is listed
+                    const auto sharp = known ? known->buffer_values[&desc - stage->buffers.data()]
+                                             : desc.GetSharp(*stage);
                     add(sharp.base_address, sharp.GetSize());
                 }
                 for (const auto& desc : stage->images) {
-                    const auto sharp = desc.GetSharp(*stage);
+                    const auto sharp = known ? known->image_values[&desc - stage->images.data()].sharp
+                                             : desc.GetSharp(*stage);
                     if (!close_to(sharp.Address()) ||
                         sharp.GetDataFmt() == AmdGpu::DataFormat::FormatInvalid)
                         continue;
@@ -1464,6 +1524,8 @@ struct Rasterizer::DrawPacket {
                     live.regs.depth_htile_data_base.GetAddress(), live.last_db_extent};
                 image(desc.info);
             }
+            if (left_out && (close_to(db.DepthWriteAddress()) || close_to(db.StencilWriteAddress())))
+                ce_untracked |= 1;
             if (indexed && kind == PacketKind::Draw) {
                 const u32 width =
                     live.regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16 ? 2 : 4;
@@ -2245,7 +2307,11 @@ static constexpr std::array DynSkipPrimitiveRanges{
     DYN_SKIP_SPAN(primitive_restart_index, primitive_restart_index),
     DYN_SKIP_SPAN(clipper_control, polygon_control),
     DYN_SKIP_SPAN(enable_primitive_restart, enable_primitive_restart)};
-#undef DYN_SKIP_SPAN
+// PassHold: the registers PrepareRenderState and BeginRenderingPassMemo read.
+static constexpr std::array DynSkipPassRanges{
+    DYN_SKIP_SPAN(depth_render_control, depth_htile_data_base),
+    DYN_SKIP_SPAN(depth_buffer, depth_buffer), DYN_SKIP_SPAN(color_target_mask, color_target_mask),
+    DYN_SKIP_SPAN(depth_control, color_control), DYN_SKIP_SPAN(color_buffers, color_buffers)};
 template <size_t N>
 constexpr bool DynSkipValid(const std::array<DynSkipRange, N>& ranges) {
     for (const auto& range : ranges)
@@ -2253,8 +2319,9 @@ constexpr bool DynSkipValid(const std::array<DynSkipRange, N>& ranges) {
             return false;
     return true;
 }
+#undef DYN_SKIP_SPAN
 static_assert(DynSkipValid(DynSkipViewportRanges) && DynSkipValid(DynSkipDepthRanges) &&
-              DynSkipValid(DynSkipPrimitiveRanges));
+              DynSkipValid(DynSkipPrimitiveRanges) && DynSkipValid(DynSkipPassRanges));
 static constexpr u32 DynSkipPrimitiveTypeWord =
     u32(offsetof(AmdGpu::Regs, primitive_type) / sizeof(u32));
 static constexpr u32 DynSkipBlockWords =
@@ -2265,7 +2332,8 @@ enum DynSkipGroup : u8 {
     DynSkipViewport = 1,
     DynSkipDepth = 2,
     DynSkipPrimitive = 4,
-    DynSkipAll = 7,
+    DynSkipPass = 8,
+    DynSkipAll = 15,
 };
 static constexpr auto DynSkipBlockGroups = [] {
     std::array<u8, DynSkipBlocks> groups{};
@@ -2278,6 +2346,7 @@ static constexpr auto DynSkipBlockGroups = [] {
     mark(DynSkipViewportRanges, DynSkipViewport);
     mark(DynSkipDepthRanges, DynSkipDepth);
     mark(DynSkipPrimitiveRanges, DynSkipPrimitive);
+    mark(DynSkipPassRanges, DynSkipPass);
     return groups;
 }();
 template <size_t N>
@@ -2324,6 +2393,8 @@ struct Rasterizer::DynSkip {
     struct ViewportInputs {
         u32 primitive_type{};
         std::array<u32, 2> jitter{}, inverse{};
+        std::array<u32, 4> snap{}; // a shadow atlas tile, steadied (vr_shadow_hold.h)
+        bool snapped{};
         uint64_t clip_key{};
         bool operator==(const ViewportInputs&) const = default;
     };
@@ -2437,12 +2508,13 @@ struct Rasterizer::DynSkip {
     Entry<DynSkipWords(DynSkipViewportRanges), ViewportInputs> viewport;
     Entry<DynSkipWords(DynSkipDepthRanges), NoInputs> depth;
     Entry<DynSkipWords(DynSkipPrimitiveRanges), PrimitiveInputs> primitive;
+    Entry<DynSkipWords(DynSkipPassRanges), NoInputs> pass;
     Viewports viewports{};
     Scissors scissors{};
     DepthState depth_state{};
     PrimitiveState primitive_state{};
     u64 calls{}, unowned{}, bypass{}, uses{}, verified{}, mismatches{};
-    std::array<u64, 3> clean{}, equal{}, misses{};
+    std::array<u64, 4> clean{}, equal{}, misses{};
 
     // After every Replay of a consumed packet. Any packet not seen here (bit off, other
     // consumer) breaks the chain, so the next owner starts with every group dirty.
@@ -2525,8 +2597,9 @@ struct Rasterizer::DynSkip {
         const u32 primitive_type = regs.reg_array[DynSkipPrimitiveTypeWord];
 
         const auto* light_vertex = pipeline->GetStages()[u32(Shader::LogicalStage::Vertex)];
-        if (r.recording_view_mask == 3 && light_vertex &&
-            NativeProjection::ScreenQuadShader(light_vertex->pgm_hash)) {
+        if (r.vr_light_tiles.valid ||
+            (r.recording_view_mask == 3 && light_vertex &&
+             NativeProjection::ScreenQuadShader(light_vertex->pgm_hash))) {
             // The light-scissor union depends on the per-eye cameras: always recompute.
             ++bypass;
             r.UpdateViewportScissorState(pipeline, jitter);
@@ -2536,6 +2609,10 @@ struct Rasterizer::DynSkip {
                 .jitter = {std::bit_cast<u32>(jitter[0]), std::bit_cast<u32>(jitter[1])},
                 .inverse = {std::bit_cast<u32>(r.vr_scene_inverse[0]),
                             std::bit_cast<u32>(r.vr_scene_inverse[1])},
+                .snap = r.recording_vr.shadow_snapped
+                            ? std::bit_cast<std::array<u32, 4>>(r.recording_vr.shadow_snap)
+                            : std::array<u32, 4>{},
+                .snapped = r.recording_vr.shadow_snapped,
                 .clip_key=r.drs.scissor_key,
             };
             if (!Lookup(0, viewport, inputs, owned, regs, DynSkipViewportRanges)) {
@@ -2724,10 +2801,10 @@ void Rasterizer::ConsumePacket(DrawPacket& packet) {
     recording_vr = packet.vr;
     probe_selected = recording_vr.probe_selected;
     packet.Replay();
-    if (FastRender::On(DynStateSkip))
-        dyn_skip->Note(&packet, packet.delta_values);
-    else
+    // (Bit 29's groups and PassHold's. A reset to the defaults names no block it changed.)
+    if (packet.regs_reset)
         dyn_skip->owner = nullptr;
+    dyn_skip->Note(&packet, packet.delta_values);
     ScratchDraw::RegisterScope registers{packet.registers};
     ScratchDraw::Scope inputs{{packet.inputs.data(), packet.stage_count}};
     ScratchDraw::MemoryScope memory{packet.memory_views};
@@ -2740,6 +2817,20 @@ void Rasterizer::ConsumePacket(DrawPacket& packet) {
         (packet.constant_verify || (packet.constant_downloads != DrawPacket::NoDownloads &&
                                     !VideoCore::g_download_log.Unchanged(packet.constant_downloads))))
         CheckGuardConstants(packet);
+    // The ring in video memory: how far this packet's constants reach goes with the next submit,
+    // which may come in the middle of this draw.
+    if (packet.constant_page != ConstantRing::NoPage && constant_ring->InVideoMemory()) {
+        consumed_ring = constant_ring.get();
+        const vk::Buffer ring = consumed_ring->Handle();
+        u64 end = 0;
+        for (const auto& c : packet.constant_values) {
+            for (const auto* info : {&c.raw, &c.left, &c.right}) {
+                if (info->buffer == ring)
+                    end = std::max<u64>(end, info->offset + info->range);
+            }
+        }
+        consumed_ring->Consume(packet.constant_page, end);
+    }
     switch (packet.kind) {
     case PacketKind::FilteredDraw:
         if (packet.offset == WaterReflectionMark) {
@@ -2828,11 +2919,11 @@ void Rasterizer::PrepareConstants(DrawPacket& packet, bool enabled) {
     }
     if (!enabled || packet.constants.empty() || packet.constant_unknown) return;
     if (!constant_ring) {
-        constant_ring = std::make_unique<ConstantRing>(instance, scheduler);
+        constant_ring = ConstantRing::Create(instance, scheduler);
         ++g_ring_serial;
     }
     const u64 constant_ring_serial = g_ring_serial;
-    const u64 alignment = std::max<u64>(instance.StorageMinAlignment(), instance.NonCoherentAtomSize());
+    const u64 alignment = std::max<u64>(instance.ConstantAlignment(), instance.NonCoherentAtomSize());
     u64 maximum = 0;
     for (const auto& c : packet.constants) maximum += 3 * (c.bytes + alignment);
     if (!constant_ring->BeginPacket(maximum,
@@ -2954,11 +3045,21 @@ void Rasterizer::PrepareConstants(DrawPacket& packet, bool enabled) {
     // guest copies (the loop never waits for B nor takes the lock exclusively: the ring space is
     // reserved above).
     Core::MemoryManager::SparseReadHold sparse_reads{*memory};
+    // Where this packet writes, from the lowest byte to the highest: its targets lie far from the
+    // constants, so one test answers for all of them.
+    u64 written_from = ~u64{0}, written_to = 0;
+    for (const auto& write : packet.constant_writers) {
+        written_from = std::min<u64>(written_from, write.address);
+        written_to = std::max<u64>(written_to, write.address + write.bytes < write.address
+                                                   ? ~u64{0}
+                                                   : write.address + write.bytes);
+    }
     for (auto& c : packet.constants) {
         bool probe = false;
         if (!c.flat) {
             const DA::Range source{c.sharp.base_address, c.bytes};
-            if (std::any_of(packet.constant_writers.begin(), packet.constant_writers.end(),
+            if (source.address < written_to && written_from < source.address + source.bytes &&
+                std::any_of(packet.constant_writers.begin(), packet.constant_writers.end(),
                             [&](const auto& write) { return source.Overlaps(write); })) {
                 ++constant_same_draw_refused;
                 continue;
@@ -3472,6 +3573,20 @@ struct Rasterizer::PassMemo {
                  looked_up, verified, mismatches, note_mismatches);
     }
 };
+// VR_PASS_HOLD (g_pass_hold below): the pass of the draw before.
+struct Rasterizer::PassHold {
+    bool valid{};
+    u32 count{};
+    u32 mrt_mask{}, probe_view_mask{}, perf_epoch{};
+    std::array<u8, AmdGpu::NUM_COLOR_BUFFERS> color_samples{};
+    std::array<AmdGpu::CbDbExtent, AmdGpu::NUM_COLOR_BUFFERS> cb_extent{};
+    AmdGpu::CbDbExtent db_extent{};
+    u64 begins{}, tick{}, epoch{}, meta_epoch{};
+    std::array<VideoCore::ImageId, AmdGpu::NUM_COLOR_BUFFERS + 1> ids{};
+    std::array<VideoCore::Image*, AmdGpu::NUM_COLOR_BUFFERS + 1> images{};
+    u64 held{}, broken{}, asked{}, verified{}, mismatches{};
+};
+static const bool g_begin_memo_check = std::getenv("VR_PERF_CHECK") != nullptr;
 
 void Rasterizer::NoteTargetViews(u64 targets, u32 desired) {
     if (pipeline_cache.NoteTargetViews(targets, desired, g_note_memo)) {
@@ -3514,6 +3629,8 @@ struct Rasterizer::SplitDrawJob {
     vk::Pipeline handle;
     u32 count{}, instances{}, vertex_offset{}, instance_offset{};
     bool indexed{};
+    vk::QueryPool query_pool; // Skip hidden scenery: this box's query (null: none)
+    u32 query{};
 };
 
 void Rasterizer::SplitEncode(void* context, u32 slot) {
@@ -3530,6 +3647,8 @@ void Rasterizer::SplitEncode(void* context, u32 slot) {
                         .hud = job.push_data.vr_hud,
                         .both = job.pipeline->GetGraphicsKey().probe_view_mask == 3 &&
                                 NativeStereo::LayerDraws()};
+    if (job.query_pool)
+        cmdbuf.beginQuery(job.query_pool, job.query, {});
     DrawEyes(cmdbuf, eyes, [&] {
         if (job.indexed) {
             cmdbuf.drawIndexed(job.count, job.instances, 0, s32(job.vertex_offset),
@@ -3538,6 +3657,8 @@ void Rasterizer::SplitEncode(void* context, u32 slot) {
             cmdbuf.draw(job.count, job.instances, job.vertex_offset, job.instance_offset);
         }
     });
+    if (job.query_pool)
+        cmdbuf.endQuery(job.query_pool, job.query);
 }
 
 Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_,
@@ -3555,6 +3676,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_,
                     const char* value = std::getenv("VR_EXTRA_LARGE_BIND_MEMO");
                     return !value || value[0] != '0';
                 }()} {
+    vr_draws = VR::FlatFirstPerson(); // (the headset: SetVrStereoWarp)
     FastRender::Start();
     GpuPassProfiler::Init(instance, scheduler); // FAST_GPU_PASS_PROFILE only
     // VR_STALL_SAMPLER only (logs-on builds): flat mode has no VR presenter frame to start it.
@@ -3566,6 +3688,13 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_,
     vr_edges = std::make_unique<VrShadowEdges>(instance, scheduler);    // no buffer until used
     vr_fog_grid = std::make_unique<VrFogGrid>(instance, scheduler);     // nothing until used
     dyn_skip = std::make_unique<DynSkip>();
+    pass_hold = std::make_unique<PassHold>();
+    hidden_scenery = std::make_unique<HiddenSceneryQueries>(instance, scheduler); // nothing until on
+    scheduler.SetConstantSendHook([this] {
+        if (consumed_ring) {
+            consumed_ring->SendToGpu();
+        }
+    });
     const char* temporal_check = std::getenv("VR_TEMPORAL_NATIVE_CHECK");
     // Accepted settings drive the normal path. Native-size AA is a diagnostic override.
     vr_temporal_enabled = true;
@@ -3592,6 +3721,7 @@ Rasterizer::~Rasterizer() {
 #endif
     draw_pipe.reset(); // Drain and join before destroying caches, packets or scheduler users.
     scheduler.SplitSync("shutdown"); // fast:StageB2 done with this rasterizer's jobs
+    hidden_scenery.reset();
     if (buffer_cache.SparseEnabled()) {
         // Deferred cleanups hold this rasterizer's caches (normal ones) and the sparse pool
         // (priority twin releases, which run on the scheduler's thread, outliving the caches):
@@ -3601,6 +3731,8 @@ Rasterizer::~Rasterizer() {
     GpuPassProfiler::Shutdown(scheduler); // FAST_GPU_PASS_PROFILE only: finishes, frees its pool
     if (constant_ring) {
         scheduler.Finish();
+        scheduler.SetConstantSendHook({});
+        consumed_ring = nullptr;
         constant_ring.reset();
     }
 }
@@ -3624,7 +3756,7 @@ static const bool g_ce_task_reads = [] {
 
 u64 Rasterizer::QueueOrderedTask(void (*handler)(void*, std::span<const std::byte>), void* context,
                                  std::span<const std::byte> packet, bool writes_known,
-                                 bool reads_guest) {
+                                 bool reads_guest, VAddr read_at, u64 read_bytes) {
     if (!worker_active || !FastRender::On(FastRender::OrderedFenceTasks))
         return false;
     const auto ticket = draw_pipe->PushTask(handler, context, packet);
@@ -3636,10 +3768,15 @@ u64 Rasterizer::QueueOrderedTask(void (*handler)(void*, std::span<const std::byt
     // back later CE dumps until B is past them. Write-only ones (fences, WriteData, query
     // results, submission retire and idle) do not: their writes go through the write guard.
     if (ce.mode) {
-        if (reads_guest || !g_ce_task_reads)
+        if (read_bytes != 0 && g_ce_exact_reads &&
+            FastRender::GranuleTickets::Fits(read_at, read_bytes)) {
+            if (read_at < ce.hi && ce.lo < read_at + read_bytes)
+                ce.reads.Note(read_at, read_bytes, ticket);
+        } else if (reads_guest || !g_ce_task_reads) {
             ce.untracked = ticket;
-        else
+        } else {
             ++ce.write_only_tasks;
+        }
     }
     return ticket;
 }
@@ -4054,7 +4191,138 @@ VideoCore::ImageId Rasterizer::FindTargetMemoized(TargetMemo<N>& memo,
     return image_id;
 }
 
+// VR_PASS_HOLD (on unless '0', 2026-12-26; 'v': the long way runs too and is compared): the pass of
+// the draw before goes on. Four of five draws go into the pass that is open, with the registers of
+// their targets as they were, and each found its up to nine targets again, asked each of them four
+// questions and copied and compared the whole pass. Now: were those registers written since the
+// last draw (DynSkip's fourth group), is the pass the same one, still open, in the same submission,
+// and no image made, dropped or cleared since.
+const char g_pass_hold = [] {
+    const char* const value = std::getenv("VR_PASS_HOLD");
+    return value && (value[0] == '0' || value[0] == 'v') ? value[0] : '1';
+}();
+// The open pass is still the one of the draw that was held (asked before a draw and once more
+// after its resources: an upload or a barrier ends it).
+bool Rasterizer::PassGoesOn() const {
+    const auto& h = *pass_hold;
+    return scheduler.IsRendering() && scheduler.PassBegins() == h.begins &&
+           scheduler.CurrentTick() == h.tick && texture_cache.RegistryEpoch() == h.epoch &&
+           texture_cache.MetaClearEpoch() == h.meta_epoch;
+}
+bool Rasterizer::PassHeld(const GraphicsPipeline* pipeline) {
+    const auto& regs = std::as_const(ScratchDraw::Registers(liverpool));
+    auto& h = *pass_hold;
+    const bool owned = dyn_skip->owner && dyn_skip->owner == binding_packet &&
+                       &regs == &dyn_skip->owner->registers.regs;
+    // (Asked at every draw: the key is then the registers of the draw before.)
+    const bool same = dyn_skip->Lookup(3, dyn_skip->pass, DynSkip::NoInputs{}, owned, regs,
+                                       DynSkipPassRanges);
+    if constexpr (Common::Log::Enabled) {
+        if ((++h.asked & 0x7FFFF) == 0)
+            LOG_INFO(Render_Vulkan,
+                     "VR_PASS_HOLD: draws {} held {} broken {}; registers clean/equal/changed "
+                     "{}/{}/{}; verified {} wrong {}",
+                     h.asked, h.held, h.broken, dyn_skip->clean[3], dyn_skip->equal[3],
+                     dyn_skip->misses[3], h.verified, h.mismatches);
+    }
+    const auto& key = pipeline->GetGraphicsKey();
+    return same && h.valid && binding_packet && !(vr_temporal && vr_temporal_scaled) && PassGoesOn() &&
+           key.mrt_mask == h.mrt_mask && key.probe_view_mask == h.probe_view_mask &&
+           key.color_samples == h.color_samples && PerfMemo::Epoch() == h.perf_epoch &&
+           std::memcmp(&binding_packet->cb_extent, &h.cb_extent, sizeof(h.cb_extent)) == 0 &&
+           std::memcmp(&binding_packet->db_extent, &h.db_extent, sizeof(h.db_extent)) == 0 &&
+           !VrGlowDepthCut(pipeline);
+}
+// PrepareRenderState's results for a held pass: the targets' descriptions are in place.
+void Rasterizer::HoldTargets() {
+    const auto& h = *pass_hold;
+    for (u32 i = 0; i < h.count; ++i) {
+        bound_images.emplace_back(h.ids[i]);
+        h.images[i]->binding.is_target = 1u;
+    }
+    vr_glow_depth_min = -1.0f;
+}
+// After the draw's resources: nothing it bound changed the pass or one of its targets.
+bool Rasterizer::PassStillHeld() {
+    const auto& h = *pass_hold;
+    if (!PassGoesOn())
+        return false;
+    for (u32 i = 0; i < h.count; ++i) {
+        if (!PassMemo::Plain(*h.images[i]))
+            return false;
+    }
+    return true;
+}
+// After a draw that went the long way: its pass may be held for the next.
+void Rasterizer::KeepPass(const GraphicsPipeline* pipeline) {
+    auto& h = *pass_hold;
+    h.valid = false;
+    if (g_pass_hold == '0' || !binding_packet || !pass_memo ||
+        !pass_memo->valid || !g_pass_memo || g_pass_memo_verify || g_begin_memo_check ||
+        attachment_feedback_loop || vr_glow_depth_min >= 0.0f || (vr_temporal && vr_temporal_scaled) ||
+        PerfMemo::CheckMode() || !FastRender::On(TargetLookupMemo) ||
+        pass_memo->tick != scheduler.CurrentTick() ||
+        !scheduler.Continues(pass_memo->state)) {
+        return;
+    }
+    const auto& key = pipeline->GetGraphicsKey();
+    h.count = 0;
+    const auto add = [&](VideoCore::ImageId id) {
+        if (id) {
+            h.ids[h.count] = id;
+            h.images[h.count++] = &texture_cache.GetImage(id);
+        }
+    };
+    for (s32 cb = 0; cb < std::bit_width(key.mrt_mask); ++cb)
+        add(cb_descs[cb].first);
+    add(db_desc.first);
+    h.mrt_mask = key.mrt_mask;
+    h.probe_view_mask = key.probe_view_mask;
+    h.color_samples = key.color_samples;
+    h.perf_epoch = PerfMemo::Epoch();
+    h.cb_extent = binding_packet->cb_extent;
+    h.db_extent = binding_packet->db_extent;
+    h.begins = scheduler.PassBegins();
+    h.tick = scheduler.CurrentTick();
+    h.epoch = pass_memo->epoch;
+    h.meta_epoch = pass_memo->meta_epoch;
+    h.valid = true;
+}
+
+// VR_PASS_HOLD=v: what the held pass would have given against the long way.
+RenderState Rasterizer::VerifyHeldPass(const GraphicsPipeline* pipeline) {
+    auto& h = *pass_hold;
+    const bool still = [&] {
+        if (!PassGoesOn())
+            return false;
+        for (u32 i = 0; i < h.count; ++i)
+            if (!PassMemo::Plain(*h.images[i]))
+                return false;
+        return true;
+    }();
+    u32 at = 0;
+    bool equal = true;
+    const auto check = [&](VideoCore::ImageId id) {
+        if (id)
+            equal = equal && at < h.count && h.ids[at] == id && h.images[at] == &texture_cache.GetImage(id), ++at;
+    };
+    for (s32 cb = 0; cb < std::bit_width(pipeline->GetGraphicsKey().mrt_mask); ++cb)
+        check(cb_descs[cb].first);
+    check(db_desc.first);
+    equal = equal && at == h.count && vr_glow_depth_min < 0.0f;
+    const RenderState before = pass_memo->state;
+    auto state = BeginRendering(pipeline);
+    if (still) {
+        ++h.verified;
+        equal = equal && state == before && !attachment_feedback_loop;
+        if (!equal && ++h.mismatches <= 64)
+            LOG_ERROR(Render_Vulkan, "VR_PASS_HOLD=v: the held pass differs, #{}", h.mismatches);
+    }
+    return state;
+}
+
 void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
+    pass_hold->valid = false;
     FastRender::BProfile::Scope b_profile{FastRender::BProfile::RenderTargets};
     AssertRecordingOwner();
     ScratchProfile::Cpu scratch_cpu(11, "Rasterizer::PrepareRenderState");
@@ -4391,8 +4659,8 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
 //  - no guest stage writes memory: no written buffer or image, no image atomic, no storage image,
 //    no raw (DMA) access, no GDS, fault or BDA page-table buffer;
 //  - streamout is off (VGT_STRMOUT_CONFIG 0); the recompiler emits no transform feedback anyway;
-//  - nothing counts its samples: the renderer begins no occlusion or pipeline-statistics query
-//    (its only queries are timestamps), and ZPASS_DONE results are synthetic on stage A
+//  - nothing counts its samples: the only occlusion queries are round the boxes of the game's
+//    scenery (VrSceneryBox), which have a depth target, and ZPASS_DONE results are synthetic on stage A
 //    (liverpool.cpp EventWrite), independent of any draw;
 //  - no VR hook records into the draw: no UI shadow draw (K/W), probe, cape/body/hands split, AA
 //    replacement or motion variant;
@@ -4487,7 +4755,7 @@ bool Rasterizer::SkipNoopDraw(const GraphicsPipeline* pipeline, const RenderStat
         return fallback(NoopStreamout);
     }
     if (ui_shadow || pipeline->HasVrMotion() ||
-        (vr_warp && (vr_aa_action != 0 ||
+        (vr_draws && (vr_aa_action != 0 ||
                      (is_indexed && (probe_selected || recording_vr.split != nullptr ||
                                      recording_vr.body_split != nullptr ||
                                      recording_vr.hands_split != nullptr))))) {
@@ -4726,7 +4994,7 @@ const GraphicsPipeline* Rasterizer::VrViewPredicted(const GraphicsPipeline* pipe
         const GraphicsPipeline* base = pipeline_cache.GetGraphicsPipeline(0);
         bool same = base != nullptr && base == pipeline;
         const u32 cut = recording_vr.cut_code;
-        if (base != nullptr && vr_warp && cut != 0 &&
+        if (base != nullptr && vr_draws && cut != 0 &&
             (base->GetGraphicsKey().mrt_mask != 0 || cut == Shader::VrCut::BladeMouth)) {
             const GraphicsPipeline* variant = pipeline_cache.GetVrCutPipeline(base, cut, false);
             if (recording_vr.body_split) {
@@ -4750,7 +5018,7 @@ const GraphicsPipeline* Rasterizer::VrViewPredicted(const GraphicsPipeline* pipe
                           cut, s.mismatches);
             }
             if (base != nullptr) {
-                pipeline = vr_warp ? ReselectVrCut(base) : base;
+                pipeline = vr_draws ? ReselectVrCut(base) : base;
             }
         }
     }
@@ -4900,6 +5168,15 @@ void Rasterizer::VrNativeDrawValues(const GraphicsPipeline* pipeline,
         vr_push.light = vr_light_tiles.bounds;
     }
     vr_push.SetCut(recording_vr.cut_code, recording_vr.free_eye_cut);
+    VrBumpDrawValues(pipeline);
+    // A motion variant reads the buffers it was selected with; every other draw pushes zeros.
+    if (pipeline->HasVrMotion()) {
+        vr_push.motion_params = vr_motion_buffers.params_address;
+        vr_push.motion_positions = vr_motion_buffers.positions_address;
+    }
+}
+
+void Rasterizer::VrBumpDrawValues(const GraphicsPipeline* pipeline) {
     // The raised brickwork's depth for this draw (vk_rasterizer.h VrBumpState: by its bump
     // map's class; a program that reads none keeps what the block holds).
     if (vr_bump.draw_need != NeedKeep) {
@@ -4921,11 +5198,6 @@ void Rasterizer::VrNativeDrawValues(const GraphicsPipeline* pipeline,
                      frag->pgm_hash, vr_push.bump_depth, vr_bump.draw_need, frag->vr_bump_image,
                      recording_vr.cut_code);
         }
-    }
-    // A motion variant reads the buffers it was selected with; every other draw pushes zeros.
-    if (pipeline->HasVrMotion()) {
-        vr_push.motion_params = vr_motion_buffers.params_address;
-        vr_push.motion_positions = vr_motion_buffers.positions_address;
     }
 }
 
@@ -7216,7 +7488,7 @@ void UpdateBusyShadows() {
     const bool other = was ? draws < u64(s.shadows_busy_off) : draws > u64(s.shadows_busy_on);
     g_busy_streak = other ? g_busy_streak + 1 : 0;
     bool busy = was;
-    if (!s.shadows_busy) {
+    if (!s.shadows_busy.Load()) {
         busy = false;
     } else if (g_busy_streak >= (was ? BusyOffFrames : BusyOnFrames)) {
         busy = !was;
@@ -7236,7 +7508,7 @@ void UpdateBusyShadows() {
 // per-draw upkeep below runs there too (the user, 2026-12-14). Fixed for the session; the headset
 // never asks (vr_warp is tested first).
 static bool FlatNewGraphics() {
-    static const bool on = VR::GraphicsOn() && !VR::IsEnabled();
+    static const bool on = VR::FlatScreen();
     return on;
 }
 
@@ -7276,14 +7548,15 @@ void Rasterizer::VrSceneMapsBeforeDraw(const GraphicsPipeline* pipeline) {
         if (vr_scene.cleared_frame == frame) {
             return;
         }
-        // The mask (the AO pass writes it): made once, for this pass's size (both eyes); a larger
-        // pass later writes none (the lamps cast none) rather than past its end.
-        // The mask (the AO pass writes it): for this pass's size (both eyes); made anew, larger,
-        // when a pass outgrows it (the old one freed once the GPU is past it); never shrunk.
+        // Grow only when needed. The old stereo mask stays alive until its last GPU use.
+        bool init_mask = false;
         if (Scene::Mask()) {
             const auto& screen = std::as_const(ScratchDraw::Registers(liverpool)).screen_scissor;
-            const u32 pixels = std::min(std::max(screen.GetWidth(), 1u) * std::max(screen.GetHeight(), 1u) * 2u,
-                                        Scene::MaskMaxPixels);
+            // Inverted signed 16-bit scissor bounds wrap when returned as unsigned.
+            const u32 w = screen.GetWidth(), h = screen.GetHeight();
+            const u32 pixels = w && h && w <= 32767u && h <= 32767u
+                                   ? std::min(w * h * 2u, Scene::MaskMaxPixels)
+                                   : 2u;
             if (!vr_scene.mask || pixels > vr_scene.mask_pixels) {
                 if (vr_scene.mask) {
                     scheduler.DeferOperation([old = std::move(vr_scene.mask)]() mutable { old.reset(); });
@@ -7292,6 +7565,7 @@ void Rasterizer::VrSceneMapsBeforeDraw(const GraphicsPipeline* pipeline) {
                 vr_scene.mask = std::make_unique<VideoCore::Buffer>(
                     instance, scheduler, VideoCore::MemoryUsage::DeviceLocal, 0, VideoCore::AllFlags, mask_bytes);
                 vr_scene.mask_pixels = pixels;
+                init_mask = true;
                 LOG_INFO(Render_Vulkan, "VR shadow mask: {}x{} a eye, {} slots ({} KiB)", screen.GetWidth(),
                          screen.GetHeight(), Scene::Slots, mask_bytes >> 10);
             }
@@ -7302,6 +7576,12 @@ void Rasterizer::VrSceneMapsBeforeDraw(const GraphicsPipeline* pipeline) {
         const u64 used = std::min<u64>(vr_scene.count, Scene::Slots) * u64(Scene::SlotTexels) * sizeof(u32);
         scheduler.EndRendering();
         NativeStereo::Barrier(scheduler);
+        // Until AO publishes valid dimensions, readers must reject this allocation.
+        if (init_mask) {
+            // An invalid mask still loads the first pixel before selecting the lit fallback.
+            constexpr u64 bytes_to_init = (Scene::MaskHeader + Scene::MaskWords) * sizeof(u32);
+            scheduler.Commands().fillBuffer(vr_scene.mask->Handle(), 0, bytes_to_init, 0u);
+        }
         // (The old march in the mask reads no cubes: none cleared.)
         const bool clear = used != 0 && !(Scene::Mask() && Scene::MarchMode() && Scene::TraceAll());
         if (clear) {
@@ -7313,7 +7593,7 @@ void Rasterizer::VrSceneMapsBeforeDraw(const GraphicsPipeline* pipeline) {
             const char* const env = std::getenv("VR_OPT_SHADOW_BARRIER");
             return env == nullptr || env[0] != '0';
         }();
-        if (clear || !one_barrier) {
+        if (clear || init_mask || !one_barrier) {
             NativeStereo::Barrier(scheduler);
         }
         vr_scene.cleared_frame = frame;
@@ -7358,7 +7638,7 @@ void Rasterizer::VrPyramidBeforeDraw(const GraphicsPipeline* pipeline) {
     VideoCore::TextureCache::ImageDesc desc = TextureDescFor(tsharp, res);
     VideoCore::ImageId image_id = texture_cache.FindImage(desc);
     auto* image = &texture_cache.GetImage(image_id);
-    if (auto depth_image_id = texture_cache.GetAssociatedDepth(*image)) {
+    if (auto depth_image_id = texture_cache.GetAssociatedDepth(*image, &desc)) {
         image_id = depth_image_id;
         image = &texture_cache.GetImage(image_id);
     }
@@ -7555,7 +7835,7 @@ void Rasterizer::VrEdgesBeforeDraw(const GraphicsPipeline* pipeline) {
     {
         float radius = 0.0f;
         std::array<float, 2> cx{0.5f, 0.5f}, cy{0.5f, 0.5f};
-        if (instance.IsFoveationEnabled() && VR::IsImmersive()) {
+        if (instance.IsFoveationEnabled() && VR::HasHeadset() && VR::IsImmersive()) {
             const Foveation::Settings zones =
                 instance.IsFoveationFixed()
                     ? instance.GetFoveationSettings()
@@ -7584,7 +7864,7 @@ void Rasterizer::VrEdgesBeforeDraw(const GraphicsPipeline* pipeline) {
     VideoCore::TextureCache::ImageDesc desc = TextureDescFor(tsharp, res);
     VideoCore::ImageId image_id = texture_cache.FindImage(desc);
     auto* image = &texture_cache.GetImage(image_id);
-    if (auto depth_image_id = texture_cache.GetAssociatedDepth(*image)) {
+    if (auto depth_image_id = texture_cache.GetAssociatedDepth(*image, &desc)) {
         image_id = depth_image_id;
         image = &texture_cache.GetImage(image_id);
     }
@@ -8194,6 +8474,66 @@ void Rasterizer::WaterReflectionClear() {
     }
 }
 
+void Rasterizer::NotePixelCounter(VAddr address, u64 reading) {
+    hidden_scenery->NoteCounter(address, reading);
+}
+
+bool Rasterizer::VrSceneryBox(const GraphicsPipeline* pipeline, const RenderState& state,
+                              const DynamicState& dynamic) const {
+    // The game's one shader for it: a cube as a strip of 14 indices, tested against the scene's
+    // depth, writing nothing.
+    static constexpr u64 BoxVertexShader = 0x4b8827a6;
+    static constexpr u32 BoxIndices = 14;
+    const auto& regs = std::as_const(ScratchDraw::Registers(liverpool));
+    const auto* const vs = pipeline->GetStages()[u32(Shader::LogicalStage::Vertex)];
+    if (regs.num_indices != BoxIndices || vs == nullptr || vs->pgm_hash != BoxVertexShader ||
+        regs.num_instances.NumInstances() != 1 ||
+        state.probe_view_mask != (NativeStereo::Enabled() ? 3u : 0u) || VrInMirrorPass()) {
+        return false;
+    }
+    const auto& depth = state.depth_stencil_attachment;
+    if (!depth.has_depth || !dynamic.depth_test_enabled || dynamic.depth_write_enabled ||
+        (depth.has_stencil && dynamic.stencil_test_enabled)) {
+        return false;
+    }
+    for (u32 i = 0; i < state.num_color_attachments; ++i) {
+        if (state.color_attachments[i].image_view && pipeline->GetGraphicsKey().write_masks[i])
+            return false;
+    }
+    if (!VR::HasHeadset())
+        return true; // (the flat screen: the game's half reads its own camera, once a frame)
+    // What the eyes see, for the game's half (core/vr/hidden_view.h).
+    const VR::CameraRecord* const eyes = g_pass_memo ? VR::DrawCameraOverride() : nullptr;
+    const auto reach = eyes ? VR::HiddenScenery::ReachOf(*eyes)
+                            : VR::HiddenScenery::ReachOf(VR::DrawFrameRecord());
+    VR::HiddenScenery::reach.Store(reach);
+    return reach.Valid();
+}
+
+#ifdef BBVR_RENDER_STUDY
+struct FilterStudy {
+    GpuPassProfiler* profiler{};
+    GpuPassProfiler::FilterSpan span{};
+
+    void End() const {
+        if (profiler) {
+            profiler->EndFilter(span);
+        }
+    }
+};
+
+static FilterStudy BeginFilterStudy(Scheduler& scheduler, const GraphicsPipeline* pipeline,
+                                    bool indirect) {
+    auto* profiler = GpuPassProfiler::For(scheduler);
+    const auto* fs = pipeline->GetStages()[static_cast<size_t>(Shader::LogicalStage::Fragment)];
+    if (!profiler || !fs || !RenderStudy::Filter(fs->pgm_hash)) {
+        return {};
+    }
+    const bool layers = scheduler.GetRenderState().probe_view_mask == 3 && NativeStereo::LayerDraws();
+    return {profiler, profiler->BeginFilter(fs->pgm_hash, layers, indirect)};
+}
+
+#endif
 void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, bool is_indexed, u32 index_offset) {
     // VR_FRAME_MATCH: the recorder packets this draw commits, at any return.
     // With FAST_B_PROFILE: the draw's own stage B ticks by category (start and end snapshots).
@@ -8268,7 +8608,13 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, bool is_indexed, u
 
     if (vr_warp && is_indexed)
         VrProbePrepare(pipeline);
-    PrepareRenderState(pipeline);
+    const bool may_hold = PassHeld(pipeline);
+    bool held = may_hold && g_pass_hold == '1';
+    if (held) {
+        HoldTargets();
+    } else {
+        PrepareRenderState(pipeline);
+    }
     if (NativeStereo::Enabled()) {
         const auto& target_regs = std::as_const(ScratchDraw::Registers(liverpool));
         bool any = false, paired = true;
@@ -8291,12 +8637,18 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, bool is_indexed, u
         // Bit 40's skip rule leaves out only draws into eye pairs (Stage A reads it).
         NoteTargetViews(targets, desired);
         if (recording_view_mask != desired) {
+            held = false; // (another pipeline: BeginRendering asks again)
             FastRender::BProfile::Scope b_detail{FastRender::BProfile::Reselect};
             FastRender::Bump(FastRender::g_counters.view_mask_reselects);
             VrViewReselected(recording_view_mask == 0);
             recording_view_mask = desired;
-            pipeline = pipeline_cache.GetGraphicsPipeline(desired);
-            if (vr_warp)
+            pipeline = pipeline_cache.ReselectGraphicsPipeline(pipeline, desired);
+            if (!pipeline) [[unlikely]] {
+                ResetBindings(); // (its tables are gone: PipelineCache::LateSelection)
+                repeat.valid = false;
+                return;
+            }
+            if (vr_draws)
                 pipeline = ReselectVrCut(pipeline);
         } else if (desired == 0) {
             pipeline = VrViewPredicted(pipeline); // FAST_CPU_VIEW_PREDICT: Stage A's 0 held
@@ -8317,7 +8669,25 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, bool is_indexed, u
     if (!BindResources(pipeline)) {
         return;
     }
-    auto state = BeginRendering(pipeline);
+    std::optional<RenderState> found_state;
+    if (held && !PassStillHeld()) {
+        held = false;
+        ++pass_hold->broken;
+    }
+    if (held) {
+        vr_scene_inverse = {1.f, 1.f}; // (as BeginRendering)
+        attachment_feedback_loop = false;
+        ++pass_hold->held;
+    } else if (may_hold && g_pass_hold == 'v') [[unlikely]] {
+        found_state = VerifyHeldPass(pipeline);
+    } else {
+        found_state = BeginRendering(pipeline);
+    }
+    // (An upscaler's motion target may join the pass: VrTemporalSelect.)
+    const bool may_join = vr_temporal_enabled && (vr_temporal || vr_dibr_upscale);
+    if (held && may_join)
+        found_state = pass_memo->state;
+    const RenderState& state = found_state ? *found_state : pass_memo->state;
     if (S1Drs::enabled) drs.Target(state.width,state.height,state.probe_view_mask);
     if (DrawCensus::Enabled()) [[unlikely]] {
         // The shadow atlas cell as ShadowCellSkipped finds it (a square 2048..8192 depth target).
@@ -8347,8 +8717,12 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, bool is_indexed, u
                                }(Shader::LogicalStage::Fragment));
     }
     VrNativeAudit(pipeline, &state);
-    if (vr_temporal_enabled)
-        pipeline = VrTemporalSelect(pipeline, state);
+    bool joined = false;
+    if (may_join) {
+        const auto* const before = pipeline;
+        pipeline = VrTemporalSelect(pipeline, *found_state);
+        joined = pipeline != before;
+    }
     // FAST_CPU_STAGEB_SPLIT=2 (stage 3): a plain draw's encode half goes to fast:StageB2 as the
     // slot's job, its blob kept open for the barriers and the pass begin (stage B owns the pass).
     // Draws with VR extras of their own stay here: their first use of the command stream waits
@@ -8362,7 +8736,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, bool is_indexed, u
             return nullptr;
         if (vr_ui_layer && vr_ui.armed && !vr_ui.incomplete)
             return nullptr;
-        if (vr_warp && is_indexed &&
+        if (vr_draws && is_indexed &&
             (probe_selected || recording_vr.hands_split || recording_vr.body_split ||
              recording_vr.split))
             return nullptr;
@@ -8455,6 +8829,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, bool is_indexed, u
                 vr.shift =
                     .5f * NativeStereo::Ipd(r) * r.world_scale / (VrHalfTan(r.vfov) * r.aspect);
             VrNativeDrawValues(pipeline, r);
+        } else if (FlatNewGraphics()) {
+            // (One view: the rest of the block keeps its defaults. In first person the shaders
+            // take the body cutaway's radii from it too: Profile::one_view_push.)
+            vr_push.SetCut(recording_vr.cut_code, recording_vr.free_eye_cut);
+            VrBumpDrawValues(pipeline);
         }
         push_data.vr_shift = vr.shift;
         push_data.vr_hud = vr.hud;
@@ -8574,7 +8953,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, bool is_indexed, u
         profiler != nullptr && scheduler.WillBeginRendering(state)) [[unlikely]] {
         LabelGpuPass(*profiler, pipeline, state); // FAST_GPU_PASS_PROFILE, bit 38
     }
-    {
+    const bool goes_on = held && !joined && PassGoesOn();
+    if (!goes_on) {
         // The lamp shadows' mask pass (the game's AO pass) at a finer rate than the foveation's
         // (light_shadow.h MaskFoveaInner); every other pass as the foveation has it.
         const auto* const mask_fs = pipeline->GetStages()[static_cast<size_t>(Shader::LogicalStage::Fragment)];
@@ -8597,16 +8977,23 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, bool is_indexed, u
         }
         scheduler.SetFoveationInnerFloor(mask_floor);
     }
-    scheduler.BeginRendering(state);
+    if (!goes_on) {
+        scheduler.BeginRendering(state);
+        KeepPass(pipeline);
+    }
     VrShadowNearClear(state, regs.depth_clear);
     if (GpuCrash::CheckpointsOn()) [[unlikely]] {
         const auto& hashes = pipeline->GetGraphicsKey().stage_hashes;
         GpuCrash::NoteDraw(hashes[static_cast<size_t>(Shader::LogicalStage::Vertex)],
                            hashes[static_cast<size_t>(Shader::LogicalStage::Fragment)]);
     }
+#ifdef BBVR_RENDER_STUDY
+    NoteBatchCensus(pipeline, state, is_indexed, index_offset);
+#else
     if (BatchCensus::Enabled()) [[unlikely]] {
         NoteBatchCensus(pipeline, state, is_indexed, index_offset);
     }
+#endif
 
     // FAST_GPU_PASS_PROFILE_DRAWS=1: each lamp draw's own GPU time (its shader and its number
     // among that shader's draws this frame).
@@ -8630,8 +9017,24 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, bool is_indexed, u
             });
         }
     }
+    // Skip hidden scenery: the game's box round a group of its scenery, tested for real.
+    hidden_scenery->NoteDraw();
+    u32 box_query = HiddenSceneryQueries::None;
+    if (hidden_scenery->Expecting() && is_indexed && !vertex_offset && !instance_offset &&
+        !ui_shadow && !ui_mask && !recording_vr.split && !recording_vr.body_split &&
+        !recording_vr.hands_split &&
+        VrSceneryBox(pipeline, state, job ? job->dynamic : scheduler.GetDynamicState())) {
+        box_query = hidden_scenery->Take();
+    }
+    const bool box = box_query != HiddenSceneryQueries::None;
+#ifdef BBVR_RENDER_STUDY
+    // An active profiler excludes split jobs. Measure both eye draws together.
+    const auto study = BeginFilterStudy(scheduler, pipeline, false);
+#endif
     if (job) {
         // =2: the pass begin went into the blob; B2 binds and draws (SplitEncode).
+        job->query_pool = box ? hidden_scenery->Pool() : vk::QueryPool{};
+        job->query = box_query;
         job->pipeline = pipeline;
         job->handle = pipeline->Handle();
         job->indexed = is_indexed;
@@ -8643,7 +9046,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, bool is_indexed, u
     } else if (is_indexed) {
         const auto cmdbuf = scheduler.Commands();
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, eye_handle);
-        if (!vr_warp || !VrDrawCapeSplit(cmdbuf, regs.num_instances.NumInstances(),
+        if (box)
+            cmdbuf.beginQuery(hidden_scenery->Pool(), box_query, {});
+        if (!vr_draws || !VrDrawCapeSplit(cmdbuf, regs.num_instances.NumInstances(),
                                          s32(vertex_offset), instance_offset)) {
             // VR_EXP_DRAW_SPLIT=1 (GPU timing experiment only): a G-buffer triangle list drawn as
             // two draws of its halves, same state: the GPU's cost of one more draw.
@@ -8675,6 +9080,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, bool is_indexed, u
                                    s32(vertex_offset), instance_offset);
             });
         }
+        if (box)
+            cmdbuf.endQuery(hidden_scenery->Pool(), box_query);
     } else {
         const auto cmdbuf = scheduler.Commands();
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, eye_handle);
@@ -8683,6 +9090,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, bool is_indexed, u
                         instance_offset);
         });
     }
+#ifdef BBVR_RENDER_STUDY
+    study.End();
+#endif
     if (shadow_after) {
         FastRender::BProfile::Scope b_extra{FastRender::BProfile::RecVrExtra};
         VrUiShadowDraw(pipeline, state, VrDrawCall::Of(issue), true, ui_mask);
@@ -8707,6 +9117,18 @@ void Rasterizer::NoteBatchCensus(const GraphicsPipeline* pipeline, const RenderS
                                  bool is_indexed, u32 index_offset) {
     using BatchCensus::Mix;
     using BatchCensus::MixBytes;
+#ifdef BBVR_RENDER_STUDY
+    const auto* fs = pipeline->GetStages()[static_cast<size_t>(Shader::LogicalStage::Fragment)];
+    const u64 ps = fs ? fs->pgm_hash : 0;
+    const auto* vs = pipeline->GetStages()[static_cast<size_t>(Shader::LogicalStage::Vertex)];
+    const bool light = vs && NativeProjection::LightRectangleShader(vs->pgm_hash) &&
+                       NativeProjection::LightListLayout(ps).kind != NativeProjection::LightKind::None;
+    const bool soft = Shader::Optimization::ParticleAir::IsParticleProgram(ps);
+    if (!light && !soft && !RenderStudy::Particle(ps) && !BatchCensus::Enabled()) {
+        RenderStudy::BatchStudy().Break();
+        return;
+    }
+#endif
     const auto& regs = std::as_const(ScratchDraw::Registers(liverpool));
     BatchCensus::DrawKey k;
     k.pass = scheduler.PassBegins();
@@ -8730,6 +9152,9 @@ void Rasterizer::NoteBatchCensus(const GraphicsPipeline* pipeline, const RenderS
     u64 dyn = 0;
     for (const auto& v : d.viewports)
         dyn = MixBytes(dyn, &v, sizeof(v));
+#ifdef BBVR_RENDER_STUDY
+    const u64 viewports = dyn;
+#endif
     for (const auto& s : d.scissors)
         dyn = MixBytes(dyn, &s, sizeof(s));
     const std::array<u64, 12> flags{
@@ -8759,6 +9184,35 @@ void Rasterizer::NoteBatchCensus(const GraphicsPipeline* pipeline, const RenderS
     k.instances = regs.num_instances.NumInstances();
     k.indices = regs.num_indices;
     k.gbuffer = state.num_color_attachments == 6;
+#ifdef BBVR_RENDER_STUDY
+    // The final flags word holds min/max depth bounds. Keep the enable bit and every
+    // other dynamic field when estimating the potential of per-tile clipping.
+    u64 fixed = MixBytes(viewports, flags.data(), sizeof(flags) - sizeof(flags.back()));
+    for (const auto& mask : d.color_write_masks) {
+        fixed = Mix(fixed, u64(static_cast<VkColorComponentFlags>(mask)));
+    }
+    const u64 push = MixBytes(MixBytes(0, &push_data, sizeof(push_data)), &vr_push, sizeof(vr_push));
+    const auto bound = EyeSpecVariants::Bound(pipeline, static_cast<const Pipeline*>(pipeline));
+    RenderStudy::BatchStudy().Note({
+        .ps = ps,
+        .pass = k.pass,
+        .pipeline = reinterpret_cast<u64>(static_cast<VkPipeline>(bound)),
+        .material = k.material,
+        .buffers = k.buffers,
+        .dynamic = k.dynamic,
+        .fixed_state = fixed,
+        .offsets = k.offsets,
+        .push = push,
+        .index_type = k.index_type,
+        .instances = k.instances,
+        .count = k.indices,
+        .light = light,
+        .soft_particle = soft,
+    });
+    if (!BatchCensus::Enabled()) {
+        return;
+    }
+#endif
     BatchCensus::Get().Note(k);
 }
 
@@ -8896,8 +9350,13 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
             FastRender::Bump(FastRender::g_counters.view_mask_reselects);
             VrViewReselected(recording_view_mask == 0);
             recording_view_mask = desired;
-            pipeline = pipeline_cache.GetGraphicsPipeline(desired);
-            if (vr_warp)
+            pipeline = pipeline_cache.ReselectGraphicsPipeline(pipeline, desired);
+            if (!pipeline) [[unlikely]] {
+                ResetBindings(); // (its tables are gone: PipelineCache::LateSelection)
+                repeat.valid = false;
+                return;
+            }
+            if (vr_draws)
                 pipeline = ReselectVrCut(pipeline);
         } else if (desired == 0) {
             pipeline = VrViewPredicted(pipeline); // FAST_CPU_VIEW_PREDICT: Stage A's 0 held
@@ -8975,6 +9434,11 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
                 vr.shift =
                     .5f * NativeStereo::Ipd(r) * r.world_scale / (VrHalfTan(r.vfov) * r.aspect);
             VrNativeDrawValues(pipeline, r);
+        } else if (FlatNewGraphics()) {
+            // (One view: the rest of the block keeps its defaults. In first person the shaders
+            // take the body cutaway's radii from it too: Profile::one_view_push.)
+            vr_push.SetCut(recording_vr.cut_code, recording_vr.free_eye_cut);
+            VrBumpDrawValues(pipeline);
         }
         push_data.vr_shift = vr.shift;
         push_data.vr_hud = vr.hud;
@@ -9064,6 +9528,10 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
                            hashes[static_cast<size_t>(Shader::LogicalStage::Fragment)]);
     }
 
+#ifdef BBVR_RENDER_STUDY
+    RenderStudy::BatchStudy().Break();
+    const auto study = BeginFilterStudy(scheduler, pipeline, true);
+#endif
     // We can safely ignore both SGPR UD indices and results of fetch shader parsing, as vertex and
     // instance offsets will be automatically applied by Vulkan from indirect args buffer.
 
@@ -9096,6 +9564,9 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         });
         DebugState.IncDrawCall();
     }
+#ifdef BBVR_RENDER_STUDY
+    study.End();
+#endif
     if (vr_warp) {
         VrAfterDraw(pipeline, state);
     }
@@ -9867,10 +10338,29 @@ void Rasterizer::FlushFrameEnd() {
         DrawCensus::Get().FrameEnd();
     if (BatchCensus::Enabled())
         BatchCensus::Get().FrameEnd();
+#ifdef BBVR_RENDER_STUDY
+    RenderStudy::BatchStudy().EndFrame([](const auto& rows, double frames) {
+        std::string report;
+        for (const auto& [ps, row] : rows) {
+            report += fmt::format(" | {} {:08x} draws {:.2f} shape {:.2f} material {:.2f} "
+                                  "state {:.2f} bindings {:.2f} tile-extra {:.2f}",
+                                  row.light ? "light" : RenderStudy::Particle(ps) ? "vfx" : "soft",
+                                  ps, row.draws / frames, row.eligible / frames,
+                                  row.same_material / frames, row.same_state / frames,
+                                  row.same_bindings / frames, row.varying_tiles / frames);
+        }
+        LOG_INFO(Render_Vulkan, "VR study batches: per frame over 240 frames{}",
+                 report.empty() ? " none" : report);
+    });
+#endif
     if (DsAb::Alternating())
         DsAb::Get().FrameEnd();
     buffer_cache.RetileFrameEnd(); // VR_RETILE_DEFER=m
     UpdateBusyShadows();
+    // (draw.skip_hidden: a test run switches it under way, live_tune.h.)
+    hidden_scenery->FrameEnd(
+        (VR::HasHeadset() ? NativeStereo::Enabled() : VR::GraphicsOn()) &&
+        VR::Tune::Get("draw.skip_hidden", VR::GetSettings().skip_hidden.Load() ? 1.0f : 0.0f) != 0.0f);
     ++g_water_frame; // Water reflections off: each target cleared once a frame
     DrainDrawPipe(DrawPipe::RasterizerEntry);
     scheduler.FlushFrameEnd();
@@ -10540,7 +11030,7 @@ Rasterizer::CopyBuffers Rasterizer::ObtainCopyBuffers(VAddr src_addr, u32 src_si
         auto& dst = buffer_cache.GetBuffer(dst_id);
         // Match the write tracking in ObtainBuffer when reusing the cached destination.
         dst.PerfNoteWriteBound();
-        buffer_cache.NoteMotionWrite(dst_addr, dst_size);
+        buffer_cache.NoteMotionWrite(dst_addr, dst_size, true);
         return {&buffer_cache.GetBuffer(VideoCore::BufferId{found->src_buffer}), found->src_offset,
                 &dst, found->dst_offset};
     }
@@ -10832,6 +11322,10 @@ void Rasterizer::ProbeCopyReject(const Shader::Info& info, u32 threads_x, u32 di
         details +=
             fmt::format("; buffer {} {:#x}+{:#x} formatted {} written {}", i, sharp.base_address,
                         sharp.GetSize(), desc.is_formatted ? 1 : 0, desc.is_written ? 1 : 0);
+        if (!CopyShaderBounds::ValidImageBuffer(sharp.base_address, sharp.GetStride(),
+                                                sharp.num_records)) {
+            continue;
+        }
         texture_cache.ForEachImageInRegion(
             sharp.base_address, sharp.GetSize(), [&](VideoCore::ImageId, VideoCore::Image& image) {
                 details += fmt::format(
@@ -10854,6 +11348,69 @@ static const bool g_native_direct_image_buffer = [] {
     const char* value = std::getenv("VR_NATIVE_DIRECT_IMAGE_BUFFER");
     return !value || value[0] != '0';
 }();
+
+// The same for one view (the flat screen), on unless VR_DIRECT_IMAGE_ONE_VIEW=0. Until 2026-12-25
+// a flat session ran the shader on two or three full-size pictures a frame, each made a buffer
+// first and never read there: 0.2 of 4.2 ms of the card's time at 1440p.
+static const bool g_direct_image_one_view = [] {
+    const char* value = std::getenv("VR_DIRECT_IMAGE_ONE_VIEW");
+    return !value || value[0] != '0';
+}();
+// The scene's depth copied into its R32F twin as one image copy (IsComputeImageCopy), on unless
+// VR_DEPTH_IMAGE_COPY=0. Measured 2026-12-25 on an RTX 5080 in VR at 2880x3120, together with
+// known_copies.h: Central Yharnam 90.0 -> 95.5 FPS, the Woods 82.2 -> 90.3.
+static const bool g_depth_image_copy = [] {
+    const char* value = std::getenv("VR_DEPTH_IMAGE_COPY");
+    return !value || value[0] != '0';
+}();
+
+bool Rasterizer::TailUnchanged(VAddr src, VAddr dst, u64 bytes) {
+    for (u32 i = 0; i < copied_tails.size(); ++i) {
+        const auto& tail = copied_tails[i];
+        if (tail.src != src || tail.dst != dst || tail.bytes != bytes) {
+            continue;
+        }
+        const u32 slot = VideoCore::BufferCache::WatchedTables + 2 * i;
+        const auto* const from = buffer_cache.FindExisting(src, bytes);
+        const auto* const to = buffer_cache.FindExisting(dst, bytes);
+        // Nothing the card or an upload wrote on either side, nothing of the game's own waiting to
+        // be uploaded, and both still in the buffers of then (both eyes').
+        return tail.kept && from && to && from->perf_serial == tail.src_buffer &&
+               to->perf_serial == tail.dst_buffer && !buffer_cache.WrittenSince(slot) &&
+               !buffer_cache.WrittenSince(slot + 1) && tail.global == Perf::GlobalSeq() &&
+               tail.twins == NativeStereo::BufferGeneration() &&
+               !buffer_cache.IsRegionCpuModified(src, bytes) &&
+               !buffer_cache.IsRegionCpuModified(dst, bytes) &&
+               buffer_cache.IsRangeFullyGpuModified(dst, bytes);
+    }
+    return false;
+}
+
+void Rasterizer::TailCopied(VAddr src, VAddr dst, u64 bytes) {
+    u32 at = 0;
+    for (u32 i = 0; i < copied_tails.size(); ++i) {
+        if (copied_tails[i].dst == dst) {
+            at = i;
+            break;
+        }
+        if (copied_tails[i].bytes == 0) {
+            at = i;
+        }
+    }
+    const auto* const from = buffer_cache.FindExisting(src, bytes);
+    const auto* const to = buffer_cache.FindExisting(dst, bytes);
+    copied_tails[at] = {.src = src,
+                        .dst = dst,
+                        .bytes = bytes,
+                        .src_buffer = from ? from->perf_serial : 0,
+                        .dst_buffer = to ? to->perf_serial : 0,
+                        .global = Perf::GlobalSeq(),
+                        .twins = NativeStereo::BufferGeneration(),
+                        .kept = from && to && Perf::DmaDraw() != Perf::DrawSerial()};
+    const u32 slot = VideoCore::BufferCache::WatchedTables + 2 * at;
+    buffer_cache.WatchWrites(slot, src, bytes);
+    buffer_cache.WatchWrites(slot + 1, dst, bytes);
+}
 
 bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
     if (!pipeline->IsCompute()) {
@@ -10886,6 +11443,10 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
     // Buffers must have the same size and each thread of the dispatch must copy 1 dword of data
     const AmdGpu::Buffer buf0 = desc0.GetSharp(info);
     const AmdGpu::Buffer buf1 = desc1.GetSharp(info);
+    if (!CopyShaderBounds::ValidImageBuffer(buf0.base_address, buf0.GetStride(), buf0.num_records) ||
+        !CopyShaderBounds::ValidImageBuffer(buf1.base_address, buf1.GetStride(), buf1.num_records)) {
+        return reject("invalid image copy range");
+    }
     if (buf0.GetSize() != buf1.GetSize() || cs_pgm.dim_x != (buf0.GetSize() / 256)) {
         return reject("buffer sizes differ or dim_x != size / 256");
     }
@@ -10912,7 +11473,8 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
         // guarded by SGPR10. Only replace complete, non-overlapping, identity copies.
         auto& source = texture_cache.GetImage(image0_id);
         const u64 bytes = buf0.GetSize();
-        if (direct_buffer && NativeStereo::Enabled() && info.pgm_hash == 0x3d5ebf4e &&
+        if (direct_buffer && (NativeStereo::Enabled() || g_direct_image_one_view) &&
+            info.pgm_hash == 0x3d5ebf4e &&
             !desc0.is_written && desc1.is_written && identity_dword(buf0) && identity_dword(buf1) &&
             buf0.GetNumberFmt() == buf1.GetNumberFmt() && info.UserData().size() > 10 &&
             info.UserData()[10] >= bytes / 4 && cs_pgm.dim_y == 1 && cs_pgm.dim_z == 1 &&
@@ -10974,8 +11536,12 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
 
     u32 tail_bytes = 0;
     if (image0.info.guest_size != buf0.GetSize()) {
-        const auto tail = ImageCopyTailBytes(buf0.base_address, buf1.base_address,
-                                            image0.info.guest_size, buf0.GetSize());
+        const auto tail =
+            g_depth_image_copy && image0.info.props.is_depth
+                ? ImageCopyTailBytes(buf0.base_address, buf1.base_address, image0.info.guest_size,
+                                     buf0.GetSize(), MaxDepthTail)
+                : ImageCopyTailBytes(buf0.base_address, buf1.base_address, image0.info.guest_size,
+                                     buf0.GetSize());
         // Unlike the existing exact-size path, only widen the audited identity-copy
         // shader. SGPR10 bounds its stores; a partial dispatch must stay on the GPU.
         if (!tail || info.pgm_hash != 0x3d5ebf4e || desc0.is_written || !desc1.is_written ||
@@ -10987,15 +11553,24 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
         }
         const auto& a = image0.info;
         const auto& b = image1.info;
+        // The scene's depth into the R32F picture the later passes read it from: the same 32 bits a
+        // pixel in the same tiling, so one image copy (VK_KHR_maintenance8) stands for a re-tile, a
+        // copy of both planes and an upload.
+        const bool depth_twin =
+            g_depth_image_copy && instance.IsMaintenance8Supported() && a.props.is_depth &&
+            !b.props.is_depth && !b.props.has_stencil &&
+            b.pixel_format == vk::Format::eR32Sfloat &&
+            (a.pixel_format == vk::Format::eD32SfloatS8Uint || a.pixel_format == vk::Format::eD32Sfloat);
         // Keep the new path to matching single-mip, single-sample colour images.
         // A byte copy between different tiled layouts is not an image copy.
         if (image0.native_stereo != image1.native_stereo ||
             a.type != AmdGpu::ImageType::Color2D || a.type != b.type || a.size != b.size ||
-            a.pixel_format != b.pixel_format || a.resources != b.resources ||
+            (!depth_twin && a.pixel_format != b.pixel_format) || a.resources != b.resources ||
             a.resources.levels != 1 || a.resources.layers != 1 || a.size.depth != 1 ||
             a.num_samples != 1 || b.num_samples != 1 ||
-            a.props.is_depth || b.props.is_depth || a.props.has_stencil || b.props.has_stencil ||
-            a.props.is_block || b.props.is_block || a.tile_mode != b.tile_mode ||
+            (!depth_twin && (a.props.is_depth || a.props.has_stencil)) || b.props.is_depth ||
+            b.props.has_stencil || a.props.is_block || b.props.is_block ||
+            a.tile_mode != b.tile_mode ||
             a.array_mode != b.array_mode || a.bank_swizzle != b.bank_swizzle ||
             a.alt_tile != b.alt_tile || a.props.is_pow2 != b.props.is_pow2 ||
             a.mips_layout[0].size != a.guest_size || b.mips_layout[0].size != b.guest_size ||
@@ -11006,13 +11581,26 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
         }
         // The extra bytes must be buffer data, not part of another cached image.
         // Otherwise the general shader path must handle its image coherence too.
+        // (Behind the depth stands the empty mark FindDepthTarget puts at its stencil's address: no
+        // format, no pixels, only the link to the depth. The general path takes nothing from it
+        // either; a real image of the stencil still refuses.)
+        const auto stencil_mark = [&](const VideoCore::Image& image) {
+            return depth_twin && image.info.guest_address == a.stencil_addr &&
+                   image.info.pixel_format == vk::Format::eUndefined &&
+                   False(image.flags & VideoCore::ImageFlagBits::GpuModified);
+        };
         bool aliases_image = false;
-        for (const auto address : {buf0.base_address + a.guest_size,
-                                   buf1.base_address + a.guest_size}) {
-            texture_cache.ForEachImageInRegion(
-                address, *tail,
-                [&](VideoCore::ImageId, VideoCore::Image&) { aliases_image = true; });
-        }
+        texture_cache.ForEachImageInRegion(buf0.base_address + a.guest_size, *tail,
+                                           [&](VideoCore::ImageId, VideoCore::Image& image) {
+                                               aliases_image |= !stencil_mark(image);
+                                           });
+        // (In the depth's twin nothing else may lie either: only the twin itself becomes new.)
+        const u32 checked_from = depth_twin ? 0 : a.guest_size;
+        texture_cache.ForEachImageInRegion(buf1.base_address + checked_from,
+                                           buf1.GetSize() - checked_from,
+                                           [&](VideoCore::ImageId id, VideoCore::Image&) {
+                                               aliases_image |= id != image1_id;
+                                           });
         if (aliases_image) {
             return reject("padded copy tail aliases an image");
         }
@@ -11038,13 +11626,32 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
         // and stereo copy so right-eye data and GPU-written bytes stay intact.
         const VAddr src_tail = src_image.info.guest_address + src_image.info.guest_size;
         const VAddr dst_tail = dst_image.info.guest_address + dst_image.info.guest_size;
-        const auto [src, src_offset, dst, dst_offset] =
-            ObtainCopyBuffers(src_tail, tail_bytes, dst_tail, tail_bytes);
-        NativeStereo::Barrier(scheduler);
-        NativeStereo::Copy(scheduler, src->Handle(), dst->Handle(),
-                           vk::BufferCopy{src_offset, dst_offset, tail_bytes});
-        NativeStereo::Barrier(scheduler);
-        texture_cache.InvalidateMemoryFromGPU(dst_tail, tail_bytes);
+        // (Behind the depth lie its stencil and more, 10 MiB at 2880x3120, that the card keeps
+        // elsewhere: the same bytes frame after frame.)
+        if (TailUnchanged(src_tail, dst_tail, tail_bytes)) {
+            ++tails_kept;
+        } else {
+            const auto [src, src_offset, dst, dst_offset] =
+                ObtainCopyBuffers(src_tail, tail_bytes, dst_tail, tail_bytes);
+            NativeStereo::Barrier(scheduler);
+            NativeStereo::Copy(scheduler, src->Handle(), dst->Handle(),
+                               vk::BufferCopy{src_offset, dst_offset, tail_bytes});
+            NativeStereo::Barrier(scheduler);
+            texture_cache.InvalidateMemoryFromGPU(dst_tail, tail_bytes);
+            TailCopied(src_tail, dst_tail, tail_bytes);
+            ++tails_copied;
+        }
+        if constexpr (Common::Log::Enabled) {
+            if (const u64 n = tails_copied + tails_kept; n <= 4 || n % 4096 == 0) {
+                LOG_INFO(Render_Vulkan,
+                         "Image copy: {}x{} {} to {} with {} bytes behind it; those copied {} times, "
+                         "unchanged {} times",
+                         dst_image.info.size.width, dst_image.info.size.height,
+                         vk::to_string(src_image.info.pixel_format),
+                         vk::to_string(dst_image.info.pixel_format), tail_bytes, tails_copied,
+                         tails_kept);
+            }
+        }
     }
     return true;
 }
@@ -11934,6 +12541,201 @@ struct CbMemoStats {
 };
 } // namespace
 
+vk::DescriptorBufferInfo Rasterizer::UniformFromCpu(const u8* bytes, VAddr address, u64 have,
+                                                    u32 need) {
+    auto& stream = buffer_cache.GetUtilityBuffer(VideoCore::MemoryUsage::Stream);
+    const u64 used = std::min<u64>(have, need);
+    const auto [data, at] = stream.Map(need, instance.ConstantAlignment());
+    if (bytes) {
+        std::memcpy(data, bytes, used);
+    } else if (used != 0) {
+        memory->CopySparseMemory(address, data, used);
+    }
+    std::memset(data + used, 0, need - used);
+    stream.Commit();
+    return {stream.Handle(), at, need};
+}
+
+vk::DescriptorBufferInfo Rasterizer::UniformFromGpu(const VideoCore::Buffer& source,
+                                                    VAddr address, u64 have, u32 need) {
+    // A small ring of our own; its right-eye twin is made by the copy when a source has one. A
+    // place is used again only a ring later, and the barrier before a copy waits for its readers.
+    constexpr u64 RingBytes = UniformCursor::Capacity;
+    static_assert(Shader::UniformConstants::MaxBytes <= UniformCursor::MaxTable);
+    // The whole of a small buffer: the programs that read other parts of it take the same copy.
+    constexpr u64 SmallBytes = 1024;
+    // A table not asked for in this many draws (a few frames) is not kept up to date any more.
+    constexpr u64 LiveDraws = 16384;
+    auto& ring = uniform_ring;
+    const auto make_buffer = [&] {
+        return std::make_unique<VideoCore::Buffer>(
+            instance, scheduler, VideoCore::MemoryUsage::DeviceLocal, 0, VideoCore::AllFlags, RingBytes);
+    };
+    if (!ring.buffer) {
+        ring.buffer = make_buffer();
+    }
+    using Known = UniformRing::Known;
+    const u64 bytes = Common::AlignUp<u64>(std::max<u64>(need, std::min(have, SmallBytes)), 4);
+    const u64 draw = Perf::DrawSerial();
+    // One table can serve hundreds of draws (the game's scene lighting: 176 bytes the card writes
+    // once a frame, read by nearly every wall): a copy stands while nothing was written into the
+    // table since (BufferCache::WatchWrites) and its place was not used again.
+    const auto slot_of = [&](const Known& k) { return static_cast<u32>(&k - ring.known.data()); };
+    const auto holds = [&](const Known& k) {
+        return k.kept && !buffer_cache.WrittenSince(slot_of(k)) && k.global == Perf::GlobalSeq() &&
+               k.twins == NativeStereo::BufferGeneration() &&
+               ring.cursor.used - k.end < UniformCursor::History;
+    };
+    // Its slot: one of the few after its address's own, else the one of them least lately asked for.
+    Known& wanted = [&]() -> Known& {
+        constexpr size_t Near = 8;
+        Known* oldest = nullptr;
+        for (size_t i = 0; i < Near; ++i) {
+            Known& k = ring.known[((address >> 4) + i) % ring.known.size()];
+            if (k.address == address && k.have == have) {
+                return k;
+            }
+            if (!oldest || k.draw < oldest->draw) {
+                oldest = &k;
+            }
+        }
+        return *oldest;
+    }();
+    if (wanted.address == address && wanted.have == have && wanted.bytes >= bytes &&
+        holds(wanted)) {
+        wanted.draw = draw;
+        ++ring.reused;
+        return {ring.buffer->Handle(), wanted.at, wanted.bytes};
+    }
+    wanted = {.address = address, .have = have,
+              .bytes = wanted.address == address && wanted.have == have ? std::max(bytes, wanted.bytes)
+                                                                        : bytes,
+              .draw = draw};
+    // A copy ends the pass being drawn. The other tables of the last frames that changed since are
+    // copied in the same go: they are asked for later in this pass. (Only a head start: a table is
+    // checked again when it is asked for.)
+    struct Work {
+        Known* known;
+        const VideoCore::Buffer* from;
+    };
+    boost::container::small_vector<Work, 32> work{{&wanted, &source}};
+    // Keep the original prefetch order, even when the ring has room for only a prefix.
+    ring.occupied.Set(slot_of(wanted), address != 0);
+    ring.occupied.Each([&](u32 slot) {
+        Known& k = ring.known[slot];
+        if (&k == &wanted || k.address == 0) {
+            return;
+        }
+        if (draw - k.draw > LiveDraws) {
+            ring.occupied.Set(slot, false);
+            k = {};
+            buffer_cache.WatchWrites(slot, 0, 0);
+            return;
+        }
+        if (holds(k)) {
+            return;
+        }
+        const VideoCore::Buffer* const from = buffer_cache.FindExisting(k.address, k.have);
+        if (from && buffer_cache.IsRegionGpuModified(k.address, k.have)) {
+            work.push_back({&k, from});
+        }
+    });
+    // Barriers protect earlier draws, never descriptors still being assembled for
+    // this one. Reserve the requested table first, then only what fits of the rest.
+    auto& cursor = ring.cursor;
+    cursor.Begin(draw);
+    const auto alignment = instance.ConstantAlignment();
+    if (!cursor.Reserve(wanted.bytes, alignment)) [[unlikely]] {
+        if (cursor.spills == ring.spare.size()) {
+            ring.spare.push_back(make_buffer());
+        }
+        ring.buffer.swap(ring.spare[cursor.spills]);
+        cursor.ChangeBacking();
+        const bool fits = cursor.Reserve(wanted.bytes, alignment);
+        ASSERT(fits);
+    }
+    const vk::Buffer target = ring.buffer->Handle();
+    NativeStereo::Barrier(scheduler);
+    size_t copied = 0;
+    for (const auto& [k, from] : work) {
+        if (copied && !cursor.Prefetch(k->bytes, alignment)) {
+            break; // speculative only, leave the remaining tables dirty
+        }
+        ++copied;
+        k->end = cursor.used;
+        k->at = (cursor.used - k->bytes) % RingBytes;
+        const u64 used = std::min<u64>(k->have, k->bytes) & ~u64{3};
+        if (used != 0) {
+            NativeStereo::Copy(scheduler, from->Handle(), target,
+                               vk::BufferCopy{from->Offset(k->address), k->at, used});
+        }
+        if (used < k->bytes) {
+            const auto commands = scheduler.Commands();
+            commands.fillBuffer(target, k->at + used, k->bytes - used, 0);
+            if (const vk::Buffer right = NativeStereo::ExistingRight(target); right && right != target) {
+                commands.fillBuffer(right, k->at + used, k->bytes - used, 0);
+            }
+        }
+        ++ring.copied;
+    }
+    NativeStereo::Barrier(scheduler);
+    ++ring.stops;
+    const vk::DescriptorBufferInfo result{target, wanted.at, wanted.bytes};
+    // (What the copies hold, now that they may have made the ring's own twin. A buffer that this
+    // very draw writes too changes after them: not kept.)
+    for (const auto& [k, from] : std::span{work.data(), copied}) {
+        k->kept = from->perf_bound_draw != draw && Perf::DmaDraw() != draw;
+        buffer_cache.WatchWrites(slot_of(*k), k->address, k->have);
+        k->global = Perf::GlobalSeq();
+        k->twins = NativeStereo::BufferGeneration();
+    }
+    if constexpr (Common::Log::Enabled) {
+        if (ring.stops % 4096 == 1) {
+            LOG_INFO(Render_Vulkan,
+                     "Uniform constants: {} stops to copy {} tables the card wrote, {} draws took a "
+                     "copy made before",
+                     ring.stops, ring.copied, ring.reused);
+        }
+    }
+    return result;
+}
+
+// VR_PLAIN_CONSTANTS (on unless '0'; 'v': bound the long way and compared): BindBuffers takes the
+// constants stage A prepared as they are where nothing of ours looks at them.
+const char g_plain_constants = [] {
+    const char* const value = std::getenv("VR_PLAIN_CONSTANTS");
+    return value && (value[0] == '0' || value[0] == 'v') ? value[0] : '1';
+}();
+static void CheckPlainConstant(const vk::DescriptorBufferInfo& plain,
+                               const vk::DescriptorBufferInfo& full, u64 hash, u32 index) {
+    static u64 checked = 0, wrong = 0;
+    ++checked;
+    if (!(plain == full) && ++wrong <= 64)
+        LOG_ERROR(Render_Vulkan, "VR_PLAIN_CONSTANTS=v: buffer {} of shader {:#x} differs, #{}",
+                  index, hash, wrong);
+    if ((checked & 0xFFFFF) == 0)
+        LOG_INFO(Render_Vulkan, "VR_PLAIN_CONSTANTS=v: {} checked, {} wrong", checked, wrong);
+}
+
+// The pixel programs none of whose buffers is looked at while it is bound (the lights, the moon's
+// shadows, the light shafts are): by its hash, asked once.
+static bool PlainProgram(u64 hash) {
+    struct Known {
+        u64 hash{~u64{0}};
+        bool plain{};
+    };
+    static thread_local std::array<Known, 512> known;
+    auto& k = known[(hash ^ (hash >> 9)) & (known.size() - 1)];
+    if (k.hash != hash) {
+        k.hash = hash;
+        k.plain = NativeProjection::LightListLayout(hash).kind == NativeProjection::LightKind::None &&
+                  !NativeStereo::ScreenPointShader(hash) && !NativeStereo::LightListShader(hash) &&
+                  !Shader::Optimization::MoonShafts::IsShadowProgram(hash) &&
+                  !Shader::Optimization::MoonShafts::IsDirLightProgram(hash);
+    }
+    return k.plain;
+}
+
 void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
                              const GraphicsPipeline* stereo_pipeline) {
     FastRender::BProfile::Scope b_profile{FastRender::BProfile::Buffers};
@@ -12016,7 +12818,11 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
     // asked it); with the switch off every buffer asks again below.
     const bool shared_shadow_memo = cb_memo && !buffer_bindings.empty() && shared_shadow_test();
     bool asymmetric_memo = cb_memo && NativeStereo::AsymmetricProjection();
-    const u32 alignment = instance.StorageMinAlignment(); // a device limit
+    const u32 alignment = instance.ConstantAlignment(); // a device limit
+    // A uniform buffer (uniform_constants.h) starts at that alignment and holds all it is read for.
+    const auto fits_uniform = [&](u64 offset, u64 bytes, u32 need) {
+        return offset % alignment == 0 && bytes >= need;
+    };
     const bool mirror_flip = VrMirrorFlip(); // FAST_GPU_MIRROR_FLIP: CameraBuffer's `mirrored`
     // FAST_GPU_LIGHT_EYE: this stage's buffer 0 was paired as a deferred light's light208 camera,
     // with a camera record of light_view_scale; only then is its light list (buffer 1) paired.
@@ -12025,14 +12831,19 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
     float light_view_ipd = 0.f;
     Shader::Optimization::FogLight::ListView fog_draw_view;
     const auto write_descriptor = [&](const VideoCore::Buffer* owner,
-                                      vk::DescriptorBufferInfo camera_right) {
+                                      vk::DescriptorBufferInfo camera_right, bool uniform) {
         auto& set_write = set_writes[set_write_index++];
         set_write.dstSet = VK_NULL_HANDLE;
         set_write.dstBinding = binding.unified++;
         set_write.dstArrayElement = 0;
         set_write.descriptorCount = 1;
-        set_write.descriptorType = vk::DescriptorType::eStorageBuffer;
+        set_write.descriptorType =
+            uniform ? vk::DescriptorType::eUniformBuffer : vk::DescriptorType::eStorageBuffer;
         set_write.pBufferInfo = &buffer_infos.back();
+        if (uniform && buffer_infos.back().buffer) {
+            auto& range = buffer_infos.back().range;
+            range = std::min<vk::DeviceSize>(range, Shader::UniformConstants::MaxBytes);
+        }
         ++binding.buffer;
         if (stereo_handles) {
             // Bit 25: the registry entry of this descriptor's buffer. Camera, ring and utility
@@ -12049,21 +12860,39 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
             buffer_hints.push_back({left, owner ? owner->NativeEntry() : nullptr, camera_right});
         }
     };
+    // A pixel program's prepared constants of no camera's or light's size, of a program without
+    // such buffers: bound as they are. With one view and the game's own picture, of any size.
+    const bool plain_fragment = g_plain_constants != '0' &&
+                                stage.l_stage == Shader::LogicalStage::Fragment &&
+                                PlainProgram(stage.pgm_hash);
+    const bool plain_picture = g_plain_constants != '0' &&
+                               !NativeStereo::Enabled() && !vr_warp &&
+                               stage.l_stage != Shader::LogicalStage::Compute &&
+                               !FlatNewGraphics() && !vr_fog.on && !vr_moon.on && !vr_temporal &&
+                               !Shader::Optimization::BodyShadow::Enabled() && !VrSceneMapsOn();
+    const auto plain_size = [](u64 size) {
+        return size != 864 && size != 208 && size != 272 && size != 320 && size != 336 &&
+               size != 416;
+    };
     // Second pass to re-bind buffers that were updated after binding
     for (u32 i = 0; i < buffer_bindings.size(); i++) {
         const auto& [buffer_id, vsharp, size] = buffer_bindings[i];
         const auto& desc = stage.buffers[i];
         const auto* constant = prepared[i];
+        const u32 uniform_bytes = desc.uniform_dwords * u32(sizeof(u32));
         // Flat user data is bound verbatim. A vertex constant can carry an eye-specific
         // camera only in the 864-byte scene layout. Keep the audit and verification paths.
-        const bool plain_constant = constant && size != 864 && !desc.is_written &&
-            (stage.l_stage == Shader::LogicalStage::Vertex ||
-             desc.buffer_type == Shader::BufferType::Flatbuf) &&
-            !cb_verify && !g_camera_audit;
-        if (plain_constant) {
+        const bool plain_kind = plain_picture || (plain_fragment && plain_size(size));
+        const bool plain_constant = constant && !desc.is_written &&
+            (plain_kind || (size != 864 && (stage.l_stage == Shader::LogicalStage::Vertex ||
+                                            desc.buffer_type == Shader::BufferType::Flatbuf))) &&
+            !cb_verify && !g_camera_audit &&
+            (uniform_bytes == 0 || fits_uniform(constant->raw.offset, size, uniform_bytes));
+        const bool plain_check = plain_constant && plain_kind && g_plain_constants == 'v';
+        if (plain_constant && !plain_check) {
             ++constant_bind_hits;
             buffer_infos.push_back(constant->raw);
-            write_descriptor(nullptr, {});
+            write_descriptor(nullptr, {}, uniform_bytes != 0);
             continue;
         }
         bool shared_shadow = cb_memo ? shared_shadow_memo : shared_shadow_test();
@@ -12114,9 +12943,11 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                 VR::DrawFrameRecord(), native_camera, capture_temporal ? &temporal_camera : nullptr,
                 &projection_paired, mirror_flip ? &mirrored : nullptr));
         // The frame's camera for the lamp shadows' slots (VrFogCaptureSceneView): the first scene
-        // camera block bound this frame.
+        // camera block bound this frame. (One view, the flat screen: it tells a light's camera and a
+        // lamp's cube face itself.)
         if (size == 864 && !desc.IsSpecial() && !desc.is_written && vr_fog.view_frame != vr_fog.frame &&
-            recording_view_mask != 0 && stage.l_stage != Shader::LogicalStage::Compute &&
+            (recording_view_mask != 0 || !NativeStereo::Enabled()) &&
+            stage.l_stage != Shader::LogicalStage::Compute &&
             VrSceneMapsOn() && !VrInMirrorPass() &&
             (constant || !buffer_cache.IsRegionGpuModified(vsharp.base_address, size))) [[unlikely]] {
             VrFogCaptureSceneView(constant ? reinterpret_cast<const float*>(constant_ring->mapped_data.data() +
@@ -12340,7 +13171,11 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
         if (camera || lighting || screen_point || screen_rect || light_list) {
             buffer_infos.push_back(native_camera);
         } else if (constant) {
-            buffer_infos.push_back(constant->raw);
+            buffer_infos.push_back(
+                uniform_bytes == 0 || fits_uniform(constant->raw.offset, size, uniform_bytes)
+                    ? constant->raw
+                    : UniformFromCpu(constant_ring->mapped_data.data() + constant->raw.offset, 0, size,
+                                     uniform_bytes));
         } else if (!buffer_id) {
             if (desc.buffer_type == Shader::BufferType::GdsBuffer) {
                 const auto* gds_buf = buffer_cache.GetGdsBuffer();
@@ -12617,7 +13452,25 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
             }
         } else {
             const auto [vk_buffer, offset] = upload_batch.Obtain(i);
-            const u32 offset_aligned = Common::AlignDown(offset, alignment);
+            if (uniform_bytes != 0 && !fits_uniform(offset, size, uniform_bytes)) [[unlikely]] {
+                const u64 used = std::min<u64>(size, uniform_bytes);
+                if (buffer_cache.IsRegionGpuModified(vsharp.base_address, used)) {
+                    buffer_infos.push_back(
+                        UniformFromGpu(*vk_buffer, vsharp.base_address, size, uniform_bytes));
+                    owner = uniform_ring.buffer.get();
+                } else {
+                    buffer_infos.push_back(
+                        UniformFromCpu(nullptr, vsharp.base_address, size, uniform_bytes));
+                    owner = &buffer_cache.GetUtilityBuffer(VideoCore::MemoryUsage::Stream);
+                }
+                write_descriptor(owner, {}, true);
+                continue;
+            }
+            // (A storage buffer by its own rule: a card without needs_buffer_offsets adds nothing in
+            // the shader, so nothing may be left over here. A uniform one fits as it is.)
+            const u32 offset_aligned = Common::AlignDown(
+                offset, uniform_bytes != 0 ? alignment
+                                           : static_cast<u32>(instance.StorageMinAlignment()));
             const u32 adjust = offset - offset_aligned;
             if (adjust % 4 != 0) {
                 LOG_WARNING(Render_Vulkan, "Buffer binding {} in shader {:#x} isn't dword aligned",
@@ -12628,7 +13481,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
             owner = vk_buffer;
             if (auto barrier =
                     vk_buffer->GetBarrier(desc.is_written ? vk::AccessFlagBits2::eShaderWrite
-                                                          : vk::AccessFlagBits2::eShaderRead,
+                                                          : VideoCore::g_shader_read_access,
                                           vk::PipelineStageFlagBits2::eAllCommands)) {
                 buffer_barriers.emplace_back(*barrier);
                 // Only BindBuffers has added barriers so far: barrier_hints index them.
@@ -12671,7 +13524,9 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                                : NativeStereo::LastCameraRight();
         }
 
-        write_descriptor(owner, camera_right);
+        if (plain_check) [[unlikely]]
+            CheckPlainConstant(constant->raw, buffer_infos.back(), stage.pgm_hash, i);
+        write_descriptor(owner, camera_right, uniform_bytes != 0);
     }
     // The final position comes from the hardware vertex stage, or from the geometry stage, which
     // may build it from what its export stage computed. Either may have read a paired camera:
@@ -13231,7 +14086,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
             image_id = texture_cache.FindImage(desc);
             raw_ids.emplace_back(image_id);
             auto* image = &texture_cache.GetImage(image_id);
-            if (auto depth_image_id = texture_cache.GetAssociatedDepth(*image)) {
+            if (auto depth_image_id = texture_cache.GetAssociatedDepth(*image, &desc)) {
                 // If this image has an associated depth image, it's a stencil attachment.
                 // Redirect the access to the actual depth-stencil buffer.
                 image_id = depth_image_id;
@@ -13434,7 +14289,6 @@ void Rasterizer::BindSamplers(const Shader::Info& stage, Shader::Backend::Bindin
 // VR_BEGIN_STATE_MEMO and the memo hit's VR_PERF_CHECK, read once at start-up (a plain load per
 // draw, no function-local guard).
 static const bool g_begin_state_memo_env = std::getenv("VR_BEGIN_STATE_MEMO") != nullptr;
-static const bool g_begin_memo_check = std::getenv("VR_PERF_CHECK") != nullptr;
 
 RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
     FastRender::BProfile::Scope b_profile{FastRender::BProfile::BeginRendering};

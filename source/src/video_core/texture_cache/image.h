@@ -156,6 +156,13 @@ struct Image {
         return True(flags & ImageFlagBits::GpuModified) && False(flags & (ImageFlagBits::Dirty));
     }
 
+    // R8 can also be a colour mask. A target may already be bound before
+    // FindRenderTarget records its first write in usage.
+    bool CanAliasStencil() const {
+        return !binding.is_target && !usage.render_target && !usage.storage &&
+               !usage.depth_target && !usage.vo_surface;
+    }
+
     void AssociateDepth(ImageId depth_image_id, u64 depth_image_uid) {
         depth_id = depth_image_id;
         depth_uid = depth_image_uid;

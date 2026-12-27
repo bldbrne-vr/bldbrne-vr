@@ -75,6 +75,7 @@
 #include "core/vr/coop_enemy_inbox.h"
 #include "core/vr/bloodborne_gun.h"
 #include "core/vr/bloodborne_held.h"
+#include "core/vr/held_item.h"
 #include "core/vr/coop_vial.h"
 #include "core/vr/blood_draw_channel.h"
 #include "core/vr/bloodborne_quickitems.h"
@@ -2131,6 +2132,10 @@ bool HandShape(const PoseSide& s, const u8* chr, int i, float scale,
     namespace S = VR::Solid;
     sh.hand_r = 0.05f * scale;
     sh.line_r = 0.02f * scale;
+    if (i == C::Left && VR::Held::SplitBlades(s.weapon_family, s.arm_style) &&
+        HeldSplitBladeHidden()) {
+        return false; // the vial has the palm, even if the blade fit is still cached
+    }
     if (fitted && FittedShape(i, scale, sh)) {
         return true;
     }
@@ -5078,15 +5083,20 @@ bool CoopNotePeers(s64 now, const u8* chr) {
     const bool hp_due = now >= hp_next_ns;
     using namespace Libraries::Np::NpMatching2;
     static constexpr RoomRoster empty_room{};
-    const auto snapshot = hp_due && (n || hp_grace.room) ? std::optional{CurrentRoomAuthority()}
-                                                         : std::nullopt;
+    // Keep the membership through a load even when no packets are flowing.
+    const auto snapshot = hp_due ? std::optional{CurrentRoomAuthority()} : std::nullopt;
     const RoomRoster& room = snapshot ? *snapshot : empty_room;
-    int capable = 0, stagger_capable = 0;
+    using Classic = VR::Coop::ClassicParty;
+    auto classic_owner = room.local_owner ? Classic::Owner::Local : Classic::Owner::Silent;
+    int capable = 0, classic_able = 0, classic_agreeing = 0;
     VR::Coop::SessionHello host{};
     VR::Coop::DifficultyVotes votes;
-    s64 roster_since = room.local_since;
-    for (size_t i = 0; i < std::min(room.partner_count, room.partners.size()); ++i)
+    const auto classic_members = Classic::Members(room.partner_count);
+    s64 roster_since = room.local_since, last_join = room.local_since;
+    for (size_t i = 0; i < std::min(room.partner_count, room.partners.size()); ++i) {
         roster_since = std::max(roster_since, room.partners[i].since_ns);
+        last_join = std::max(last_join, room.partners[i].joined_ns);
+    }
     bool plain = false;
     int with = 0;
     if (n > 0) {
@@ -5103,11 +5113,17 @@ bool CoopNotePeers(s64 now, const u8* chr) {
                         p.hello_ns >= peer.first_ns && now - p.hello_ns < 3'000'000'000 &&
                         room.AcceptsHello(p.addr, p.port, p.hello_ns)) {
                         ++capable;
-                        if (p.stagger.Matches(room.room, room.partner_count, p.stagger_ns,
-                                              peer.first_ns, now) &&
-                            room.AcceptsHello(p.addr, p.port, p.stagger_ns))
-                            ++stagger_capable;
                         const bool owner = !room.local_owner && p.addr == room.addr && p.port == room.port;
+                        if (p.stagger.owner == owner &&
+                            p.stagger.Matches(room.room, classic_members, p.stagger_ns,
+                                              std::max<s64>(last_join, peer.first_ns), now) &&
+                            room.AcceptsHello(p.addr, p.port, p.stagger_ns)) {
+                            ++classic_able;
+                            classic_agreeing += p.stagger.all;
+                            if (owner)
+                                classic_owner = p.stagger.all ? Classic::Owner::Confirmed
+                                                              : Classic::Owner::Pending;
+                        }
                         if (p.difficulty.Matches(room.room, room.partner_count, p.difficulty_ns,
                                                  std::max<s64>(roster_since, peer.first_ns), now) &&
                             room.AcceptsHello(p.addr, p.port, p.difficulty_ns))
@@ -5143,9 +5159,8 @@ bool CoopNotePeers(s64 now, const u8* chr) {
         const s64 previous_tick = hp_next_ns - interval;
         hp_next_ns = now + interval;
         // Arcade mode (core/vr/assist_settings.h): the room's host decides for everyone in it,
-        // by the mode he started with. The room read fresh every tick (the roster above is only
-        // taken while we send to someone: a long load would read as no room).
-        const RoomRoster mode_room = snapshot ? *snapshot : CurrentRoomAuthority();
+        // by the mode he started with.
+        const RoomRoster& mode_room = room;
         if (mode_room.room && n && mode_room.local_owner) {
             const auto wire =
                 VR::Coop::ModeHello{mode_room.room, VR::Assists::live.SessionArcade()}.Encode();
@@ -5185,6 +5200,10 @@ bool CoopNotePeers(s64 now, const u8* chr) {
             if (room.AcceptsHello(peer.addr_nbo, peer.port_nbo, now))
                 endpoints[admitted++] = (static_cast<u64>(peer.addr_nbo) << 16) | peer.port_nbo;
         }
+        static Classic classic_party;
+        const unsigned classic_guests = classic_party.Select(
+            now, supported && room.owner_member ? room.room : 0, classic_members, admitted,
+            capable, classic_able, classic_agreeing, last_join, classic_owner, room.owner_member);
         const bool ready = supported && room.owner_member &&
                            VR::Coop::AllHpPeersReady(room.partner_count, admitted, capable);
         const auto local = LocalCoopHpPolicy(room.local_owner && ready ? room.partner_count : 0);
@@ -5206,36 +5225,40 @@ bool CoopNotePeers(s64 now, const u8* chr) {
                 Libraries::Net::P2PSideSend(offer.data(), static_cast<u32>(offer.size()));
                 difficulty = votes.Agreed(reply);
             }
-            // Once per second, only with a complete roster. No change to pose or HP traffic.
-            if (ready && room.partner_count <= 2 && (seq & 1)) {
+            // Once per second, with a seat empty too (ClassicParty). No change to pose or HP traffic.
+            if (classic_members >= 1 && classic_members <= VR::Coop::MaxGuests && (seq & 1)) {
                 const auto cap = VR::Coop::StaggerHello{
-                    room.room, static_cast<u8>(room.partner_count)}.Encode();
+                    room.room, static_cast<u8>(classic_members),
+                    room.local_owner ? classic_guests != 0
+                                     : Classic::Hears(classic_members, admitted, classic_able),
+                    room.local_owner}.Encode();
                 Libraries::Net::P2PSideSend(cap.data(), static_cast<u32>(cap.size()));
             }
         }
         const auto preset_hp = VR::Coop::PresetHp(difficulty);
         const auto* policy = difficulty.guests ? &preset_hp :
             VR::Coop::SessionHp(room.room, room.local_owner, ready, local, host);
-        unsigned stagger_guests = 0;
+        const auto classic_hp = VR::Coop::PresetHp(
+            VR::Coop::PolicyFor(VR::Coop::Difficulty::Custom, classic_guests));
+        const VR::Coop::HpPolicy* applied = classic_guests ? &classic_hp : nullptr;
         if (!supported || !room.owner_member || room.partner_count == 0 ||
             (room.local_owner && !local.boss && !local.enemy &&
              requested == VR::Coop::Difficulty::Custom)) {
             hp_grace = {};
             difficulty = {};
-            CoopEnemyHpTick(nullptr);
+            CoopEnemyHpTick(applied);
         } else {
             const auto* agreed = hp_grace.Select(
                 now, room.room, room.revision, room.partner_count, policy,
                 std::span(endpoints).first(static_cast<size_t>(admitted)), previous_tick, difficulty.preset);
-            CoopEnemyHpTick(agreed);
+            if (agreed && (agreed->boss || agreed->enemy))
+                applied = agreed;
+            CoopEnemyHpTick(applied);
             // Keep the entire agreed preset for exactly as long as its HP policy.
-            // Legacy stagger still requires fresh capability reports.
             difficulty = hp_grace.Effective();
-            stagger_guests = difficulty.guests ? difficulty.guests :
-                VR::Coop::StaggerGuests(policy, room.partner_count, stagger_capable);
         }
         VR::Coop::PublishDifficulty(difficulty);
-        CoopStaggerTick(stagger_guests);
+        CoopStaggerTick(applied == &classic_hp ? classic_guests : 0);
     }
     if (g_coop_plain.exchange(plain) != plain) {
         LOG_INFO(Core, "VR coop: {} ({} player(s), {} with arm frames)",
@@ -6364,7 +6387,9 @@ void CoopRemotePoseWritten(u8* chr) {
         f.held = static_cast<u16>(test_held);
         f.flags |= VR::Coop::Driving;
     }
-    if (who >= 0 && !VR::IsEnabled() && f.held != 0 && (f.flags & VR::Coop::Driving) != 0 &&
+    // (The headset draws our model of it in the frame; the flat screen, first person too, shows
+    // the game's.)
+    if (who >= 0 && !VR::HasHeadset() && f.held != 0 && (f.flags & VR::Coop::Driving) != 0 &&
         (f.flags & VR::Coop::VialInHand) == 0) {
         const s32 ffx = CoopHeldFfx(static_cast<s32>(f.held));
         HeldRemoteEffect(chr, who, ffx);
@@ -7517,13 +7542,14 @@ Coop::HunterRoutes CoopHunterRoutes(s64 now) {
     return routes;
 }
 
-void CoopVialGlow(u32 hunter, u64 endpoint, s64 route_since, s64 now, bool delayed_cut) {
+void CoopVialGlow(const CoopVial::Sent& sent, s64 now, bool delayed_cut) {
     std::lock_guard lock(g_coop_remote.mutex);
     for (auto& p : g_coop_remote.peer) {
-        if (p.have && p.confirmed_hunter && p.chr && p.hunter_handle == hunter &&
-            p.peer_since == route_since && ((static_cast<u64>(p.addr) << 16) | p.port) == endpoint &&
+        if (p.have && p.confirmed_hunter && p.chr && p.hunter_handle == sent.hunter &&
+            p.peer_since == sent.route_since &&
+            ((static_cast<u64>(p.addr) << 16) | p.port) == sent.peer.endpoint &&
             now - p.chr_seen_ns < 1'500'000'000 && now - p.at_ns < 1'500'000'000) {
-            p.vial_glow.Start(now);
+            p.vial_glow.Start(now, sent.down);
             if (delayed_cut)
                 Touch::Signal(0, Touch::Cue::Revive, now);
             g_vial_glow_until.store(p.vial_glow.until, std::memory_order_relaxed);
@@ -7620,6 +7646,7 @@ bool CoopPlainPeer() {
     return g_coop_plain.load(std::memory_order_relaxed);
 }
 
+void StartPadFile();
 void InstallFlatCoop(u8* module, u64 size) {
     static bool tried = false;
     // (Also for the flat screen's new graphics: its pose hook publishes the hunter and his area;
@@ -7668,9 +7695,13 @@ void InstallFlatCoop(u8* module, u64 size) {
     InstallStaggerForFlatCoop(reinterpret_cast<VAddr>(module), size);
     InstallSeamless(reinterpret_cast<u64>(module), size);
     LOG_INFO(Core, "VR coop: VR is off: the other players' arms are still drawn from their frames");
+    StartPadFile();
+}
+
+void StartPadFile() {
     // VR_COOP_PAD_FILE=<file> (tests of a flat copy, which has no mock headset to press buttons):
-    // lines "wait <s>" or "<button> <s>" (cross circle square triangle up down left right options
-    // l1 r1), pressed on the game's pad; the file is deleted once read.
+    // lines "wait <s>", "<button> <s>" (cross circle square triangle up down left right options
+    // l1 r1) or a stick's word (below), pressed on the game's pad; the file is deleted once read.
     if (const char* file = std::getenv("VR_COOP_PAD_FILE"); file != nullptr && *file != 0) {
         std::thread([path = std::string(file)] {
             using Pad = Libraries::Pad::OrbisPadButtonDataOffset;
@@ -7716,6 +7747,27 @@ void InstallFlatCoop(u8* module, u64 size) {
                         controller->InjectAxis(Input::Axis::LeftY, 128);
                         pressed = true;
                     }
+                    // ("look" / "lookback": the right stick held right or left; "wild": running with the
+                    // camera thrown from side to side.)
+                    if (!pressed && controller != nullptr &&
+                        (name == "look" || name == "lookback" || name == "wild")) {
+                        const auto end = std::chrono::steady_clock::now() + wait;
+                        if (name == "wild") {
+                            controller->InjectAxis(Input::Axis::LeftY, 0);
+                        }
+                        int side = name == "lookback" ? 0 : 255;
+                        while (std::chrono::steady_clock::now() < end) {
+                            controller->InjectAxis(Input::Axis::RightX, side);
+                            std::this_thread::sleep_for(std::min<std::chrono::steady_clock::duration>(
+                                end - std::chrono::steady_clock::now(), std::chrono::milliseconds(900)));
+                            if (name == "wild") {
+                                side = 255 - side;
+                            }
+                        }
+                        controller->InjectAxis(Input::Axis::RightX, 128);
+                        controller->InjectAxis(Input::Axis::LeftY, 128);
+                        pressed = true;
+                    }
                     if (!pressed) {
                         std::this_thread::sleep_for(wait);
                     }
@@ -7730,6 +7782,9 @@ void OnEbootRelocated(VAddr base, u64 size) {
     g_relocated = true;
     if (!VR::IsEnabled() && base != 0) {
         InstallFlatCoop(reinterpret_cast<u8*>(base), size);
+    }
+    if (VR::FlatFirstPerson()) {
+        StartPadFile();
     }
     if (!VR::IsEnabled() || base == 0) {
         return;

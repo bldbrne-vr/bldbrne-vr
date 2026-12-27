@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <cstdlib>
+
 #include "common/types.h"
 
 // Moon shadows (2026-11-09: "AAA 2026" lighting; moon and sun shadows "sharp where an
@@ -23,6 +25,15 @@
 //    finds what the atlas is too coarse for (grass, hands, railings, things at your feet).
 // The moon's direction comes from the cascade matrices (the direction they do not move along).
 namespace Shader::Optimization::MoonShadow {
+
+// Only the native multiview mask. Layer draws use a push constant for the eye.
+inline bool SplitEyes() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("VR_MOON_SPLIT_EYES");
+        return !v || v[0] != '0';
+    }();
+    return enabled;
+}
 
 // Startup policy (vr.ini moon_shadows, VR_MOON_SHADOWS=0|1 overrides it): with an upscaler or
 // without, like the light shadows (with one the mask is its input size and its noise averaged).

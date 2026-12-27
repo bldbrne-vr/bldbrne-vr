@@ -547,7 +547,7 @@ s32 PS4_SYSV_ABI sceAudioOutInit() {
 
     // VR (core/vr/audio_settings.h, audio_binaural=1): the game's 7.1 mix through OpenAL Soft's
     // HRTF, whatever audio_backend says; audio_binaural=0: the emulator's settings as before.
-    const bool vr_binaural = VR::IsEnabled() && VR::Sound::Binaural();
+    const bool vr_binaural = VR::HasHeadset() && VR::Sound::Binaural();
     if (vr_binaural || EmulatorSettings.GetAudioBackend() == AudioBackend::OpenAL) {
         audio = std::make_unique<OpenALAudioOut>(vr_binaural);
     } else {

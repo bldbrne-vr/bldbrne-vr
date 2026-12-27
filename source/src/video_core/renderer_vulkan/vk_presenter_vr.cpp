@@ -43,6 +43,7 @@
 #include "video_core/renderer_vulkan/vk_gpu_pass_profiler.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
+#include "video_core/renderer_vulkan/vr_dibr_upscale.h"
 #include "video_core/renderer_vulkan/vr_stereo_warp.h"
 #include "video_core/renderer_vulkan/vr_ui_layer.h"
 #include "video_core/texture_cache/image.h"
@@ -118,7 +119,7 @@ void Presenter::RecordVrStereo(vk::CommandBuffer cmdbuf, Frame& frame, vk::Exten
                          "flip's {} (0 = every frame with its own pose); head turned between the "
                          "two avg {:.2f} / p95 {:.2f} / max {:.2f} deg); mono because: no "
                          "capture {}, camera mismatch {}, hdr {}, swapchain {}, eye too large {}, "
-                         "size {}, no hud {}, warp {}{}",
+                         "size {}, no hud {}, warp {}{}; upscaled {}",
                          stats.flips, stats.dibr_flips, stats.stereo,
                          stats.record_skew - stats.skew_newer, stats.skew_newer,
                          stats.skew_flip_sent,
@@ -130,7 +131,8 @@ void Presenter::RecordVrStereo(vk::CommandBuffer cmdbuf, Frame& frame, vk::Exten
                              : fmt::format("; GPU prep {:.3f} ms (max {:.3f}), HUD copy + warp "
                                            "{:.3f} ms (max {:.3f}) over {} frames",
                                            times.prep_ms, times.prep_max_ms, times.warp_ms,
-                                           times.warp_max_ms, times.frames));
+                                           times.warp_max_ms, times.frames),
+                         DibrUpscale::reconstructed.exchange(0, std::memory_order_relaxed));
                 // Most gameplay frames of the window refused for a reason other than a menu or
                 // loading screen (no capture): loud, not only the counts above.
                 const u32 refused = stats.camera_mismatch + stats.hdr + stats.swapchain +

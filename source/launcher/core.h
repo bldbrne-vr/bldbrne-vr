@@ -46,8 +46,7 @@ inline constexpr const char* StereoLabel(StereoPreset preset) {
 // AMD RX 400 to RX 6000 cards, multiview on the rest, decided by the runtime on the card it opens
 // (VR::NativeViews::LayersByDefault); the launcher shows its own guess (SystemInfo::auto_layers).
 enum class NativeViews { Auto, Multiview, Layers };
-// VR_NATIVE_VIEWS for a launch, DIBR ones too (the runtime's shader cache records the mode, so
-// both kinds of session must agree): the player's choice; empty for Auto, which the runtime
+// VR_NATIVE_VIEWS for a launch, DIBR ones too: the player's choice; empty for Auto, which the runtime
 // decides on the card it really opens (a PC with two graphics cards gets the right one).
 std::wstring NativeViewsValue(NativeViews choice);
 // Known dedicated GPUs with at most 8 GiB use one centre render. Unknown memory keeps native.
@@ -145,6 +144,9 @@ struct Profile {
     // Play on the flat screen (no headset): the game's own third-person view at 16:9 with the VR
     // build's lighting, shadows and fog (--flat-graphics), e.g. to join a VR player in co-op.
     bool flat_screen = false;
+    // ... in first person (--flat-first-person; the user, 2026-12-24: "another mode... flat / first
+    // person / gamepad"). Only with flat_screen.
+    bool flat_first_person = false;
     bool free_camera = false; // launcher-only; implies non-aggro for this launch // Non-aggro mode (PatchNonAggro); never in a PERF SCAN
     // The headset the player picked from core/vr/headset_panels.h (its id); empty: the one the
     // runtime's name says, if it says.
@@ -375,8 +377,9 @@ SystemInfo ReadSystem(bool probe_multiview = true);
 #endif
 // A new player's upscaler, by graphics card (2026-10-30, the user: a new player starts with the
 // upscaler their card runs well, for a clean image; a player who already has a launcher profile
-// keeps their own settings). NVIDIA, DLSS: RTX 5090 Ultra Quality; RTX 5070 / 5080 and RTX
-// 4080 / 4090 (Ti, SUPER) Quality; any other RTX 30-series or newer with 10 GB or more Balanced.
+// keeps their own settings). NVIDIA, DLSS: RTX 5090 Ultra Quality; RTX 5070 / 5080 (Ti) and RTX
+// 4090 Quality; any other RTX 30-series or newer with 10 GB or more Balanced (the RTX 4080 /
+// 4080 SUPER too since 2026-12-25, the user's choice).
 // AMD, FSR 3.1.5: RX 9070 and RX 7900 Ultra Quality (their GRE: Quality); RX 7800 and RX 6800 /
 // 6900 / 6950 Quality; RX 9060, RX 7700 and RX 6700 / 6750 Balanced Plus, with 10 GB or more. A
 // laptop chip (weaker than its desktop name) gets Balanced at most on NVIDIA and none on AMD;
@@ -421,8 +424,12 @@ std::string ExitReason(DWORD code);
 fs::path LogFile(const Paths &paths);
 // The log's last Critical and Error lines, oldest first.
 std::vector<std::string> LogProblems(const Paths &paths, size_t max = 6);
-// The game has built its shaders at least once (user/cache/<serial>/profile.bin).
-bool ShaderCacheReady(const Paths &paths);
+// The game has built its shaders at least once (user/cache/<serial>/profile.bin); with `kind`
+// (ShaderCacheKind), those of that kind of session.
+bool ShaderCacheReady(const Paths &paths, std::optional<std::string_view> kind = std::nullopt);
+// Which shaders a launch uses: native stereo, Simplified Rendering and the flat screen each keep
+// their own (core/vr/shader_cache_name.h).
+std::string_view ShaderCacheKind(const Profile &profile, StereoPreset preset);
 // The game's compiled shaders on disk, in bytes (its own folders under user/cache only).
 uint64_t ShaderCacheBytes(const Paths &paths);
 // Removes them and returns the bytes freed. The game builds them again on its next start.

@@ -732,57 +732,67 @@ void VrUiLayer::SnapshotHud(vk::CommandBuffer cmdbuf, const vk::Rect2D& rows) {
 
 bool VrUiLayer::CaptureScene(const RecorderProxy& cmdbuf, vk::Image x, vk::ImageLayout layout,
                              vk::Format x_format, vk::Extent2D x_extent,
-                             const vk::ComponentMapping& comps, u32 layers, unsigned drop) {
+                             const vk::ComponentMapping& comps, u32 layers, unsigned drop,
+                             const std::shared_ptr<VideoCore::UniqueImage>& shared) {
     scene_valid = false;
     if (!x || x_format == vk::Format::eUndefined || x_extent.width == 0 || x_extent.height == 0) {
         return false;
     }
-    if (!scene.image || scene.extent != x_extent || scene.format != x_format ||
-        scene.components != comps || scene.layers != layers) {
-        std::vector<vk::UniqueImageView> views;
-        views.push_back(std::move(scene.sampled));
-        views.push_back(std::move(scene.storage));
-        views.push_back(std::move(scene.decoded));
-        views.push_back(std::move(scene.right_storage));
-        for (auto& entry : scene.native_views) {
-            for (auto& view : entry.second) {
-                views.push_back(std::move(view));
-            }
+    const bool reuse = layout == vk::ImageLayout::eShaderReadOnlyOptimal && shared;
+    if (reuse) {
+        const auto& ci = shared->image_ci;
+        if (shared->image != x || drop || layers != 2 || ci.arrayLayers != layers ||
+            ci.format != x_format || ci.extent.width != x_extent.width ||
+            ci.extent.height != x_extent.height || !(ci.usage & vk::ImageUsageFlagBits::eStorage)) {
+            return false;
         }
-        scene.native_views.clear();
-        Retire(scene.image, std::move(views));
+    }
+    if (!scene.image || scene.extent != x_extent || scene.format != x_format ||
+        scene.components != comps || scene.layers != layers || scene.shared != reuse ||
+        (reuse && scene.image != shared)) {
+        if (scene.image) {
+            // Keep every view and its backing alive through the last recorded GPU use.
+            scheduler.DeferOperation([previous = std::move(scene)] { (void)previous; });
+            scene = OwnedImage{};
+        }
         const vk::Format raw = UnormTwin(x_format);
         const vk::Format srgb = SrgbTwin(raw);
         const bool storage =
             instance.IsFormatSupported(raw, vk::FormatFeatureFlagBits2::eStorageImage);
-        vk::ImageUsageFlags usage = vk::ImageUsageFlagBits::eTransferDst |
-                                    vk::ImageUsageFlagBits::eTransferSrc |
-                                    vk::ImageUsageFlagBits::eSampled;
-        if (storage) {
-            usage |= vk::ImageUsageFlagBits::eStorage;
+        scene.shared = reuse;
+        if (reuse) {
+            scene.image = shared;
+            LOG_INFO(Render_Vulkan, "VR UI: using both S1 layers directly");
+        } else {
+            vk::ImageUsageFlags usage = vk::ImageUsageFlagBits::eTransferDst |
+                                        vk::ImageUsageFlagBits::eTransferSrc |
+                                        vk::ImageUsageFlagBits::eSampled;
+            if (storage) {
+                usage |= vk::ImageUsageFlagBits::eStorage;
+            }
+            const vk::ImageCreateInfo image_ci{
+                .flags = vk::ImageCreateFlagBits::eMutableFormat,
+                .imageType = vk::ImageType::e2D,
+                .format = x_format,
+                .extent{.width = x_extent.width, .height = x_extent.height, .depth = 1},
+                .mipLevels = 1,
+                .arrayLayers = layers,
+                .samples = vk::SampleCountFlagBits::e1,
+                .tiling = vk::ImageTiling::eOptimal,
+                .usage = usage,
+                .sharingMode = vk::SharingMode::eExclusive,
+                .initialLayout = vk::ImageLayout::eUndefined,
+            };
+            scene.image = std::make_shared<VideoCore::UniqueImage>(device, allocator);
+            scene.image->Create(image_ci);
+            SetObjectName(device, scene.image->image, "VR UI scene {}x{}",
+                          x_extent.width, x_extent.height);
         }
-        const vk::ImageCreateInfo image_ci{
-            .flags = vk::ImageCreateFlagBits::eMutableFormat,
-            .imageType = vk::ImageType::e2D,
-            .format = x_format,
-            .extent{.width = x_extent.width, .height = x_extent.height, .depth = 1},
-            .mipLevels = 1,
-            .arrayLayers = layers,
-            .samples = vk::SampleCountFlagBits::e1,
-            .tiling = vk::ImageTiling::eOptimal,
-            .usage = usage,
-            .sharingMode = vk::SharingMode::eExclusive,
-            .initialLayout = vk::ImageLayout::eUndefined,
-        };
-        scene.image = VideoCore::UniqueImage(device, allocator);
-        scene.image.Create(image_ci);
-        SetObjectName(device, static_cast<vk::Image>(scene.image), "VR UI scene {}x{}",
-                      x_extent.width, x_extent.height);
         // Only the storage view may be used as storage (an sRGB view cannot be).
         const vk::ImageViewUsageCreateInfo sampled_usage{.usage = vk::ImageUsageFlagBits::eSampled};
         scene.sampled = Check<"create vr ui scene view">(device.createImageViewUnique({
             .pNext = &sampled_usage,
-            .image = scene.image,
+            .image = scene.image->image,
             .viewType = vk::ImageViewType::e2D,
             .format = raw,
             .components = comps,
@@ -793,7 +803,7 @@ bool VrUiLayer::CaptureScene(const RecorderProxy& cmdbuf, vk::Image x, vk::Image
                                                                  vk::ImageUsageFlagBits::eStorage};
             scene.storage = Check<"create vr ui scene storage view">(device.createImageViewUnique({
                 .pNext = &storage_usage,
-                .image = scene.image,
+                .image = scene.image->image,
                 .viewType = vk::ImageViewType::e2D,
                 .format = raw,
                 .subresourceRange = ColorRange,
@@ -802,7 +812,7 @@ bool VrUiLayer::CaptureScene(const RecorderProxy& cmdbuf, vk::Image x, vk::Image
         if (srgb != vk::Format::eUndefined) {
             scene.decoded = Check<"create vr ui scene srgb view">(device.createImageViewUnique({
                 .pNext = &sampled_usage,
-                .image = scene.image,
+                .image = scene.image->image,
                 .viewType = vk::ImageViewType::e2D,
                 .format = srgb,
                 .components = comps,
@@ -816,7 +826,7 @@ bool VrUiLayer::CaptureScene(const RecorderProxy& cmdbuf, vk::Image x, vk::Image
             scene.right_storage = Check<"create vr ui right scene storage view">(
                 device.createImageViewUnique({
                     .pNext = &storage_usage,
-                    .image = scene.image,
+                    .image = scene.image->image,
                     .viewType = vk::ImageViewType::e2D,
                     .format = raw,
                     .subresourceRange = range,
@@ -827,9 +837,13 @@ bool VrUiLayer::CaptureScene(const RecorderProxy& cmdbuf, vk::Image x, vk::Image
         scene.format = x_format;
         scene.components = comps;
     }
+    if (reuse) {
+        scene_valid = true;
+        return true;
+    }
     // The previous frame's eye pass, veil and check may still read or write it.
     ImageBarrier(
-        cmdbuf, scene.image, vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal,
+        cmdbuf, scene.image->image, vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal,
         vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eFragmentShader |
             vk::PipelineStageFlagBits2::eTransfer,
         vk::AccessFlagBits2::eNone, vk::PipelineStageFlagBits2::eTransfer,
@@ -853,12 +867,12 @@ bool VrUiLayer::CaptureScene(const RecorderProxy& cmdbuf, vk::Image x, vk::Image
             .dstSubresource = copy_layers,
             .dstOffsets = std::array{vk::Offset3D{}, vk::Offset3D{w, h, 1}},
         };
-        cmdbuf.blitImage(x, layout, scene.image, vk::ImageLayout::eTransferDstOptimal, blit,
+        cmdbuf.blitImage(x, layout, scene.image->image, vk::ImageLayout::eTransferDstOptimal, blit,
                          vk::Filter::eLinear);
     } else {
-        cmdbuf.copyImage(x, layout, scene.image, vk::ImageLayout::eTransferDstOptimal, region);
+        cmdbuf.copyImage(x, layout, scene.image->image, vk::ImageLayout::eTransferDstOptimal, region);
     }
-    ImageBarrier(cmdbuf, scene.image, vk::ImageLayout::eTransferDstOptimal,
+    ImageBarrier(cmdbuf, scene.image->image, vk::ImageLayout::eTransferDstOptimal,
                  vk::ImageLayout::eShaderReadOnlyOptimal, vk::PipelineStageFlagBits2::eTransfer,
                  vk::AccessFlagBits2::eTransferWrite,
                  vk::PipelineStageFlagBits2::eComputeShader |
@@ -880,7 +894,7 @@ std::array<vk::ImageView, 2> VrUiLayer::NativeSceneViews(vk::Format view_format)
     for (u32 eye = 0; eye < 2; ++eye) {
         views[eye] = Check<"create native scene view">(device.createImageViewUnique({
             .pNext = &usage,
-            .image = scene.image,
+            .image = scene.image->image,
             .viewType = vk::ImageViewType::e2D,
             .format = view_format,
             .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, eye, 1},
@@ -896,7 +910,7 @@ VrUiLayer::SceneRef VrUiLayer::Scene() const {
         return {};
     }
     return {
-        .image = scene.image,
+        .image = scene.image->image,
         .sampled = *scene.sampled,
         .storage = scene.storage ? *scene.storage : vk::ImageView{},
         .decoded = scene.decoded ? *scene.decoded : vk::ImageView{},

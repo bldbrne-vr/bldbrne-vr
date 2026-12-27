@@ -1034,14 +1034,14 @@ constexpr std::array<std::string_view, 40> AutoNames = {
 // A name box in VR: text (not a number), longer than a Chalice glyph (8 characters). Anything else
 // opens the keyboard as before. Each opening gets a random name other than the one in the box.
 static bool AutoNameBox(const OrbisImeDialogParam& p) {
-    return VR::IsEnabled() && VR::GetSettings().auto_name && p.type != OrbisImeType::Number &&
+    return VR::HasHeadset() && VR::GetSettings().auto_name && p.type != OrbisImeType::Number &&
            p.max_text_length > 8 && p.input_text_buffer != nullptr;
 }
 
 // Glyph and Network password boxes in VR (at most 8 characters) use the headset
 // keyboard. Never the name box (longer; auto_name answers it).
 static bool HeadsetKeyboardBox(const OrbisImeDialogParam& p) {
-    return VR::IsEnabled() && p.type != OrbisImeType::Number && p.max_text_length <= 8 &&
+    return VR::HasHeadset() && p.type != OrbisImeType::Number && p.max_text_length <= 8 &&
            p.input_text_buffer != nullptr;
 }
 

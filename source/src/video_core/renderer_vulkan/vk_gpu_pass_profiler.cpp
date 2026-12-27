@@ -15,6 +15,9 @@
 
 #include "common/logging/log.h"
 #include "video_core/renderer_vulkan/vk_gpu_pass_profiler.h"
+#ifdef BBVR_RENDER_STUDY
+#include "video_core/renderer_vulkan/vr_render_study.h"
+#endif
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 
@@ -44,7 +47,11 @@ constexpr u32 MaxRanked = 40;
 } // Anonymous namespace
 
 void GpuPassProfiler::Init(const Instance& instance, Scheduler& scheduler) {
+#ifdef BBVR_RENDER_STUDY
+    const char* env = "1"; // The launcher removes FAST_* variables from child processes.
+#else
     const char* env = std::getenv("FAST_GPU_PASS_PROFILE");
+#endif
     if (env == nullptr || (env[0] != '1' && env[0] != '2') || env[1] != '\0' ||
         instance_ptr.load(std::memory_order_acquire) != nullptr) {
         return;
@@ -75,12 +82,16 @@ void GpuPassProfiler::Init(const Instance& instance, Scheduler& scheduler) {
     auto* profiler =
         new GpuPassProfiler(instance, scheduler, pool, period, valid_bits, coarse, verify);
     instance_ptr.store(profiler, std::memory_order_release);
+#ifdef BBVR_RENDER_STUDY
+    LOG_INFO(Render_Vulkan, "VR study: batch census and filter timestamps enabled");
+#else
     LOG_INFO(Render_Vulkan,
              "FAST gpu passes: ready ({} slices of {} timestamps, {:.3f} ns per tick, {} valid "
              "bits, {}{}); timestamps while fast bit 38 is set (now {})",
              NumSlices, SliceQueries, period, valid_bits, coarse ? "coarse" : "full",
              verify ? ", verify" : "",
              FastRender::On(GpuPassProfile) ? "set" : "clear: add 0x4000000000 to FAST_TOGGLES");
+#endif
 }
 
 void GpuPassProfiler::Shutdown(Scheduler& scheduler) {
@@ -122,7 +133,11 @@ GpuPassProfiler::GpuPassProfiler(const Instance& instance, Scheduler& scheduler_
                                         static_cast<u8>(Group::Gap)});
     labels.emplace(FrameStartKey, GpuPassDetail::Label{"(frame start, until the first mark)",
                                                        static_cast<u8>(Group::HostPass)});
+#ifdef BBVR_RENDER_STUDY
+    was_wanted = true;
+#else
     was_wanted = FastRender::On(GpuPassProfile);
+#endif
 }
 
 bool GpuPassProfiler::Stamp(u64 key, bool call) {
@@ -178,6 +193,45 @@ void GpuPassProfiler::StampInPass(u64 key, u32 views) {
     current = key;
 }
 
+#ifdef BBVR_RENDER_STUDY
+GpuPassProfiler::FilterSpan GpuPassProfiler::BeginFilter(u64 ps, bool layers, bool indirect) {
+    const char* name = RenderStudy::Filter(ps);
+    if (!name || !scheduler.IsRendering()) {
+        return {};
+    }
+    const auto& state = scheduler.GetRenderState();
+    const u32 views = RenderStudy::QueriesPerStamp(state.probe_view_mask, layers);
+    if (!RenderStudy::FitsPair(slices[current_slice].used, SliceQueries, views)) {
+        ++overflow;
+        return {};
+    }
+    const u64 shape = u64{state.width} | u64{state.height} << 16 |
+                      u64{state.probe_view_mask} << 32 | u64{layers} << 62 | u64{indirect} << 63;
+    const u64 key = Mix(Mix(0xF117'0000'0001ull, ps), shape);
+    const FilterSpan span{current, views};
+    StampDraw(key, views, Group::Scene, [&] {
+        return fmt::format("filter {} {:08x} {}x{} {}{}", name, ps, state.width, state.height,
+                           layers ? "layers" : views > 1 ? "multiview" : "single",
+                           indirect ? " indirect" : "");
+    });
+    return span;
+}
+
+void GpuPassProfiler::EndFilter(FilterSpan span) {
+    if (span.views == 0) {
+        return;
+    }
+    // Only the bind and draw commands are between these marks. Resume the containing pass
+    // without counting a second call. The extra multiview queries carry PadKey as usual.
+    auto& slice = slices[current_slice];
+    const u32 first = slice.used;
+    StampInPass(span.resume, span.views);
+    if (slice.used > first) {
+        slice.calls[first] = 0;
+    }
+}
+
+#endif
 void GpuPassProfiler::BeginPass(const RenderState& state) {
     u64 key = std::exchange(next_pass, 0);
     if (key == 0) {
@@ -269,7 +323,11 @@ void GpuPassProfiler::EndFrame() {
     }
     Collect();
 
+#ifdef BBVR_RENDER_STUDY
+    constexpr bool wanted = true;
+#else
     const bool wanted = FastRender::On(GpuPassProfile);
+#endif
     if (wanted != was_wanted) {
         was_wanted = wanted;
         LOG_INFO(Render_Vulkan, "FAST gpu passes: {}",
@@ -468,6 +526,19 @@ void GpuPassProfiler::Report() {
         }
         std::sort(rows.begin(), rows.end(),
                   [](const Row& a, const Row& b) { return a.ms > b.ms; });
+#ifdef BBVR_RENDER_STUDY
+        // Include rare filters and very small draws even when they miss the normal top list.
+        std::string filters;
+        for (const auto& row : rows) {
+            const auto it = labels.find(row.key);
+            if (it != labels.end() && it->second.name.starts_with("filter ")) {
+                filters += fmt::format(" | {} {:.4f} ms/f {:.2f}/f", it->second.name, row.ms,
+                                       row.calls);
+            }
+        }
+        LOG_INFO(Render_Vulkan, "VR study GPU: frames={} skipped={} overflow={}{}",
+                 window_frames, window_skipped, overflow, filters.empty() ? " none" : filters);
+#endif
         std::string groups;
         for (size_t g = 0; g < group_ms.size(); ++g) {
             if (group_ms[g] > 0.0) {

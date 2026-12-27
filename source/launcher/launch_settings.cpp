@@ -5,6 +5,8 @@
 // LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR, offer your
 // changes under the same licence, and release any model trained on this file as it requires.
 #include "launch_settings.h"
+#include "game_image.h"
+#include "mods.h"
 #include "core/vr/vr_ini.h"
 #include "common/addon_content.h"
 #include <nlohmann/json.hpp>
@@ -12,6 +14,7 @@
 #include <array>
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <fstream>
 #include <sstream>
 
@@ -46,17 +49,6 @@ std::string MigrateIni(const std::string &text, const std::vector<VR::Ini::Edit>
         return text;
     edits.insert(edits.end(), choices.begin(), choices.end());
     return VR::Ini::ApplyEdits(text, edits);
-}
-
-bool BundledOldHunters(const fs::path &game) {
-    const auto map = game / "dvdroot_ps4" / "map";
-    for (const char *area : {"m34_00_00_00", "m35_00_00_00", "m36_00_00_00"}) {
-        std::error_code error;
-        if (!fs::is_directory(map / area, error) ||
-            !fs::is_regular_file(map / "MapStudio" / (std::string(area) + ".msb.dcx"), error))
-            return false;
-    }
-    return true;
 }
 
 bool SearchFinds(const std::string &needle, const std::string &text) {
@@ -200,37 +192,220 @@ std::string LaunchIni(const std::string &text, StereoPreset preset, int refresh_
 std::optional<std::string> AppVersion(const fs::path &param_sfo) {
     return Common::Addons::SfoText(param_sfo, "APP_VER");
 }
-std::string CheckGameBuild(const fs::path &eboot) {
-    // Frame-limiter code the patch file's sleep path and 1 ms tail edit (file offset = segment
-    // offset 0x28eb0 + address - 0x400000), as run_probe.py checks it.
+namespace {
+enum class LimiterCheck { Original, Unreadable, Incomplete, Patched, Unknown };
+
+LimiterCheck CheckLimiter(const fs::path& eboot) {
+    // Same five required signatures as run_probe.py. The optional replacement bytes
+    // identify known edits from bbvr_patch.xml solely to explain a rejection.
     struct Site {
         std::uint32_t address;
-        std::uint8_t bytes[6];
-        std::size_t size;
+        std::array<std::uint8_t, 6> original;
+        std::size_t length;
+        std::optional<std::array<std::uint8_t, 6>> patched;
     };
-    static constexpr Site sites[]{{0x02434ADA, {0x0f, 0x84, 0x9a, 0x00, 0x00, 0x00}, 6},
-                                  {0x02434BAC, {0xe4, 0x47, 0x8f, 0x02}, 4},
-                                  {0x02434BB6, {0xde, 0x47, 0x8f, 0x02}, 4},
-                                  {0x04D29390, {0x6f, 0x12, 0x83, 0x3a}, 4},
-                                  {0x04D29558, {0x6f, 0x12, 0x83, 0xba}, 4}};
-    std::ifstream file(eboot, std::ios::binary);
-    for (const auto &site : sites) {
-        std::uint8_t read[6]{};
-        file.seekg(std::streamoff(0x28eb0) + site.address - 0x400000);
-        file.read(reinterpret_cast<char *>(read), std::streamsize(site.size));
-        if (!file || !std::equal(read, read + site.size, site.bytes))
-            throw std::runtime_error("This game build is not supported. Bldbrne-VR needs Bloodborne "
-                                     "version 1.09 (eboot.bin unmodified).");
+    static constexpr Site sites[]{
+        {0x02434ADA, {0x0f, 0x84, 0x9a, 0x00, 0x00, 0x00}, 6, {{0xe9, 0x9b, 0x00, 0x00, 0x00, 0x90}}},
+        {0x02434BAC, {0xe4, 0x47, 0x8f, 0x02}, 4, {{0xe0, 0x47, 0x8f, 0x02}}},
+        {0x02434BB6, {0xde, 0x47, 0x8f, 0x02}, 4, {{0x9e, 0x49, 0x8f, 0x02}}},
+        {0x04D29390, {0x6f, 0x12, 0x83, 0x3a}, 4, std::nullopt},
+        {0x04D29558, {0x6f, 0x12, 0x83, 0xba}, 4, std::nullopt}};
+    GameImage image(eboot);
+    auto result = LimiterCheck::Original;
+    for (const auto& site : sites) {
+        std::array<std::uint8_t, 6> bytes{};
+        if (!image.Read(site.address, bytes.data(), site.length)) {
+            if (image.State() == GameImage::Status::Unreadable)
+                return LimiterCheck::Unreadable;
+            if (image.State() == GameImage::Status::Incomplete)
+                return LimiterCheck::Incomplete;
+            return LimiterCheck::Unknown;
+        }
+        if (bytes == site.original)
+            continue;
+        if (!site.patched || bytes != *site.patched)
+            result = LimiterCheck::Unknown;
+        else if (result == LimiterCheck::Original)
+            result = LimiterCheck::Patched;
     }
-    // Updated installations can retain 01.00 metadata or report 01.09. The executable
-    // signatures above decide build compatibility; metadata selects the launch-time patches.
-    const auto version = AppVersion(eboot.parent_path() / "sce_sys" / "param.sfo");
-    if (version != "01.00" && version != "01.09")
-        throw std::runtime_error("The executable passed Bldbrne-VR's build checks, but its game metadata "
-                                 "(APP_VER " + version.value_or("unknown") +
-                                 ") is unsupported. Select the complete Bloodborne 1.09 game folder "
-                                 "with readable 01.00 or 01.09 metadata; do not downgrade the game.");
-    return *version;
+    return result;
+}
+
+bool SupportedMetadata(const std::optional<std::string>& version) {
+    return version == "01.00" || version == "01.09";
+}
+
+// A directory hides the lower layer only for files it actually supplies.
+bool Supplies(const fs::path& file) {
+    std::error_code ec;
+    const auto status = fs::status(file, ec);
+    if (status.type() == fs::file_type::not_found || fs::is_directory(status))
+        return false;
+    if (ec || !fs::is_regular_file(status))
+        throw std::runtime_error("Cannot read a game file in an update or mods folder.");
+    return true;
+}
+// HostFsBackend tries the exact path first, then matches individual components on Linux.
+// Only look inside a mounted layer this way. The layer names themselves are case-sensitive.
+fs::path LoosePath(const fs::path& layer, const fs::path& relative) {
+    const auto direct = layer / relative;
+#ifndef _WIN32
+    if (!fs::exists(direct)) {
+        auto current = layer;
+        for (const auto& part : relative) {
+            if (fs::exists(current / part)) {
+                current /= part;
+                continue;
+            }
+            if (!fs::is_directory(current))
+                return direct;
+            const auto matches = [](unsigned char a, unsigned char b) {
+                return std::tolower(a) == std::tolower(b);
+            };
+            bool found = false;
+            for (const auto& entry : fs::directory_iterator(current)) {
+                const auto name = entry.path().filename();
+                if (std::equal(name.native().begin(), name.native().end(),
+                               part.native().begin(), part.native().end(), matches)) {
+                    current = entry.path();
+                    found = true;
+                    break;
+                }
+            }
+            if (!found)
+                return direct;
+        }
+        return current;
+    }
+#endif
+    return direct;
+}
+
+// Match MntPoints::Mount. An installed -UPDATE suppresses -patch even for missing files.
+// Stop once the caller has found everything it needs, or at an opaque archive.
+template <class Visit>
+bool VisitGameLayers(const fs::path& root, Visit visit) {
+    bool have_update = false;
+    for (const std::string_view suffix : {"-mods", "-UPDATE", "-patch", ""}) {
+        if (have_update && suffix == "-patch")
+            continue;
+        auto layer = root;
+        layer += suffix;
+        if (!fs::is_directory(layer)) {
+            layer += ".zar";
+            if (fs::is_regular_file(layer) && fs::file_size(layer) != 0)
+                return false;
+            continue;
+        }
+        if (suffix == "-UPDATE")
+            have_update = true;
+        if (visit(layer, suffix))
+            break;
+    }
+    return true;
+}
+} // namespace
+
+GameFiles ResolveGameFiles(const fs::path& selected) {
+    const auto root = Mods::GameRoot(selected);
+    const auto sfo = fs::path("sce_sys") / "param.sfo";
+    const auto base_metadata = LoosePath(root, sfo);
+    GameFiles files{{}, {}, base_metadata, {}};
+    // Managed packages can only supply dvdroot_ps4. Other layers can override either file.
+    const bool resolved = VisitGameLayers(root, [&](const fs::path& layer, std::string_view suffix) {
+        if (files.executable.empty()) {
+            const auto exe = LoosePath(layer, selected.filename());
+            if (Supplies(exe)) {
+                files.executable = exe;
+                files.source = suffix;
+            }
+        }
+        if (files.metadata.empty()) {
+            const auto meta = suffix.empty() ? base_metadata : LoosePath(layer, sfo);
+            if (Supplies(meta))
+                files.metadata = meta;
+        }
+        return !files.executable.empty() && !files.metadata.empty();
+    });
+    if (!resolved)
+        throw std::runtime_error("A .zar archive may override eboot.bin or param.sfo. "
+                                 "Extract that layer before checking the game version.");
+    // A shadowed -patch must never become the fallback, even if selected directly.
+    if (files.executable.empty())
+        files.executable = root / selected.filename();
+    if (files.metadata.empty())
+        files.metadata = base_metadata;
+    return files;
+}
+
+bool BundledOldHunters(const fs::path& game) try {
+    constexpr std::array areas{"m34_00_00_00", "m35_00_00_00", "m36_00_00_00"};
+    std::array<bool, areas.size()> folders{}, maps{};
+    bool complete = false;
+    VisitGameLayers(Mods::GameRoot(game / "eboot.bin"), [&](const fs::path& layer, std::string_view) {
+        const auto map = LoosePath(layer, "dvdroot_ps4/map");
+        if (!fs::is_directory(map))
+            return false;
+        complete = true;
+        for (std::size_t i = 0; i < areas.size(); ++i) {
+            folders[i] = folders[i] || fs::is_directory(LoosePath(map, areas[i]));
+            const auto msb = fs::path("MapStudio") / (std::string(areas[i]) + ".msb.dcx");
+            maps[i] = maps[i] || fs::is_regular_file(LoosePath(map, msb));
+            complete = complete && folders[i] && maps[i];
+        }
+        return complete;
+    });
+    return complete;
+} catch (const fs::filesystem_error&) {
+    return false; // Optional map discovery must never block launch.
+}
+
+std::string CheckGameBuild(const fs::path& selected) {
+    return CheckGameBuild(ResolveGameFiles(selected));
+}
+
+std::string CheckGameBuild(const GameFiles& files) {
+    const auto& eboot = files.executable;
+    const auto& sfo = files.metadata;
+    std::error_code ec;
+    const auto version = fs::is_regular_file(sfo, ec) ? AppVersion(sfo) : std::nullopt;
+    if (sfo != files.base_metadata && fs::is_regular_file(files.base_metadata)) {
+        const auto title = Common::Addons::SfoText(files.base_metadata, "TITLE_ID");
+        if (!title || !Common::Addons::TitleId(*title) ||
+            title != Common::Addons::SfoText(sfo, "TITLE_ID"))
+            throw std::runtime_error("The base game and its update or mods folder need matching TITLE_IDs.");
+    }
+    std::string reason, advice;
+    switch (CheckLimiter(eboot)) {
+    case LimiterCheck::Original:
+        // Updated installations can retain 01.00 metadata. Keep it for the launch-time patches.
+        if (SupportedMetadata(version))
+            return *version;
+        reason = "The executable passed, but the game metadata is missing or unsupported.";
+        advice = "Choose a complete 1.09 installation with 01.00 or 01.09 metadata.";
+        break;
+    case LimiterCheck::Unreadable:
+        reason = "Cannot read eboot.bin.";
+        advice = "Check file access and make sure the copy is available locally.";
+        break;
+    case LimiterCheck::Incomplete:
+        reason = "eboot.bin is too short for the 1.09 checks.";
+        advice = "Check that the transfer finished.";
+        break;
+    case LimiterCheck::Patched:
+        reason = "eboot.bin contains a known frame limiter patch.";
+        advice = "Use the unmodified eboot.bin from your 1.09 update.";
+        break;
+    case LimiterCheck::Unknown:
+        reason = "eboot.bin does not match the supported 1.09 executable.";
+        advice = "Check for an older or modified copy.";
+        break;
+    }
+    if (!files.source.empty())
+        reason = "Using " + files.source + "/eboot.bin. " + reason;
+    const auto size = fs::file_size(eboot, ec);
+    throw std::runtime_error(reason + " " + advice + "\nAPP_VER " + version.value_or("unknown") +
+                             " / eboot.bin " + (ec ? "size unavailable" : std::to_string(size) + " bytes"));
 }
 std::string PatchForVersion(const std::string &xml, const std::string &version) {
     if (version != "01.00" && version != "01.09")
@@ -287,10 +462,9 @@ std::string PatchIntelSfx(const std::string &xml, const fs::path &eboot, bool en
                                            0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81, 0xec,
                                            0xc8, 0x00, 0x00, 0x00};
         unsigned char actual[sizeof(expected)]{};
-        std::ifstream file(eboot, std::ios::binary);
-        file.seekg(std::streamoff(0x28eb0) + 0x02cf83e0 - 0x400000);
-        file.read(reinterpret_cast<char *>(actual), sizeof(actual));
-        if (!file || !std::equal(std::begin(expected), std::end(expected), actual))
+        GameImage image(eboot);
+        if (!image.Read(0x02cf83e0, actual, sizeof(actual)) ||
+            !std::equal(std::begin(expected), std::end(expected), actual))
             throw std::runtime_error("The Intel SFX workaround does not match this game executable. "
                                      "Use the unmodified Bloodborne 1.09 executable.");
     }

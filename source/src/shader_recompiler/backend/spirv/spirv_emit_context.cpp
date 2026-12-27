@@ -247,6 +247,13 @@ Id EmitContext::DescriptorEyeIndex() {
     }
     return NativeEyeIndex();
 }
+// Only a literal eye (the moon mask) makes a descriptor uniform. In particular,
+// the other eye computed by cross-eye lamp shadows is still a dynamic index.
+static bool LiteralEye(const EmitContext& ctx) {
+    return Sirit::ValidId(ctx.eye_override) && ctx.info.vr_moon_shadow.on &&
+           (ctx.eye_override.value == ctx.u32_zero_value.value ||
+            ctx.eye_override.value == ctx.u32_one_value.value);
+}
 Id EmitContext::NativeBufferPointer(Id type, Id buffer, Id member, Id index) {
     if (!runtime_info.native_stereo) return OpAccessChain(type, buffer, member, index);
     const char mode = ExpEyeGraphics() ? ExpEyeIndex() : '\0';
@@ -260,7 +267,22 @@ Id EmitContext::NativeBufferPointer(Id type, Id buffer, Id member, Id index) {
         std::tie(slot, index) = EyeSpecAccess(buffer, DescriptorEyeIndex(), index);
     }
     const Id ptr = OpAccessChain(type, buffer, slot, member, index);
-    if (!ExpEyeGraphics()) Decorate(ptr, spv::Decoration::NonUniform);
+    if (!ExpEyeGraphics() && !LiteralEye(*this)) Decorate(ptr, spv::Decoration::NonUniform);
+    return ptr;
+}
+Id EmitContext::NativeUniformPointer(const BufferDefinition& buffer, Id row, Id part) {
+    const auto [id, type] = buffer.Alias(PointerType::U32);
+    if (!runtime_info.native_stereo) {
+        return OpAccessChain(type, id, u32_zero_value, row, part);
+    }
+    // (The eye's descriptor as NativeBufferPointer picks it; never by stride.)
+    const char mode = ExpEyeGraphics() ? ExpEyeIndex() : '\0';
+    Id slot = u32_zero_value;
+    if (mode != '0' && mode != 'b') {
+        slot = EyeSpecAccess(id, DescriptorEyeIndex(), u32_zero_value).first;
+    }
+    const Id ptr = OpAccessChain(type, id, slot, u32_zero_value, row, part);
+    if (!ExpEyeGraphics() && !LiteralEye(*this)) Decorate(ptr, spv::Decoration::NonUniform);
     return ptr;
 }
 std::pair<Id, Id> EmitContext::EyeSpecAccess(Id buffer, Id eye, Id index) {
@@ -295,14 +317,14 @@ Id EmitContext::NativeImagePointer(Id type, Id image, Id lod) {
     Id index = mode == '0' || mode == 'i' ? u32_zero_value : DescriptorEyeIndex();
     if (Sirit::ValidId(lod)) index = OpIAdd(U32[1], OpIMul(U32[1], lod, ConstU32(2u)), index);
     const Id ptr = OpAccessChain(TypePointer(spv::StorageClass::UniformConstant, type), image, index);
-    if (!ExpEyeGraphics()) Decorate(ptr, spv::Decoration::NonUniform);
+    if (!ExpEyeGraphics() && !LiteralEye(*this)) Decorate(ptr, spv::Decoration::NonUniform);
     return ptr;
 }
 Id EmitContext::NativeNonUniform(Id resource) {
     // NonUniform does not propagate from the descriptor access chain. Decorate the
     // image/sampled image consumed by an image instruction, or the texel pointer
     // consumed by an atomic, so selecting a resource by ViewIndex is portable.
-    if (runtime_info.native_stereo && !ExpEyeGraphics()) {
+    if (runtime_info.native_stereo && !ExpEyeGraphics() && !LiteralEye(*this)) {
         Decorate(resource, spv::Decoration::NonUniform);
     }
     return resource;
@@ -322,6 +344,9 @@ void EmitContext::DefineInterfaces() {
     if (runtime_info.native_stereo) {
         AddCapability(spv::Capability::ShaderNonUniform);
         AddCapability(spv::Capability::StorageBufferArrayNonUniformIndexing);
+        if (std::ranges::any_of(info.buffers, [](const auto& b) { return b.uniform_dwords != 0; })) {
+            AddCapability(spv::Capability::UniformBufferArrayNonUniformIndexing);
+        }
         AddCapability(spv::Capability::SampledImageArrayNonUniformIndexing);
         AddCapability(spv::Capability::StorageImageArrayNonUniformIndexing);
     }
@@ -392,8 +417,8 @@ void EmitContext::DefineBufferProperties() {
         auto& buffer = buffers[i];
         const auto& desc = info.buffers[i];
         const u32 binding = buffer.binding;
-        if (buffer.buffer_type != BufferType::Guest) {
-            continue;
+        if (buffer.buffer_type != BufferType::Guest || buffer.uniform) {
+            continue; // (a uniform buffer is always bound at its first byte)
         }
 
         const u32 half = PushData::BufOffsetIndex + (binding >> 4);
@@ -1112,6 +1137,28 @@ EmitContext::BufferSpv EmitContext::DefineBuffer(bool is_written, u32 elem_shift
     return {id, pointer_type};
 };
 
+// The dwords a program reads of a buffer, in rows of four (the layout every uniform buffer takes).
+EmitContext::BufferSpv EmitContext::DefineUniformBuffer(u32 dwords) {
+    const Id rows_type{TypeArray(U32[4], ConstU32((dwords + 3) / 4))};
+    const Id struct_type{TypeStruct(rows_type)};
+    if (std::ranges::find(buf_type_ids, rows_type.value, &Id::value) == buf_type_ids.end()) {
+        Decorate(rows_type, spv::Decoration::ArrayStride, 16);
+        Decorate(struct_type, spv::Decoration::Block);
+        MemberName(struct_type, 0, "data");
+        MemberDecorate(struct_type, 0, spv::Decoration::Offset, 0U);
+        buf_type_ids.push_back(rows_type);
+    }
+    constexpr auto storage_class = spv::StorageClass::Uniform;
+    const Id block_type{runtime_info.native_stereo ? TypeArray(struct_type, ConstU32(2u))
+                                                   : struct_type};
+    const Id id{AddGlobalVariable(TypePointer(storage_class, block_type), storage_class)};
+    Decorate(id, spv::Decoration::Binding, binding.unified);
+    Decorate(id, spv::Decoration::DescriptorSet, 0U);
+    Name(id, fmt::format("cbuf_{}", binding.buffer));
+    interfaces.push_back(id);
+    return {id, TypePointer(storage_class, U32[1])};
+}
+
 void EmitContext::DefineBuffers() {
     for (const auto& desc : info.buffers) {
         const auto buf_sharp = desc.GetSharp(info);
@@ -1127,11 +1174,14 @@ void EmitContext::DefineBuffers() {
 
         // Define aliases depending on the shader usage.
         auto& spv_buffer = buffers.emplace_back(binding.buffer++, desc.buffer_type);
-        if (True(desc.used_types & IR::Type::U64)) {
+        if (desc.uniform_dwords != 0) {
+            spv_buffer.uniform = true;
+            spv_buffer.Alias(PointerType::U32) = DefineUniformBuffer(desc.uniform_dwords);
+        } else if (True(desc.used_types & IR::Type::U64)) {
             spv_buffer.Alias(PointerType::U64) =
                 DefineBuffer(desc.is_written, 3, desc.buffer_type, U64);
         }
-        if (True(desc.used_types & IR::Type::U32)) {
+        if (True(desc.used_types & IR::Type::U32) && !spv_buffer.uniform) {
             spv_buffer.Alias(PointerType::U32) =
                 DefineBuffer(desc.is_written, 2, desc.buffer_type, U32[1]);
         }
@@ -1159,7 +1209,7 @@ void EmitContext::DefineBuffers() {
             const u32 marker_index = static_cast<u32>(eye_spec_markers.size());
             EyeSpecMarker marker{binding.unified, Constant(U32[1], EyeSpec::Magic + binding.unified),
                                  0};
-            if (!desc.is_written && desc.buffer_type == BufferType::Guest) {
+            if (!desc.is_written && desc.buffer_type == BufferType::Guest && !spv_buffer.uniform) {
                 marker.delta = Constant(U32[1], EyeSpec::MagicDelta + binding.unified);
                 marker.size = Constant(U32[1], EyeSpec::MagicSize + binding.unified);
             }

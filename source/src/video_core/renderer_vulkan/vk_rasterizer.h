@@ -29,6 +29,7 @@
 #include "video_core/renderer_vulkan/vk_dispatch_eye_overlap.h"
 #include "video_core/renderer_vulkan/vk_layer_draws.h"
 #include "video_core/renderer_vulkan/vk_pass_merge.h"
+#include "video_core/renderer_vulkan/vk_uniform_cursor.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_recorder.h"
 #include "video_core/renderer_vulkan/vr_body_maps.h"
@@ -78,6 +79,7 @@ struct ForegroundProbe;
 struct NativeAudit;
 struct VrTemporalCapture;
 class GpuPassProfiler;
+class HiddenSceneryQueries;
 
 class Rasterizer {
 public:
@@ -152,7 +154,7 @@ public:
     // own), so a CE dump need not wait for it (bbport 0.7 RunInOrder; FAST_CE_TASK_READS=0: all).
     u64 QueueOrderedTask(void (*handler)(void*, std::span<const std::byte>), void* context,
                          std::span<const std::byte> packet, bool writes_known = false,
-                         bool reads_guest = true);
+                         bool reads_guest = true, VAddr read_at = 0, u64 read_bytes = 0);
     void GuardDeferredConstantWrite(VAddr address, u64 bytes);
     void GuardConstantWrite(VAddr address, u64 bytes, u64 ticket);
     /// FAST bit 16 (bbport WaitForPendingReads): before a CE DumpConstRam, wait only for
@@ -203,6 +205,10 @@ public:
     /// The guest's SubmitDone flush: Flush(), except that FAST bit 56 skips a submission with
     /// nothing in it (Scheduler::FlushFrameEnd).
     void FlushFrameEnd();
+
+    /// A reading of the GPU's pixel counter, about to be written for the game (an ordered task:
+    /// the recording thread, in order with the draws). Skip hidden scenery: vk_hidden_scenery.h.
+    void NotePixelCounter(VAddr address, u64 reading);
     /// Liverpool's flush at the end of a guest submission (the GPU-idle task, the last
     /// retirement): true when B may keep it until the next cut or the pipe runs empty (A/B 3).
     bool DeferGuestFlush();
@@ -217,6 +223,7 @@ public:
     // rasterizer captures the scene colour and depth into it at the game's composite draw.
     void SetVrStereoWarp(VrStereoWarp* warp) {
         vr_warp = warp;
+        vr_draws |= warp != nullptr;
     }
     // PrepareFrame: this frame's composite target (scene + HUD by now), if still the same image,
     // and how its true colour components are read (the colour buffer's component swap).
@@ -313,13 +320,45 @@ private:
     u64 resource_prepare_hits{}, resource_prepare_fallbacks{}, resource_prepare_verified{};
     // Read by A and B for every draw; written only when created or toggled.
     alignas(64) std::unique_ptr<ConstantRing> constant_ring;
+    ConstantRing* consumed_ring{}; // stage B's: the ring in video memory once a packet used it
     std::unique_ptr<DrawPacket> draw_packet;
     std::unique_ptr<DrawPacket> recording_packet;
     std::unique_ptr<DrawPipe> draw_pipe;
     // Eye adaptation's state (shader_recompiler/ir/passes/cinematic_look.h): a small buffer the
     // tone map reads and writes every frame, made at its first bind, zeroed (not yet valid).
     std::unique_ptr<VideoCore::Buffer> vr_adapt_buffer;
+    // Copies of constants that the card wrote at a place no uniform buffer may start at
+    // (UniformFromGpu), and which of them still hold what they were copied from.
+    struct UniformRing {
+        struct Known {
+            VAddr address{};             // the game's table: where, how long, how much is copied
+            u64 have{}, bytes{}, draw{}; // ... and the last draw that asked for it
+            u64 global{}, twins{};       // Perf::GlobalSeq, NativeStereo::BufferGeneration then
+            bool kept{};
+            u64 at{}, end{};
+        };
+        std::unique_ptr<VideoCore::Buffer> buffer;
+        UniformCursor cursor;
+        // Allocated only for a draw needing more than one backing. Keep descriptors
+        // and their stereo twins alive across recording and subsequent submissions.
+        std::vector<std::unique_ptr<VideoCore::Buffer>> spare;
+        VideoCore::ActiveSlots<VideoCore::BufferCache::WatchedTables> occupied;
+        std::array<Known, VideoCore::BufferCache::WatchedTables> known{};
+        u64 stops{}, copied{}, reused{};
+    } uniform_ring;
+    // The bytes behind an image that a copy of its whole memory takes along (IsComputeImageCopy):
+    // where they were last copied from and to, for TailUnchanged.
+    struct CopiedTail {
+        VAddr src{}, dst{};
+        u64 bytes{}, src_buffer{}, dst_buffer{}, global{}, twins{};
+        bool kept{};
+    };
+    std::array<CopiedTail, VideoCore::BufferCache::WatchedTails / 2> copied_tails{};
+    u64 tails_copied{}, tails_kept{};
     std::atomic<DrawPipe*> published_pipe{nullptr};
+    // The hunter's own draws have the first person's rules (his head hidden, his body cut away):
+    // with the headset's warp, or on the flat screen in first person. PrepareVrDraw and after.
+    bool vr_draws{};
     VrStereoWarp* vr_warp{}; // SetVrStereoWarp; PrepareVrDraw (A) and DrawRecord (B) read it
     bool worker_active{};
     alignas(64) FastRender::ConstantWriteGuard constant_writes; // A-only, as is all down to `ce`
@@ -1010,6 +1049,8 @@ private:
     } vr_light_tiles{};
     Shader::VrPushData vr_push{};
     void VrNativeDrawValues(const GraphicsPipeline* pipeline, const VR::CameraRecord& record);
+    // ... of them the raised brickwork's and the stone detail (the flat screen pushes only these).
+    void VrBumpDrawValues(const GraphicsPipeline* pipeline);
     bool PrepareVrDraw(const GraphicsPipeline*& pipeline, bool indexed, bool indirect, u32 offset);
     const GraphicsPipeline* ReselectVrCut(const GraphicsPipeline* pipeline);
     // FAST_CPU_VIEW_PREDICT (PipelineCache::GetDrawPipeline), the recording thread in native
@@ -1133,6 +1174,14 @@ private:
                             DynamicState* deferred = nullptr) const;
     struct DynSkip; // Recording-owner only: memo of the Update*State results (bit 29).
     std::unique_ptr<DynSkip> dyn_skip;
+    struct PassHold; // Recording-owner only: the pass of the draw before (VR_PASS_HOLD).
+    std::unique_ptr<PassHold> pass_hold;
+    [[nodiscard]] bool PassGoesOn() const;
+    [[nodiscard]] bool PassHeld(const GraphicsPipeline* pipeline);
+    void HoldTargets();
+    [[nodiscard]] bool PassStillHeld();
+    void KeepPass(const GraphicsPipeline* pipeline);
+    RenderState VerifyHeldPass(const GraphicsPipeline* pipeline);
     void UpdateViewportScissorState(const GraphicsPipeline* pipeline,
                                     std::array<float, 2> jitter) const;
     void UpdateDepthStencilState() const;
@@ -1148,6 +1197,15 @@ private:
     void AssertRecordingOwner() const;
     bool FilterDraw();
 
+    /// Whether `dst` still holds the `bytes` that TailCopied saw copied there from `src`.
+    [[nodiscard]] bool TailUnchanged(VAddr src, VAddr dst, u64 bytes);
+    void TailCopied(VAddr src, VAddr dst, u64 bytes);
+    /// The first `need` bytes of a buffer whose `have` bytes the CPU knows (`bytes`, or the guest
+    /// memory at `address`), at a place a uniform buffer may start at; zeros past its end.
+    vk::DescriptorBufferInfo UniformFromCpu(const u8* bytes, VAddr address, u64 have, u32 need);
+    /// The same of a buffer the card wrote.
+    vk::DescriptorBufferInfo UniformFromGpu(const VideoCore::Buffer& source, VAddr address, u64 have,
+                                            u32 need);
     void BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
                      const GraphicsPipeline* stereo_pipeline);
     // BindTextures' parts shared by the full path and the bind memo's path (perf_bind_memo).
@@ -1426,6 +1484,11 @@ private:
     // encoded on fast:StageB2 (SplitEncode).
     struct SplitDrawJob;
     std::unique_ptr<SplitDrawJob[]> split_jobs;
+    // Skip hidden scenery (vr.ini skip_hidden): the occlusion queries, and whether a draw is the
+    // game's box round a group of its scenery whose answer holds for both eyes.
+    std::unique_ptr<HiddenSceneryQueries> hidden_scenery;
+    bool VrSceneryBox(const GraphicsPipeline* pipeline, const RenderState& state,
+                      const DynamicState& dynamic) const;
     static void SplitEncode(void* context, u32 slot);
     Pipeline::BufferBarriers buffer_barriers;
     Shader::PushData push_data;

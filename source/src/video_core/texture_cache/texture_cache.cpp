@@ -21,6 +21,7 @@
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/fast_render.h"
 #include "video_core/page_manager.h"
+#include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/download_log.h"
@@ -968,6 +969,24 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
     return image.FindView(desc.view_info, false);
 }
 
+// Tiled stencil images can include padding beyond the visible rows.
+static bool MatchesStencilLayout(const ImageInfo& info, const ImageInfo& depth) {
+    return info.type == depth.type && info.size == depth.size && info.pitch == depth.pitch &&
+           info.num_samples == depth.num_samples && info.resources.levels == 1 &&
+           info.resources.layers <= depth.resources.layers && info.guest_size >= depth.stencil_size;
+}
+
+bool TextureCache::IsStencilView(const ImageDesc& request, const ImageInfo& stencil,
+                                 const ImageInfo& depth) {
+    const auto& view = request.view_info;
+    return request.type == BindingType::Texture &&
+           Vulkan::LiverpoolToVK::IsFormatStencilCompatible(view.format) &&
+           request.info.guest_address == stencil.guest_address &&
+           MatchesStencilLayout(request.info, depth) && view.range.base.level == 0 &&
+           view.range.extent.levels == 1 && view.range.base.layer < depth.resources.layers &&
+           view.range.extent.layers <= depth.resources.layers - view.range.base.layer;
+}
+
 ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc) {
     Image& image = slot_images[image_id];
     image.flags |= ImageFlagBits::GpuModified;
@@ -988,14 +1007,31 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
     }
 
     // If there is a stencil attachment, link depth and stencil.
-    if (desc.info.stencil_addr != 0) {
+    if (desc.info.props.has_stencil && desc.info.stencil_addr != 0 &&
+        (image.aspect_mask & vk::ImageAspectFlagBits::eStencil)) {
         ImageId stencil_id{};
+        ImageId placeholder{};
         ForEachImageInRegion(desc.info.stencil_addr, desc.info.stencil_size,
                              [&](ImageId image_id, Image& image) {
-                                 if (image.info.guest_address == desc.info.stencil_addr) {
+                                 const auto& info = image.info;
+                                 if (info.guest_address != desc.info.stencil_addr) {
+                                     return;
+                                 }
+                                 if (info.pixel_format == vk::Format::eUndefined) {
+                                     if (info.size == desc.info.size &&
+                                         info.guest_size == desc.info.stencil_size) {
+                                         placeholder = image_id;
+                                     }
+                                 } else if (Vulkan::LiverpoolToVK::IsFormatStencilCompatible(
+                                                info.pixel_format) &&
+                                            image.CanAliasStencil() &&
+                                            MatchesStencilLayout(info, desc.info)) {
                                      stencil_id = image_id;
                                  }
                              });
+        if (!stencil_id) {
+            stencil_id = placeholder;
+        }
         if (!stencil_id) {
             std::scoped_lock lock{mutex};
             ImageInfo info{};

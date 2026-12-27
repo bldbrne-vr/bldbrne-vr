@@ -22,6 +22,19 @@ from tkinter import filedialog, messagebox
 import perf_scan
 
 
+def game_error_details(folder, error, prepare):
+    # Same on-demand limit as the Windows Play panel. Never read a pipe or device.
+    digest = "unavailable"
+    try:
+        game = Path(folder).expanduser().resolve()
+        exe = Path(prepare(dict(action="game-executable", game=str(game))))
+        if exe.is_file() and exe.stat().st_size <= 256 * 1024 * 1024:
+            digest = perf_scan.digest(exe)
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return f"{error}\nGame eboot.bin SHA-256 {digest}"
+
+
 @contextmanager
 def stopped(data):
     with (data / "play.lock").open("a") as lock:
@@ -141,6 +154,8 @@ class NativePages:
             choice=perf_scan.suggestion(summary,hw,rows)
             self.state["report_data"]=dict(folder=str(self.files[index]),rows=rows,
                 picture=hw.get("identity",{}).get("picture",[]),hz=summary["target_hz"],
+                frame_hooks=hw.get("identity",{}).get("frame_hooks",True),
+                views=hw.get("identity",{}).get("views","auto"),sfx=hw.get("identity",{}).get("sfx",True),
                 chosen=choice["id"] if choice else None,cancelled=bool(summary.get("cancelled")),
                 time_limited=summary.get("time_limited",False))
             if choice: self.state["applied"]=self.preview(choice,summary["target_hz"])["in_use"]
@@ -150,6 +165,7 @@ class NativePages:
     def preview(self,choice,hz):
         opt=self.values()
         return self.host.prepare(dict(action="scan-preview",ini=self.state["ini"],graphics=choice["graphics"],
+            light_foveation=choice.get("light_foveation", False),
             native=choice["native"],focus=choice["focus"],hz=hz, before_hz=opt["hz"],before_stereo=opt["stereo"]))
 
     def sync(self):
@@ -281,6 +297,11 @@ class NativePages:
         elif action=="scan": self.scan(data)
         elif action=="apply": self.apply()
         elif action=="mod": self.mod(data)
+        elif action=="copy-game-error":
+            text = game_error_details(data["game"], data["error"], self.host.prepare)
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            messagebox.showinfo("Game folder", "Game folder error details copied.", parent=self.root)
         elif action=="browse": self.actions["browse"](data)
         else: self.actions[action]()
 
@@ -351,13 +372,14 @@ class NativePages:
         def work():
             with stopped(self.host.DATA):
                 current=self.host.headset()
-                if not perf_scan.same_setup({"headset":current},{"headset":h}):
-                    raise ValueError("Headset or refresh rate changed. Detect it again before running the scan.")
-                return perf_scan.run(self.host.PACKAGE,self.host.DATA,opts,current,self.host.prepare,
-                                     self.cancel.is_set,self.messages.put,config["thorough"])
+                perf_scan.check_rescan(h, current)
+                result = perf_scan.run(self.host.PACKAGE,self.host.DATA,opts,current,self.host.prepare,
+                                       self.cancel.is_set,self.messages.put,config["thorough"])
+                return current, result[0]
         def done(result):
+            self.state["detected"], folder = result
             self.state["progress"]="Scan cancelled." if self.cancel.is_set() else "Scan complete."
-            self.refresh(selected=result[0])
+            self.refresh(selected=folder)
         self.state["progress"]="Preparing benchmark…"
         self.async_job("scanning",work,done)
 
@@ -376,7 +398,8 @@ class NativePages:
             identity = perf_scan.identity(self.host.PACKAGE, self.host.DATA, values, h,
                                           self.host.hardware(dict(action="hardware"), h), original,
                                           self.host.prepare)
-            return perf_scan.same_setup(identity,hw["identity"])
+            return perf_scan.same_setup(identity, hw["identity"], self.host.prepare,
+                                        choice.get("light_foveation", False))
         def done(matches):
             if not matches: raise ValueError("GPU, headset, game or graphics settings changed. Run a new scan.")
             with stopped(self.host.DATA):

@@ -66,7 +66,8 @@ void EmitSetMaskLaneVariable(EmitContext& ctx);
 void EmitGetMaskLaneVariable(EmitContext& ctx);
 void EmitSetScc(EmitContext& ctx);
 Id EmitReadConst(EmitContext& ctx, IR::Inst* inst, Id addr, Id offset);
-Id EmitReadConstBuffer(EmitContext& ctx, u32 handle, Id index);
+Id EmitReadConstBuffer(EmitContext& ctx, u32 handle, const IR::Value& index);
+Id ReadBufferDword(EmitContext& ctx, u32 handle, Id index); // the same, for our own effects
 Id EmitVrMoonShadow(EmitContext& ctx, Id ndc, Id uv, Id depth);
 Id EmitVrReflection(EmitContext& ctx, Id ndc, Id uv, Id depth);
 Id EmitVrReflectionUpsample(EmitContext& ctx, Id bilinear, Id uv, Id depth, Id lod);

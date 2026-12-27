@@ -71,8 +71,22 @@ Id EmitReadConst(EmitContext& ctx, IR::Inst* inst, Id addr, Id offset) {
     }
 }
 
-Id EmitReadConstBuffer(EmitContext& ctx, u32 handle, Id index) {
+Id EmitReadConstBuffer(EmitContext& ctx, u32 handle, const IR::Value& index) {
+    if (const auto& buffer = ctx.buffers[handle]; buffer.uniform && index.IsImmediate()) {
+        const u32 dword = index.U32();
+        return ctx.OpLoad(ctx.U32[1], ctx.NativeUniformPointer(buffer, ctx.ConstU32(dword / 4),
+                                                               ctx.ConstU32(dword % 4)));
+    }
+    return ReadBufferDword(ctx, handle, ctx.Def(index));
+}
+
+Id ReadBufferDword(EmitContext& ctx, u32 handle, Id index) {
     const auto& buffer = ctx.buffers[handle];
+    if (buffer.uniform) { // (never asked for: uniform_constants_pass.cpp leaves such buffers alone)
+        const Id row = ctx.OpShiftRightLogical(ctx.U32[1], index, ctx.ConstU32(2u));
+        const Id part = ctx.OpBitwiseAnd(ctx.U32[1], index, ctx.ConstU32(3u));
+        return ctx.OpLoad(ctx.U32[1], ctx.NativeUniformPointer(buffer, row, part));
+    }
     if (const Id offset = buffer.Offset(PointerSize::B32); Sirit::ValidId(offset)) {
         index = ctx.OpIAdd(ctx.U32[1], index, offset);
     }

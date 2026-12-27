@@ -479,17 +479,77 @@ struct HpPolicy {
     bool operator==(const HpPolicy&) const = default;
 };
 constexpr HpPolicy PresetHp(DifficultyPolicy policy) {
-    return {static_cast<std::uint16_t>(policy.boss_hp * policy.guests),
-            static_cast<std::uint16_t>(policy.enemy_hp * policy.guests),
-            policy.preset != Difficulty::Custom};
+    return {static_cast<std::uint16_t>(policy.boss_hp), static_cast<std::uint16_t>(policy.enemy_hp),
+            policy.guests != 0};
 }
+// Guests report whether they hear everyone. Only the host decides that everyone agreed,
+// then repeats the decision even if a guest-to-guest link goes quiet. A guest that missed
+// the last vote can therefore catch up without waiting for that link to return.
+// With an older build among them it stays off for everyone, and the game does what it does by itself.
+struct ClassicParty {
+    enum class Owner { Local, Silent, Pending, Confirmed };
+    static constexpr std::int64_t DoubtNs = 3'000'000'000; // (a load silences the hellos one by one)
+    std::uint64_t room{};
+    std::int64_t doubt{}, last_join{};
+    std::uint16_t host_member{};
+    // connected: the members a link is up to; speaking: those whose hello is fresh; able: those of
+    // them who know the same Classic rule. joined stays fixed across port changes.
+    // agreeing: those of them who hear everyone (StaggerHello::all).
+    // The room's partners as this counts them: a fourth one is the held seat of a guest who is back.
+    static constexpr std::size_t Members(std::size_t partners) {
+        return partners == MaxGuests + 1 ? MaxGuests : partners;
+    }
+    // We hear everyone, and each knows the rule: our own word to them.
+    static constexpr bool Hears(std::size_t members, int connected, int able) {
+        return members >= 1 && members <= MaxGuests && connected == static_cast<int>(members) &&
+               able == connected;
+    }
+    // The guests it is agreed for, 0: it is not. (No link at all, as in our own load: not now, but the
+    // agreement stays.)
+    unsigned Select(std::int64_t now, std::uint64_t active_room, std::size_t members, int connected,
+                    int speaking, int able, int agreeing, std::int64_t joined, Owner owner = Owner::Local,
+                    std::uint16_t host = 0) {
+        if (!active_room || members < 1 || members > MaxGuests) {
+            *this = {};
+            return 0;
+        }
+        if (room != active_room || last_join != joined || host_member != host) {
+            *this = {};
+        }
+        if ((owner == Owner::Confirmed && able > 0 && connected > 0) ||
+            (owner == Owner::Local && Hears(members, connected, able) && agreeing == connected)) {
+            room = active_room;
+            last_join = joined;
+            host_member = host;
+        }
+        // Allow the host to finish loading, but do not retain a withdrawn decision.
+        if (owner != Owner::Pending && (owner == Owner::Confirmed || speaking <= able)) {
+            doubt = 0;
+        } else if (!doubt) {
+            doubt = now;
+        } else if (now - doubt >= DoubtNs) {
+            room = 0;
+        }
+        return room && connected > 0 ? static_cast<unsigned>(members) : 0;
+    }
+};
 // Only the owner multiplies the settings. The v1 hello carries final bonuses,
 // including for older guests, whose decoders reject anything above +300%.
 inline constexpr std::uint16_t MaxHpBonus = 300;
+// Only the preset name travels (DifficultyHello). The wider bonuses are local to HpRate.
+inline constexpr unsigned HpBonusBits = 10;
+inline constexpr std::uint16_t MaxPresetBonus = (1u << HpBonusBits) - 1;
+static_assert([] {
+    for (const auto& scale : party_scales)
+        for (unsigned i = 0; i < MaxGuests; ++i)
+            if (scale.boss_hp[i] > MaxPresetBonus || scale.enemy_hp[i] > MaxPresetBonus)
+                return false;
+    return true;
+}(), "Co-op HP bonuses must fit the HpRate fields");
 inline HpPolicy PartyHp(HpPolicy settings, std::size_t confirmed_guests, bool per_guest) {
     // Keep the flat settings in a disabled hello. Sending zero during a reconnect
     // would make guests treat a temporary loss of agreement as an explicit opt-out.
-    if (!per_guest || confirmed_guests != 2)
+    if (!per_guest || confirmed_guests < 2 || confirmed_guests > MaxGuests)
         return settings;
     const auto total = [confirmed_guests](std::uint16_t pct) {
         return static_cast<std::uint16_t>(std::min<std::size_t>(MaxHpBonus, pct * confirmed_guests));
@@ -533,7 +593,7 @@ struct HpReconnectGrace {
         return room && applied.normalize_native ? PolicyFor(preset, static_cast<unsigned>(confirmed_count))
                                                 : DifficultyPolicy{};
     }
-    std::uint64_t preset_trio{};
+    std::uint64_t preset_group{}; // the room where a preset with two guests or more was agreed
     std::int64_t fallback_after{};
     std::size_t confirmed_count{};
     std::array<std::uint64_t, 8> confirmed{};
@@ -566,11 +626,14 @@ struct HpReconnectGrace {
         }
         if (active_room && agreed && (agreed->boss || agreed->enemy) &&
             !peers.empty() && peers.size() == members && members <= confirmed.size()) {
-            // When a reserved seat finally expires, the survivor's older
-            // hello can precede the two-player preset by one or two ticks.
-            // Stay native during that gap. Never reuse the three-player HP.
-            if (fallback && preset_trio == active_room && members == 1 &&
-                (peers[0] == confirmed[0] || peers[0] == confirmed[1])) {
+            // When a reserved seat finally expires, the survivors' older
+            // hellos can precede the smaller party's preset by one or two ticks.
+            // Stay native during that gap. Never reuse the larger party's HP.
+            if (fallback && preset_group == active_room && members < confirmed_count &&
+                std::all_of(peers.begin(), peers.end(), [this](auto id) {
+                    const auto end = confirmed.begin() + confirmed_count;
+                    return std::find(confirmed.begin(), end, id) != end;
+                })) {
                 if (!fallback_after)
                     fallback_after = now + 1'500'000'000;
                 if (now < fallback_after) {
@@ -578,7 +641,7 @@ struct HpReconnectGrace {
                     return nullptr;
                 }
             }
-            preset_trio = agreed->normalize_native && members == 2 ? active_room : 0;
+            preset_group = agreed->normalize_native && members >= 2 ? active_room : 0;
             fallback_after = 0;
             room = active_room;
             revision = authority_revision;
@@ -626,24 +689,34 @@ inline bool DecodeHello(const std::uint8_t* b, std::size_t size, SessionHello& h
     return true;
 }
 
-// Keep the v1 health hello byte-for-byte compatible. Older builds ignore this
-// separate, room-scoped capability rather than rejecting our HP settings.
+// "I know Classic's numbers", for this room and party size. The v1 health hello stays byte-for-byte
+// compatible: older builds ignore this separate packet rather than rejecting our HP settings.
 struct StaggerHello {
     std::uint64_t room{};
     std::uint8_t guests{};
+    bool all{}; // guest: hears every partner. Host: the whole party agreed.
+    bool owner{}; // Do not mistake a guest's old vote for a decision after a host change.
 
+    // It stands for Classic's numbers (party_scales): change it with them, so neither build mistakes
+    // the other for a compatible peer. BH2 (0.9.9) had none, BH9 only one for three guests, BH10
+    // (one day of builds) no `all`. A BH11 host said only that it heard everyone.
+    // BH12 used the previous three- and four-hunter Classic values.
+    static constexpr std::uint8_t Version = 13, All = 0x80, Host = 0x40;
     auto Encode() const {
-        std::array<std::uint8_t, 12> wire{'B', 'H', 2, guests};
+        const auto flags = static_cast<std::uint8_t>(guests | (all ? All : 0) | (owner ? Host : 0));
+        std::array<std::uint8_t, 12> wire{'B', 'H', Version, flags};
         for (unsigned i = 0; i < 8; ++i)
             wire[4 + i] = static_cast<std::uint8_t>(room >> (8 * i));
         return wire;
     }
 
     static StaggerHello Decode(const std::uint8_t* data, std::size_t size) {
-        if (!data || size != 12 || data[0] != 'B' || data[1] != 'H' || data[2] != 2 ||
-            data[3] < 1 || data[3] > 2)
+        if (!data || size != 12 || data[0] != 'B' || data[1] != 'H' || data[2] != Version)
             return {};
-        StaggerHello h{0, data[3]};
+        StaggerHello h{0, static_cast<std::uint8_t>(data[3] & ~(All | Host)),
+                       (data[3] & All) != 0, (data[3] & Host) != 0};
+        if (h.guests < 1 || h.guests > MaxGuests)
+            return {};
         for (unsigned i = 0; i < 8; ++i)
             h.room |= std::uint64_t{data[4 + i]} << (8 * i);
         return h;
@@ -656,14 +729,7 @@ struct StaggerHello {
     }
 };
 
-inline unsigned StaggerGuests(const HpPolicy* policy, std::size_t guests, int confirmed) {
-    if (!policy || (!policy->boss && !policy->enemy) || guests < 1 || guests > 2 ||
-        confirmed != static_cast<int>(guests))
-        return 0;
-    return static_cast<unsigned>(guests);
-}
-
-// BH4 defines the exact PolicyFor table. Change its version when changing those
+// This packet's version stands for the exact PolicyFor table. Change it when changing those
 // numbers. BH1 remains the owner's legacy policy throughout negotiation.
 enum class DifficultyStep : std::uint8_t { Propose, Accept, Confirm };
 struct DifficultyHello {
@@ -672,7 +738,12 @@ struct DifficultyHello {
     // BH5 adjusted only Gascoigne's steering and had no damage reports.
     // BH6 used lower boss stagger bonuses (25/40/55 percent per guest).
     // BH7 used 30/45/60 percent boss stagger resistance per guest.
-    static constexpr std::uint8_t Version = 8;
+    // BH8 (0.9.9) had weaker enemies for every party, weaker bosses for two guests and no numbers for three.
+    // BH9 used the previous three- and four-hunter presets. BH10 through BH13 are Classic.
+    // BH14 had the same health but lower Hard and Nightmare stagger resistance.
+    // BH15 had lower Normal stagger resistance for three and four hunters.
+    // BH16 had lower health, stagger resistance and limb HP for three and four hunters.
+    static constexpr std::uint8_t Version = 17;
     std::uint64_t room{};
     std::uint8_t guests{};
     Difficulty preset{};
@@ -690,7 +761,7 @@ struct DifficultyHello {
     }
     static DifficultyHello Decode(const std::uint8_t* b, std::size_t size) {
         if (!b || size != 15 || b[0] != 'B' || b[1] != 'H' || b[2] != Version ||
-            b[3] < 1 || b[3] > 2 || !b[12] || b[12] > 3 || b[13] > 2)
+            b[3] < 1 || b[3] > MaxGuests || !b[12] || b[12] > 3 || b[13] > 2)
             return {};
         DifficultyHello h{0, b[3], ParseDifficulty(b[12]), static_cast<DifficultyStep>(b[13]), b[14]};
         for (unsigned i = 0; i < 8; ++i)
@@ -719,9 +790,9 @@ struct DifficultyVotes {
     DifficultyHello Reply(std::uint64_t room, std::size_t count, bool owner, bool ready,
                           Difficulty local, bool damage_hook, std::uint8_t seq) const {
         const auto preset = owner ? local : host.preset;
-        if (!ready || !room || count < 1 || count > 2 || preset == Difficulty::Custom ||
+        if (!ready || !room || count < 1 || count > MaxGuests || preset == Difficulty::Custom ||
             (!owner && (host.room != room || host.guests != count)) ||
-            (!damage_hook && preset != Difficulty::Normal))
+            (!damage_hook && PolicyFor(preset, static_cast<unsigned>(count)).RaisesDamage()))
             return {};
         const auto step = !owner ? DifficultyStep::Accept :
                           accepts[static_cast<unsigned>(preset)] == count ? DifficultyStep::Confirm :

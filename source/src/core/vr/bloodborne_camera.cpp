@@ -77,6 +77,7 @@
 #include "core/vr/camera_shake.h"
 #include "core/vr/hook_util.h"
 #include "core/vr/bloodborne_movie.h"
+#include "core/vr/bloodborne_occlusion.h"
 #include "core/vr/bloodborne_render_jobs.h"
 #include "core/vr/bloodborne_visceral_stage.h"
 #include "core/vr/visceral_stage.h"
@@ -1062,7 +1063,9 @@ void PS4_SYSV_ABI RenderCameraHook(u8* field_camera, u8* /*saved_ymm*/, u8* rend
     }
 
     VR::CameraOverride result{};
-    if (mode == 1 || mode == 2) {
+    // The Monocular on the flat screen is the game's own: its zoom and its right stick.
+    const bool aim_mode = mode == 1 || mode == 2;
+    if (aim_mode && !VR::FlatFirstPerson()) {
         // Aim camera (first-person mods): the game steers it; read its heading.
         u8* aim = nullptr;
         std::memcpy(&aim, manager + OffsetManagerAimCam, sizeof(aim));
@@ -1082,11 +1085,11 @@ void PS4_SYSV_ABI RenderCameraHook(u8* field_camera, u8* /*saved_ymm*/, u8* rend
         const float yaw = std::atan2(f[0], f[2]);
         const float pitch = std::asin(std::clamp(-f[1], -1.0f, 1.0f));
         result = VR::OnCameraTick(pitch, yaw, fov, false, true, aspect, true, anchor_ptr);
-    } else if (follow) {
+    } else if (follow && !aim_mode) {
         result = VR::OnCameraTick(g_follow_pitch, g_follow_yaw, g_follow_fov, g_follow_lock, false,
                                   aspect, true, anchor_ptr);
     } else {
-        GameFrame(render, "a scripted camera");
+        GameFrame(render, aim_mode ? "the Monocular" : "a scripted camera");
         grab_position.Reset();
         throw_camera.Reset();
         BodyRenderTick(nullptr, nullptr, false);
@@ -1752,6 +1755,8 @@ void OnEbootLoaded(VAddr base, u64 size) {
         GpuMemoryEbootLoaded(base, size);
         RenderJobsEbootLoaded(base, size); // failed/cancelled render jobs must not exhaust the pool
         Movie::Install(base, size); // prerecorded movie draws and close share GX state
+        if (VR::GraphicsOn())
+            Occlusion::Install(base, size); // skip_hidden: the game's check of its hidden scenery
         FrameRateEbootLoaded(base, size); // frame_hooks: the frame rate by hooks, VR or not
         PrepareHeldEffects(base, size); // VR: the effect sites, before the params (the Tonitrus)
         KosLightsEbootLoaded(); // the Kos Lights item in the game's data, VR or not (saves own it)
@@ -1818,6 +1823,8 @@ void OnEbootLoaded(VAddr base, u64 size) {
     InstallLeverProbe(base, size); // physical levers; live setting controls hand interaction
     InstallPickup(base, size); // item pickups: the pop-up without the pickup animation
     MenuEbootLoaded(base, size);
+    if (VR::FlatFirstPerson())
+        VR::Lamps::SetFlatScreen(); // (its page is the flat screen's: vk_flat_lamp.cpp)
     LampsEbootLoaded(base, size);
     RespecEbootLoaded(base, size); // the Doll's respec (doll_respec)
     SoftSave::EbootLoaded(base, size);

@@ -222,14 +222,14 @@ struct NpSignalingContext {
     s64 activate_budget_us{0};
     s64 activate_last_update_us{0};
 
-    // A quick rejoin may reuse both the name and UDP endpoint. Four slots
-    // cover two rounds of simultaneous departures in a three-player party.
+    // A quick rejoin may reuse both the name and UDP endpoint. Six slots
+    // cover two rounds of simultaneous departures in a party of four.
     struct RetiredPeer {
         OrbisNpOnlineId name{};
         u32 id{};
         s64 until_us{};
     };
-    std::array<RetiredPeer, 4> retired_peers{};
+    std::array<RetiredPeer, 6> retired_peers{};
     unsigned next_retired{};
 };
 

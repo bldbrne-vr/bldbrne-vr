@@ -66,7 +66,7 @@ enum Bit : u32 {
     BindMemoHit = 26, // bbport one-pass texture-set memo hit path.
     TargetLookupMemo = 27, // bbport FindTargetMemoized.
     PushDescBulk = 28, // bbport bulk push-descriptor encode.
-    DynStateSkip = 29, // skip unchanged dynamic state (measured no gain).
+    DynStateSkip = 29, // skip unchanged dynamic state (on since 2026-12-26: +1.3% in flat).
     ClearStateReset = 30, // bbport regs_reset instead of a full register file per ClearState.
     GraphicsPrep = 31, // bbport speculative scanner + preparation workers, cheap consumer.
     PacketPrep = 32, // workers also prepare vertex inputs and the constant list (bbport 4.4).
@@ -95,7 +95,7 @@ enum Bit : u32 {
 /// Scratchpad default adds measured borrowed packet views and the bbport ports measured faster in
 /// in-run A/B (2026-10-13): 12,16,17,23-28,30-37,39-41,43-46,53-57,59-63. 0.5.5
 /// (2026-10-24, soaked, headset-checked) adds 42 MergeScaledHud, 47 LazyReplayWake, 48
-/// IndirectNoDrain, 50 BackgroundFree and 52 PooledBuffers. 19, 29, 49, 51, 58 and the diagnostic
+/// IndirectNoDrain, 50 BackgroundFree and 52 PooledBuffers. 19, 49, 51, 58 and the diagnostic
 /// 38 stay off. 41 SmaaRecorder (vr_smaa.cpp), 43 PassContinue (vk_pass_breaks.h),
 /// 44 SmallReadSettle (buffer.h), 45 Fsr4Interleave (vr_fsr4_interleave.h) and 46 DlssDirect
 /// (vr_dlss_direct.h; on since 2026-10-23: models K and M reconstruct, images within run-to-run
@@ -110,7 +110,8 @@ constexpr u64 kDefaultMask =
     (u64{1} << GeometryPrepare) | (u64{1} << PacketViews) | (u64{1} << PendingPollLimit) |
     (u64{1} << CeTargetedWait) | (u64{1} << LockFreeDirtyQuery) | (u64{1} << SamplerMemo) |
     (u64{1} << UploadEarlyExit) | (u64{1} << StereoHandles) | (u64{1} << BindMemoHit) |
-    (u64{1} << TargetLookupMemo) | (u64{1} << PushDescBulk) | (u64{1} << ClearStateReset) |
+    (u64{1} << TargetLookupMemo) | (u64{1} << PushDescBulk) | (u64{1} << DynStateSkip) |
+    (u64{1} << ClearStateReset) |
     (u64{1} << GraphicsPrep) | (u64{1} << PacketPrep) | (u64{1} << SmallReadDirect) |
     (u64{1} << IndexBind) | (u64{1} << BindFilter) | (u64{1} << MotionFast) |
     (u64{1} << UpscalerFast) | (u64{1} << TileFromImage) | (u64{1} << AsyncPipelines) |
@@ -119,7 +120,7 @@ constexpr u64 kDefaultMask =
     (u64{1} << BackgroundFree) | (u64{1} << PooledBuffers) | (u64{1} << 53) |
     (u64{1} << 54) | (u64{1} << 55) | (u64{1} << 56) | (u64{1} << 57) | (u64{1} << 59) |
     (u64{1} << 60) | (u64{1} << 61) | (u64{1} << 62) | (u64{1} << 63);
-static_assert(kDefaultMask == 0xfbf5ffbfdfc3dbf7);
+static_assert(kDefaultMask == 0xfbf5ffbfffc3dbf7);
 static_assert((kDefaultMask & (u64{1} << CopyThreads)) == 0);
 
 inline std::atomic<u64> g_mask{kDefaultMask};

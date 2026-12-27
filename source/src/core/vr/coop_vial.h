@@ -107,18 +107,26 @@ inline bool DecodeReceipt(const u8* b, size_t size, Gift& gift, u16& removed_ms)
 }
 
 struct Pulse {
+    static constexpr s64 Duration = 1'000'000'000;
+    static constexpr s64 Step = 50'000'000;
+    static constexpr int MaxLayers = 5;
     s64 until{};
-    static constexpr s64 Duration = 650'000'000;
-    static constexpr s64 Step = 80'000'000;
-    void Start(s64 now) { until = now + Duration; }
-    // Stagger the native emitters and retire them in reverse order. Each slot
-    // stays alive continuously, including across skipped display frames.
+    bool down{};
+
+    void Start(s64 now, bool countdown_cut) {
+        down = countdown_cut;
+        until = now + Duration;
+    }
+
+    // Two sparks immediately, then stagger the remaining emitters. A prone
+    // chest is close to the floor, so a confirmed revive cut gets one more.
     int Layers(s64 now) const {
         if (now >= until || now < until - Duration)
             return 0;
         const s64 left = until - now;
         const s64 age = Duration - left;
-        return 1 + (age >= Step && left > Step) + (age >= 2 * Step && left > 2 * Step);
+        return 1 + (left > Step) + (age >= Step && left > 2 * Step) +
+               (age >= 2 * Step && left > 3 * Step) + (down && age >= 3 * Step && left > 4 * Step);
     }
 };
 

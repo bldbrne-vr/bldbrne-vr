@@ -304,18 +304,23 @@ void LightShadowPass(IR::Program& program, const RuntimeInfo& runtime_info) {
                     .buffer_type = BufferType::VrShadowMask,
                 });
             }
-            if (!runtime_info.vr_light_shadows) {
-                return;
-            }
-            // ... and the edge pass's bits (light_shadow.h EdgePass), which they read.
+            // ... and the edge pass's bits (light_shadow.h EdgePass), which they read. (Declared by
+            // every permutation since 2026-12-24, one word without the lamp shadows: with one
+            // buffer fewer, such a permutation loaded first hid the others from GetProgram, and 15
+            // lamp programs were built again in play on the second start. A draw that only declares
+            // it asks for no edge pass: Pipeline::VrFsBuffers.)
             if (LightShadow::SceneMaps::EdgePass() &&
                 std::ranges::find(info.buffers, BufferType::VrShadowEdges,
                                   &BufferResource::buffer_type) == info.buffers.end()) {
                 info.buffers.push_back({
                     .used_types = IR::Type::U32,
-                    .inline_cbuf = AmdGpu::Buffer::Placeholder(1024 * sizeof(u32)),
+                    .inline_cbuf = AmdGpu::Buffer::Placeholder(
+                        (runtime_info.vr_light_shadows ? 1024 : 1) * sizeof(u32)),
                     .buffer_type = BufferType::VrShadowEdges,
                 });
+            }
+            if (!runtime_info.vr_light_shadows) {
+                return;
             }
             // After the last of them.
             auto at = entry->Instructions().begin();

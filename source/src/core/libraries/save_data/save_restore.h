@@ -248,9 +248,30 @@ inline bool RestoreFiles(const fs::path& save, RestoreMode mode) {
                 moves.push_back({save / name, old / name});
             }
         }
-    }
-    if (save.filename().string().starts_with("sce_sdmemory") && fs::exists(save / "corrupted")) {
-        moves.push_back({save / "corrupted", old / "corrupted"});
+    } else if (mode == RestoreMode::Explicit) {
+        // Other games have no fixed slot list. Retire every live-only payload entry
+        // (including the sdmemory corruption marker) with the same rollback guarantees.
+        // Compare by identity so a Windows case alias cannot move the backup.
+        const auto reserved = [&](const fs::path& path) {
+            for (const auto* dir : {"sce_backup", "sce_backup_old", "sce_backup_tmp", RestoreWork}) {
+                if (fs::exists(save / dir) && fs::equivalent(path, save / dir)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        for (const auto& item : fs::directory_iterator(save)) {
+            const auto name = item.path().filename();
+            if (fs::exists(next / name) || reserved(item.path())) {
+                continue;
+            }
+            const auto type = item.symlink_status().type();
+            if (type != fs::file_type::regular && type != fs::file_type::directory) {
+                throw fs::filesystem_error("Unexpected live save entry", item.path(),
+                                           std::make_error_code(std::errc::invalid_argument));
+            }
+            moves.push_back({item.path(), old / name});
+        }
     }
     plan("sce_sys"); // keep the live marker until the data is installed
     for (const auto& move : moves) {

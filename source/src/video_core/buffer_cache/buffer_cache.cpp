@@ -167,10 +167,24 @@ const bool g_vertex_stream = [] {
     const char* value = std::getenv("FAST_CPU_VERTEX_STREAM");
     return !value || value[0] != '0';
 }();
-constexpr u64 VertexStreamMaxBytes = 64_KB;
+// (64 KiB until 2026-12-26: one draw a frame in Central Yharnam fetches 219 KiB. It went the cache's
+// way: 4 MiB of the game's one-time data looked through, uploaded where written and guarded, and the
+// game's next writes there faulted. All of the ~11 write faults a frame came from it.)
+// FAST_CPU_VERTEX_STREAM_KB=<n>: another limit (tests).
+const u64 VertexStreamMaxBytes = [] {
+    const char* value = std::getenv("FAST_CPU_VERTEX_STREAM_KB");
+    const int kb = value ? std::atoi(value) : 0;
+    return kb > 0 ? std::min<u64>(kb, 4096) * 1024 : 512_KB;
+}();
 // The copy starts at the range's start aligned down to this, and lands at an offset so aligned:
 // every element keeps its address's alignment modulo it, as in a cache buffer (page-aligned).
 constexpr u64 VertexStreamAlign = 256;
+
+// VR_MESH_BINDS (on unless '0'; 'v' binds as before and compares): mesh_binds.h.
+const char g_mesh_binds = [] {
+    const char* const value = std::getenv("VR_MESH_BINDS");
+    return value && (value[0] == '0' || value[0] == 'v') ? value[0] : '1';
+}();
 
 // The end of the bytes a draw fetches from the vertex buffers starting in [base, base + size):
 // each per-vertex buffer's elements [first_vertex, + vertex_count), each per-instance one's
@@ -215,6 +229,10 @@ u32 IndexVerifyPeriod() {
     return g_index_verify_period;
 }
 } // namespace
+
+u64 MeshBinds::Hash(std::span<const AmdGpu::Buffer> mesh) {
+    return XXH3_64bits(mesh.data(), mesh.size_bytes());
+}
 
 BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
                          AmdGpu::Liverpool* liverpool_, TextureCache& texture_cache_,
@@ -347,6 +365,9 @@ void BufferCache::ProcessFresh() {
             fill_dropped += fill_notes.DropInside(addr, size);
         }
         gpu_modified_ranges.Subtract(addr, size);
+        // What was copied there is the card's no more: an upload of a page at the range's edge
+        // takes the game's bytes instead.
+        known_copies.Written(addr, size);
     }
 }
 
@@ -543,6 +564,39 @@ std::vector<BufferCache::MotionSnapshot>::iterator BufferCache::MotionSnapshotBo
                             std::pair{address, size}, [](const MotionSnapshot& entry, const auto& key) {
                                 return std::pair{entry.address, entry.size} < key;
                             });
+}
+
+void BufferCache::WatchWrites(u32 slot, VAddr address, u64 size) {
+    auto& watch = watched[slot];
+    const VAddr end = address + size;
+    // Only replacing an outermost range can require a new search for the bounds.
+    const bool shrink = (watch.begin == watched_begin && (!size || address > watch.begin)) ||
+                        (watch.end == watched_end && (!size || end < watch.end));
+    watch = {.begin = address, .end = end, .written = size == 0};
+    live_watches.Set(slot, size != 0);
+    if (shrink) {
+        watched_begin = ~VAddr{0};
+        watched_end = 0;
+        live_watches.Each([&](u32 i) {
+            watched_begin = std::min(watched_begin, watched[i].begin);
+            watched_end = std::max(watched_end, watched[i].end);
+        });
+    } else if (size) {
+        watched_begin = std::min(watched_begin, address);
+        watched_end = std::max(watched_end, end);
+    }
+}
+
+void BufferCache::MarkWatched(VAddr address, u64 size) {
+    // A written slot stays dirty until rearmed. Stale outer bounds can only cause
+    // extra checks, so there is no need to tighten them on the write path.
+    live_watches.Each([&](u32 i) {
+        auto& w = watched[i];
+        if (address < w.end && address + size > w.begin) {
+            w.written = true;
+            live_watches.Set(i, false);
+        }
+    });
 }
 
 void BufferCache::MarkMotionWrite(VAddr address, u64 size) {
@@ -793,6 +847,48 @@ void BufferCache::BindVertexBuffers(
         }
     }
     if (inputs.bindings.empty()) return;
+    // A mesh whose memory changed in nothing since it was bound last goes where it went then
+    // (mesh_binds.h).
+    const bool may_remember = g_mesh_binds != '0' && !binds && g_vertex_memo &&
+                              FastRender::On(UploadEarlyExit) &&
+                              !FastRender::On(FastRender::CopyThreads) &&
+                              instance.IsVertexInputDynamicState() &&
+                              guest_buffers.size() <= MeshBinds::MostBuffers &&
+                              inputs.ranges.size() <= MeshBinds::MostRanges;
+    MeshBinds::Entry* remembered = nullptr;
+    MeshBinds::Entry fresh;
+    u64 remembered_epoch = 0;
+    if (may_remember) {
+        mesh_binds.Report();
+        remembered = &mesh_binds.At(guest_buffers);
+        if (remembered->Is(guest_buffers)) {
+            // (First what waits to be written there: it may change the marks below.)
+            for (const auto& range : remembered->Ranges()) {
+                MaterializeRetiles(range.address, range.size, RetileVertex);
+            }
+            bool same = remembered->epoch == CopyMemoEpoch();
+            for (const auto& range : remembered->Ranges()) {
+                same = same && TrackingEpoch(range.address, range.size) == range.track;
+            }
+            if (same && g_mesh_binds != 'v') {
+                std::array<vk::Buffer, MeshBinds::MostBuffers> buffers;
+                for (u32 i = 0; i < remembered->count; ++i) {
+                    buffers[i] = remembered->buffers[i];
+                }
+                for (const auto& range : remembered->Ranges()) {
+                    NoteUsed(BufferId{range.buffer});
+                }
+                scheduler.Commands().bindVertexBuffers(0, remembered->count, buffers.data(),
+                                                       remembered->offsets.data());
+                ++mesh_binds.hits;
+                return;
+            }
+            fresh.verify = same;
+        }
+        ++mesh_binds.misses;
+        fresh.count = 0;
+        remembered_epoch = CopyMemoEpoch();
+    }
     struct BufferRange {
         VAddr base_address, end_address;
         vk::Buffer vk_buffer;
@@ -877,6 +973,10 @@ void BufferCache::BindVertexBuffers(
         MaterializeRetiles(range.base_address, size, RetileVertex);
         const bool memo_range =
             vertex_memo && (size > CACHING_PAGESIZE || g_tracked_small_buffers);
+        // The mesh's epoch before its pages are found clean: a write in between moves it on, and
+        // what is remembered below is not taken again.
+        const u64 track =
+            remembered && memo_range ? TrackingEpoch(range.base_address, size) : u64{0};
         const BufferId clean_id =
             memo_range ? clean_buffer(range.base_address, static_cast<u32>(size)) : BufferId{};
         if (clean_id) {
@@ -904,6 +1004,12 @@ void BufferCache::BindVertexBuffers(
         const VAddr stream_end = !clean && fetch && g_vertex_stream && size > CACHING_PAGESIZE
                                      ? stream_end_of(range, size)
                                      : 0;
+        if (remembered && clean_id && fresh.range_count < MeshBinds::MostRanges) {
+            fresh.ranges[fresh.range_count++] = {
+                range.base_address, static_cast<u32>(size), clean_id.index, track};
+        } else {
+            fresh.changes = true;
+        }
         if (clean && !g_vertex_memo_verify) {
             if constexpr (Common::Log::Enabled) {
                 ++memo_stats.hits;
@@ -964,6 +1070,7 @@ void BufferCache::BindVertexBuffers(
         // (A streamed range's copy holds no GPU-written byte: no barrier, with bit 24 off too.)
         if (stream_end == 0 && !(queried && FastRender::On(UploadEarlyExit)) &&
             IsRegionGpuModified(range.base_address, size)) {
+            fresh.changes = true;
             if (auto barrier =
                     buffer->GetBarrier(vk::AccessFlagBits2::eVertexAttributeRead,
                                        vk::PipelineStageFlagBits2::eVertexAttributeInput)) {
@@ -1013,6 +1120,23 @@ void BufferCache::BindVertexBuffers(
     Vulkan::VertexInputs<vk::DeviceSize> host_sizes;
     Vulkan::VertexInputs<vk::DeviceSize> host_strides;
     pack(host_buffers, host_offsets, host_sizes, host_strides);
+    if (remembered) {
+        if (fresh.verify && !fresh.changes) {
+            // VR_MESH_BINDS=v: what would have been bound against what is.
+            bool equal = remembered->count == host_buffers.size();
+            for (u32 i = 0; equal && i < remembered->count; ++i) {
+                equal = remembered->buffers[i] == host_buffers[i] &&
+                        remembered->offsets[i] == host_offsets[i];
+            }
+            mesh_binds.Checked(equal);
+        }
+        if (!fresh.changes) {
+            fresh.Take(guest_buffers, host_buffers, host_offsets, remembered_epoch);
+            *remembered = fresh;
+        } else {
+            remembered->count = 0;
+        }
+    }
     const auto cmdbuf = scheduler.Commands();
     const auto num_buffers = guest_buffers.size();
     if (instance.IsVertexInputDynamicState()) {
@@ -1758,6 +1882,15 @@ void BufferCache::ReportFills() {
                               : std::string{});
 }
 
+const Buffer* BufferCache::FindExisting(VAddr addr, u64 size) {
+    const BufferId id = page_table[addr >> CACHING_PAGEBITS].buffer_id;
+    if (IsBufferInvalid(id)) {
+        return nullptr;
+    }
+    const Buffer& buffer = slot_buffers[id];
+    return buffer.IsInBounds(addr, size) ? &buffer : nullptr;
+}
+
 std::pair<Buffer*, u32> BufferCache::ObtainBuffer(VAddr device_addr, u32 size, bool is_written,
                                                   bool is_texel_buffer, BufferId buffer_id,
                                                   SmallRead* small_read) {
@@ -1918,7 +2051,7 @@ std::optional<std::pair<Buffer*, u32>> BufferCache::ObtainSmallDirect(VAddr devi
     // index read asks for no barrier on a range that is not GPU-modified and leaves the state.
     // FAST_GPU_READ_BARRIERS' "visible to every read" state is settled for a shader read too
     // (Buffer::ReadsSettled): its GetBarrier asks for nothing there, and its stage is every stage.
-    const vk::AccessFlags2 shader_read_access{vk::AccessFlagBits2::eShaderRead};
+    const vk::AccessFlags2 shader_read_access = g_shader_read_access;
     const vk::AccessFlags2 shader_write_access{vk::AccessFlagBits2::eShaderWrite};
     const bool settled =
         buffer.stage == vk::PipelineStageFlagBits2::eAllCommands &&
@@ -2899,7 +3032,7 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, VAddr device_addr, u32 size,
         // Bound for writing (a shader, a copy, a fill): written from here (a shader's writes come
         // with its draw: no memo is kept for this buffer during this draw's bindings).
         buffer.PerfNoteWriteBound();
-        NoteMotionWrite(device_addr, size);
+        NoteMotionWrite(device_addr, size, true);
     }
     if (is_texel_buffer && !is_written) {
         return SynchronizeBufferFromImage(buffer, device_addr, size);

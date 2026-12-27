@@ -45,7 +45,19 @@ struct Report {
     bool has_file_list{};
     bool bbhost_extras{};
 };
-fs::path GameRoot(const fs::path& executable);
+inline fs::path GameRoot(const fs::path& exe) {
+    auto p = fs::absolute(exe).parent_path();
+    auto name = p.filename().native();
+    for (const fs::path suffix : {"-mods", "-patch", "-UPDATE"}) {
+        if (name.size() > suffix.native().size() && name.ends_with(suffix.native())) {
+            auto base = p.parent_path() / name.substr(0, name.size() - suffix.native().size());
+            auto archive = base;
+            archive += ".zar";
+            if (fs::is_directory(base) || fs::is_regular_file(archive)) return base;
+        }
+    }
+    return p;
+}
 std::vector<Package> List(const fs::path& game);
 int EnabledCount(const fs::path& game);
 ZipPreview PreviewZip(const fs::path& zip);

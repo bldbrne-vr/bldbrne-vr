@@ -18,12 +18,172 @@ Sample Measurement(double fps, double gpu, double pressure=.5) {
 }
 Candidate Configuration(int scale, int preset=2, StereoPreset stereo=StereoPreset::Native) {
     Candidate c;c.stereo=stereo;c.graphics[1]=scale-100;
-    c.graphics[2]=stereo==StereoPreset::Native?1:0;
+    c.graphics[2]=1;
     c.graphics[3]=c.graphics[4]=preset;
-    c.id=c.graphics[2]?"upscale-1-"+std::to_string(preset)+"-"+std::to_string(scale):"base-dibr-"+std::to_string(scale);
+    c.id=(stereo==StereoPreset::Native?"upscale-1-":"dibr-1-")+std::to_string(preset)+"-"+std::to_string(scale);
     c.quality=Rank(stereo,scale,c.graphics[2],preset);
     return c;
 }
+}
+static void LongScanProviderFallbacks() {
+    const Headset headset{"large", {2500, 2500}, {2600, 2600}, 4200, 4200, 90};
+    SystemInfo pc;
+    pc.nvidia = true;
+    pc.vram = 8ull << 30;
+    std::vector<Result> history;
+    const auto next = [&] {
+        return NextCandidate(pc, pc.nvidia, pc.amd, history, 90, true, &headset);
+    };
+    const auto measure = [&](const char* expected, double fps) {
+        const auto c = next();
+        Check(c && c->id == expected, expected);
+        const auto sample = Measurement(fps, 1000.0 / fps);
+        history.push_back(Summarize(*c, {sample, sample}, 90));
+    };
+
+    // A five-point refinement can become the next provider's starting size.
+    measure("upscale-1-2-50", 135);
+    measure("upscale-1-2-55", 106);
+    measure("upscale-3-2-55", 75);
+    measure("upscale-3-2-50", 96);
+    Check(!next(), "the long scan stops at the output floor");
+
+    // A slow PC can spend the final pairs comparing upscalers before it reaches
+    // Simplified Rendering. Exercise the runner's elapsed-time gate at 90 Hz.
+    for (const int seconds : {90, 95, 105}) {
+        history.clear();
+        pc.vram = 16ull << 30;
+        const Headset small{"small", {1700, 1700}, {1836, 1836}, 5000, 5000, 90};
+        for (int spent = 0; CanStartLongPairs(spent, seconds); spent += 2 * seconds) {
+            const auto c = NextCandidate(pc, true, true, history, 90, true, &small, false,
+                                         LongScanOrder(spent, seconds));
+            if (!c) break;
+            for (const auto& previous : history)
+                Check(previous.candidate.id != c->id, "the fallback is never measured twice");
+            if (history.size() == 4)
+                Check(c->stereo == StereoPreset::Dibr && c->graphics[1] == 0,
+                      "a slow scan still tries full output before reducing Simplified resolution");
+            const bool holds = c->stereo == StereoPreset::Dibr && c->graphics[1] == -50;
+            const auto sample = holds ? Measurement(110, 9) : Measurement(55, 18);
+            history.push_back(Summarize(*c, {sample, sample}, 90));
+        }
+        const auto best = Recommend(history);
+        Check(best && history[*best].meets_target && history[*best].reliable,
+              "slow scans confirm a working Simplified fallback before time runs out");
+    }
+    pc.vram = 8ull << 30;
+
+    // Only the second provider keeps the reserve, even at the minimum size.
+    history.clear();
+    pc.nvidia = false;
+    pc.amd = pc.multiview_limited = true;
+    measure("dibr-3-2-50", 101);
+    measure("dibr-2-2-50", 104);
+    const auto winner = Recommend(history);
+    Check(!next() && winner && *winner == 1 && history[*winner].meets_target,
+          "a later upscaler with headroom beats the first provider's near miss");
+}
+
+// Whole scans on many kinds of PC, as the runner drives them: what is suggested must have an
+// upscaler at Quality, keep its reserve, and be close to the best this PC could really hold.
+void WholeScans() {
+    struct Pc { const char* name; SystemInfo system; bool dlss, fsr31; };
+    SystemInfo nvidia; nvidia.nvidia=true; nvidia.vram=16ull<<30;
+    SystemInfo amd; amd.amd=true; amd.vram=12ull<<30;
+    SystemInfo old_amd=amd; old_amd.auto_dibr=old_amd.auto_layers=true; old_amd.vram=8ull<<30;
+    SystemInfo limited=amd; limited.multiview_known=limited.multiview_limited=true;
+    const Pc pcs[]{{"NVIDIA",nvidia,true,true},{"AMD",amd,false,true},{"old AMD",old_amd,false,true},{"no multiview",limited,false,true}};
+    const Headset headset{"test",{2064,2064},{2208,2208},4128,4416,90};
+    for(const bool quick:{true,false}) {
+        unsigned scans=0,feasible=0,found=0,lights=0,above=0,most=0,far_off=0; double gap=0,worst=0; unsigned runs_total=0;
+        for(const auto& pc:pcs) for(const bool foveated:{true,false}) for(const bool light:{true,false})
+        for(int target:{72,90,120}) for(double gpu100:{2.5,4.,5.6,8.,12.,18.,26.,38.,52.}) for(double cpu:{60.,95.,130.,170.,260.}) {
+            // gpu100: DLSS Quality at 100% in native stereo with Auto foveation. A third of a frame
+            // does not shrink with the output's size.
+            const auto measure=[&](const Candidate& c) {
+                const bool dibr=c.stereo==StereoPreset::Dibr;
+                const double size=(100+c.graphics[1])/100.0;
+                double gpu=gpu100*(1/3.+2/3.*size*size)*(dibr?.6:1.)*(c.graphics[2]==2?1.25:1.);
+                if(foveated && c.light_foveation) gpu*=1.07;
+                auto s=Measurement(std::min(1000/gpu,cpu*(dibr?1.3:1.)),gpu,.4*size);
+                s.foveation_available=foveated;
+                return s;
+            };
+            const auto passes=[&](const Candidate& c) {
+                const auto s=measure(c);
+                return Summarize(c,{s,s},target).meets_target;
+            };
+            std::vector<Result> history;
+            unsigned runs=0;
+            for(int step=0;step<30;++step) {
+                std::optional<Candidate> c;
+                if(quick) {
+                    const auto chosen=Recommend(history);
+                    if(chosen && history[*chosen].meets_target) break;
+                    c=NextQuickCandidate(pc.system,pc.dlss,true,history,target,false,pc.fsr31,&headset,light);
+                    if(!c) break;
+                    if(runs && (runs+2)*62*1.05>QuickScanHardSeconds)
+                        if(const auto best=Recommend(history,true)) c=history[*best].candidate;
+                    if(runs && (runs+1)*62*1.05>QuickScanHardSeconds) break;
+                } else {
+                    c=NextCandidate(pc.system,pc.dlss,true,history,target,pc.fsr31,&headset,light);
+                    if(!c) break;
+                }
+                Check(c->graphics[2]!=0 && c->graphics[c->graphics[2]==1?3:4]==2,"a scan only tries upscalers at Quality");
+                Check(!c->light_foveation || (light && foveated),"Light foveation only where it can help");
+                Check(!pc.system.multiview_limited || c->stereo==StereoPreset::Dibr,"no native stereo without multiview");
+                auto it=std::find_if(history.begin(),history.end(),[&](const auto& r){return r.candidate.id==c->id;});
+                auto samples=it==history.end()?std::vector<Sample>{}:it->repeats;
+                for(int n=0;n<(quick?1:2);++n) { samples.push_back(measure(*c)); ++runs; }
+                const auto result=Summarize(*c,samples,target);
+                if(it==history.end()) history.push_back(result); else *it=result;
+            }
+            Check(runs<=(quick?QuickScanMaxRuns:28),"a whole scan stays inside its time");
+            most=std::max(most,runs); runs_total+=runs; ++scans;
+            // The best this PC holds, at the card's first upscaler.
+            int best_native=0,best_dibr=0;
+            Candidate probe; probe.graphics[2]=pc.dlss?1:3; probe.graphics[3]=probe.graphics[4]=2;
+            for(int out=50;out<=100;out+=5) {
+                probe.graphics[1]=out-100;
+                probe.stereo=StereoPreset::Native; if(!pc.system.multiview_limited && passes(probe)) best_native=out;
+                probe.stereo=StereoPreset::Dibr; if(passes(probe)) best_dibr=out;
+            }
+            const bool possible=best_native || best_dibr;
+            feasible+=possible;
+            const auto winner=Recommend(history);
+            const bool good=winner && history[*winner].meets_target;
+            if(good!=possible) {
+                std::cout<<"Miss: "<<pc.name<<" target "<<target<<" GPU "<<gpu100<<" CPU "<<cpu<<" best "<<best_native<<"/"<<best_dibr<<":";
+                for(const auto& r:history) std::cout<<" "<<r.candidate.id<<"="<<r.fps<<"/"<<r.gpu_ms;
+                std::cout<<'\n';
+            }
+            Check(good==possible,"a scan finds a comfortable choice whenever this PC has one, and never invents one");
+            if(!good) continue;
+            ++found;
+            const auto& c=history[*winner].candidate;
+            Check(history[*winner].reliable && c.graphics[2]==(pc.dlss?1:3),"the suggestion is confirmed and uses the card's own upscaler");
+            lights+=c.light_foveation; above+=c.graphics[1]>0;
+            if(c.graphics[1]>0) Check(measure(c).fps>=target*1.25,"above the headset's size only with a lot left");
+            if(best_native && !pc.system.auto_dibr) Check(c.stereo==StereoPreset::Native,"native stereo wherever it holds the target");
+            const int best=c.stereo==StereoPreset::Native?best_native:best_dibr;
+            const double short_of=std::max(0,best-(100+c.graphics[1]));
+            gap+=short_of; worst=std::max(worst,short_of);
+            if(short_of>20) {
+                ++far_off;
+                std::cout<<"Far: "<<pc.name<<" target "<<target<<" GPU "<<gpu100<<" CPU "<<cpu<<" best "<<best<<":";
+                for(const auto& r:history) std::cout<<" "<<r.candidate.id<<"="<<r.fps<<"/"<<r.gpu_ms;
+                std::cout<<'\n';
+            }
+        }
+        std::cout<<(quick?"Quick: ":"Long: ")<<scans<<" PCs, "<<found<<" suggestions for the "<<feasible
+                 <<" that can hold the target; "<<lights<<" with Light foveation, "<<above<<" at 110%; output "
+                 <<gap/std::max(1u,found)<<" points under the best on average, "<<worst<<" at most; "
+                 <<double(runs_total)/scans<<" runs on average, "<<most<<" at most\n";
+        // (The quick scan's six minutes end some slow PCs' climb early, and a rate just over the
+        // reserve allows no larger step.)
+        Check(worst<=30 && far_off*50<=found,"suggestions are close to what the PC can hold");
+        Check(lights>0 && above>0,"fast PCs get Light foveation and 110%");
+    }
 }
 int main() {
     try {
@@ -95,17 +255,18 @@ int main() {
         Check(plateau && plateau->stereo==StereoPreset::Dibr,
               "large pixel reduction without FPS gain tests stereo cost rather than further blurring");
         const auto reversal=next({Summarize(base,{Measurement(100,9)},90),
-                                  Summarize(Configuration(70,1),{Measurement(86,10)},90)});
-        Check(reversal && reversal->graphics[2]==1 && reversal->graphics[3]==0,
+                                  Summarize(Configuration(60),{Measurement(86,10)},90)});
+        Check(reversal && reversal->stereo==StereoPreset::Native && reversal->graphics[1]==-50,
               "a large performance reversal is not mistaken for a stable CPU plateau");
         const auto after_dibr=next({Summarize(Configuration(50),{Measurement(100,9)},90),
             Summarize(Configuration(50,2,StereoPreset::Dibr),{Measurement(90,10)},90)});
         Check(after_dibr && after_dibr->stereo==StereoPreset::Native &&
-              after_dibr->graphics[1]==-50 && after_dibr->graphics[3]==0,
-              "failed DIBR still tests the cheapest native upscaler option");
+              after_dibr->graphics[1]==-50 && after_dibr->graphics[2]!=0 && after_dibr->graphics[3]==2,
+              "failed DIBR still tests another native upscaler at Quality");
         const auto floor=next({Summarize(Configuration(50),{Measurement(60,16)},90)});
-        Check(floor && floor->graphics[1]==-50 && floor->graphics[3]==1,
-              "output floor still permits a cheaper internal preset");
+        Check(floor && floor->graphics[1]==-50 && floor->graphics[3]==2 && floor->graphics[2]==1 &&
+              floor->stereo==StereoPreset::Dibr,
+              "output floor goes to Simplified Rendering with the same upscaler, never below Quality");
         const auto limited=Summarize(base,{weak,weak},90);
         const auto continue_search=next({limited});
         Check(continue_search && continue_search->id!=base.id,
@@ -137,7 +298,7 @@ int main() {
                 const double gpu=gpu100*std::pow((100+c.graphics[1])/100.0*ratio,2)*(dibr?.55:1.);
                 return Measurement(std::min(1000/gpu,cpu*(dibr?1.3:1.)),gpu);
             };
-            const auto at_floor=measure(Configuration(50,0));
+            const auto at_floor=measure(Configuration(50));
             const auto at_dibr_floor=measure(Configuration(50,2,StereoPreset::Dibr));
             const bool possible=Summarize(base,{at_floor,at_floor},target).meets_target ||
                                 Summarize(base,{at_dibr_floor,at_dibr_floor},target).meets_target;
@@ -152,7 +313,8 @@ int main() {
                 if(runs && elapsed+2*run_seconds*1.1>QuickScanHardSeconds)
                     if(const auto best=Recommend(history,true)) c=history[*best].candidate;
                 if(runs && elapsed+run_seconds*1.1>QuickScanHardSeconds) break;
-                Check(c->graphics[1]>=-50 && c->graphics[1]<=0,"all search outputs stay within supported bounds");
+                Check(c->graphics[1]>=-50 && c->graphics[1]<=10,"all search outputs stay within supported bounds");
+                Check(c->graphics[2]!=0 && c->graphics[3]==2,"every trial has an upscaler at Quality");
                 auto it=std::find_if(history.begin(),history.end(),[&](const auto& r){return r.candidate.id==c->id;});
                 auto samples=it==history.end()?std::vector<Sample>{}:it->repeats;
                 samples.push_back(measure(*c));
@@ -178,6 +340,8 @@ int main() {
         }
         std::cout<<scenarios<<" simulated scans; "<<found<<" comfortable results / "<<feasible<<" feasible models\n";
         Check(found==feasible,"bounded search finds comfortable values for every feasible model in this matrix");
+        LongScanProviderFallbacks();
+        WholeScans();
         std::cout<<checks<<" performance strategy checks passed\n";
     } catch(const std::exception& e) {std::cerr<<"FAILED: "<<e.what()<<'\n';return 1;}
 }

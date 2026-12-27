@@ -13,11 +13,15 @@ namespace Tempo = VR::Coop::Tempo;
 unsigned preset{}, seats{};
 std::atomic<unsigned> tempo{};
 void SetTempo(unsigned up) {
-    const unsigned value = up >= 2 && up <= 3 && preset ? (std::min(up, seats) << 8) | preset : 0;
-    if (tempo.load(std::memory_order_relaxed) != value)
+    const unsigned value = up >= 2 && up <= VR::Coop::MaxGuests + 1 && preset ? (std::min(up, seats) << 8) | preset : 0;
+    if (tempo.load(std::memory_order_relaxed) != value) {
         tempo.store(value, std::memory_order_release);
+        LOG_INFO(Core, "VR coop: the boss's pace: {}",
+                 value ? fmt::format("for {} hunters up", value >> 8) : "the game's own");
+    }
 }
-std::atomic<u64> gate{}, fallen{};
+std::atomic<u64> gate{};
+HunterIds fallen{};
 std::atomic<bool> newObserver{};
 std::atomic<u32> localId{};
 u8* Target(u8* e) {
@@ -74,7 +78,7 @@ struct Lane {
                 return;
         }
     }
-    std::atomic<u64> others{};
+    HunterIds others{};
 
     int movementAnim = -1, prev = -1;
     u64 ring{};
@@ -86,7 +90,7 @@ struct Lane {
             a.Bind(0);
         pressure = {};
         prefer.store(0);
-        others.store(0);
+        others.Store({});
         movementAnim = -1;
         until.store(0);
         damage.store((damage.load() & 0xffffffff00000000ull) + (1ull << 32));
@@ -100,7 +104,7 @@ struct Lane {
         pressure.committed = false;
         prefer.store(0, std::memory_order_release);
         until.store(0);
-        others.store(0);
+        others.Store({});
     }
     void Publish(u32 id, u32 act, s64 now, u8* ply, const Transform* center);
     void Animation(int id);
@@ -147,7 +151,7 @@ u64 Token(u32 h, u32 npc) {
 void Refresh() {
     u64 enabled = 0;
     for (auto& l : lanes) {
-        if (!l.trial.boss || (!fallen.load() && !l.prefer.load()))
+        if (!l.trial.boss || (!fallen.Any() && !l.prefer.load()))
             continue;
         for (auto& a : l.actors)
             if (auto p = a.observer.load()) {
@@ -180,10 +184,11 @@ bool Register(u32 h, u32 npc, u64 addr) {
 // Game thread only. Refresh confirmed identities at the existing world sample,
 // then share one live roster across all bars until the next game update.
 struct Roster {
-    u32 guests[2]{}, alive[3]{};
+    std::array<u32, VR::Coop::MaxGuests> guests{};
+    u32 alive[VR::Coop::MaxGuests + 1]{};
     int up{};
     void Confirm(s64 now) {
-        guests[0] = guests[1] = 0;
+        guests = {};
         const auto routes = CoopHunterRoutes(now);
         unsigned n = 0;
         for (const auto& entry : routes.entries) {
@@ -196,8 +201,8 @@ struct Roster {
                     unique = false;
             if (!unique)
                 continue;
-            if (n >= 2 || n + 1 >= seats) {
-                guests[0] = guests[1] = 0;
+            if (n >= guests.size() || n + 1 >= seats) {
+                guests = {};
                 return;
             }
             guests[n++] = entry.hunter;
@@ -213,7 +218,7 @@ void Reset() {
     SetTempo(0);
     handle.store(0);
     gate.store(0);
-    fallen.store(0);
+    fallen.Store({});
     localId.store(0);
     hostHandle.store(0);
     for (auto& l : lanes)
@@ -256,17 +261,17 @@ u8* PS4_SYSV_ABI Select(u8* head, u8* best) {
         return picked;
     auto& prefer = owner->prefer;
     auto& others = owner->others;
-    const auto mask = fallen.load(std::memory_order_relaxed);
+    HunterIds::Ids lost{}, rest{};
+    u32 lost_seen{}, rest_seen{};
     const u32 want = prefer.load(std::memory_order_acquire);
-    if (!mask && !want)
+    if (!fallen.Load(lost, lost_seen) || !others.Load(rest, rest_seen) || (!lost[0] && !want))
         return picked;
-    auto down = [mask](u32 id) { return id && (u32(mask) == id || u32(mask >> 32) == id); };
+    auto down = [&lost](u32 id) { return HunterIds::Has(lost, id); };
     const u32 old = IdOf(picked);
     const bool skip = down(old);
-    const auto pair = others.load(std::memory_order_relaxed);
     // Never override a scripted target, NPC, or the game's own choice of the leader.
     if (!skip && (!want || old == want || !old || down(want) ||
-                  (old != u32(pair) && old != u32(pair >> 32)) ||
+                  !HunterIds::Has(rest, old) ||
                   NowNs() >= owner->until.load(std::memory_order_relaxed)))
         return picked;
     float score = Read<float>(g_base + 0x4925850);
@@ -295,9 +300,9 @@ u8* PS4_SYSV_ABI Select(u8* head, u8* best) {
     }
     if (!skip) {
         const bool eligible = alt && CloseScore(candidate, native);
-        return eligible && owner->prefer.load() == want && fallen.load() == mask ? alt : picked;
+        return eligible && owner->prefer.load() == want && fallen.Unchanged(lost_seen) ? alt : picked;
     }
-    return fallen.load() == mask && gate.load() == active ? alt : picked;
+    return fallen.Unchanged(lost_seen) && gate.load() == active ? alt : picked;
 }
 
 using SetFn = void(PS4_SYSV_ABI*)(u8*, s32, int, int, float, float);
@@ -361,21 +366,22 @@ void UpdateLife(s64 now) {
         return;
     auto& up = roster.up;
     up = 0;
-    int count = 0;
-    u64 down = 0;
+    static HunterIds::Ids told{}; // what `fallen` holds
+    HunterIds::Ids down{};
+    unsigned count = 0;
     auto* const main = MainPlayer();
     ForEachPlayer([&](u8* ch) {
         const int type = Read<s32>(ch + 0x78);
         if (type != 0 && type != 1)
             return;
         const u32 id = Read<u32>(ch + 8);
-        if (!Scope::Valid(id) || roster.Alive(id) || id == u32(down) || id == u32(down >> 32))
+        if (!Scope::Valid(id) || roster.Alive(id) || HunterIds::Has(down, id))
             return;
         const int hp = ChrHp(ch);
         if (hp < 0)
             return;
         const bool local = ch == main;
-        if (!local && id != roster.guests[0] && id != roster.guests[1]) {
+        if (!local && !HunterIds::Has(roster.guests, id)) {
             // A fallen partner can stop sending poses. Keep excluding a confirmed body,
             // but never count a summoned NPC or a stale player slot as a living hunter.
             if (hp || std::none_of(g_downed.begin(), g_downed.end(), [ch](const auto& ptr) {
@@ -386,17 +392,18 @@ void UpdateLife(s64 now) {
         const auto control = Read<u8*>(ch + 0x58);
         if (hp == 0 || (local && g_death.kept) ||
             (Plausible(control) && (Read<std::uint16_t>(control + 0x114) & 1))) {
-            if (count < 2)
-                down |= u64(id) << (32 * count++);
-        } else if (Plausible(control) && up < 3)
+            if (count < down.size())
+                down[count++] = id;
+        } else if (Plausible(control) && up < static_cast<int>(std::size(roster.alive)))
             roster.alive[up++] = id;
     });
     SetTempo(up);
     if (!up)
-        down = 0;
-    const bool changed = fallen.load() != down;
+        down = {};
+    const bool changed = told != down || fallen.Any() != (down[0] != 0);
     if (changed) {
-        fallen.store(down, std::memory_order_release);
+        told = down;
+        fallen.Store(down);
     }
     bool refresh = newObserver.load(std::memory_order_acquire) && newObserver.exchange(false);
     refresh |= changed;
@@ -443,12 +450,12 @@ void Lane::Publish(u32 id, u32 act, s64 now, u8* ply, const Transform* center) {
     }
     if (!host)
         return;
-    u32 nearby[3]{};
+    u32 nearby[VR::Coop::MaxGuests + 1]{};
     int n = 0;
     if (center)
         ForEachPlayer([&](u8* ch) {
             const int type = Read<s32>(ch + 0x78);
-            if ((type != 0 && type != 1) || n >= 3)
+            if ((type != 0 && type != 1) || n >= static_cast<int>(std::size(nearby)))
                 return;
             const auto id = Read<u32>(ch + 8);
             if (!roster.Alive(id) || std::find(nearby, nearby + n, id) != nearby + n)
@@ -465,12 +472,12 @@ void Lane::Publish(u32 id, u32 act, s64 now, u8* ply, const Transform* center) {
                 nearby[n++] = id;
         });
     const auto lead = pressure.Pick(nearby, n, now, Moving(movementAnim), Tempo::presets[preset]);
-    u64 pair = 0;
+    HunterIds::Ids rest{};
     if (lead)
-        for (int j = 0; j < n; ++j)
-            if (nearby[j] != lead)
-                pair = (pair << 32) | nearby[j];
-    others.store(pair, std::memory_order_relaxed);
+        for (int j = 0, k = 0; j < n; ++j)
+            if (nearby[j] != lead && k < static_cast<int>(rest.size()))
+                rest[k++] = nearby[j];
+    others.Store(rest);
     until.store(lead ? pressure.end : 0, std::memory_order_relaxed);
     prefer.store(lead, std::memory_order_release);
 }

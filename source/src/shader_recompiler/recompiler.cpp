@@ -116,6 +116,8 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
     Shader::Optimization::BouncePass(program, runtime_info);
     Shader::Optimization::AirLightPass(program, runtime_info);
     Shader::Optimization::LowerUserClipPlanes(program, runtime_info);
+    // After every pass that adds a read of a buffer.
+    Shader::Optimization::UniformConstantsPass(program, profile);
     Shader::Optimization::CollectShaderInfoPass(program, profile);
 
     Shader::IR::DumpProgram(program, info);

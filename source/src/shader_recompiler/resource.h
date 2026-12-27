@@ -85,6 +85,8 @@ struct BufferResource {
     u8 instance_attrib{};
     bool is_written{};
     bool is_formatted{};
+    // A uniform buffer of this many dwords (uniform_constants.h); 0: a storage buffer.
+    u16 uniform_dwords{};
 
     bool IsSpecial() const noexcept {
         return buffer_type != BufferType::Guest;

@@ -11,7 +11,9 @@
 #include "core/user_settings.h"
 #include "core/vr/bloodborne_menu.h"
 #include "core/vr/coop_flat_assist.h"
+#include "core/vr/flat_look.h"
 #include "core/vr/lamp_channel.h"
+#include "core/vr/live_tune.h"
 #include "core/vr/menu_exit_input.h"
 #include "core/vr/pad_menu.h"
 #include "core/vr/page_pad.h"
@@ -439,7 +441,7 @@ int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num,
     // one step), nothing of the gamepad's.
     u32 lamp_mask = 0;
     const bool lamp_owns =
-        !VR::IsEnabled() && VR::Lamps::Mailbox().ApplyInput([&](VR::Lamps::Pad lamp_pad) {
+        !VR::HasHeadset() && VR::Lamps::Mailbox().ApplyInput([&](VR::Lamps::Pad lamp_pad) {
             const auto native = VR::PagePad::NativeMenuButtons(EmulatorSettings.IsCircleEnter());
             lamp_mask = lamp_pad == VR::Lamps::Pad::Back  ? native.back
                         : lamp_pad == VR::Lamps::Pad::Yes ? native.confirm
@@ -452,7 +454,7 @@ int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num,
     // first, kept a player who walked off with the stick held frozen (the user, 2026-12-16: "a long
     // pause before controls are enabled after closing the menu").
     u32 flat_lamp_drop = 0;
-    if (!VR::IsEnabled()) {
+    if (!VR::HasHeadset()) {
         static std::mutex flat_lamp_mutex;
         static u32 flat_lamp_held = 0;
         std::scoped_lock lock{flat_lamp_mutex};
@@ -464,6 +466,17 @@ int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num,
         }
     }
     VR::PagePad::SetGateShut(page_has_pad);
+    // The flat screen in first person: R3 held turns you round, a short press is the game's
+    // lock-on once it is let go (core/vr/flat_look.h).
+    const bool flat_look = VR::FlatFirstPerson();
+    bool flat_r3 = false;
+    if (flat_look) {
+        const bool elsewhere = gamepad_input_intercepted || lamp_owns || page_has_pad;
+        VR::FlatLook::pad_elsewhere.store(elsewhere, std::memory_order_relaxed);
+        const bool down = (physical.buttons & VR::PagePad::Bit::R3) != 0 ||
+                          VR::Tune::Get("pad.r3", 0.0f) > 0.5f; // (tests: as if pressed)
+        flat_r3 = VR::FlatLook::turnaround.Filter(down, VR::PadMenu::NowNs(), elsewhere);
+    }
     // The menus' item buttons (the grips: Triangle, Square) are not shown to the game from a
     // press that can close its menu until the menu is gone, and nothing the presenter held in
     // a menu is a gameplay press after it (core/vr/menu_exit_input.h PadHold: a grip down as
@@ -590,13 +603,20 @@ int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num,
             pData[i].analogButtons = {};
             pData[i].touchData = {};
         }
+        if (flat_look && !(injected & VR::PagePad::Bit::R3)) {
+            constexpr auto r3 = static_cast<OrbisPadButtonDataOffset>(VR::PagePad::Bit::R3);
+            pData[i].buttons &= ~r3;
+            if (flat_r3) {
+                pData[i].buttons |= r3;
+            }
+        }
         if (menu_taken && !(injected & VR::PagePad::Bit::Options)) {
             pData[i].buttons &= ~OrbisPadButtonDataOffset::Options;
         }
     }
     if (assist_pad) {
         const bool available = !gamepad_input_intercepted && !lamp_owns && !flat_lamp_drop &&
-                               !page_has_pad && !VR::IsEnabled() && !injected &&
+                               !page_has_pad && !VR::HasHeadset() && !injected &&
                                VR::Bloodborne::FlatGameplayMenuClosed();
         const auto input = VR::FlatAssist::ReadPad(available, physical.buttons, physical.axes);
         // Only the newest delivered report gets the tap. A repeated or empty read

@@ -41,7 +41,9 @@ void InstallCoopEnemyHp(VAddr base, u64 size);
 bool CanApplyCoopHp();
 Coop::HpPolicy LocalCoopHpPolicy(std::size_t confirmed_guests);
 void CoopEnemyHpTick(const Coop::HpPolicy* policy);
-void CoopStaggerTick(unsigned guests);
+// Stagger resistance, boss parts and turning, by the agreed preset. classic_guests: those Classic's own
+// numbers are agreed for, while they apply.
+void CoopStaggerTick(unsigned classic_guests);
 
 [[nodiscard]] bool IsHpBonusInstalled();
 [[nodiscard]] bool IsOffhandDamageInstalled();

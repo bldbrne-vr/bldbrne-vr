@@ -103,6 +103,9 @@ int main(int argc, char* argv[]) {
     bool flatGraphics = false;
     app.add_flag("--flat-graphics", flatGraphics,
                  "The flat screen with the VR build's lighting, shadows and fog (vr.ini is read)");
+    bool flatFirstPerson = false;
+    app.add_flag("--flat-first-person", flatFirstPerson,
+                 "With --flat-graphics: first person with a gamepad, the headset's without one");
 
     app.add_option("--override-root", overrideRoot)->check(CLI::ExistingDirectory);
 
@@ -255,6 +258,8 @@ int main(int argc, char* argv[]) {
     }
     if (flatGraphics && !openXr && !vrSim) {
         VR::SetFlatGraphics(true); // before the settings: its defaults differ (shadows High)
+        if (flatFirstPerson)
+            VR::SetFlatFirstPerson();
         VR::LoadSettings();
         Shader::Optimization::FogGrid::flat_large.store(VR::FlatFineFog());
         Shader::Optimization::LightShadow::SceneMaps::flat_mask.store(true); // (the flat mask)

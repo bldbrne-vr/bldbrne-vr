@@ -45,10 +45,12 @@
 #include "common/logging/log.h"
 #include "core/file_sys/file_override.h"
 #include "core/vr/bloodborne_frame_rate.h"
+#include "core/vr/bloodborne_solo.h"
 #include "core/vr/cutscene_frame_limit.h"
 #include "core/vr/game_area.h"
 #include "core/vr/hook_util.h"
 #include "core/vr/near_code.h"
+#include "core/vr/soft_save.h"
 #include "core/vr/vr_session.h"
 
 namespace VR::Bloodborne {
@@ -73,6 +75,8 @@ struct alignas(64) Live {
     float step_up = 0.1f;            // +0.1 per 30 FPS frame
     float decay08 = 0.8f;            // 0.8 per 30 FPS frame
     float cloth = 1.0f;              // cloth constraints' stiffness
+    float respawn = 12.0f;           // the shortest loading screen after a death (respawn_wait_s)
+    float page_hold = 0.0f;          // above 0: the loading screen stays (HookLoadingScreen)
 };
 static_assert(std::atomic<float>::is_always_lock_free && sizeof(std::atomic<float>) == sizeof(float));
 static_assert(std::atomic<int>::is_always_lock_free && std::atomic<bool>::is_always_lock_free);
@@ -238,6 +242,9 @@ void PS4_SYSV_ABI FrameStep(const u8* pacer, u8* frame) {
     // these keep the game's 1.0; without it, the old 0.5 from 60 FPS up.
     live.cloth = g_cloth_hooked.load(std::memory_order_relaxed) ? 1.0f
                                                                 : std::clamp(frames, 0.5f, 1.0f);
+    // (With a co-op partner the game's own 12 s: both reload together.)
+    live.respawn = PartnerHere() ? 12.0f : VR::GetSettings().respawn_wait_s;
+    live.page_hold = SoftSave::HoldsLoadingScreen() ? 1.0f : 0.0f;
     std::memcpy(frame - 0x38, &dt, sizeof(dt));
     g_frames.fetch_add(1, std::memory_order_relaxed);
     if (std::isfinite(measured) && measured > 0.0f) {
@@ -586,6 +593,26 @@ bool HookClothStiffness() {
     return Detour(site, code, sizeof(code), e);
 }
 
+// The loading screen's wait (0x193a4dd: `vmovss xmm1, [r12 + 0x278]`, the time left of its shortest
+// length; it goes at 0, once the area and the hunter are ready): with page_hold above 0 it stays. A
+// soft save takes about 4 s to be sure that the hunter is back (soft_save.cpp), and the controls are
+// held until then: behind the loading screen, not in front of the player.
+bool HookLoadingScreen() {
+    constexpr u64 site = 0x193a4dd;
+    constexpr u8 code[] = {0xc4, 0xc1, 0x7a, 0x10, 0x8c, 0x24, 0x78, 0x02, 0x00, 0x00};
+    Emitter e;
+    for (const u8 b : code) {
+        e.Bytes({b});
+    }
+    e.SkipRedZone();
+    e.Bytes({0x50, 0x48, 0xb8}); // push rax; movabs rax,
+    e.U64(reinterpret_cast<u64>(&g_live->page_hold));
+    e.Bytes({0xc5, 0xf2, 0x5f, 0x08, 0x58}); // vmaxss xmm1, xmm1, [rax]; pop rax
+    e.RestoreRedZone();
+    e.JmpAbs(reinterpret_cast<u64>(g_base) + site + sizeof(code));
+    return Detour(site, code, sizeof(code), e);
+}
+
 // VR_FRAME_TRACE=<ms> (tests: the same walk at every frame rate, the elevator): the main player's
 // physics position every <ms> of real time, read on the caller's thread.
 constexpr u64 WorldChrManRva = 0x553E878;
@@ -710,6 +737,14 @@ void FrameRateEbootLoaded(VAddr base, u64 size) {
     const int run = HookRunSpeed();
     const bool cloth = HookClothStiffness();
     g_cloth_hooked = cloth;
+    // A load after a death (or a lamp's travel) keeps its loading screen 12 s at least (0x1938b64
+    // reads the 12.0), however fast the PC loads: by respawn_wait_s. The game's own wait for the
+    // area to be ready, and for a co-op partner, stays.
+    const bool respawn = RedirectOperand({0x1938b64, 0x49280c8, offsetof(Live, respawn)});
+    const bool hold = HookLoadingScreen();
+    LOG_BENCHMARK_INFO(Core, "Frame rate: the loading screen after a death {}, {} a soft save",
+                       respawn ? "by respawn_wait_s" : "as the game has it (not the expected code)",
+                       hold ? "waits for" : "does not wait for");
     int redirected = 0;
     for (const Redirect& r : Redirects) {
         if (RedirectOperand(r)) {

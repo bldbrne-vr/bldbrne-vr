@@ -18,6 +18,9 @@ bool PreparePersonalTreasures();
 // Flat mode uses only the pre-save callback.
 void EbootLoaded(VAddr address, u64 size, bool trial_only = false);
 void Death();
+// A reload of the soft save has not yet made sure that the hunter is back: the loading screen stays
+// (12 s at most, the game's own; bloodborne_frame_rate.cpp).
+bool HoldsLoadingScreen();
 void LanternUsed();
 // PREY SLAUGHTERED / NIGHTMARE SLAIN: a boss is dead. Clears the soft save as a lantern does, so a
 // reload can never bring the boss back and take its reward away.

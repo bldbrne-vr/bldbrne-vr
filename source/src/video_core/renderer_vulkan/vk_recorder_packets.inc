@@ -60,6 +60,8 @@ enum class RecorderOpcode : u32 { Padding, PushConstants, PushDescriptors, Barri
     endDebugUtilsLabelEXT,
     resetQueryPool,
     writeTimestamp2,
+    beginQuery,
+    endQuery,
 };
 namespace RecorderPackets {
 struct bindPipeline {
@@ -363,5 +365,16 @@ struct writeTimestamp2 {
     u32 query;
 };
 static_assert(std::is_trivially_copyable_v<writeTimestamp2>);
+struct beginQuery {
+    vk::QueryPool pool;
+    u32 query;
+    vk::QueryControlFlags flags;
+};
+static_assert(std::is_trivially_copyable_v<beginQuery>);
+struct endQuery {
+    vk::QueryPool pool;
+    u32 query;
+};
+static_assert(std::is_trivially_copyable_v<endQuery>);
 } // namespace RecorderPackets
 

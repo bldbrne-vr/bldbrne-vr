@@ -70,6 +70,7 @@ constexpr std::array<u8, 75> ReturnSignature = {
 u8* base{};
 std::atomic<bool> enabled{};
 std::atomic<bool> death_pending{}, lantern_pending{};
+std::atomic<Clock::rep> page_until{}; // HoldsLoadingScreen: when it ends at the latest, 0 = not held
 BossGuard boss_guard; // (the game's main thread: Tick)
 std::unique_ptr<Xbyak::CodeGenerator> tick_code, title_code;
 std::recursive_mutex io_mutex;
@@ -1074,6 +1075,13 @@ void ClearSnapshot() {
         Publish();
     }
 }
+// After every Tick, the title's too: only that one runs while the game loads. (An end in time, not a
+// flag: whatever stops running, the loading screen goes.)
+void NoteLoadingScreen() {
+    const bool waits = phase == Phase::WaitPlayer && !use_title_reload;
+    page_until.store(waits ? (phase_since + std::chrono::seconds(12)).time_since_epoch().count() : 0,
+                     std::memory_order_relaxed);
+}
 void PS4_SYSV_ABI MainTick(u8*, u8*) {
     // A guest reward requests a save but never counts as a local boss kill.
     if (CoopPickup::boss_tick && phase == Phase::Idle && CoopPickup::boss_tick()) {
@@ -1081,9 +1089,11 @@ void PS4_SYSV_ABI MainTick(u8*, u8*) {
         reinterpret_cast<Request>(base + SaveRequest)();
     }
     Tick(false);
+    NoteLoadingScreen();
 }
 void PS4_SYSV_ABI TitleTick(u8*, u8*) {
     Tick(true);
+    NoteLoadingScreen();
 }
 } // namespace
 
@@ -1246,6 +1256,11 @@ void BossKilled() {
         LOG_INFO(Core, "VR soft save: a boss was slain; the soft save is cleared");
     }
 }
+bool HoldsLoadingScreen() {
+    const auto until = page_until.load(std::memory_order_relaxed);
+    return until != 0 && Clock::now().time_since_epoch().count() < until;
+}
+
 std::unique_lock<std::recursive_mutex> LockIo(std::string_view path, std::string_view other) {
     if (!enabled.load(std::memory_order_acquire) ||
         (!path.starts_with("/savedata") && !other.starts_with("/savedata")))

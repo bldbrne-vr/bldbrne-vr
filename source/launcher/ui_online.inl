@@ -20,9 +20,9 @@
         std::string password = Value("friends_password").value_or("");
         if (needle.empty()) {
             ImGui::TextColored(gold, "Play with friends");
-            ImGui::TextWrapped("1. Use the same mod version and turn on Co-op with friends.");
+            ImGui::TextWrapped("1. Up to four hunters: a host and three friends. Everyone uses the same mod version and turns on Co-op with friends.");
             ImGui::TextWrapped("2. One player selects Generate and shares the password privately. Everyone enters it and saves settings.");
-            ImGui::TextWrapped("3. Ring from anywhere. The host rings the Beckoning Bell, guests ring the Small Resonant Bell, and guests join the host wherever they are. In a Chalice Dungeon, both must be in the same dungeon.");
+            ImGui::TextWrapped("3. Ring from anywhere. The host rings the Beckoning Bell, guests ring the Small Resonant Bell, and guests join the host wherever they are. In a Chalice Dungeon, everyone must be in the same dungeon.");
         }
         const auto set_password = [&](const std::string &text) {
             Edit("friends_password", text);
@@ -32,7 +32,7 @@
             Row("Co-op with friends", !friends_on ? "Off. Turn this on to play with a password."
                 : password.empty() ? "Waiting for a password. No connection yet."
                                    : "Only friends using this password can join.",
-                "Use the same mod version on both PCs. On: the game goes online for this mode alone. "
+                "Use the same mod version on every PC. On: the game goes online for this mode alone. "
                 "Ring a bell in the game as usual: you "
                 "meet only players with the same password. To find each other the games leave small "
                 "locked notes on free public relays (ntfy.sh, EMQX, Mosquitto) and ask Google's and "
@@ -182,16 +182,18 @@
                            "enemy partner damage revive online aggression turning targeting")) {
             constexpr const char* labels[] = {"Classic", "Normal (default)", "Hard", "Nightmare"};
             Row("Co-op difficulty", "Choose how the hunt scales when you host.",
-                "Classic is the game's own co-op difficulty. Normal adds more enemy health and "
-                "stagger resistance for each guest. Hard and Nightmare add more of both, stronger "
-                "hits and longer revive waits. Higher presets also make bosses turn faster, pause less "
-                "and favor hunters who deal the most damage. Everyone needs this version, or the group plays "
-                "Classic. Solo play is unchanged.", [&] {
+                "Classic stays close to the game's own co-op difficulty, with tougher bosses for three or "
+                "four hunters. Normal adds more enemy health and stagger resistance for each guest, and "
+                "enemies hit a little harder and turn faster. Hard and Nightmare add more of all that and "
+                "longer revive waits. With four hunters, these three hit 5% harder still. Higher presets "
+                "also make bosses turn faster, pause less and favor hunters who deal the most damage. "
+                "Everyone needs this version, or the group gets only the game's own co-op scaling. Solo "
+                "play is unchanged.", [&] {
                     const int pick = Combo(labels[preset], {
-                        {labels[0], preset == 0, true, "The game's own co-op health. 20 s to revive. Each vial saves up to 10 s."},
-                        {labels[1], preset == 1, true, "Tougher enemies with each guest. Mild boss pressure. 20 s to revive. Each vial saves up to 10 s."},
-                        {labels[2], preset == 2, true, "15% more enemy damage. Faster turns and shorter boss pauses. 30 s to revive. Each vial saves up to 10 s."},
-                        {labels[3], preset == 3, true, "25% more enemy damage. Strongest boss pressure and pursuit. 45 s to revive. Each vial saves up to 10 s."}});
+                        {labels[0], preset == 0, true, "Close to the game's own, with tougher bosses for 3 or 4. 20 s to revive. Each vial saves up to 10 s."},
+                        {labels[1], preset == 1, true, "Tougher enemies that hit 10% harder. Mild boss pressure. 20 s to revive. Each vial saves up to 10 s."},
+                        {labels[2], preset == 2, true, "Enemies hit 25% harder, bosses 15%. Shorter boss pauses. 30 s to revive. Each vial saves up to 10 s."},
+                        {labels[3], preset == 3, true, "Enemies hit 35% harder, bosses 25%. Strongest boss pressure. 45 s to revive. Each vial saves up to 10 s."}});
                     if (pick >= 0)
                         Edit("coop_difficulty", std::to_string(pick), "1");
                 });

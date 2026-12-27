@@ -68,7 +68,9 @@ GraphicsPipeline::GraphicsPipeline(
     // constants then survive the binds between them (VrDrawCapeSplit's cut pipeline is bound in
     // the middle of a draw, with no push of its own). Native stereo: scene_inverse after
     // PushData, and with VrPushData the draw's projection, light tiles, cut and motion buffers.
-    const bool scene_constants = profile.max_push_constant_size >= 136 && NativeStereo::Enabled();
+    // The flat screen has the same block (Profile::one_view_push).
+    const bool scene_constants = profile.max_push_constant_size >= 136 &&
+                                 (NativeStereo::Enabled() || profile.one_view_push);
     const bool vr_push = scene_constants && profile.SupportsVrPushData();
     const u32 push_size = vr_push           ? Shader::VrPushData::End
                           : scene_constants ? 136u
@@ -680,13 +682,15 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
                            : buffer.GetSharp(*stage); // See for the comment in compute PL creation
             if (binding < Shader::EyeSpec::MaxBindings) {
                 eye_spec_buffers |= u64{1} << binding;
-                if (buffer.buffer_type == Shader::BufferType::Guest && !buffer.is_written) {
+                if (buffer.buffer_type == Shader::BufferType::Guest && !buffer.is_written &&
+                    buffer.uniform_dwords == 0) {
                     eye_spec_strides |= u64{1} << binding;
                 }
             }
             bindings.push_back({
                 .binding = binding++,
-                .descriptorType = vk::DescriptorType::eStorageBuffer,
+                .descriptorType = buffer.uniform_dwords != 0 ? vk::DescriptorType::eUniformBuffer
+                                                             : vk::DescriptorType::eStorageBuffer,
                 .descriptorCount = NativeStereo::Enabled() ? 2u : 1u,
                 .stageFlags = stage_bit,
             });

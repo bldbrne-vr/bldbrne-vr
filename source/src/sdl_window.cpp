@@ -170,7 +170,7 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controller
     RefreshPixelSize();
 
 #ifdef __linux__
-    if (VR::IsEnabled()) {
+    if (VR::HasHeadset()) {
         Linux::LeaveSenseToVr();
     }
 #endif
@@ -247,7 +247,8 @@ void WindowSDL::WaitEvent() {
     // escape hatch back to first-person VR), the left Menu hold being the recenter. Only while the
     // game window has the keyboard focus; the key repeat never toggles again; Ctrl/Alt/Win+Tab are
     // left alone (Alt+Tab switches windows). The key still goes on to the keyboard mapping below
-    // (Tab is unbound there by default).
+    // (Tab is unbound there by default). On the flat screen in first person it switches to the
+    // game's own third person and back.
     if (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_TAB && !event.key.repeat &&
         (event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) == 0 && VR::IsEnabled()) {
         LOG_INFO(Frontend, "VR: {}Tab on the keyboard: virtual screen toggle",

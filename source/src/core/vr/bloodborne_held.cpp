@@ -18,6 +18,7 @@
 #include <string>
 
 #include "common/logging/log.h"
+#include "core/vr/bb_weapons.h"
 #include "core/vr/bloodborne_assets.h"
 #include "core/vr/bloodborne_body.h"
 #include "core/vr/bloodborne_gun.h"
@@ -27,6 +28,7 @@
 #include "core/vr/bloodborne_held.h"
 #include "core/vr/blood_draw_channel.h"
 #include "core/vr/bloodborne_quickitems.h"
+#include "core/vr/coop_vial.h"
 #include "core/vr/hand_lantern.h"
 #include "core/vr/held_item.h"
 #include "core/vr/inframe.h"
@@ -149,6 +151,9 @@ constexpr u8 NodeSpawned = 0x20;
 constexpr u32 OffsetSfxState = 0x0C; // 3 = finished
 constexpr u32 OffsetSfxStop = 0x10;  // bit 0: stop requested
 constexpr s32 SfxFinished = 3;
+constexpr u32 OffsetChrEquip = 0x4B8; // the hands' weapons (bloodborne_body.cpp ReadWeaponId)
+constexpr u32 OffsetEquipLeftSlot = 0x0C;
+constexpr u32 OffsetEquipIds = 0x64;
 constexpr u32 OffsetChrAsm = 0x4D0;
 constexpr u32 OffsetAsmOverride = 0x268;
 constexpr u32 OffsetAsmParts = 0x28; // model slot objects, 8 bytes each
@@ -192,7 +197,7 @@ DmyPolyFn g_dmy_poly = nullptr; // the depth proxy (nullptr: GetDmyPolyMtx did n
 std::atomic<u8*> g_proxy_chr{nullptr};
 int g_log = 0;          // VR_HELD_LOG: 1 = a state line every second, 2 = every update
 bool g_dry_run = false; // VR_HELD_DRYRUN: everything but the call and the hide byte
-std::atomic_bool g_left_hidden{false};
+std::atomic<u8> g_hidden_parts{0};
 // The grip the hunter's left fingers close into (VR::Body::Grip::Kind, 0 = none): the held item's
 // while it is shown (core/vr/quick_items.h HeldLookOf; the vial's own), read by the body's next
 // pose copy.
@@ -313,15 +318,15 @@ bool Stuck(const u8* node) {
     return (Read<u8>(node + OffsetNodeBits) & NodeSpawned) != 0 && !Alive(node);
 }
 
-void Publish(const Side& s, bool left_hidden, s64 now) {
+void Publish(const Side& s, u8 hidden, s64 now) {
     VR::HeldStatus status{};
     status.steady_ns = now;
     status.state = static_cast<u8>(s.state);
-    status.left_hidden = left_hidden;
+    status.left_hidden = hidden != 0;
     status.slot = s.slot;
     status.reason = s.reason;
     VR::PublishHeldStatus(status);
-    g_left_hidden.store(left_hidden, std::memory_order_relaxed);
+    g_hidden_parts.store(hidden, std::memory_order_relaxed);
     const u64 grip = s.state == H::State::Shown && !g_dry_run
                          ? (static_cast<u64>(static_cast<u32>(s.grip_goods)) << 8) | s.grip
                          : 0;
@@ -542,6 +547,36 @@ void TonitrusTick(u8* chr, s64 now, const HeldGate& gate) {
 
 std::atomic<s64> g_vial_in_hand_ns{0};
 
+u8 HideForHold(u8* chr, H::Kind kind, u8 left_mask, Side* stats = nullptr) {
+    if (!left_mask || g_dry_run) {
+        return 0;
+    }
+    u8* const assembly = Read<u8*>(chr + OffsetChrAsm);
+    if (!Plausible(assembly)) {
+        return 0;
+    }
+    u8* const parts = assembly + OffsetAsmOverride;
+    if (stats) {
+        stats->consumed += Read<u8>(parts) == 0xFE ? 1 : 0;
+        ++stats->hides;
+    }
+    s32 family = -1;
+    s32 style = -1;
+    if (kind == H::Kind::Vial) {
+        // Use this update's equipment even if the body pose was skipped.
+        const u8* const equip = Read<const u8*>(chr + OffsetChrEquip);
+        style = Plausible(equip) ? Read<s32>(equip + 8) : -1;
+        if (style == H::SplitBladeStyle) {
+            const s32 slot = Read<s32>(equip + 0x10);
+            if (slot >= 0 && slot <= 2) {
+                const s32 id = Read<s32>(equip + OffsetEquipIds + 4 * (slot * 2 + 1));
+                family = VR::Body::Weapons::FamilyOf(id);
+            }
+        }
+    }
+    return H::ApplyHide(std::span<u8, 8>{parts, 8}, left_mask, kind, family, style);
+}
+
 void Tick(u8* chr, const HeldGate& gate, const char* site) {
     auto& s = g_side;
     const s64 now = SteadyNs();
@@ -617,7 +652,7 @@ void Tick(u8* chr, const HeldGate& gate, const char* site) {
     if (!item && (s.failed || s.arm_failed)) {
         s.state = H::State::Failed;
         s.reason = s.failed ? s.fail_why : s.reason;
-        Publish(s, false, now);
+        Publish(s, 0, now);
         return;
     }
     if (!d.show) {
@@ -635,7 +670,7 @@ void Tick(u8* chr, const HeldGate& gate, const char* site) {
         s.showing = false;
         s.state = next;
         s.reason = d.reason;
-        Publish(s, false, now);
+        Publish(s, 0, now);
         return;
     }
     if (g_dry_run) {
@@ -666,18 +701,7 @@ void Tick(u8* chr, const HeldGate& gate, const char* site) {
         const bool list_ok = Read<u8*>(ctl) == g_base + SfxCtlVtableRva &&
                              FindNode(ctl, s.slot, node, length);
         const bool game_alive = list_ok && node != nullptr && Alive(node);
-        bool hidden = false;
-        if (d.hide_left_mask != 0) {
-            u8* const chr_asm = Read<u8*>(chr + OffsetChrAsm);
-            if (Plausible(chr_asm)) {
-                for (u32 i = 0; i < 4; ++i) {
-                    if ((d.hide_left_mask & (1u << i)) != 0) {
-                        chr_asm[OffsetAsmOverride + i] = 0xFF;
-                    }
-                }
-                hidden = true;
-            }
-        }
+        const u8 hidden = HideForHold(chr, request.kind, d.hide_left_mask);
         if (s.ours_updates == 0) {
             LOG_INFO(Core,
                      "VR held: drain: our vial (s{:05}, in-frame) from this update; the game's FFX "
@@ -709,18 +733,7 @@ void Tick(u8* chr, const HeldGate& gate, const char* site) {
     }
     if (item && ffx < 0) {
         // No held effect for this item: hide the gun only (our mesh is drawn in the palm).
-        bool hidden = false;
-        if (d.hide_left_mask != 0 && !g_dry_run) {
-            u8* const chr_asm = Read<u8*>(chr + OffsetChrAsm);
-            if (Plausible(chr_asm)) {
-                for (u32 i = 0; i < 4; ++i) {
-                    if ((d.hide_left_mask & (1u << i)) != 0) {
-                        chr_asm[OffsetAsmOverride + i] = 0xFF;
-                    }
-                }
-                hidden = true;
-            }
-        }
+        const u8 hidden = HideForHold(chr, request.kind, d.hide_left_mask);
         if (!s.showing || item_goods != s.item_logged) {
             if (!s.showing) {
                 s.updates = 0;
@@ -747,14 +760,14 @@ void Tick(u8* chr, const HeldGate& gate, const char* site) {
     u8* const ctl = chr + OffsetSfxCtl;
     if (Read<u8*>(ctl) != g_base + SfxCtlVtableRva) {
         FailArm(s, "the effect controller's vtable is not the ChrIns one");
-        Publish(s, false, now);
+        Publish(s, 0, now);
         return;
     }
     u8* node = nullptr;
     u32 length = 0;
     if (!FindNode(ctl, s.slot, node, length)) {
         FailArm(s, "the effect list looks broken");
-        Publish(s, false, now);
+        Publish(s, 0, now);
         return;
     }
     if (!s.showing) {
@@ -781,7 +794,7 @@ void Tick(u8* chr, const HeldGate& gate, const char* site) {
         // never matches, so the new slot normally has none and the call below creates it.
         if (!FindNode(ctl, s.slot, node, length)) {
             FailArm(s, "the effect list looks broken");
-            Publish(s, false, now);
+            Publish(s, 0, now);
             return;
         }
     }
@@ -794,21 +807,7 @@ void Tick(u8* chr, const HeldGate& gate, const char* site) {
             ++s.nodes_created;
         }
     }
-    bool hidden = false;
-    if (d.hide_left_mask != 0 && !g_dry_run) {
-        u8* const chr_asm = Read<u8*>(chr + OffsetChrAsm);
-        if (Plausible(chr_asm)) {
-            u8* const bytes = chr_asm + OffsetAsmOverride;
-            s.consumed += Read<u8>(bytes) == 0xFE ? 1 : 0;
-            for (u32 i = 0; i < 4; ++i) {
-                if ((d.hide_left_mask & (1u << i)) != 0) {
-                    bytes[i] = 0xFF; // as TAE event 322 (00 00 FF): the part is destroyed
-                }
-            }
-            hidden = true;
-            ++s.hides;
-        }
-    }
+    const u8 hidden = HideForHold(chr, request.kind, d.hide_left_mask, &s);
     if (!g_dry_run) {
         if (item) {
             VR::Quick::SetHeldItemNative(alive);
@@ -948,9 +947,6 @@ constexpr s32 FirstTorchSlot = 30020; // private slots (the vial's: 30000 ..)
 constexpr s32 LastTorchSlot = 30029;
 constexpr u32 OffsetNodeCurDummy = 0x28; // the spawned effect's dummy (the request's at +0x2C)
 constexpr u32 OffsetNodeReqDummy = 0x2C;
-constexpr u32 OffsetChrEquip = 0x4B8; // the hands' weapons (bloodborne_body.cpp ReadWeaponId)
-constexpr u32 OffsetEquipLeftSlot = 0x0C;
-constexpr u32 OffsetEquipIds = 0x64;
 constexpr s32 LeftFistDummy = 340;              // L_Weapon's attach (the torch's hand)
 constexpr s64 TorchScanNs = 1000 * Ms;          // the flame looked for again this often
 constexpr u32 TorchParamDumpBytes = 0x1C0;      // its EquipParamWeapon row, logged once
@@ -1551,8 +1547,12 @@ void HeldRenderTick(u64 record_id, const float* rows, const float* position) {
 }
 
 bool HeldLeftHidden() {
-    return g_left_hidden.load(std::memory_order_relaxed) ||
+    return g_hidden_parts.load(std::memory_order_relaxed) != 0 ||
            g_lever_left_hidden.load(std::memory_order_relaxed);
+}
+
+bool HeldSplitBladeHidden() {
+    return (g_hidden_parts.load(std::memory_order_relaxed) & H::SplitBladeBit) != 0;
 }
 
 bool HeldVialInHand(s64 now_ns) {
@@ -1579,8 +1579,8 @@ void HeldVialGlow(u8* chr, int layers) {
         Read<u8*>(chr + OffsetSfxCtl) != base + SfxCtlVtableRva)
         return;
     constexpr s32 chest = 220;
-    // Reserve 30048–30050 immediately after the four remote item slots.
-    for (int i = 0; i < std::min(layers, 3); ++i)
+    // Slots 30048–30052 follow the four remote item slots.
+    for (int i = 0; i < std::min(layers, CoopVial::Pulse::MaxLayers); ++i)
         request(chr + OffsetSfxCtl, 30048 + i, 940, &chest, 0);
 }
 

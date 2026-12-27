@@ -21,7 +21,10 @@
 #include "common/slot_vector.h"
 #include "common/types.h"
 #include "common/unique_function.h"
+#include "video_core/buffer_cache/active_slots.h"
 #include "video_core/buffer_cache/buffer.h"
+#include "video_core/buffer_cache/known_copies.h"
+#include "video_core/buffer_cache/mesh_binds.h"
 #include "video_core/buffer_cache/fault_manager.h"
 #include "video_core/buffer_cache/fill_notes.h"
 #include "video_core/buffer_cache/range_set.h"
@@ -205,9 +208,41 @@ public:
     /// buffers calls it (uploads, writes bound by ObtainBuffer, resyncs, data writes, fills),
     /// and so does a write bound without the cache (perf_copy_memo's hits). Recording thread;
     /// a plain return while no snapshot is held.
-    void NoteMotionWrite(VAddr address, u64 size) {
+    /// `bound`: a range bound for writing, not a write already known to the byte. The game's copy
+    /// shader binds whole spans and writes only its pieces, which known_copies holds itself.
+    void NoteMotionWrite(VAddr address, u64 size, bool bound = false) {
+        if (address < watched_end && address + size > watched_begin) {
+            MarkWatched(address, size);
+        }
+        if (!(bound && known_copies_bind)) {
+            known_copies.Written(address, size);
+        }
         if (!motion_snapshots.empty()) [[unlikely]] {
             MarkMotionWrite(address, size);
+        }
+    }
+
+    /// Ranges whose bytes were copied elsewhere and need no second copy while nothing is written
+    /// there (the tables the card writes: Rasterizer::UniformFromGpu; what lies behind an image:
+    /// Rasterizer::TailUnchanged): from WatchWrites on, a write into slot `slot`'s range is
+    /// remembered (WrittenSince). Recording thread. Size 0: the slot is not watched any more.
+    static constexpr u32 WatchedTables = 256, WatchedTails = 8;
+    static constexpr u32 WatchedSlots = WatchedTables + WatchedTails;
+    void WatchWrites(u32 slot, VAddr address, u64 size);
+    [[nodiscard]] bool WrittenSince(u32 slot) const {
+        return watched[slot].written;
+    }
+
+    /// The pieces the game's copy shader copied and where (known_copies.h). `known_copies_bind`:
+    /// it is binding its own spans now. Recording thread.
+    KnownCopies known_copies;
+    MeshBinds mesh_binds;
+    bool known_copies_bind{};
+
+    /// NoteFreshRange's ranges, taken on the recording thread: one relaxed check when none wait.
+    void TakeFresh() {
+        if (fresh_pending.load(std::memory_order_acquire)) [[unlikely]] {
+            ProcessFresh();
         }
     }
 
@@ -293,6 +328,10 @@ public:
 
     /// Return true when a CPU region is modified from the GPU
     [[nodiscard]] bool IsRegionGpuModified(VAddr addr, size_t size);
+
+    /// The buffer that holds all of this range already (null: none does); nothing is made, merged
+    /// or uploaded. Recording thread.
+    [[nodiscard]] const Buffer* FindExisting(VAddr addr, u64 size);
 
     /// Exact dirty-byte intersection, unlike the page-granularity region query.
     [[nodiscard]] bool HasGpuWrites(VAddr addr, size_t size) const;
@@ -498,13 +537,7 @@ private:
 
     void DeleteBuffer(BufferId buffer_id);
 
-    /// NoteFreshRange's ranges, taken on the recording thread: one relaxed check when none wait.
-    void TakeFresh() {
-        if (fresh_pending.load(std::memory_order_acquire)) [[unlikely]] {
-            ProcessFresh();
-        }
-    }
-    void ProcessFresh();
+    void ProcessFresh(); // TakeFresh
     std::mutex fresh_mutex;
     std::vector<std::pair<VAddr, u64>> fresh_ranges; // fresh_mutex
     std::atomic<bool> fresh_pending{false};
@@ -608,6 +641,14 @@ private:
     /// The first snapshot not ordered before (address, size): where that request's is, or goes.
     std::vector<MotionSnapshot>::iterator MotionSnapshotBound(VAddr address, u32 size);
     void MarkMotionWrite(VAddr address, u64 size);
+    void MarkWatched(VAddr address, u64 size);
+    struct Watched {
+        VAddr begin{}, end{};
+        bool written{true};
+    };
+    ActiveSlots<WatchedSlots> live_watches;
+    std::array<Watched, WatchedSlots> watched{};
+    VAddr watched_begin{~VAddr{0}}, watched_end{}; // all of them lie in here
     /// Records every copy asked for since the last submit (one barrier before them, one after)
     /// and returns what lands them, once the GPU is done with this tick.
     [[nodiscard]] Common::UniqueFunction<void> RecordMotionCopies();

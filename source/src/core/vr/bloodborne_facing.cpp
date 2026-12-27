@@ -24,6 +24,7 @@
 #include "core/vr/body_channel.h"
 #include "core/vr/body_facing.h"
 #include "core/vr/body_settings.h"
+#include "core/vr/flat_look.h"
 #include "core/vr/hook_util.h"
 #include "core/vr/live_tune.h"
 #include "core/vr/vr_session.h"
@@ -375,6 +376,7 @@ void PS4_SYSV_ABI OnLockUpdated() {
         bool have_yaw = false;
         float target_yaw = 0.0f;
         float distance = 0.0f;
+        float target_pitch = 0.0f; // from his eyes (the flat screen's first person looks there)
         if (locked && w_ok) {
             std::array<float, 4> point{};
             std::memcpy(point.data(), chr + OffsetLockPoint, sizeof(point));
@@ -383,10 +385,19 @@ void PS4_SYSV_ABI OnLockUpdated() {
             if (std::isfinite(dx) && std::isfinite(dz) && dx * dx + dz * dz > 1e-4f) {
                 target_yaw = std::atan2(dx, dz); // FacingAim's convention
                 distance = std::sqrt(dx * dx + dz * dz);
+                if (VR::FlatFirstPerson()) {
+                    const auto& settings = VR::GetSettings();
+                    const float scale = settings.world_scale;
+                    if (scale > 0.0f && std::isfinite(scale)) {
+                        target_pitch = VR::FlatLook::TargetPitch(
+                            (point[1] - frame.t.y) / scale - settings.fp_eye_height_m,
+                            distance / scale);
+                    }
+                }
                 have_yaw = true;
             }
         }
-        VR::NoteLockTarget(locked, have_yaw, target_yaw, distance);
+        VR::NoteLockTarget(locked, have_yaw, target_yaw, distance, target_pitch);
     }
     const char* why = nullptr;
     if (!B::GetBodySettings().body_facing) {

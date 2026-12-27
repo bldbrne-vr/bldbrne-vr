@@ -35,8 +35,27 @@ inline constexpr unsigned ScanRunMaxSeconds = 150;
 inline constexpr int LongScanBudgetSeconds = 1800;
 inline constexpr int LongScanWorkSeconds = 1785;
 inline constexpr int ScanFoveatedUpscale = 2; // Medium
-inline bool CanStartLongPair(double elapsed, double estimated_run) {
-    return elapsed >= 0 && estimated_run > 0 && elapsed + 2 * estimated_run * 1.1 < LongScanWorkSeconds;
+// A scan always suggests an upscaler at Quality (2026-12-27, the user: "DLSS Quality or FSR
+// Quality"); it fits the output size to the PC. No upscaler only where none of them runs.
+inline constexpr int ScanPreset = 2;
+// And, with room to spare, Light foveation (vr.ini foveation=3: a wider sharp centre) in place of
+// a stronger level of the player's. Never over their Off. Its GPU cost, assumed until measured:
+inline constexpr int LightFoveation = 3;
+inline constexpr double LightFoveationCost = 1.10;
+// Above the headset's own size only with a lot of room (2026-12-27, the user: "+10% ... if there's
+// tons of headroom"): when ExploreReserve is still expected to be left there.
+inline constexpr int ScanMaxOutput = 110;
+inline bool CanStartLongPairs(double elapsed, double estimated_run, unsigned pairs = 1) {
+    return elapsed >= 0 && estimated_run > 0 && pairs > 0 &&
+           elapsed + 2 * estimated_run * pairs * 1.1 < LongScanWorkSeconds;
+}
+enum class LongScanPriority { Normal, TrySimplified, CheckFloor };
+inline LongScanPriority LongScanOrder(double elapsed, double estimated_run) {
+    // The full 100% to 50% descent can take six pairs. Leave the last two
+    // for confirming the floor, including retries after an invalid sample.
+    if (!CanStartLongPairs(elapsed, estimated_run, 3)) return LongScanPriority::CheckFloor;
+    if (!CanStartLongPairs(elapsed, estimated_run, 7)) return LongScanPriority::TrySimplified;
+    return LongScanPriority::Normal;
 }
 struct Headset {
     std::string name;
@@ -44,6 +63,17 @@ struct Headset {
     unsigned max_width{}, max_height{};
     float refresh_hz{}; // Zero when the runtime cannot report its active rate.
 };
+// A new scan can follow a rate change. Applying an existing scan still checks its measured rate.
+const char *RescanError(const Headset &previous, const Headset &current);
+bool MatchesScanResolution(const Json &hardware, const Headset &current);
+// Allow runtime rounding, or the fallback only when both probes lacked a rate.
+constexpr bool MatchesScanRate(float measured, float current) {
+    if (measured == 0 || current == 0)
+        return measured == current;
+    return measured >= MinGameRefreshHz && measured <= MaxGameRefreshHz &&
+           current >= MinGameRefreshHz && current <= MaxGameRefreshHz &&
+           current > measured - .5f && current < measured + .5f;
+}
 struct Candidate {
     std::string id, label;
     StereoPreset stereo = StereoPreset::Native;
@@ -51,6 +81,7 @@ struct Candidate {
     std::string model = "builtin";
     int quality = 0; // Conservative ordering, not a measured image-quality score.
     int upscale_focus = 0; // Old scan reports did not enable foveated upscaling.
+    bool light_foveation = false; // Light foveation; else the player's own level.
 };
 struct Sample {
     bool valid = false;
@@ -62,6 +93,7 @@ struct Sample {
     unsigned frame_intervals{};
     double peak_device_heap_mib{}, device_heap_budget_mib{}, memory_pressure{};
     unsigned input_width{}, input_height{}, output_width{}, output_height{};
+    bool foveation_available{}; // the graphics card has foveated rendering
     std::string warning;
     std::vector<double> frame_times; // Ordered, selected gameplay intervals; raw log is durable source.
 };
@@ -72,7 +104,14 @@ struct Result {
     bool reliable{}, meets_target{}, near_target{}, provisional{};
     int target_hz = 90;
     std::string reason;
+    int suggested_hz{}; // Estimate only. Never used as an Apply target.
+    bool long_hitch{}; // Grade only. Does not change which configuration wins.
 };
+struct ValidPeaks {
+    double frame_p99{}, memory_mib{};
+};
+ValidPeaks Peaks(const Result &result);
+const char *Stability(const Result &result);
 struct PacingStats {
     double slow_frame_fraction{}, slow_time_fraction{}, longest_slow_ms{};
     bool acceptable{};
@@ -88,15 +127,21 @@ void PruneScanHistory(const fs::path& root, unsigned keep = 3);
 // Validate the declared startup protocol and inspect runtime capability without executing it.
 bool UsePresentationStartup(const Json &manifest, const fs::path &runtime);
 // The searches' preference order (Candidate::quality), not a measured image-quality score.
-int Rank(StereoPreset stereo, int output, int provider, int preset);
+int Rank(StereoPreset stereo, int output, int provider, int preset, bool light_foveation = false);
+// The upscalers a scan may suggest on this PC, the first the one it starts with: DLSS on NVIDIA,
+// then FSR 3.1.5, then FSR 4.
+std::vector<int> ScanUpscalers(const SystemInfo &system, bool dlss, bool fsr4, bool fsr31);
 std::vector<Candidate> Candidates(const SystemInfo &system, bool dlss, bool fsr4, bool fsr31 = false);
+// light_foveation: the player's level is a stronger one (LighterFoveationPossible).
 std::optional<Candidate> NextCandidate(const SystemInfo &system, bool dlss, bool fsr4,
-                                       const std::vector<Result> &results, int target_hz, bool fsr31 = false, const Headset *headset = nullptr);
+                                       const std::vector<Result> &results, int target_hz, bool fsr31 = false, const Headset *headset = nullptr,
+                                       bool light_foveation = false, LongScanPriority priority = LongScanPriority::Normal);
 // Quick screening never grants recommendation eligibility; confirmation uses Summarize.
 // allow_screening is retained for existing callers; adaptive steps use the runner's hard limit.
 std::optional<Candidate> NextQuickCandidate(const SystemInfo &system, bool dlss, bool fsr4,
                                           const std::vector<Result> &results, int target_hz,
-                                          bool allow_screening = true, bool fsr31 = false, const Headset *headset = nullptr);
+                                          bool allow_screening = true, bool fsr31 = false, const Headset *headset = nullptr,
+                                          bool light_foveation = false);
 struct MeasurementRange {
     size_t begin{}, end{};
     unsigned windows{};
@@ -114,7 +159,8 @@ Json ToJson(const Result &result);
 Profile ApplySettings(const Paths &paths, const Profile &profile, const Candidate &candidate,
                       int target_hz, const std::string &expected_ini);
 // The vr.ini lines ApplySettings writes for a candidate (its upscaler, preset and output scale,
-// Foveated upscale, the frame-rate cap; never the picture settings, PictureSettings), and the
+// Foveated upscale, Light foveation, the frame-rate cap; no other picture setting,
+// PictureSettings), and the
 // profile it saves (the candidate's stereo, its target as a fixed frame-rate cap).
 std::vector<VR::Ini::Edit> SettingEdits(const Candidate &candidate, int target_hz);
 Profile AppliedProfile(Profile profile, const Candidate &candidate, int target_hz);
@@ -156,13 +202,28 @@ struct Request {
 // launcher's Graphics rows but the scan's own (Foveated upscale, Dynamic Resolution), and the ones
 // without a row (the lamps' glow, the moon glow's steps, DIBR's eye TAA). A scan measures with them (2026-11-25, the user: "for smaller settings like shadows, ao, etc -
 // we should use what the launcher already has. Only for resolution and choice of upscaler we should
-// let the scan set it"): it picks the stereo, the upscaler and its preset, the output scale and
-// Foveated upscale, for the picture the player plays.
+// let the scan set it"): it picks the stereo, the upscaler, the output scale and Foveated
+// upscale, for the picture the player plays, and may lower their foveation to Light (2026-12-27).
 using PictureLines = std::vector<std::pair<std::string, std::string>>;
 PictureLines PictureSettings(const std::string &ini);
+// The picture a candidate is measured with: the player's, with its Light foveation.
+PictureLines CandidatePicture(PictureLines picture, const Candidate &candidate);
+// Whether the player's foveation (vr.ini) is stronger than Light: Auto, On or Performance.
+bool LighterFoveationPossible(const std::string &ini);
+// Used by the report UI and the Linux launcher's last check before writing settings.
+bool SameScanPicture(PictureLines measured, PictureLines current, bool suggested_light);
+// A private VR launch. Keep the renderer defaults, only removing the limits that would
+// conceal a candidate's cost. Never use the scan's timing settings when applying a result.
+Profile ScanProfile(Profile profile);
+bool ScanFrameHooks(const std::string &ini);
+std::string ScanIni(const std::string &launch_ini, const PictureLines &picture, bool frame_hooks,
+                    const std::string &graphics, int focus, int display_hz);
 struct Report {
     int target_hz = 90;
+    float detected_hz{}; // Live headset rate, independent of a manual FPS target.
     PictureLines picture; // what it measured with (PictureSettings)
+    NativeViews native_views = NativeViews::Auto;
+    bool frame_hooks = true, intel_sfx_workaround = true;
     fs::path folder;
     std::vector<Result> results;
     std::optional<size_t> recommended;
@@ -171,6 +232,8 @@ struct Report {
     double elapsed_seconds{};
     std::string error;
 };
+// Null when the measured inputs still match. Apply-owned settings are deliberately excluded.
+const char *ScanMismatch(const Report &report, const Profile &profile, const std::string &ini);
 using Progress = std::function<void(const std::string &)>;
 Report Run(const Request &request, std::atomic_bool &cancel, const Progress &progress);
 } // namespace Launcher::Benchmark

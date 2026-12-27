@@ -116,7 +116,7 @@ def run_game(runtime, args, env):
 
 def play(options, style=None, fullscreen=None, bypass_mods=False):
     game = Path(options["game"]).expanduser().resolve()
-    if not (game / "eboot.bin").is_file():
+    if not game.is_dir():
         raise ValueError("Select the extracted Bloodborne folder containing eboot.bin.")
     user = DATA / "user"
     user.mkdir(exist_ok=True)
@@ -188,7 +188,7 @@ def play(options, style=None, fullscreen=None, bypass_mods=False):
         print("The Old Hunters:", "found" if plan["dlc_found"] else "not detected", flush=True)
         window_fullscreen = options["mirror"] if fullscreen is None else fullscreen
         result = run_game(runtime, ["--openxr", "--fullscreen", str(window_fullscreen).lower(),
-                                    "-p", "bbvr_patch.xml", "--game", str(game / "eboot.bin")], env)
+                                    "-p", "bbvr_patch.xml", "--game", plan["launch_path"]], env)
         if result == 86:  # VR::SoftSave::RecoveryExitCode
             raise ValueError("Soft-save recovery was interrupted. The game closed to protect "
                              "your saves. Restart to retry recovery. If this continues, keep "
@@ -231,7 +231,12 @@ def gui(options, first_graphics=None, fullscreen=None):
     dlc_found = False
 
     def inspect():
-        nonlocal verified, dlc_found
+        nonlocal verified, dlc_found, pending
+        if pending:
+            root.after_cancel(pending)
+            pending = None
+        if native is not None:
+            native.state["game_source"] = ""
         verified=False
         dlc_found=False
         if not fields["game"].get():
@@ -244,6 +249,7 @@ def gui(options, first_graphics=None, fullscreen=None):
             dlc_found=values["dlc_found"]
             if native is not None:
                 native.state["enabled_mods"] = values.get("enabled_mods", -1)
+                native.state["game_source"] = values.get("source", "")
             verified=True
             info.set(f"{values['title']} · Supported game · The Old Hunters "
                      + ("found" if values["dlc_found"] else "not found"))
@@ -260,6 +266,23 @@ def gui(options, first_graphics=None, fullscreen=None):
 
     for key in ("game", "dlc"):
         fields[key].trace_add("write", schedule_inspection)
+
+    # Keep Play usable while refreshing an unchanged selection. A real field edit
+    # still invalidates it immediately, and launch always checks the files again.
+    def refresh_on_return():
+        nonlocal pending
+        pending = None
+        if not running:
+            inspect()
+
+    def on_focus(event):
+        nonlocal pending
+        if running or pending or not fields["game"].get():
+            return
+        if event.widget is root or (native and event.widget is native.frame):
+            pending = root.after(350, refresh_on_return)
+
+    root.bind("<FocusIn>", on_focus, add="+")
     schedule_inspection()
 
     def launch(bypass_mods=False):
@@ -426,6 +449,7 @@ def gui(options, first_graphics=None, fullscreen=None):
         if read(ini, "") != original:
             raise ValueError("Settings changed. Reopen the report before applying.")
         changed = prepare(dict(action="apply-scan", ini=original, graphics=choice["graphics"],
+                               light_foveation=choice.get("light_foveation", False),
                                native=choice["native"], focus=choice["focus"], hz=hz))
         selected = dict(values, stereo="Native stereo" if choice["native"] else "DIBR", hz=str(hz))
         save(ini, changed)

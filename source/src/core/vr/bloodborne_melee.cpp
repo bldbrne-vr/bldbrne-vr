@@ -8138,6 +8138,10 @@ void VisceralTestTick(u8* player, bool open, s64 now) {
     if (!t.on || t.done >= t.count) {
         return;
     }
+    if (static const u8* hunter = nullptr; hunter != player) {
+        hunter = player; // a load made him anew: the target went with the old map
+        t.target = nullptr;
+    }
     const B::Vec3 me = ChrPos(player);
     const auto data_of = [](u8* chr) { return Module(chr, L::OffsetDataModule); };
     // The target: the most HP within VisceralTestM, chosen afresh while none is alive.

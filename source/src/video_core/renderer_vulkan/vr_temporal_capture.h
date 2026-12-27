@@ -66,7 +66,9 @@ struct VrTemporalCapture {
         bool pending{}; // the scene is complete (0x9a9cf8a9): reconstruct at the composite
         bool valid{};   // this frame's `color` holds the reconstruction
         uint32_t width{}, height{}; // output
-        VideoCore::UniqueImage color, depth;
+        // The UI can keep this image alive through its own final use and view retirement.
+        std::shared_ptr<VideoCore::UniqueImage> color;
+        VideoCore::UniqueImage depth;
         std::array<vk::UniqueImageView, 2> depth_targets; // per layer, for VrDepthRescale::Draw
         // DLSS 5 only: the provider's linear eyes are blitted into this sRGB twin of X's format
         // (the blit encodes), then copied bit for bit into `color` (S1Encode).

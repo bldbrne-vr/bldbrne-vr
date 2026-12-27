@@ -2061,7 +2061,7 @@ bool Rasterizer::VrDrawCapeSplit(RecorderProxy cmdbuf, u32 instances, s32 vertex
 bool Rasterizer::PrepareVrDraw(const GraphicsPipeline*& pipeline, bool indexed, bool indirect,
                                u32 offset) {
     producer_vr = {};
-    if (!vr_warp)
+    if (!vr_draws)
         return true;
     Cape().capture = false;
     if (VrFilterDraw(pipeline, indexed, indirect, offset))
@@ -2173,7 +2173,7 @@ PipelineSkip::Veto Rasterizer::VrSkipVeto(const Shader::Info* vs) {
     // (Draw's own on Stage A).
     const VR::CameraRecord rec = VR::DrawFrameRecord();
     const PipelineSkip::FrameState frame{
-        .vr = vr_warp != nullptr,
+        .vr = vr_draws,
         .immersive = VR::IsImmersive(),
         .cinematic_flat = VR::CinematicFlat(),
         .driven = rec.driven,
@@ -2241,7 +2241,8 @@ bool Rasterizer::VrFilterDraw(const GraphicsPipeline* pipeline, bool is_indexed,
         static VR::Vec3 lantern_card{}; // the lantern's own card: its centre (world, metres)
         static s64 lantern_card_ns = 0; // ... drawn then
         const bool glow_next = std::exchange(lantern_glow_next, false);
-        if (VR::Bloodborne::LanternModelHidden() && !indirect) {
+        // (Only where ours is drawn: the headset. The flat screen in first person keeps the game's.)
+        if (VR::Bloodborne::LanternModelHidden() && !indirect && vr_warp) {
             const auto& hashes = pipeline->GetGraphicsKey().stage_hashes;
             const u64 vs = hashes[u32(Shader::LogicalStage::Vertex)];
             if (vs == VR::HandLantern::ModelVsHash || vs == VR::HandLantern::GlowVsHash) {

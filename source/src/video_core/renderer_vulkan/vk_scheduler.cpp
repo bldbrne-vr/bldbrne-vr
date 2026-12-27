@@ -2417,6 +2417,9 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     if (pre_submit_hook) {
         pre_submit_hook(); // before the submit: the GPU reads what it wrote
     }
+    if (constant_send_hook) {
+        constant_send_hook();
+    }
     EndRendering();
     // FAST_GPU_PASS_PROFILE (bit 38): the gap until the next command buffer has its own label
     // (bbport vk_scheduler.cpp:930-934); the label open now continues in the next one.

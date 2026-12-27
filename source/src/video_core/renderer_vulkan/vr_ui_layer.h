@@ -9,6 +9,7 @@
 #pragma once
 
 #include <array>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -265,9 +266,12 @@ public:
     void NoteGameClear(Which which);
     /// Copies X at the composite: the scene the eyes are made from (AER, mono, a refused DIBR
     /// capture, or both native-stereo eyes) and the check's reference. Outside a render pass; X in `layout`.
+    /// A shader-readable S1 pair is already the finished scene. Share its backing on
+    /// capture, without changing the upscaler's temporal history or the game's HUD target.
     bool CaptureScene(const RecorderProxy& cmdbuf, vk::Image x, vk::ImageLayout layout,
                       vk::Format format, vk::Extent2D extent,
-                      const vk::ComponentMapping& components, u32 layers = 1, unsigned drop = 0);
+                      const vk::ComponentMapping& components, u32 layers = 1, unsigned drop = 0,
+                      const std::shared_ptr<VideoCore::UniqueImage>& shared = {});
     [[nodiscard]] bool HasScene() const {
         return scene_valid;
     }
@@ -350,7 +354,9 @@ private:
     };
     struct OwnedImage {
         OwnedImage() = default;
-        VideoCore::UniqueImage image;
+        // Declared before the views so it outlives them, including on deferred retirement.
+        std::shared_ptr<VideoCore::UniqueImage> image;
+        bool shared{};
         vk::UniqueImageView sampled;
         vk::UniqueImageView storage;
         vk::UniqueImageView decoded;

@@ -5460,7 +5460,7 @@ void RefreshUdpRelay() {
     auto& routes = Net::UdpRelay::game_routes;
     const auto& config = routes.Config();
     const auto wall = Net::UdpRelay::WallSeconds();
-    std::array<Net::UdpRelay::Candidate, 2> candidates{};
+    std::array<Net::UdpRelay::Candidate, Net::UdpRelay::MaxPartners> candidates{};
     bool wrong_name = false;
     {
         std::lock_guard lock(g.mutex);
@@ -5478,12 +5478,19 @@ void RefreshUdpRelay() {
                 return g.joined_room && JoinedEndpoint(name, peer).has_value() &&
                        (peer || GuestRelaySender(name));
             };
+            const auto assigned = [&](const std::string& name) {
+                for (size_t i = 0; i < candidates.size(); ++i) {
+                    if (routes.Partner(i) == name)
+                        return true;
+                }
+                return false;
+            };
             for (size_t i = 0; i < candidates.size(); ++i) {
                 const auto& name = routes.Partner(i);
                 if (!name.empty() && current(name, FindPeer(name)))
                     continue;
                 for (const auto& [next, peer] : g.peers) {
-                    if (next != routes.Partner(i ^ 1) && current(next, &peer)) {
+                    if (!assigned(next) && current(next, &peer)) {
                         routes.Assign(i, next);
                         break;
                     }
@@ -5533,7 +5540,7 @@ void RefreshUdpRelay() {
                              routes.Revision(i), !p, p ? p->relay_public : Net::UdpRelay::Key{}};
         }
     }
-    if (candidates[0].peer.ip || candidates[1].peer.ip)
+    if (std::any_of(candidates.begin(), candidates.end(), [](const auto& c) { return c.peer.ip != 0; }))
         LocateRelay();
     routes.Update(std::move(candidates), wall);
     // Only the heartbeat worker logs transitions. Never log inside Send/Receive.
@@ -5541,7 +5548,7 @@ void RefreshUdpRelay() {
     if (wrong_name && !mismatch)
         COOP_NOTE(LOG_WARNING, "private UDP relay disabled: Friends name differs from invitation");
     mismatch = wrong_name;
-    static std::array<bool, 2> selected{};
+    static std::array<bool, Net::UdpRelay::MaxPartners> selected{};
     for (size_t i = 0; i < selected.size(); ++i) {
         const bool active = routes.Selected(i);
         if (selected[i] != active) {
@@ -5552,7 +5559,7 @@ void RefreshUdpRelay() {
     }
     // Asked for 30 s and never up (each side must get in): said once per try, where the notes
     // were silent.
-    static std::array<bool, 2> silent{};
+    static std::array<bool, Net::UdpRelay::MaxPartners> silent{};
     for (size_t i = 0; i < silent.size(); ++i) {
         const bool quiet = routes.Unanswered(i);
         if (silent[i] != quiet) {

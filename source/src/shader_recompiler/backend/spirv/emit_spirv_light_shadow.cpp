@@ -41,7 +41,7 @@ namespace {
 namespace Tune = Shader::Optimization::LightShadow;
 
 Id ReadF(EmitContext& ctx, u32 handle, u32 dword) {
-    return ctx.OpBitcast(ctx.F32[1], EmitReadConstBuffer(ctx, handle, ctx.ConstU32(dword)));
+    return ctx.OpBitcast(ctx.F32[1], ReadBufferDword(ctx, handle, ctx.ConstU32(dword)));
 }
 
 // Hermite smoothstep(e0, e1, x).
@@ -1569,7 +1569,7 @@ Id MaskEdge(EmitContext& ctx, Id light_base, Id k, Id got, Id blend, Id lo, Id h
     ctx.OpBranchConditional(go, go_l, go_done);
     ctx.AddLabel(go_l);
     {
-        const auto rd = [&](u32 c) { return ctx.OpBitcast(f1, EmitReadConstBuffer(ctx, info.light_buffer, ctx.OpIAdd(u1, light_base, u(c)))); };
+        const auto rd = [&](u32 c) { return ctx.OpBitcast(f1, ReadBufferDword(ctx, info.light_buffer, ctx.OpIAdd(u1, light_base, u(c)))); };
         const Id pv = s.edge_pv;
         const Id l = ctx.OpCompositeConstruct(f3, std::array{rd(0), rd(1), rd(2)});
         const Id to = ctx.OpFSub(f3, l, pv);
@@ -1738,7 +1738,7 @@ Id MaskLight(EmitContext& ctx, Id index, Id light_base, u32 tint) {
     ctx.AddLabel(gpu_l);
     {
         const auto rd = [&](u32 c) {
-            return ctx.OpBitcast(f1, EmitReadConstBuffer(ctx, info.light_buffer, ctx.OpIAdd(u1, light_base, u(c))));
+            return ctx.OpBitcast(f1, ReadBufferDword(ctx, info.light_buffer, ctx.OpIAdd(u1, light_base, u(c))));
         };
         const Id wl = ToWorld(ctx, ctx.OpFAdd(f3, ctx.OpCompositeConstruct(f3, std::array{rd(0), rd(1), rd(2)}), s.scene_shift));
         const Id best = Private(ctx, f1);
@@ -3714,7 +3714,7 @@ Id EmitVrLightVisibility(EmitContext& ctx, u32 light, Id ndc, Id uv, Id depth) {
 // A light's dword `d` (its first dword `base`).
 Id ReadFAt(EmitContext& ctx, u32 handle, Id base, u32 d) {
     return ctx.OpBitcast(ctx.F32[1],
-                         EmitReadConstBuffer(ctx, handle, ctx.OpIAdd(ctx.U32[1], base, ctx.ConstU32(d))));
+                         ReadBufferDword(ctx, handle, ctx.OpIAdd(ctx.U32[1], base, ctx.ConstU32(d))));
 }
 
 // One light's visibility (its first dword in the list `base`): the setups are done.

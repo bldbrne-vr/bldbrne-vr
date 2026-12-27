@@ -325,7 +325,9 @@ std::string ValueIn(const Settings &s, const Body::BodySettings &b, const Quick:
     } else if (key == "canted_eyes") {
         return Bool(s.canted_eyes);
     } else if (key == "shadows_busy") {
-        return Bool(s.shadows_busy);
+        return Bool(s.shadows_busy.Load());
+    } else if (key == "skip_hidden") {
+        return Bool(s.skip_hidden.Load());
     } else if (key == "light_shadows") {
         return Bool(s.light_shadows);
     } else if (key == "light_shadow_detail") {

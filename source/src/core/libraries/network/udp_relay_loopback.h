@@ -153,7 +153,7 @@ private:
         std::int64_t first{-1}, lost{-1};
     };
 
-    std::array<std::unique_ptr<Link>, 2> links;
+    std::array<std::unique_ptr<Link>, 3> links;
     std::atomic<size_t> count{};
 };
 

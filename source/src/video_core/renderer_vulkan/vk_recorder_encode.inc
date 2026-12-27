@@ -526,3 +526,21 @@ void RecorderProxy::writeTimestamp2(vk::PipelineStageFlags2 stage, vk::QueryPool
     recorder.Commit();
 }
 
+void RecorderProxy::beginQuery(vk::QueryPool pool, u32 query, vk::QueryControlFlags flags) const {
+    if (!recorder.Enabled()) { recorder.Direct().beginQuery(pool, query, flags); return; }
+    using Packet = RecorderPackets::beginQuery;
+    auto* data = recorder.Allocate(RecorderOpcode::beginQuery, Aligned(sizeof(Packet)));
+    const Packet packet{pool, query, flags};
+    std::memcpy(data, &packet, sizeof(packet));
+    recorder.Commit();
+}
+
+void RecorderProxy::endQuery(vk::QueryPool pool, u32 query) const {
+    if (!recorder.Enabled()) { recorder.Direct().endQuery(pool, query); return; }
+    using Packet = RecorderPackets::endQuery;
+    auto* data = recorder.Allocate(RecorderOpcode::endQuery, Aligned(sizeof(Packet)));
+    const Packet packet{pool, query};
+    std::memcpy(data, &packet, sizeof(packet));
+    recorder.Commit();
+}
+

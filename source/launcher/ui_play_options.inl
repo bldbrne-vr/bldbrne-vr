@@ -24,8 +24,8 @@
     }
     void SimplifiedRenderingOption() {
         constexpr const char* help =
-            "Renders the scene once and uses depth to reconstruct the other eye. "
-            "This reduces GPU load and can help if native stereo stutters or crashes. "
+            "Builds both eyes from one view to reduce GPU load. At 90 Hz, it aims for 90 FPS "
+            "and can drop to 45 FPS in demanding areas, then try 90 again. "
             "Small artifacts can appear near object edges. Applies on the next launch.";
         const bool auto_dibr = StartupStereo(system) == StereoPreset::Dibr;
         bool dibr = profile.SelectedStereo(system) == StereoPreset::Dibr;
@@ -68,16 +68,20 @@
         // person/gamepad"): not a VR play style but the launch's own choice (profile.flat_screen),
         // shown as the box's fourth entry; its two settings appear under the box while it is picked.
         static constexpr const char *FlatLabel = "Flat Screen / Gamepad";
+        // ... and in first person (the user, 2026-12-24: "under flat / gamepad").
+        static constexpr const char *FlatFirstLabel = "Flat / First Person / Gamepad";
 #ifdef _WIN32
-        const bool flat = profile.flat_screen;
+        const bool flat = profile.flat_screen, flat_first = flat && profile.flat_first_person;
 #else
-        const bool flat = false; // (the Linux launcher prepares its own start: no flat start yet)
+        const bool flat = false, flat_first = false; // (the Linux launcher prepares its own start:
+                                                     // no flat start yet)
 #endif
         std::vector<Pick> picks;
         for (const auto &[label, style] : styles)
             picks.push_back({label, !flat && style == current, true, ""});
 #ifdef _WIN32
-        picks.push_back({FlatLabel, flat, true, ""});
+        picks.push_back({FlatLabel, flat && !flat_first, true, ""});
+        picks.push_back({FlatFirstLabel, flat_first, true, ""});
 #endif
         // A little room above and below sets the row apart from its neighbours.
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + S(4));
@@ -95,7 +99,10 @@
         ImGui::SameLine(0.f, S(12));
         ImGui::SetNextItemWidth(S(ValueWidth + 40));
         ImGui::PushID("play_style");
-        const int pick = Combo(flat ? FlatLabel : styles[size_t(current)].first, picks);
+        const int pick = Combo(flat_first ? FlatFirstLabel
+                               : flat     ? FlatLabel
+                                          : styles[size_t(current)].first,
+                               picks);
         ImGui::PopID();
         const float row_height = ImGui::GetFrameHeight(); // the box's, with its padding
         ImGui::PopStyleVar();
@@ -106,12 +113,14 @@
         LeftHandedOption(current);
         ImGui::EndDisabled();
 #ifdef _WIN32
-        const bool picked_flat = pick == int(styles.size());
-        if (pick >= 0 && picked_flat != flat)
+        const bool picked_flat = pick >= int(styles.size());
+        const bool picked_first = pick == int(styles.size()) + 1;
+        if (pick >= 0 && (picked_flat != flat || picked_first != flat_first))
             Try([&] {
                 RequireStopped();
                 auto updated = profile;
                 updated.flat_screen = picked_flat;
+                updated.flat_first_person = picked_first;
                 SaveUiProfile(updated);
                 profile = std::move(updated);
                 status = picked_flat ? "Flat screen on the next launch (no headset)."
@@ -128,9 +137,15 @@
         // (Third person as the game reads first_person: VR::Mirror::ThirdPersonWord, "0" or "0.0".)
         const auto first_person = Value("first_person");
         if (flat) {
-            Hint("No headset: the game on your monitor at 16:9, third person with a gamepad, with "
-                 "this build's lighting, shadows and fog. The headset settings are kept.");
+            Hint(flat_first
+                     ? "No headset: first person on your monitor at 16:9 with a gamepad. The right "
+                       "stick looks around, its press locks on, and held it turns you round. Tab "
+                       "on the keyboard switches to third person and back. The headset settings "
+                       "are kept."
+                     : "No headset: the game on your monitor at 16:9, third person with a gamepad, "
+                       "with this build's lighting, shadows and fog. The headset settings are kept.");
             FlatScreenOptions();
+            if (flat_first) FlatFirstPersonOptions();
             ImGui::SetCursorPosY(ImGui::GetCursorPosY() + S(4));
             return;
         }
@@ -180,6 +195,51 @@
         Hint(truthful ? "Bloodborne as it is. Untick for Arcade mode: easier, made for VR."
                       : "Arcade mode: easier, made for VR. In co-op, the host's choice counts.");
     }
+    // Flat first person's own settings, under the flat screen's (vr.ini flat_fp_fov,
+    // flat_fp_turn_deg_per_s, flat_fp_invert: vr_session.h).
+    void FlatFirstPersonOptions() {
+        struct Row {
+            const char *label, *key, *help, *otherwise;
+            std::vector<std::pair<const char *, const char *>> choices;
+            float width;
+        };
+        static const std::array<Row, 3> rows{{
+            {"Field of view", "flat_fp_fov",
+             "How much you see from side to side, in degrees. Applies on the next launch.", "90",
+             {{"80", "80"}, {"90", "90"}, {"100", "100"}, {"110", "110"}}, 100.f},
+            {"Look speed", "flat_fp_turn_deg_per_s",
+             "How fast the right stick turns you. Applies on the next launch.", "200",
+             {{"Slow", "130"}, {"Normal", "200"}, {"Fast", "290"}, {"Very fast", "400"}}, 130.f},
+            {"Up and down", "flat_fp_invert",
+             "Inverted: push the right stick up to look down. Applies on the next launch.", "0",
+             {{"Normal", "0"}, {"Inverted", "1"}}, 120.f},
+        }};
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {S(12), S(7)});
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const Row &row = rows[i];
+            const std::string now = Value(row.key).value_or(row.otherwise);
+            if (i != 0) ImGui::SameLine(0.f, S(18));
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextColored({.91f, .82f, .67f, 1.f}, "%s", row.label);
+            HelpMarker(row.help);
+            ImGui::SameLine(0.f, S(12));
+            ImGui::SetNextItemWidth(S(row.width));
+            ImGui::PushID(row.key);
+            std::vector<Pick> picks;
+            const char *shown = now.c_str(); // (a value typed into vr.ini shows as it is)
+            for (const auto &[label, value] : row.choices) {
+                picks.push_back({label, now == value, true, ""});
+                if (now == value) shown = label;
+            }
+            if (const int pick = Combo(shown, picks); pick >= 0 && now != row.choices[size_t(pick)].second)
+                Try([&] {
+                    RequireStopped();
+                    Edit(row.key, std::string(row.choices[size_t(pick)].second), std::string(row.otherwise));
+                });
+            ImGui::PopID();
+        }
+        ImGui::PopStyleVar();
+    }
     // Flat Screen's own two settings, under the play style box while it is picked (vr.ini
     // flat_res, flat_fps: the game reads them with --flat-graphics).
     void FlatScreenOptions() {
@@ -196,7 +256,7 @@
         HelpMarker("The size the game renders at on the flat screen. Larger is sharper and "
                    "costs frame rate. Applies on the next launch.");
         ImGui::SameLine(0.f, S(12));
-        ImGui::SetNextItemWidth(S(ValueWidth));
+        ImGui::SetNextItemWidth(S(ValueWidth - 40)); // (the FPS box at the end of the row fits)
         ImGui::PushID("flat_res");
         {
             std::vector<Pick> picks;

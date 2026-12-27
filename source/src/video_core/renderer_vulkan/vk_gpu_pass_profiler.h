@@ -188,6 +188,14 @@ public:
         Name(key, group, describe);
         StampInPass(key, views);
     }
+#ifdef BBVR_RENDER_STUDY
+    struct FilterSpan {
+        u64 resume{};
+        u32 views{};
+    };
+    FilterSpan BeginFilter(u64 ps, bool layers, bool indirect);
+    void EndFilter(FilterSpan span);
+#endif
     [[nodiscard]] u64 FrameNo() const noexcept {
         return frame_no;
     }

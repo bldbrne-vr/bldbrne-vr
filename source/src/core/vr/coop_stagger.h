@@ -25,10 +25,10 @@ constexpr bool MappedBoss(std::uint32_t row) {
 
 constexpr Armor Scale(Armor base, bool boss, unsigned guests,
                       Difficulty preset = Difficulty::Custom) {
-    if (base <= 0 || guests > 2)
+    if (base <= 0 || guests > MaxGuests)
         return base;
     const auto policy = PolicyFor(preset, guests);
-    const int percent = 100 + static_cast<int>((boss ? policy.boss_stagger : policy.enemy_stagger) * guests);
+    const int percent = 100 + static_cast<int>(boss ? policy.boss_stagger : policy.enemy_stagger);
     return static_cast<Armor>(std::min(32767, (base * percent + 50) / 100));
 }
 
@@ -76,7 +76,7 @@ public:
     bool Tick(Address repo, unsigned count, ReadRange read, WriteRange write,
               Difficulty preset = Difficulty::Custom) {
         // Unsupported rosters must restore any previous party's scaling.
-        if (count > 2)
+        if (count > MaxGuests)
             count = 0;
         if (!count && !Active())
             return false;
@@ -143,8 +143,7 @@ public:
             // Never overwrite an unrelated live edit, even on disconnect.
             if (value != change.written && value != change.base)
                 continue;
-            const bool boss = (bytes[row + RewardFlags] & 0x10) != 0 ||
-                              (preset != Difficulty::Custom && MappedBoss(id));
+            const bool boss = (bytes[row + RewardFlags] & 0x10) != 0 || MappedBoss(id);
             const Armor want = Scale(change.base, boss, count, preset);
             if (value != want)
                 std::memcpy(bytes.data() + row + Durability, &want, sizeof(want));

@@ -1008,7 +1008,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         vr_warp->BeginFrame(0);
         vr_ui_layer->EndFrame();
         rasterizer->VrEndFrame(used_layer_scene);
-    } else if (VR::GraphicsOn() && !VR::IsEnabled()) {
+    } else if (VR::FlatScreen()) {
         // The flat screen with our graphics (--flat-graphics): the same once-a-frame upkeep the
         // headset's flip does (the lamps chosen for the lamp shadows, the lamps' and the moon's
         // light in the air, the raised brickwork's depth, ...). Without it those stayed at their
@@ -1018,20 +1018,22 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
 
     // No allocations/formatting on unchanged frames; settings are sampled every
     // 120 immersive flips and changes must survive two polls (at most eight lines).
-    static Common::RenderDiagnostic::SettingsSnapshot<std::array<int, 15>> settings_snapshot;
+    static Common::RenderDiagnostic::SettingsSnapshot<std::array<int, 16>> settings_snapshot;
     if (settings_snapshot.Poll(vr_tag.immersive)) {
         const auto& settings = VR::GetSettings();
         const auto graphics = VR::Graphics::Accepted();
         const auto stereo = VR::GetStereo();
         const int ffr = VR::Graphics::foveation.load(std::memory_order_relaxed);
         const bool restart_needed = VR::Graphics::ResolutionRestartRequired();
-        const std::array<int, 15> values{
+        const bool shadows_busy = settings.shadows_busy.Load();
+        const bool skip_hidden = settings.skip_hidden.Load();
+        const std::array<int, 16> values{
             settings.lod_bias, settings.water_reflections, settings.shadows_far_reduced,
-            settings.shadows_busy, ffr, graphics.scale_percent, int(graphics.upscaler),
+            shadows_busy, ffr, graphics.scale_percent, int(graphics.upscaler),
             int(VR::Graphics::EffectiveProfile(graphics)), graphics.dlss5,
             stereo.stereo ? stereo.mode : -1, NativeStereo::Enabled(),
             NativeStereo::LayerDrawsMode(), restart_needed, settings.canted_eyes,
-            settings.camera_roll};
+            settings.camera_roll, skip_hidden};
         if (settings_snapshot.Observe(values)) {
             try {
                 const char* detail = settings.lod_bias == 0 ? "Performance" :
@@ -1045,10 +1047,10 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
                     "far_shadows_reduced={} busy_shadows={} ffr_config={} ffr_available={} "
                     "ffr_env_override={} scale_accepted={}% upscaler_accepted={} preset={} neural={} "
                     "resolution_restart_needed={} stereo_mode={} native={} native_views={} "
-                    "angled_screens={} camera_roll={}",
+                    "angled_screens={} camera_roll={} skip_hidden={}",
                     Common::g_scm_desc[0] ? Common::g_scm_desc : "unknown",
                     detail, settings.lod_bias, settings.water_reflections,
-                    settings.shadows_far_reduced, settings.shadows_busy,
+                    settings.shadows_far_reduced, shadows_busy,
                     ffr < 0 ? "Auto" : ffr == 0 ? "Off" : ffr == 1 ? "On" :
                         ffr == 2 ? "Performance" : ffr == 3 ? "Light" : "Unknown",
                     instance.IsFoveationEnabled(), instance.IsFoveationFixed(),
@@ -1058,7 +1060,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
                     !stereo.stereo ? "Mono" : stereo.mode == 2 ? "DIBR" :
                         stereo.mode == 1 ? "PerEye" : "ClipShift",
                     NativeStereo::Enabled(), NativeStereo::LayerDrawsMode() ? "Layers" : "Multiview",
-                    settings.canted_eyes, settings.camera_roll));
+                    settings.canted_eyes, settings.camera_roll, skip_hidden));
             } catch (...) { /* Diagnostics must not interrupt rendering. */ }
         }
     }
@@ -1132,7 +1134,7 @@ Frame* Presenter::PrepareBlankFrame(bool present_thread) {
         vr_warp->BeginFrame(0);
         vr_ui_layer->EndFrame();
         rasterizer->VrEndFrame();
-    } else if (!present_thread && VR::GraphicsOn() && !VR::IsEnabled()) {
+    } else if (!present_thread && VR::FlatScreen()) {
         rasterizer->VrEndFrame(); // (the flat screen: as above)
     }
 
@@ -1420,7 +1422,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
                 ImGui::Image(game_texture, size);
                 // Co-op on the flat screen (coop_down.h): the VR notice card's lines on a soft dark
                 // band over the picture: the title, the countdown's seconds large, the hint under.
-                if (!VR::IsEnabled() && VR::CoopDown::Active()) {
+                if (!VR::HasHeadset() && VR::CoopDown::Active()) {
                     const auto kind = VR::CoopDown::Current();
                     const std::string text = VR::CoopDown::Text(VR::CoopDown::Now(), kind);
                     if (!text.empty()) {
@@ -1459,7 +1461,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
                     }
                 }
                 // The lamp page on the flat screen (vk_flat_lamp.h): over the picture.
-                if (!VR::IsEnabled()) {
+                if (!VR::HasHeadset()) {
                     const auto now = VR::CoopDown::Now();
                     if (!VR::CoopDown::Active() && VR::FlatAssist::channel.Visible(now)) {
                         using VR::FlatAssist::Result;

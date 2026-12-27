@@ -310,3 +310,13 @@
         command.writeTimestamp2(p.stage, p.pool, p.query);
         break;
     }
+    case RecorderOpcode::beginQuery: {
+        const auto& p = *reinterpret_cast<const RecorderPackets::beginQuery*>(data);
+        command.beginQuery(p.pool, p.query, p.flags);
+        break;
+    }
+    case RecorderOpcode::endQuery: {
+        const auto& p = *reinterpret_cast<const RecorderPackets::endQuery*>(data);
+        command.endQuery(p.pool, p.query);
+        break;
+    }

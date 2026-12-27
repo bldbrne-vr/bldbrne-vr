@@ -612,9 +612,9 @@ struct Settings {
     // (the sky about 30 px off, blended). 0 = infinity (the sky lines up, as before 2026-11-29).
     float desktop_mirror_join_m{2.0f};
     // Frame cap: the game's frame time a whole number of headset refreshes, so every game frame
-    // stays up equally long (an even cadence). -1 = auto (120 Hz: 60 fps, 40 when 60 cannot be
-    // held; 90 Hz: 45; 80 Hz: 40; 72 Hz: no cap), 0 = off (the game's own 60; the default until
-    // auto is confirmed in the headset), N = N fps.
+    // stays up equally long (an even cadence). -1 = auto (the headset's own rate while the PC
+    // holds it, else half of it, at 120 Hz then a third: core/vr/auto_rate.h; 72 Hz: no cap;
+    // written by the launcher), 0 = off (the game's own 60), N = N fps.
     s32 frame_cap{0};
     // frame_hooks (core/vr/bloodborne_frame_rate.h, a boot-time switch, on by default; no menu
     // row): the game's frame rate by hooks in its code (bbport's), every frame-tied value
@@ -628,6 +628,11 @@ struct Settings {
     // frame leaves it idle); 0 takes back what this set. No menu row.
     bool nvidia_max_power{true};
     s32 game_fps{0};
+    // The shortest loading screen after a death or a lamp's travel, in seconds (vr.ini
+    // respawn_wait_s, 0 .. 12; the game's is 12, for the PS4's disk; the user, 2026-12-23: "can we
+    // make the loading screen be 3 seconds?"). Playing alone and with frame_hooks only; a soft
+    // save's reload stays until its hunter is back, about 4 s.
+    float respawn_wait_s{3.0f};
     bool sim_motion{true};           // --vr-sim: animate the synthetic head
     bool gestures{true};             // swing the right controller to attack
     bool controls_classic{false};    // controls=classic: buttons only (no swings)
@@ -1131,7 +1136,13 @@ struct Settings {
     // is skipped too, until they fall below shadows_busy_off; then Far shadows' choice alone
     // applies again. Off by default (2026-10-24: Reduced alone is the default; not
     // noticed in the headset).
-    bool shadows_busy{false};
+    LiveValue<bool> shadows_busy{false};
+    // Skip hidden scenery (vr.ini skip_hidden, the same row's Skip hidden, live; the user,
+    // 2026-12-23): the game's own check whether a group of its scenery is in sight gets the
+    // graphics card's answer (core/vr/hidden_scenery.h, hidden_view.h), so groups behind walls are
+    // not drawn.
+    // Native stereo, and the flat screen (2026-12-24). On unless vr.ini turns it off.
+    LiveValue<bool> skip_hidden{true};
     // Frame overlap (vr.ini frame_overlap, the VR page's Graphics > Frame overlap, read once at the
     // game's first frame: applies at the next start; gnmdriver.cpp SubmitAhead): the game prepares
     // its next frame while the renderer finishes this one. On by default (2026-10-24).
@@ -1508,6 +1519,12 @@ struct Settings {
     // --flat-graphics only (vr.ini flat_fps, default 120; the user, 2026-12-08: "the 16:9 session
     // should run at 120fps"): the most frames a second on the flat screen (30..480).
     int flat_fps{120};
+    // --flat-first-person only: the field of view across, in degrees (vr.ini flat_fp_fov), how fast
+    // the right stick turns at full push (degrees a second; up and down take FlatLook::PitchShare
+    // of it), and up / down swapped.
+    float flat_fp_fov{90.0f};
+    float flat_fp_turn_deg_per_s{200.0f};
+    bool flat_fp_invert{false};
     // The flat screen's small FPS counter at the start (vr.ini flat_fps_counter; the user,
     // 2026-12-13: "a tiny fps counter for flat"): the emulator's own (F10 shows or hides it).
     bool flat_fps_counter{false};
@@ -1736,6 +1753,18 @@ void SetFlatGraphics(bool on);
 // The flat screen's render size with --flat-graphics (vr.ini flat_res); false: the game's own.
 [[nodiscard]] bool FlatRes(unsigned& width, unsigned& height);
 [[nodiscard]] bool GraphicsOn();
+// --flat-graphics, third or first person: the picture is a 16:9 screen's.
+[[nodiscard]] bool FlatScreen();
+// ... in first person (--flat-first-person; the user, 2026-12-24: "flat / first person / gamepad",
+// "can't we just reuse stuff from there?"): the headset's first person without a headset. The
+// session counts as VR (IsEnabled()): its camera, body, facing and scene rules run as in gamepad
+// first person, for one view, with a head that stays still and looks up and down with the right
+// stick (FlatLook). Set before LoadSettings.
+void SetFlatFirstPerson();
+[[nodiscard]] bool FlatFirstPerson();
+// A real headset: IsEnabled() and no flat screen. What needs its eyes, controllers or presenter
+// asks this.
+[[nodiscard]] bool HasHeadset();
 
 // The kind of game menu that is open, for the UI layer (FrameTag::ui_class).
 enum class UiClass : u8 {
@@ -2312,7 +2341,8 @@ bool SpaceShiftBetween(u32 from, u32 to, Space::Shift& shift);
 // Lock-on follow (vr.ini lockon_follow): the game's lock-on hook, every game update, any thread:
 // locked on to an enemy, and the world yaw from the eye to its lock point (game convention) and
 // its distance (flat, game units; logs).
-void NoteLockTarget(bool locked, bool have_yaw, float target_yaw, float distance = 0.0f);
+void NoteLockTarget(bool locked, bool have_yaw, float target_yaw, float distance = 0.0f,
+                    float target_pitch = 0.0f);
 // Presenter, its input pass: the follow asked to release the lock (looking away); true once.
 [[nodiscard]] bool TakeLockCancel();
 // Presenter, its input pass: the view's follow turns since the last call (radians, + = right),

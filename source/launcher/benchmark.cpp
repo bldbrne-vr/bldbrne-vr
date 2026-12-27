@@ -18,10 +18,67 @@ namespace Launcher::Benchmark {
 // upscaler preset step (about a quarter fewer pixels rendered) weighs as much as 10 points of
 // output, so Quality at 90% outranks Performance at 100% and native 100% outranks Balanced;
 // DLSS, then FSR 3.1.5, then FSR 4; native stereo over DIBR.
-int Rank(StereoPreset stereo, int output, int provider, int preset) {
+// Light foveation counts for less than any step of output.
+int Rank(StereoPreset stereo, int output, int provider, int preset, bool light_foveation) {
     return output * 10 + (stereo == StereoPreset::Native ? 100 : -100) +
            (provider ? (preset - 2) * 100 + 20 + (provider == 1 ? 10 : provider == 3 ? 0 : -40)
-                     : 0);
+                     : 0) +
+           (light_foveation ? 5 : 0);
+}
+std::vector<int> ScanUpscalers(const SystemInfo &system, bool dlss, bool fsr4, bool fsr31) {
+    std::vector<int> out;
+    if (dlss && system.nvidia)
+        out.push_back(1);
+    if (fsr31)
+        out.push_back(3);
+    if (fsr4)
+        out.push_back(2);
+    return out;
+}
+// A configuration the scans try: an upscaler at ScanPreset (0: none), at an output size.
+static Candidate ScanCandidate(StereoPreset stereo, int output, int provider, bool light = false) {
+    const bool native = stereo == StereoPreset::Native;
+    const std::string size = std::to_string(output);
+    const std::string name = provider == 1 ? "DLSS" : provider == 3 ? "FSR 3.1.5" : "FSR 4";
+    Candidate c;
+    c.stereo = stereo;
+    c.graphics[1] = output - 100;
+    c.graphics[2] = provider;
+    c.graphics[3] = c.graphics[4] = ScanPreset;
+    c.model = provider == 1 ? PresetDlssModel(ScanPreset) : "builtin";
+    c.id = (provider ? (native ? "upscale-" : "dibr-") + std::to_string(provider) + "-" +
+                           std::to_string(ScanPreset) + "-"
+                     : std::string(native ? "base-native-" : "base-dibr-")) +
+           size + (light ? "-light" : "");
+    c.label = (provider ? (native ? "" : StereoLabel(stereo) + std::string(", ")) + name + " Quality"
+                        : std::string(StereoLabel(stereo))) +
+              ", " + size + "% output" + (light ? ", Light foveation" : "");
+    c.light_foveation = light;
+    c.quality = Rank(stereo, output, provider, ScanPreset, light); // preference, not measured quality
+    return c;
+}
+// The slowest valid run speaks for a configuration.
+static const Sample *SlowestRun(const Result &r) {
+    const Sample *slowest = nullptr;
+    for (const auto &s : r.repeats)
+        if (s.valid && (!slowest || s.fps < slowest->fps))
+            slowest = &s;
+    return slowest;
+}
+// How many times the pixels a passing choice has room for, PredictedReserve kept. A frame rate the
+// graphics card does not set (it idles part of each frame) says nothing about its room: more
+// pixels are free there until its own time runs out. (An RTX 5080 at its limit is busy for 95%.)
+static bool GpuSetsRate(double fps, double gpu_ms) { return gpu_ms >= 1000.0 / std::max(1.0, fps) * .75; }
+static double PixelRoom(double fps, double gpu_ms, int target) {
+    const double gpu = 1000.0 / (target * PredictedReserve * std::max(.1, gpu_ms));
+    return GpuSetsRate(fps, gpu_ms) ? std::min(fps / (target * PredictedReserve), gpu) : gpu;
+}
+// A passing choice with enough room left to try it with Light foveation as well.
+static bool RoomForLight(const Result &r, int target) {
+    const auto *s = SlowestRun(r);
+    return s && s->foveation_available && !r.candidate.light_foveation && r.meets_target &&
+           (s->fps >= target * PredictedReserve || !GpuSetsRate(s->fps, s->gpu_ms)) &&
+           s->gpu_ms * LightFoveationCost <= 1000.0 / (target * PredictedReserve);
 }
 PacingStats EvaluatePacing(const Sample &sample, double target_hz) {
     PacingStats out;
@@ -55,6 +112,21 @@ PacingStats EvaluatePacing(const Sample &sample, double target_hz) {
                      out.longest_slow_ms <= 100;
     return out;
 }
+
+const char *RescanError(const Headset &previous, const Headset &current) {
+    if (current.name != previous.name || current.width != previous.width ||
+        current.height != previous.height || current.max_width != previous.max_width ||
+        current.max_height != previous.max_height)
+        return "Headset or resolution changed. Detect the headset again.";
+    // Preserve the 90 FPS fallback for runtimes that never report a rate. Don't silently
+    // use it when a previously readable rate disappears during a refresh change.
+    if (current.refresh_hz == 0 && previous.refresh_hz == 0)
+        return nullptr;
+    if (!(current.refresh_hz >= MinGameRefreshHz && current.refresh_hz <= MaxGameRefreshHz))
+        return "Could not confirm the headset refresh rate. Check the connection and retry.";
+    return nullptr;
+}
+
 int TargetRate(int requested, float headset_hz) {
     return requested                               ? requested
            : headset_hz >= MinGameRefreshHz && headset_hz <= MaxGameRefreshHz ? int(headset_hz + .5f)
@@ -123,51 +195,118 @@ std::vector<Candidate> Candidates(const SystemInfo &system, bool dlss, bool fsr4
         std::erase_if(out, [](const Candidate &c) { return c.stereo == StereoPreset::Native; });
     return out;
 }
-// Long scan explores each supported provider/preset independently. A native
-// baseline failure must not prevent testing an upscaler which could make it viable.
+// The same for an output above the headset's own size (ScanMaxOutput), where its images may be
+// that big. The upscaler's work and the memory grow with the output's pixels.
+static bool RoomAboveHeadset(const Result &r, int target, const Headset *headset) {
+    const auto *s = SlowestRun(r);
+    const double cost = ScanMaxOutput * ScanMaxOutput / 1e4, budget = 1000.0 / (target * ExploreReserve);
+    return s && r.candidate.graphics[1] == 0 && r.candidate.graphics[2] && r.meets_target &&
+           s->fps >= target * ExploreReserve * (GpuSetsRate(s->fps, s->gpu_ms) ? cost : 1.0) &&
+           s->gpu_ms * cost <= budget &&
+           s->memory_pressure * cost < .85 &&
+           (!headset || (std::max(headset->width[0], headset->width[1]) * ScanMaxOutput <=
+                             headset->max_width * 100u &&
+                         std::max(headset->height[0], headset->height[1]) * ScanMaxOutput <=
+                             headset->max_height * 100u));
+}
+// The long scan finds each upscaler's largest output that keeps the reserve, two runs a size, then
+// tries the best one with Light foveation and above the headset's size.
 static std::optional<Candidate> NextLongCandidate(const SystemInfo& system, bool dlss,
-    bool fsr4, const std::vector<Result>& results, int target, bool fsr31, const Headset& headset) {
+    bool fsr4, const std::vector<Result>& results, int target, bool fsr31, const Headset& headset,
+    bool light, LongScanPriority priority) {
     if(target<30 || target>240) return std::nullopt;
     const int seed=InitialScale(system,headset,target);
-    for(int preset:{2,1,0}) for(int provider:{1,3,2,0,-1}) {
-        if((provider==1 && !(dlss && system.nvidia)) || (provider==3 && !fsr31) ||
-           (provider==2 && !fsr4) || (provider<=0 && preset!=2)) continue;
-        if(system.multiview_limited && provider>=0) continue; // native stereo: DIBR only
-        int output=seed;
-        for(int step=0;step<6;++step) {
-            const bool native=provider>=0;
-            const std::string name=provider==1?"DLSS":provider==3?"FSR 3.1.5":provider==2?"FSR 4":native?"Native base":StereoLabel(StereoPreset::Dibr);
-            Candidate c;
-            c.stereo=native?StereoPreset::Native:StereoPreset::Dibr;
-            c.graphics[1]=output-100;c.graphics[2]=std::max(0,provider);
-            c.graphics[3]=c.graphics[4]=preset;c.model=provider==1?PresetDlssModel(preset):"builtin";
-            c.id=provider>0?"upscale-"+std::to_string(provider)+"-"+std::to_string(preset)+"-"+std::to_string(output)
-                           :std::string(native?"base-native-":"base-dibr-")+std::to_string(output);
-            c.label=name+(provider>0?(preset==2?" Quality":preset==1?" Balanced":" Performance"):"")+", "+std::to_string(output)+"% output";
-            c.quality=Rank(c.stereo,output,std::max(0,provider),preset);
-            const auto it=std::find_if(results.begin(),results.end(),[&](const auto& r){return r.candidate.id==c.id;});
-            if(it==results.end()) return c;
+    const auto find=[&](const std::string& id)->const Result* {
+        const auto it=std::find_if(results.begin(),results.end(),[&](const auto& r){return r.candidate.id==id;});
+        return it==results.end()?nullptr:&*it;
+    };
+    const auto climb=[&](StereoPreset stereo, int provider, int from)->std::optional<Candidate> {
+        // Walks the sizes measured so far to the next one. Until 2026-12-27 it stopped at the
+        // second: a PC that needed a third got no answer.
+        int output=from, passed=0, failed=1000;
+        for(int step=0;step<8;++step) {
+            const auto c=ScanCandidate(stereo,output,provider);
+            const auto* it=find(c.id);
+            if(!it) return c;
             if(!it->reliable) break; // Bounded retries belong to the runner; move on afterward.
             int next=output;
+            double gain=std::min(it->fps/(target*PredictedReserve),1000.0/(target*PredictedReserve*std::max(.1,it->gpu_ms)));
             if(it->meets_target) {
-                if(output==100 || it->fps < target*ExploreReserve) break;
-                const double gain=std::min(it->fps/(target*PredictedReserve),1000.0/(target*PredictedReserve*std::max(.1,it->gpu_ms)));
+                gain=PixelRoom(it->fps,it->gpu_ms,target);
+                if(output==100 || gain < ExploreReserve/PredictedReserve) break;
                 next=std::min(100,int(std::floor(output*std::sqrt(gain)/10))*10);
                 if(next<=output) next=std::min(100,int(std::floor(output*std::sqrt(gain)/5))*5);
-                if(next<=output) break; // No supported increase preserves the predicted reserve.
+                passed=output;
+                if(next<=output || next>=failed) break; // No supported increase preserves the predicted reserve.
             }
             else {
-                if(output==50) break;
-                const double gain=std::min(it->fps/(target*PredictedReserve),1000.0/(target*PredictedReserve*std::max(.1,it->gpu_ms)));
-                next=std::clamp(int(std::floor(output*std::sqrt(std::max(.01,gain))/10))*10,std::max(50,output-20),output-10);
+                failed=output;
+                if(output<=50 || passed) break; // at the floor or a smaller size already holds
+                // Another upscaler can start at a refined 55%. Its only lower step is 50%.
+                const int predicted=int(std::floor(output*std::sqrt(std::max(.01,gain))/10))*10;
+                next=std::clamp(predicted,std::max(50,output-20),std::max(50,output-10));
             }
-            // Stop at a measured boundary rather than oscillate between sizes.
-            const auto seen=std::any_of(results.begin(),results.end(),[&](const auto& r){
-                return r.candidate.stereo==c.stereo && r.candidate.graphics[2]==c.graphics[2] &&
-                    r.candidate.graphics[provider==1?3:4]==preset && r.candidate.graphics[1]==next-100;
-            });
-            if(seen) break;
             output=next;
+        }
+        return std::nullopt;
+    };
+    const auto upscalers=ScanUpscalers(system,dlss,fsr4,fsr31);
+    const auto start=StartupStereo(system);
+    const auto other=start==StereoPreset::Native?StereoPreset::Dibr:StereoPreset::Native;
+    const bool reached=std::any_of(results.begin(),results.end(),[&](const auto& r){
+        return r.candidate.stereo==start && r.reliable && r.meets_target;});
+    // Once Native misses at its floor, try a known working upscaler in Simplified
+    // while we can still test several sizes. The normal search reuses every result.
+    if (priority != LongScanPriority::Normal && start == StereoPreset::Native &&
+        std::none_of(results.begin(), results.end(), [](const auto& r) { return r.reliable && r.meets_target; })) {
+        for (const int provider : upscalers) {
+            const auto* floor = find(ScanCandidate(start, 50, provider).id);
+            if (!floor || !floor->reliable) continue;
+            const auto fallback = ScanCandidate(StereoPreset::Dibr, 50, provider);
+            if (priority == LongScanPriority::CheckFloor) {
+                if (!find(fallback.id)) return fallback;
+            } else {
+                if (find(fallback.id)) break;
+                if (auto next = climb(StereoPreset::Dibr, provider, seed)) return next;
+            }
+        }
+    }
+    for(const auto stereo:{start,other}) {
+        if(system.multiview_limited && stereo==StereoPreset::Native) continue; // DIBR only
+        // The other stereo mode when this one cannot reach the target. An older AMD card starts
+        // in DIBR and has its native stereo measured either way.
+        if(stereo!=start && reached && !system.auto_dibr) break;
+        int from=seed;
+        for(const int provider:upscalers) {
+            if(const auto next=climb(stereo,provider,from)) return next;
+            // Compare at the best passing size. If even the floor failed, start the next
+            // provider there: it may be faster, and can still climb on measured headroom.
+            int held=0;
+            bool missed_floor=false;
+            for(const auto& r:results) if(r.candidate.stereo==stereo && r.candidate.graphics[2]==provider && r.reliable) {
+                if(r.meets_target) held=std::max(held,100+r.candidate.graphics[1]);
+                else if(r.candidate.graphics[1]==-50) missed_floor=true;
+            }
+            if(held) from=std::min(held,100);
+            else if(missed_floor) from=50;
+        }
+    }
+    // No upscaler runs on this PC: its sizes without one.
+    if(std::none_of(results.begin(),results.end(),[](const auto& r){return r.candidate.graphics[2] && r.reliable;}))
+        for(const auto stereo:{start,other}) {
+            if(system.multiview_limited && stereo==StereoPreset::Native) continue;
+            if(const auto next=climb(stereo,0,seed)) return next;
+        }
+    if(const auto chosen=Recommend(results)) {
+        const auto& best=results[*chosen];
+        const auto& c=best.candidate;
+        if(light && RoomForLight(best,target)) {
+            const auto next=ScanCandidate(c.stereo,100+c.graphics[1],c.graphics[2],true);
+            if(!find(next.id)) return next;
+        }
+        if(RoomAboveHeadset(best,target,&headset)) {
+            const auto next=ScanCandidate(c.stereo,ScanMaxOutput,c.graphics[2],c.light_foveation);
+            if(!find(next.id)) return next;
         }
     }
     return std::nullopt;
@@ -177,9 +316,10 @@ static std::optional<Candidate> NextLongCandidate(const SystemInfo& system, bool
 // The launcher currently couples input/output through provider presets, so every
 // trial is a real supported configuration, not an invented independent input size.
 std::optional<Candidate> NextCandidate(const SystemInfo &system, bool dlss, bool fsr4,
-                                       const std::vector<Result> &results, int target, bool fsr31, const Headset *headset) {
+                                       const std::vector<Result> &results, int target, bool fsr31, const Headset *headset,
+                                       bool light_foveation, LongScanPriority priority) {
     if(headset)
-        return NextLongCandidate(system,dlss,fsr4,results,target,fsr31,*headset);
+        return NextLongCandidate(system,dlss,fsr4,results,target,fsr31,*headset,light_foveation,priority);
     auto find = [&](const std::string &id) -> const Result * {
         const auto it = std::find_if(results.begin(), results.end(),
                                      [&](const auto &r) { return r.candidate.id == id; });
@@ -273,39 +413,22 @@ std::optional<Candidate> NextCandidate(const SystemInfo &system, bool dlss, bool
     return std::nullopt;
 }
 std::optional<Candidate> NextQuickCandidate(const SystemInfo &system, bool dlss, bool fsr4,
-                                           const std::vector<Result> &results, int target, bool allow_screening, bool fsr31, const Headset *headset) {
+                                           const std::vector<Result> &results, int target, bool allow_screening, bool fsr31, const Headset *headset,
+                                           bool light_foveation) {
     if (target < 30 || target > 240) return std::nullopt;
     size_t attempts = 0;
     for (const auto& r : results) attempts += r.repeats.size();
     if (attempts >= QuickScanMaxRuns) return std::nullopt;
     (void)allow_screening; // Adaptive steps are bounded by the runner's hard time limit.
-    auto make = [](StereoPreset stereo, int output, int provider, int preset) {
-        Candidate c;
-        c.stereo=stereo; c.graphics[1]=output-100; c.graphics[2]=provider;
-        c.graphics[3]=c.graphics[4]=preset;
-        c.model=provider==1 ? PresetDlssModel(preset) : "builtin";
-        const std::string mode=stereo==StereoPreset::Native ? "native" : "dibr";
-        const std::string name=provider==1 ? "DLSS" : provider==3 ? "FSR 3.1.5" : "FSR 4";
-        const std::string quality=preset==2 ? "Quality" : preset==1 ? "Balanced" : "Performance";
-        c.id=provider ? "upscale-"+std::to_string(provider)+"-"+std::to_string(preset)+"-"+std::to_string(output)
-                      : "base-"+mode+"-"+std::to_string(output);
-        c.label=provider ? name+" "+quality+", "+std::to_string(output)+"% output"
-                         : std::string(StereoLabel(stereo))+", "+std::to_string(output)+"% output";
-        c.quality=Rank(stereo,output,provider,preset); // preference, not measured quality
-        return c;
-    };
-    // Later candidates keep the first one's stereo mode: DIBR from the start when native stereo's
-    // multiview is missing or the card starts in DIBR (an AMD RX 400, RX 500 or RX 5000).
-    const int preferred=system.multiview_limited || system.auto_dibr ? 0 : dlss && system.nvidia ? 1 : fsr31 ? 3 : fsr4 ? 2 : 0;
-    if(results.empty()) return make(preferred ? StereoPreset::Native : StartupStereo(system),
-        headset ? InitialScale(system,*headset,target) : 100,preferred,2);
-    auto usable=[](const Result& r)->const Sample* {
-        // A noisy confirmation can justify a cheaper trial, never a recommendation
-        // or a quality increase. Keep its slower measurement available for recovery.
-        const Sample* slowest=nullptr;
-        for(const auto& s:r.repeats) if(s.valid && (!slowest || s.fps<slowest->fps)) slowest=&s;
-        return slowest;
-    };
+    const auto upscalers=ScanUpscalers(system,dlss,fsr4,fsr31);
+    const int preferred=upscalers.empty() ? 0 : upscalers.front();
+    // DIBR from the start when native stereo's multiview is missing or the card starts in DIBR
+    // (an AMD RX 400, RX 500 or RX 5000): native stereo is then never tried.
+    const auto start=StartupStereo(system);
+    if(results.empty()) return ScanCandidate(start,headset ? InitialScale(system,*headset,target) : 100,preferred);
+    // A noisy confirmation can justify a cheaper trial, never a recommendation
+    // or a quality increase. Keep its slower measurement available for recovery.
+    const auto usable=SlowestRun;
     auto passes=[&](const Sample& x) {
         return x.fps>=target*.92 && x.gpu_ms<=1000.0/(target*.92) &&
                x.memory_pressure<=.9 && EvaluatePacing(x,target*.92).acceptable;
@@ -321,13 +444,16 @@ std::optional<Candidate> NextQuickCandidate(const SystemInfo &system, bool dlss,
     auto short_by=[&](const Sample& x) {
         return std::max(target*PredictedReserve/std::max(1.0,x.fps),x.gpu_ms*target*PredictedReserve/1000.0);
     };
-    // A choice with headroom beats one that only passes the 8% tolerance, whatever its rank.
+    // An upscaled choice beats one without, and one with headroom beats one that only passes the
+    // 8% tolerance, whatever its rank (as Recommend).
     const Result* best=nullptr;
     bool best_headroom=false;
     for(const auto& r:results) if(const auto* x=usable(r);x && (r.reliable || r.provisional) &&
                                (r.meets_target || r.near_target) && passes(*x)) {
-        const bool room=r.meets_target;
-        if(!best || room>best_headroom || (room==best_headroom && r.candidate.quality>best->candidate.quality)) {
+        const bool room=r.meets_target, up=r.candidate.graphics[2]!=0;
+        const bool best_up=best && best->candidate.graphics[2]!=0;
+        if(!best || up>best_up || (up==best_up && (room>best_headroom ||
+           (room==best_headroom && r.candidate.quality>best->candidate.quality)))) {
             best=&r;
             best_headroom=room;
         }
@@ -337,31 +463,30 @@ std::optional<Candidate> NextQuickCandidate(const SystemInfo &system, bool dlss,
         return std::nullopt;
     };
     // Up from a passing choice: coarse output steps, with a 5-point refinement when
-    // a larger step would spend the reserve, or the next preset. Measure every proposal.
+    // a larger step would spend the reserve, then Light foveation, then the size above the
+    // headset's. Measure every proposal.
     auto step_up=[&](const Result& r)->std::optional<Candidate> {
         const auto* s=usable(r);
-        if(!s || !r.meets_target || !headroom(*s) || s->fps<target*ExploreReserve) return std::nullopt;
+        if(!s || !r.meets_target || !headroom(*s)) return std::nullopt;
         const auto& rc=r.candidate;
         const int out=100+rc.graphics[1], prov=rc.graphics[2];
-        const int pre=prov==1 ? rc.graphics[3] : rc.graphics[4];
-        if(out<100) {
+        if(const double gain=PixelRoom(r.fps,r.gpu_ms,target);out<100 && gain>=ExploreReserve/PredictedReserve) {
             // Rendered pixels follow the square of scale. Round down: never force a
             // 10-point step when the estimate says it would spend the required reserve.
-            const double gain=std::min(r.fps/(target*PredictedReserve),1000.0/(target*PredictedReserve*r.gpu_ms));
             int raised=std::min(100,int(std::floor(out*std::sqrt(gain)/10))*10);
             if(raised<=out) raised=std::min(100,int(std::floor(out*std::sqrt(gain)/5))*5);
             if(raised>out) {
-                auto next=make(rc.stereo,raised,prov,pre);
+                auto next=ScanCandidate(rc.stereo,raised,prov,rc.light_foveation);
                 if(untested(next)) return next;
             }
         }
-        if(prov && pre<2) {
-            const double ratios[]{.5,.58,2.0/3.0};
-            const double cost=std::pow(ratios[pre+1]/ratios[pre],2);
-            if(r.fps/cost>=target*PredictedReserve && r.gpu_ms*cost<=1000.0/(target*PredictedReserve)) {
-                auto next=make(rc.stereo,out,prov,pre+1);
-                if(untested(next)) return next;
-            }
+        if(light_foveation && RoomForLight(r,target)) {
+            auto next=ScanCandidate(rc.stereo,out,prov,true);
+            if(untested(next)) return next;
+        }
+        if(RoomAboveHeadset(r,target,headset)) {
+            auto next=ScanCandidate(rc.stereo,ScanMaxOutput,prov,rc.light_foveation);
+            if(untested(next)) return next;
         }
         return std::nullopt;
     };
@@ -379,11 +504,8 @@ std::optional<Candidate> NextQuickCandidate(const SystemInfo &system, bool dlss,
     if(best_headroom && x && !headroom(*x) && attempts<QuickScanMaxRuns-2) {
         const auto& b=best->candidate;
         const int low=100+b.graphics[1], high=100+last.candidate.graphics[1];
-        const int b_preset=b.graphics[2]==1 ? b.graphics[3] : b.graphics[4];
-        const int l_preset=last.candidate.graphics[2]==1 ? last.candidate.graphics[3] : last.candidate.graphics[4];
-        if(b.stereo==last.candidate.stereo && b.graphics[2]==last.candidate.graphics[2] &&
-           b_preset==l_preset && high-low>=20) {
-            auto middle=make(b.stereo,int(std::lround((low+high)/20.0))*10,b.graphics[2],b_preset);
+        if(b.stereo==last.candidate.stereo && b.graphics[2]==last.candidate.graphics[2] && high-low>=20) {
+            auto middle=ScanCandidate(b.stereo,int(std::lround((low+high)/20.0))*10,b.graphics[2],b.light_foveation);
             if(untested(middle)) return middle;
         }
     }
@@ -391,35 +513,35 @@ std::optional<Candidate> NextQuickCandidate(const SystemInfo &system, bool dlss,
     // not strand a slow first result: keep descending until we find headroom or hit the
     // run/time limits. The runner reserves confirmation time within the hard limit.
     if(attempts>=QuickScanMaxRuns-1) return confirm();
-    if(!x) {
-        if(last.repeats.size()<2) return last.candidate;
-        return confirm();
-    }
     const auto& c=last.candidate;
     const int output=100+c.graphics[1], provider=c.graphics[2];
-    const int preset=provider==1 ? c.graphics[3] : c.graphics[4];
+    if(!x) {
+        if(last.repeats.size()<2) return last.candidate;
+        if(best) return confirm();
+        // This one does not run here: another upscaler, and without any only when none does.
+        for(const int another:upscalers)
+            if(std::none_of(results.begin(),results.end(),[&](const auto& r){return r.candidate.graphics[2]==another;}))
+                return ScanCandidate(c.stereo,output,another);
+        auto plain=ScanCandidate(c.stereo,output,0);
+        if(untested(plain)) return plain;
+        return std::nullopt;
+    }
     // A failed climb returns to the comfortable fallback instead of spending its reserve.
     if(best_headroom && !headroom(*x)) return confirm();
-    // Close to the target: one step down, a preset (the upscaler renders about a quarter fewer
-    // pixels) or, without one, 10 points of output.
+    // Close to the target: one step down, 10 points of output.
     auto one_step=[&]()->std::optional<Candidate> {
-        if(provider && preset>0 && x->memory_pressure<.85) return make(c.stereo,output,provider,preset-1);
-        if(output>50) return make(c.stereo,output-10,provider,preset);
+        if(output>50) return ScanCandidate(c.stereo,output-10,provider);
         return std::nullopt;
     };
     if(last.meets_target) return confirm();
     // Low GPU time is a hint. Lack of a measured throughput gain after a substantial
     // pixel reduction is stronger evidence that further resolution cuts will not help.
     bool ineffective=false;
-    const auto internal_ratio=[](int prov,int pre) {
-        return prov ? (pre==2?2.0/3.0:pre==1?.58:.5) : 1.0;
-    };
     for(const auto& previous:results) {
         const auto* p=usable(previous);
         const auto& pc=previous.candidate;
         if(p && pc.stereo==c.stereo && pc.graphics[2]==provider &&
-           std::pow(output*internal_ratio(provider,preset)/
-                    ((100+pc.graphics[1])*internal_ratio(provider,pc.graphics[provider==1?3:4])),2)<=.8 &&
+           std::pow(double(output)/(100+pc.graphics[1]),2)<=.8 &&
            x->fps>=p->fps*.95 && x->fps<=p->fps*1.05 && x->memory_pressure<.85) ineffective=true;
     }
     const double frame_ms=1000.0/std::max(1.0,x->fps);
@@ -437,45 +559,36 @@ std::optional<Candidate> NextQuickCandidate(const SystemInfo &system, bool dlss,
         if(const auto next=one_step();next && untested(*next)) return next;
     } else if(!cpu_limited && predicted>=50 && output>50) {
         // Far: straight to the output size the shortfall predicts (the rendered pixels follow
-        // its square), keeping the preset: one preset step could not close the gap.
-        auto next=make(c.stereo,std::min(predicted,output-10),provider,preset);
-        if(untested(next)) return next;
-    }
-    // Exhaust useful native pixel reductions before switching stereo mode. At the
-    // output floor an upscaler's cheaper internal preset can still provide a large gain.
-    if(!cpu_limited && provider && preset>0 && (output==50 || predicted<50)) {
-        auto next=make(c.stereo,50,provider,preset-1);
+        // its square).
+        auto next=ScanCandidate(c.stereo,std::min(predicted,output-10),provider);
         if(untested(next)) return next;
     }
     // Fewer pixels cannot help a CPU-bound frame, nor close a gap even half the output would
-    // not: DIBR renders one view.
+    // not: DIBR renders one view, with the same upscaler.
     if(c.stereo==StereoPreset::Native && (cpu_limited || predicted<50)) {
-        // DIBR removes the temporal upscaler too. Account for that extra pixel cost
-        // instead of blindly keeping an output that becomes GPU-bound in the new mode.
-        const double ratio=internal_ratio(provider,preset);
-        const double estimated_gpu=x->gpu_ms*.65/(ratio*ratio);
-        const int dibr_output=std::clamp(int(std::floor(output*std::sqrt(
-            1000.0/(target*PredictedReserve*estimated_gpu))/10))*10,50,output);
-        auto next=make(StereoPreset::Dibr,dibr_output,0,2);
+        // Its GPU time is about 0.65 of native stereo's, a third of it whatever the output, so it
+        // may well hold a larger one than native stereo came down to.
+        const double room=1000.0/(target*PredictedReserve*x->gpu_ms*.65);
+        const int dibr_output=std::clamp(int(std::floor(output*std::sqrt(std::max(.1,1.5*room-.5))/10))*10,50,100);
+        auto next=ScanCandidate(StereoPreset::Dibr,dibr_output,provider);
         if(untested(next)) return next;
     }
     if(output>50 && !(ineffective && c.stereo==StereoPreset::Dibr)) {
-        auto next=make(c.stereo,output-10,provider,preset);
+        auto next=ScanCandidate(c.stereo,output-10,provider);
         if(untested(next)) return next;
     }
     if(c.stereo==StereoPreset::Native) {
-        for(int alternative:{3,1,2}) {
-            if(alternative==provider || (alternative==1 && !(dlss && system.nvidia)) ||
-               (alternative==3 && !fsr31) || (alternative==2 && !fsr4)) continue;
-            auto next=make(c.stereo,output,alternative,2);
+        for(const int alternative:upscalers) {
+            if(alternative==provider) continue;
+            auto next=ScanCandidate(c.stereo,output,alternative);
             if(untested(next)) return next;
         }
-        auto next=make(StereoPreset::Dibr,output,0,2);
+        auto next=ScanCandidate(StereoPreset::Dibr,output,provider);
         if(untested(next)) return next;
-    } else if(preferred) {
+    } else if(start==StereoPreset::Native) {
         // A CPU-limit hint is not proof. If DIBR fails, still measure the cheapest
         // supported native option before settling for a limited-headroom fallback.
-        auto next=make(StereoPreset::Native,50,preferred,0);
+        auto next=ScanCandidate(StereoPreset::Native,50,preferred);
         if(untested(next)) return next;
     }
     return confirm();
@@ -552,9 +665,16 @@ Sample Analyze(const std::string &log, const Headset &headset, const Candidate &
         std::string::npos)
         return reject("No in-game projection at the expected resolution; "
                       "menu/loading samples rejected.");
+    // Light foveation is suggested only where the graphics card has it.
+    s.foveation_available = log.find("VR foveation: available") != std::string::npos;
+    if (c.light_foveation && !s.foveation_available)
+        return reject("This graphics card has no foveated rendering.");
+    const bool native_stereo = c.stereo == StereoPreset::Native;
     if (c.graphics[2]) {
         const std::regex temporal(
-            R"(VR resolution: S1 \(FAST bit 51\) whole frame (\d+)x(\d+) per eye, reconstructed by (DLSS|FSR 4|FSR 3\.1\.5) preset (\d+).*? to (\d+)x(\d+) after the composite)");
+            std::string(R"(VR resolution: S1 \(FAST bit 51\) whole frame (\d+)x(\d+) )") +
+            (native_stereo ? "per eye" : "DIBR centre") +
+            R"(, reconstructed by (DLSS|FSR 4|FSR 3\.1\.5) preset (\d+).*? to (\d+)x(\d+) after the composite)");
         if (!std::regex_search(log, match, temporal) || std::stoul(match[1]) != input_w ||
             std::stoul(match[2]) != input_h ||
             match[3] != (c.graphics[2] == 1 ? "DLSS" : c.graphics[2] == 3 ? "FSR 3.1.5" : "FSR 4") ||
@@ -562,6 +682,8 @@ Sample Analyze(const std::string &log, const Headset &headset, const Candidate &
             std::stoul(match[6]) != output_h)
             return reject("Requested upscaler was not confirmed active at the "
                           "expected dimensions.");
+    }
+    if (c.graphics[2] && native_stereo) {
         const std::regex resolved(
             R"(VR temporal native: frame \d+ both eyes recorded (\d+)x(\d+),.*?raster (\d+)x(\d+) -> (\d+)x(\d+),)");
         bool found = false;
@@ -631,17 +753,22 @@ Sample Analyze(const std::string &log, const Headset &headset, const Candidate &
         if (tail.find("VR native stereo:") != std::string::npos)
             return reject("Native stereo was active during a requested Simplified Rendering run.");
         const std::regex dibr(
-            R"(VR dibr gpu: \d+ flips, (\d+) DIBR frames, (\d+) warped to both eyes)");
-        unsigned long long frames = 0, warped = 0;
+            R"(VR dibr gpu: \d+ flips, (\d+) DIBR frames, (\d+) warped to both eyes(?:[^\r\n]*; upscaled (\d+))?)");
+        unsigned long long frames = 0, warped = 0, upscaled = 0;
         for (auto it = std::sregex_iterator(tail.begin(), tail.end(), dibr);
              it != std::sregex_iterator(); ++it) {
             frames += std::stoull((*it)[1]);
             warped += std::stoull((*it)[2]);
+            if ((*it)[3].matched)
+                upscaled += std::stoull((*it)[3]);
         }
         if (frames < 300 || warped < frames * .99 || warped > frames)
             return reject("Simplified Rendering did not consistently reach both eyes during measurement.");
+        // (Counted on another thread: a window's edge can move a few frames to the next line.)
+        if (c.graphics[2] && upscaled < frames * .95)
+            return reject("Upscaler reconstruction dropped out during measurement.");
     }
-    if (c.graphics[2]) {
+    if (c.graphics[2] && native_stereo) {
         const std::regex dropout(R"(VR temporal native:[^\r\n]*skipped;[^\r\n]*draws=([1-9]\d*))");
         if (std::regex_search(tail, dropout))
             return reject("Upscaler reconstruction dropped out during measurement.");
@@ -715,10 +842,73 @@ Sample Analyze(const std::string &log, const Headset &headset, const Candidate &
     if (!std::isfinite(background_cores) || background_cores < 0)
         s.warning = "Background CPU activity could not be measured.";
     else if (background_cores > 1.5)
-        s.warning = "Elevated background CPU activity; other applications may affect performance.";
+        s.warning = "Other apps used significant CPU time during this run. Results may vary.";
     s.valid = true;
     return s;
 }
+
+ValidPeaks Peaks(const Result &result) {
+    ValidPeaks peaks;
+    for (const auto &s : result.repeats) {
+        if (!s.valid)
+            continue;
+        peaks.frame_p99 = std::max(peaks.frame_p99, s.frame_p99);
+        peaks.memory_mib = std::max(peaks.memory_mib, s.peak_device_heap_mib);
+    }
+    return peaks;
+}
+
+const char *Stability(const Result &result) {
+    if (!result.reliable)
+        return "Unconfirmed";
+    if (!result.meets_target)
+        return result.near_target ? "Limited" : "Unstable";
+    const auto p99 = Peaks(result).frame_p99;
+    // The grade is descriptive only. It never changes which settings win.
+    const double comfortable = result.target_hz * 1.20;
+    const bool steady = !result.long_hitch && p99 > 0 && p99 * result.target_hz <= 1000.0;
+    return steady && result.fps >= comfortable && result.gpu_ms <= 1000.0 / comfortable
+               ? "Excellent" : "Good";
+}
+
+namespace {
+// Share the recommendation's exact safety margins with the optional lower-rate estimate.
+struct Limits {
+    bool fps{}, gpu{}, pacing{}, memory{}, long_hitch{};
+
+    bool Passed() const { return !fps && !gpu && !pacing && !memory; }
+
+    std::string Explanation(bool below_target) const {
+        std::string text;
+        if (fps) text += below_target ? "Game FPS fell below target. " : "Game FPS has less than 13.8% headroom. ";
+        if (gpu) text += "GPU rendering takes too long. ";
+        if (pacing) text += "Frames arrive unevenly. ";
+        if (memory) text += "Too little video memory is free. ";
+        if (!text.empty()) text.pop_back();
+        return text;
+    }
+};
+
+Limits CheckLimits(const Result &r, int hz) {
+    const double required = hz * RequiredReserve;
+    Limits limits;
+    limits.fps = !(r.fps >= required);
+    limits.gpu = !(r.gpu_ms <= 1000.0 / required);
+    for (const auto &s : r.repeats) {
+        if (!s.valid)
+            continue;
+        limits.memory = limits.memory || !(s.memory_pressure < .85);
+        if (limits.pacing)
+            continue; // Still check every run for VRAM pressure.
+        const auto pacing = EvaluatePacing(s, hz);
+        limits.pacing = !pacing.acceptable;
+        // An isolated hitch can disappear from p99. Reuse the burst already timed for pacing.
+        limits.long_hitch |= pacing.longest_slow_ms >= 50.0;
+    }
+    return limits;
+}
+} // namespace
+
 Result Summarize(const Candidate &c, const std::vector<Sample> &samples, int target) {
     Result r;
     r.candidate = c;
@@ -750,7 +940,7 @@ Result Summarize(const Candidate &c, const std::vector<Sample> &samples, int tar
         // repeat at 128 FPS beside another at 156, both far above 72 Hz, ended a scan with no
         // recommendation because of background CPU).
         if (slowest < target * RequiredReserve) {
-            r.reason = "Repeated throughput differs by more than 10%; rerun with the PC idle.";
+            r.reason = "FPS varied by more than 10% between runs. Scan again with the PC idle.";
             return r;
         }
         r.fps = slowest;
@@ -759,25 +949,30 @@ Result Summarize(const Candidate &c, const std::vector<Sample> &samples, int tar
     r.reliable = rates.size() >= 2;
     r.provisional = rates.size() == 1;
     // Every repeat must preserve the reserve; averaging cannot hide a slower run.
-    r.meets_target = r.fps >= target * RequiredReserve;
+    const auto limits = CheckLimits(r, target);
+    r.meets_target = limits.Passed();
+    r.long_hitch = limits.long_hitch;
     constexpr double tolerance = .08;
     const double acceptable_rate = target * (1.0 - tolerance);
-    r.near_target = r.fps >= acceptable_rate;
-    for (auto &s : samples)
-        if (s.valid && (s.gpu_ms > 1000.0 / (target*RequiredReserve) || !EvaluatePacing(s, target).acceptable || s.memory_pressure >= .85))
-            r.meets_target = false;
-    for (const auto &s : samples)
-        if (s.valid && (s.gpu_ms > 1000.0 / acceptable_rate ||
-                        !EvaluatePacing(s, acceptable_rate).acceptable ||
-                        s.memory_pressure > .9))
-            r.near_target = false;
-    r.near_target = r.near_target && !r.meets_target;
-    if (r.near_target)
-        r.reason = "Limited headroom: the required 13.8% reserve was not confirmed. May be up to 8% below target.";
-    else if (!r.meets_target)
-        r.reason = "Frame pacing, throughput, or available GPU memory misses the 8% tolerance.";
+    r.near_target = !r.meets_target && r.fps >= acceptable_rate &&
+                    r.gpu_ms <= 1000.0 / acceptable_rate &&
+                    std::all_of(samples.begin(), samples.end(), [&](const auto &s) {
+                        return !s.valid || (s.memory_pressure <= .9 && EvaluatePacing(s, acceptable_rate).acceptable);
+                    });
+    if (!r.meets_target)
+        r.reason = limits.Explanation(r.fps < target);
     if (r.provisional)
-        r.reason = "Provisional: one usable run; not yet confirmed. " + r.reason;
+        r.reason = r.reason.empty() ? "Only one usable run." : "Only one usable run. " + r.reason;
+    // Evaluate only when a lower rate could help. Do this once per result, never per UI frame.
+    if (r.reliable && !r.meets_target && !limits.memory) {
+        for (int hz : {120, 90, 80, 72}) {
+            if (hz < target && r.fps >= hz * RequiredReserve &&
+                r.gpu_ms <= 1000.0 / (hz * RequiredReserve) && CheckLimits(r, hz).Passed()) {
+                r.suggested_hz = hz;
+                break;
+            }
+        }
+    }
     return r;
 }
 std::optional<size_t> Recommend(const std::vector<Result> &results, bool provisional) {
@@ -786,11 +981,18 @@ std::optional<size_t> Recommend(const std::vector<Result> &results, bool provisi
         const auto &r = results[i];
         if (!(provisional ? r.provisional : r.reliable) || (!r.meets_target && !r.near_target))
             continue;
-        if (!best || (r.meets_target && !results[*best].meets_target) ||
-            (r.meets_target == results[*best].meets_target &&
-             (r.candidate.quality > results[*best].candidate.quality ||
-              (r.candidate.quality == results[*best].candidate.quality &&
-               r.fps > results[*best].fps * 1.05))))
+        if (!best) {
+            best = i;
+            continue;
+        }
+        const auto &b = results[*best];
+        // An upscaled choice first (ScanPreset), then one with the reserve, then the ranking.
+        const bool up = r.candidate.graphics[2] != 0, best_up = b.candidate.graphics[2] != 0;
+        if (up != best_up ? up
+            : r.meets_target != b.meets_target ? r.meets_target
+            : r.candidate.quality != b.candidate.quality
+                ? r.candidate.quality > b.candidate.quality
+                : r.fps > b.fps * 1.05)
             best = i;
     }
     return best; // No fabricated winner when every option misses the target.
@@ -827,6 +1029,7 @@ Json ToJson(const Result &r) {
             {"stereo", r.candidate.stereo == StereoPreset::Native ? "native" : "dibr"},
             {"graphics", GraphicsText(r.candidate.graphics)},
             {"upscale_focus", r.candidate.upscale_focus},
+            {"light_foveation", r.candidate.light_foveation},
             {"dlss_model", r.candidate.model},
             {"quality_rank", r.candidate.quality},
             {"fps", r.fps},
@@ -835,9 +1038,12 @@ Json ToJson(const Result &r) {
             {"provisional", r.provisional},
             {"meets_target", r.meets_target},
             {"near_target", r.near_target},
+            {"estimated_stability", Stability(r)},
+            {"long_hitch", r.long_hitch},
+            {"suggested_hz", r.suggested_hz},
             {"target_tolerance_percent", 8},
             {"required_reserve_percent", RequiredReservePercent},
-            {"scan_policy", 2},
+            {"scan_policy", 3},
             {"target_hz", r.target_hz},
             {"reason", r.reason},
             {"repeats", samples}};
@@ -850,8 +1056,21 @@ std::vector<VR::Ini::Edit> SettingEdits(const Candidate &candidate, int target_h
                                      {"refresh_hz", std::to_string(target_hz)}};
     if (FoveatedUpscaleAvailable(candidate.graphics, candidate.stereo))
         edits.push_back({"upscale_focus", std::to_string(candidate.upscale_focus)});
+    if (candidate.light_foveation)
+        edits.push_back({"foveation", std::to_string(LightFoveation)});
     return edits;
 }
+
+// Match the runtime's one-time migrations before copying settings into a fresh profile.
+static bool IniFlag(const std::string &ini, const char *key, bool fallback = false) {
+    const auto value = VR::Ini::ValueOf(ini, key);
+    return value ? *value == "1" || *value == "true" : fallback;
+}
+
+bool ScanFrameHooks(const std::string &ini) {
+    return !IniFlag(ini, "frame_hooks_seen") || IniFlag(ini, "frame_hooks", true);
+}
+
 PictureLines PictureSettings(const std::string &ini) {
     static const std::vector<std::string> keys = [] {
         // The scan's own: what it picks, and what it holds still to measure (a fixed size, its
@@ -875,11 +1094,98 @@ PictureLines PictureSettings(const std::string &ini) {
         return out;
     }();
     PictureLines out;
-    for (const auto &key : keys)
-        if (auto value = VR::Ini::ValueOf(ini, key))
-            out.emplace_back(key, std::move(*value));
+    for (const auto &key : keys) {
+        auto value = VR::Ini::ValueOf(ini, key);
+        if (!value)
+            continue;
+        if (key == "water_reflections" && !IniFlag(ini, "newgfx_096_seen"))
+            continue; // pre-0.9.6 override: normal play uses the card default here
+        out.emplace_back(key, std::move(*value));
+    }
     return out;
 }
+
+PictureLines CandidatePicture(PictureLines picture, const Candidate &candidate) {
+    if (candidate.light_foveation) {
+        std::erase_if(picture, [](const auto &line) { return line.first == "foveation"; });
+        picture.emplace_back("foveation", std::to_string(LightFoveation));
+    }
+    return picture;
+}
+bool LighterFoveationPossible(const std::string &ini) {
+    // vr_session.cpp's words for Auto, On and Performance.
+    const auto level = VR::Ini::ValueOf(ini, "foveation").value_or("-1");
+    return level == "-1" || level == "auto" || level == "1" || level == "on" || level == "2" ||
+           level == "performance";
+}
+
+// What can change a scan's result: not the picture's contrast, saturation and gamma (the same
+// work whatever they are), and not a line that only names the game's own default (a setting put
+// back). A default that is the card's stays a choice: without the line it follows the card.
+static PictureLines Costly(PictureLines lines) {
+    std::erase_if(lines, [](const auto &line) {
+        const auto &[key, value] = line;
+        return key.starts_with("color_") || (!CardDefault(key, 0) && CodeDefault(key) == value);
+    });
+    return lines;
+}
+
+bool SameScanPicture(PictureLines measured, PictureLines current, bool suggested_light) {
+    // Applying a measured Light recommendation changes this one setting itself.
+    const auto foveation = [](const auto &line) { return line.first == "foveation"; };
+    if (suggested_light) {
+        const auto level = std::find_if(current.begin(), current.end(), foveation);
+        if (level != current.end() && level->second == std::to_string(LightFoveation)) {
+            std::erase_if(measured, foveation);
+            current.erase(level);
+        }
+    }
+    return Costly(std::move(measured)) == Costly(std::move(current));
+}
+
+const char *ScanMismatch(const Report &report, const Profile &profile, const std::string &ini) {
+    if (report.native_views != profile.native_views)
+        return "The Native stereo eyes setting changed.";
+    if (report.intel_sfx_workaround != profile.intel_sfx_workaround)
+        return "The effects protection setting changed.";
+    if (report.frame_hooks != ScanFrameHooks(ini))
+        return "Frame timing changed.";
+    const auto suggestion = report.recommended ? report.recommended : report.provisional;
+    const bool light = suggestion && report.results[*suggestion].candidate.light_foveation;
+    if (!SameScanPicture(report.picture, PictureSettings(ini), light))
+        return "Picture settings changed.";
+    return nullptr;
+}
+
+Profile ScanProfile(Profile profile) {
+    // Prepare selects OpenXR and the native stereo optimizations from this private copy.
+    profile.flat_screen = profile.flat_first_person = false;
+    profile.non_aggro = profile.free_camera = false;
+    profile.stream_mirror = profile.mirror_stabilization = false;
+    profile.refresh_hz = 90; // start with the standard patch before private uncapping
+    profile.follow_headset = false;
+    return profile;
+}
+
+std::string ScanIni(const std::string &launch_ini, const PictureLines &picture, bool frame_hooks,
+                    const std::string &graphics, int focus, int display_hz) {
+    std::vector<VR::Ini::Edit> edits;
+    for (const auto &[key, value] : picture)
+        edits.push_back({key, value});
+    // The copied settings already account for migrations. Don't reset them on first boot.
+    edits.push_back({"newgfx_096_seen", "1"});
+    edits.push_back({"frame_hooks_seen", "1"});
+    edits.push_back({"frame_hooks", frame_hooks ? "1" : "0"});
+    edits.push_back({"graphics_config", graphics});
+    edits.push_back({"upscale_focus", std::to_string(focus)});
+    edits.push_back({"dlss_model", "builtin"});
+    edits.push_back({"dynamic_resolution", "0"});
+    edits.push_back({"frame_cap", "off"});
+    edits.push_back({"refresh_hz", std::to_string(display_hz)});
+    edits.push_back({"game_fps", "360"});
+    return VR::Ini::ApplyEdits(launch_ini, edits);
+}
+
 std::string UncapPatch(const std::string &xml) { return PatchFrameRate(xml, 360); }
 
 } // namespace Launcher::Benchmark

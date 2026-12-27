@@ -765,7 +765,7 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
     // (it loaded the layer before CreateInstance's guard ran, 2026-11-11).
     Vulkan::KeepOverlayLayersOut();
     // NVIDIA binary import needs host VA before the guest claims its address ranges.
-    if (VR::IsEnabled()) Vulkan::VrDlssRuntime::Get().PrepareDriverAddressSpace();
+    if (VR::HasHeadset()) Vulkan::VrDlssRuntime::Get().PrepareDriverAddressSpace();
 
     // Initialize components
     memory = Core::Memory::Instance();

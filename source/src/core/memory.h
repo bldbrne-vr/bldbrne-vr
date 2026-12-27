@@ -273,17 +273,8 @@ public:
     template <typename Visitor>
     bool InspectReadableRange(VAddr address, u64 size, Visitor&& visit) {
         std::shared_lock lock{mutex};
-        if (!size || address < vma_lower || address >= vma_upper || size > vma_upper - address)
+        if (!ReadableLocked(address, size)) {
             return false;
-        const VAddr end = address + size;
-        auto area = FindVMA(address);
-        for (VAddr at = address; at < end; ++area) {
-            if (area == vma_map.end() || area->first > at || !area->second.IsMapped() ||
-                !True(area->second.prot & MemoryProt::CpuRead))
-                return false;
-            const VAddr next = area->first + area->second.size;
-            if (next <= at) return false;
-            at = next;
         }
         return visit(std::span<const u8>{reinterpret_cast<const u8*>(address), size});
     }
@@ -371,6 +362,8 @@ public:
                                std::span<const u32> offsets);
 
 
+    // Guest-to-guest mirror. Both ranges stay pinned through the last write.
+    bool TryMirrorBacking(VAddr dst, VAddr src, u64 size);
     bool TryWriteBacking(void* address, const void* data, u64 size);
 
     void SetupMemoryRegions(u64 flexible_size, bool use_extended_mem1, bool use_extended_mem2);
@@ -427,6 +420,22 @@ public:
     void InvalidateProtection(VAddr addr, u64 size) const;
 
 private:
+    bool ReadableLocked(VAddr address, u64 size) {
+        if (!size || address < vma_lower || address >= vma_upper || size > vma_upper - address)
+            return false;
+        const VAddr end = address + size;
+        auto area = FindVMA(address);
+        for (VAddr at = address; at < end; ++area) {
+            if (area == vma_map.end() || area->first > at || !area->second.IsMapped() ||
+                !True(area->second.prot & MemoryProt::CpuRead))
+                return false;
+            const VAddr next = area->first + area->second.size;
+            if (next <= at) return false;
+            at = next;
+        }
+        return true;
+    }
+
     VMAHandle FindVMA(VAddr target) {
         return std::prev(vma_map.upper_bound(target));
     }

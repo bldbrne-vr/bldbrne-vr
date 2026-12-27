@@ -60,6 +60,10 @@ constexpr vk::AccessFlags2 BarrierReadAccess =
     vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eTransferRead |
     vk::AccessFlagBits2::eHostRead | vk::AccessFlagBits2::eMemoryRead;
 
+/// What a shader's read of a buffer asks for: with the game's constants as uniform buffers
+/// (uniform_constants.h) a uniform read too. Set once, before the first draw.
+inline vk::AccessFlags2 g_shader_read_access = vk::AccessFlagBits2::eShaderRead;
+
 struct UniqueBuffer {
     explicit UniqueBuffer(vk::Device device, VmaAllocator allocator);
     ~UniqueBuffer();
@@ -239,7 +243,7 @@ public:
     /// Bit 44 (BufferCache::ObtainSmallDirect): the state BindBuffers' shader-read GetBarrier
     /// would leave, set without its barrier (FAST_GPU_READ_BARRIERS_VERIFY's old state as well).
     void SettleShaderRead() noexcept {
-        access_mask = vk::AccessFlagBits2::eShaderRead;
+        access_mask = g_shader_read_access;
         stage = vk::PipelineStageFlagBits2::eAllCommands;
         if (Vulkan::PassBreaks::g_read_barriers_verify) {
             verify_access_mask = access_mask;

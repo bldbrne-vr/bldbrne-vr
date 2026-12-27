@@ -418,9 +418,9 @@ public:
     std::pair<Id, Id> EyeSpecAccess(Id buffer, Id eye, Id index);
     // VrPushData (Profile::SupportsVrPushData): a native stereo graphics stage declares the whole
     // push block and reads the draw's projection, light tiles, cut and motion buffers from it at
-    // run time.
+    // run time. The flat screen's too (Profile::one_view_push).
     bool UsesVrPushData() const {
-        return runtime_info.native_stereo && l_stage != LogicalStage::Compute &&
+        return (runtime_info.native_stereo || profile.one_view_push) && l_stage != LogicalStage::Compute &&
                profile.SupportsVrPushData();
     }
     // A float of the push block: member `index`, or `component` of that vector member.
@@ -516,6 +516,7 @@ public:
         BufferType buffer_type;
         std::array<Id, u32(PointerSize::NumClass)> offsets;
         std::array<BufferSpv, u32(PointerType::NumAlias)> aliases;
+        bool uniform{}; // rows of four dwords in uniform storage (uniform_constants.h)
 
         template <class Self>
         auto& Alias(this Self& self, PointerType alias) {
@@ -527,6 +528,9 @@ public:
             return self.offsets[u32(size)];
         }
     };
+
+    /// A dword of a uniform buffer: `part` (0..3) of its row `row`.
+    Id NativeUniformPointer(const BufferDefinition& buffer, Id row, Id part);
 
     Bindings& binding;
     boost::container::small_vector<Id, 16> buf_type_ids;
@@ -607,6 +611,7 @@ private:
                                     bool output, bool loaded = false, bool array = false);
 
     BufferSpv DefineBuffer(bool is_written, u32 elem_shift, BufferType buffer_type, Id data_type);
+    BufferSpv DefineUniformBuffer(u32 dwords);
 
     Id DefineFloat32ToUfloatM5(u32 mantissa_bits, std::string_view name);
     Id DefineUfloatM5ToFloat32(u32 mantissa_bits, std::string_view name);

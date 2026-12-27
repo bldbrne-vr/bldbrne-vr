@@ -141,7 +141,7 @@ struct ReflMath {
 };
 
 Id ReflRead(EmitContext& ctx, u32 handle, u32 dword) {
-    return ctx.OpBitcast(ctx.F32[1], EmitReadConstBuffer(ctx, handle, ctx.ConstU32(dword)));
+    return ctx.OpBitcast(ctx.F32[1], ReadBufferDword(ctx, handle, ctx.ConstU32(dword)));
 }
 
 Id ReflPrivate(EmitContext& ctx, Id type) {

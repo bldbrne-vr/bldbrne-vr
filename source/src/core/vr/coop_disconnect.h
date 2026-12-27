@@ -6,6 +6,7 @@
 
 #include "core/libraries/np/friends/friends_coop.h"
 #include "core/libraries/np/np_matching2/room_authority.h"
+#include "core/vr/coop_landing.h"
 #include "core/vr/coop_pose.h"
 
 namespace VR::Coop {
@@ -409,10 +410,12 @@ struct SeamlessParty {
     using Roster = Libraries::Np::NpMatching2::RoomRoster;
     static constexpr s64 LoadGraceNs = 120'000'000'000;
     Roster roster{};
+    unsigned landing_order{};
 
-    void Observe(const Roster& room, bool in_session) {
+    void Observe(const Roster& room, bool in_session, std::span<const u16> partner_ids = {}) {
         if (room.room || !in_session) {
             roster = room;
+            landing_order = CoopLanding::OrderFor(room.local_member, partner_ids);
         }
     }
 
@@ -435,7 +438,7 @@ struct SeamlessParty {
     struct Decision {
         bool active; // fresh agreement for boss clears and deaths
         bool keep;   // may continue an already negotiated session through a load
-        bool death_pair{}; // a live host/guest pair while the third seat is reserved
+        bool death_pair{}; // a live host/guest pair while a crashed hunter's seat is reserved
     };
     Decision Check(s64 now, std::span<const SeamlessMember> live,
                    std::span<const SeamlessSeen> seen) {
@@ -461,12 +464,12 @@ struct SeamlessParty {
             return {true, true};
         }
         const bool keep = Confirmed(now, seen, LoadGraceNs);
-        // A crashed third hunter keeps a seat for up to two minutes. The
+        // A crashed hunter keeps a seat for up to two minutes. The
         // remaining guest must not be sent home on the host's death while
         // the host is already suppressing that same death's world reload.
         // Require every admission to have opted in, and a fresh report
         // from the surviving link (specifically the host on a guest).
-        if (keep && roster.room && roster.partner_count == 2) {
+        if (keep && roster.room && roster.partner_count >= 2) {
             for (const auto& m : live) {
                 if ((roster.local_owner || (m.addr == roster.addr && m.port == roster.port)) &&
                     AllSeamless(now, {&m, 1}, seen))
@@ -538,7 +541,7 @@ struct DisconnectWatch {
                 if (s.on && s.addr == p.addr && s.port == p.port && s.at_ns >= p.since_ns &&
                     now - s.at_ns >= 2 * SeamlessSilenceNs && now - s.at_ns < 45'000'000'000) {
                     warned_at = now;
-                    next_warning = i + 1; // Both guests may lose outbound traffic together.
+                    next_warning = i + 1; // Several guests may lose outbound traffic together.
                     return {party.room, ids[i]};
                 }
             }

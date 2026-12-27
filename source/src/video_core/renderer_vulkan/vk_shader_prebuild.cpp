@@ -251,15 +251,29 @@ u64 RetargetBits(const Shader::RuntimeInfo& ri) {
 // user: "can we update the list and add our own?"; the lists predate most of the new graphics, and
 // each player's settings are their own): the bits the draw path would choose for its program now,
 // by BuildRuntimeInfo's own rules (VrFragmentBits; the lamp shadows' level on a light rectangle; the
-// billboards; the asymmetric eyes, with VrPushData). The stereo mode, a projection baked in without
-// VrPushData, the motion vectors and the bits the draw's registers decide stay as recorded. A wrong
-// guess costs only a permutation no draw asks for: a draw's runtime info must equal it in every VR
-// field (RuntimeInfo::operator==). Returns the new bits (0: nothing changed).
+// billboards; the asymmetric eyes, with VrPushData). A projection baked in without VrPushData, the
+// motion vectors and the bits the draw's registers decide stay as recorded. A wrong guess costs only
+// a permutation no draw asks for: a draw's runtime info must equal it in every VR field
+// (RuntimeInfo::operator==). Returns the new bits (0: nothing changed).
+// Two eyes to one (2026-12-24, the flat screen and DIBR): most of the lists is recorded in native
+// stereo. Without its bits a record is the same program for one view. Not the other way round: a
+// record of one view does not say which of its passes would have two.
 u64 Retarget(Shader::RuntimeInfo& ri, u64 hash, u32 stage, const Shader::Profile& profile) {
-    if (ri.native_stereo != NativeStereo::Enabled()) {
+    if (NativeStereo::Enabled() ? !ri.native_stereo : ri.native_stereo && ri.vr_motion.enabled) {
         return 0;
     }
     const u64 before = RetargetBits(ri);
+    const bool one_view = !NativeStereo::Enabled() && ri.native_stereo;
+    if (one_view) {
+        // A light rectangle's tile is told apart by its vertex stage: this bit alone says so here.
+        // Its lamp shadows without tiles are the flat screen's (BuildRuntimeInfo).
+        ri.vr_light_shadows = ri.native_light_scissor && VR::FlatScreen()
+                                  ? VrLightShadowLevel()
+                                  : u8{0};
+        ri.native_stereo = ri.native_multiview = ri.native_asymmetric = ri.native_light_scissor = false;
+        ri.native_projection = {};
+        ri.native_light_bounds = {};
+    }
     static const char* const billboard_override = std::getenv("VR_BILLBOARD_FACE_EYE");
     ri.billboard_face_eye = Shader::Optimization::BillboardFaceEye::Enabled(
         ri.native_stereo, VR::GraphicsOn(), billboard_override);
@@ -276,7 +290,7 @@ u64 Retarget(Shader::RuntimeInfo& ri, u64 hash, u32 stage, const Shader::Profile
         VrFragmentBits(ri, hash, nullptr);
     }
     const u64 after = RetargetBits(ri);
-    return after == before ? 0 : after | (u64{1} << 63);
+    return after == before && !one_view ? 0 : after | u64(one_view) << 62 | (u64{1} << 63);
 }
 
 // VR_SHADER_RETARGET=0: a list's records only as recorded (the A/B). Never while recording: a
@@ -812,6 +826,9 @@ void PipelineCache::PrebuildList(const std::filesystem::path& dir, bool dlc) {
             continue;
         }
         ++keys;
+        if (!NativeStereo::Enabled() && RetargetOn()) {
+            job.graphics_key.probe_view_mask = 0; // (its stages are one view's now)
+        }
         const auto listed_key = job.graphics_key;
         const auto resolved = resolve(job, &need);
         if (resolved == Resolved::Incomplete) {

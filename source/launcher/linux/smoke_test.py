@@ -67,18 +67,74 @@ else:
     cli("--hz", "90", good=False)
     assert "dodge_iframes_extra=1" in (profile / "user/vr.ini").read_text().splitlines()
     assert not (profile / "user/config.json").exists()
-    with exe.open("wb") as file:
-        for address, signature in (
-                (0x02434ADA, "0f849a000000"), (0x02434BAC, "e4478f02"),
-                (0x02434BB6, "de478f02"), (0x04D29390, "6f12833a"),
-                (0x04D29558, "6f1283ba"), (0x02CF83E0, "554889e54157415641554154534881ecc8000000")):
-            file.seek(0x28eb0 + address - 0x400000)
-            file.write(bytes.fromhex(signature))
+    # Exercise an alternate layout, including the SFX site and a separately mapped data segment.
+    def write_image(path, wrapped):
+        with path.open("wb") as file:
+            segments = [(0x2000, 0x2034000, 0x1000), (0x4000, 0x28f8000, 0x1000),
+                        (0x6000, 0x4929000, 0x1000)]
+            if wrapped:
+                file.write(struct.pack("<I6B14xH6x", 0x1d3d154f, 0, 1, 1, 0x12, 1, 1, len(segments)))
+                for i, (offset, start, size) in enumerate(segments):
+                    file.write(struct.pack("<4Q", 0x800 | (i << 20), offset + 0x1000, size, size))
+            file.write(struct.pack("<16sHHIQQQI6H", b"\x7fELF\x02\x01\x01\x09", 0xfe10, 62, 1,
+                                   0, 64, 0, 0, 64, 56, len(segments), 0, 0, 0))
+            for offset, start, size in segments:
+                file.write(struct.pack("<II6Q", 1, 5, offset, start, 0, size, size, 0x1000))
+            for address, signature in (
+                    (0x02434ADA, "0f849a000000"), (0x02434BAC, "e4478f02"),
+                    (0x02434BB6, "de478f02"), (0x04D29390, "6f12833a"),
+                    (0x04D29558, "6f1283ba"), (0x02CF83E0, "554889e54157415641554154534881ecc8000000")):
+                rva = address - 0x400000
+                offset, start, _ = next(s for s in segments if s[1] <= rva < s[1] + s[2])
+                file.seek(offset + rva - start + (0x1000 if wrapped else 0))
+                file.write(bytes.fromhex(signature))
+            file.truncate(0x8000)
+    write_image(exe, True)
     keys = b"APP_VER\0TITLE_ID\0"
     values = b"01.09\0CUSA03173\0"
     (meta / "param.sfo").write_bytes(struct.pack("<4sIIII", b"\0PSF", 257, 52, 52+len(keys), 2)
         + struct.pack("<HHIII", 0, 0x204, 6, 6, 0) + struct.pack("<HHIII", 8, 0x204, 10, 10, 6)
         + keys + values)
+    # Resolve the sibling automatically, leaving the selected base untouched.
+    split = root / "split"
+    base = split / "CUSA03173"
+    update = split / "CUSA03173-UPDATE"
+    for folder in (base, update):
+        (folder / "sce_sys").mkdir(parents=True)
+        shutil.copyfile(meta / "param.sfo", folder / "sce_sys/param.sfo")
+    (base / "eboot.bin").write_bytes(b"short")
+    write_image(update / "eboot.bin", False)
+    result = subprocess.run([pkg / "bbvr-prepare"], text=True, capture_output=True,
+                            input=json.dumps(dict(game=str(base), action="inspect",
+                                                  user=str(profile / "user"), config="")))
+    assert result.returncode == 0, result.stderr
+    inspected = json.loads(result.stdout)
+    assert inspected["source"] == "-UPDATE"
+    assert Path(inspected["executable"]) == update / "eboot.bin"
+    assert Path(inspected["metadata"]) == update / "sce_sys/param.sfo"
+    assert (base / "eboot.bin").read_bytes() == b"short"
+    assert Path(inspected["launch_path"]) == base / "eboot.bin"
+    (base / "eboot.bin").unlink()
+    (update / "eboot.bin").rename(update / "EBOOT.BIN")
+    (update / "sce_sys/param.sfo").rename(update / "sce_sys/PARAM.SFO")
+    (update / "sce_sys").rename(update / "SCE_SYS")
+    result = subprocess.run([pkg / "bbvr-prepare"], text=True, capture_output=True,
+                            input=json.dumps(dict(game=str(base), action="inspect",
+                                                  user=str(profile / "user"), config="")))
+    assert result.returncode == 0, result.stderr
+    inspected = json.loads(result.stdout)
+    assert Path(inspected["launch_path"]) == base
+    assert Path(inspected["executable"]).samefile(update / "EBOOT.BIN")
+    assert Path(inspected["metadata"]).samefile(update / "SCE_SYS/PARAM.SFO")
+    # An invalid SELF block id cannot name a program header. Reject it before launch.
+    with exe.open("r+b") as file:
+        file.seek(32)
+        file.write(struct.pack("<Q", 0x800 | (99 << 20)))
+    result = subprocess.run([pkg / "bbvr-prepare"], text=True, capture_output=True,
+                            input=json.dumps(dict(game=str(game), action="inspect",
+                                                  user=str(profile / "user"), config="")))
+    assert result.returncode == 1 and "does not match" in result.stderr
+    write_image(exe, True)
     info = helper("inspect", user=str(profile / "user"), config="")
     assert info["enabled_mods"] == 0
     assert info["title"] == "CUSA03173" and not info["dlc_found"] and not info["addon_root"]
@@ -199,14 +255,34 @@ else:
         changed=fields.copy()
         changed[1]=-20
         assert helper("graphics",ini=helper("graphics",ini=ini,fields=changed))["fields"]==changed
-    measured_ini=helper("scan-config",ini="frame_hooks=0\n",patch=(pkg/"bbvr_patch.xml").read_text(),
-        graphics="1,0,0,1,1,0,1,100,80,85",native=True,hz=80)["ini"]
-    for required in ("refresh_hz=80","frame_hooks=0","game_fps=360","frame_cap=off","late_warp=0","fov_margin_deg=6"):
-        assert required in measured_ini.splitlines(),required
+    scan_player = ("frame_hooks=0\nframe_hooks_seen=1\nwater_reflections=0\nnewgfx_096_seen=1\n"
+                   "frame_overlap=1\nskip_hidden=1\nshadows_busy=0\ndynamic_resolution=1\n")
+    assert helper("scan-timing", ini="frame_hooks=0\n")
+    assert not helper("scan-timing", ini=scan_player)
+    for native in (True, False):
+        measured_ini = helper("scan-config", ini=scan_player, patch=(pkg/"bbvr_patch.xml").read_text(),
+                              graphics="1,0,0,1,1,0,1,100,80,85", native=native, hz=80)["ini"]
+        for required in ("refresh_hz=80", "frame_hooks=0", "frame_hooks_seen=1", "game_fps=360",
+                         "frame_cap=off", "late_warp=0" if native else "late_warp=1", "fov_margin_deg=6",
+                         "water_reflections=0", "newgfx_096_seen=1", "skip_hidden=1", "shadows_busy=0",
+                         "frame_overlap=1", "dynamic_resolution=0"):
+            assert required in measured_ini.splitlines(), required
     assert helper("scan-candidates")
     hmd = dict(name="MockXR", benchmark_telemetry=1, width=[1800,1799], height=[1900,1899],
                max_width=16384, max_height=16384, refresh_hz=0)
     perf_scan.check_headset(hmd)
+    active = dict(hmd, refresh_hz=90)
+    perf_scan.check_rescan(hmd, hmd)
+    perf_scan.check_rescan(hmd, active)
+    perf_scan.check_rescan(active, dict(active, refresh_hz=80))
+    for change in (dict(refresh_hz=0), dict(refresh_hz=300), dict(name="Other"),
+                   dict(width=[1800,1800]), dict(gpu_uuid="other")):
+        try:
+            perf_scan.check_rescan(active, dict(active, **change))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Unexpected rescan accepted: {change}")
     for invalid in (dict(width=[1800]), dict(height=["1900",1900]), dict(width=[1800,True]),
                     dict(max_width=1799), dict(refresh_hz=float("nan")), dict(benchmark_telemetry=0)):
         try:
@@ -222,6 +298,44 @@ else:
                   hz=80, headset=dict(name="test", width=[1000,1000], height=[1000,1000],
                                       max_width=2000, max_height=2000, refresh_hz=80))
     assert seed["next"] and not seed["next"]["native"] and seed["recommended"] is None
+    # A slow thorough scan must reserve a confirmation run. A failed attempt
+    # still consumes time, even though its measurements cannot be recommended.
+    scan = dict(hz=90, headset=active, hardware={"dlss": True, "vram": 16 << 30}, thorough=True)
+    first = helper("scan-result", runs=[], **scan)["next"]
+    empty = root / "empty-scan.log"
+    empty.touch()
+    failed = dict(id=first["id"], candidate=first, log=str(empty), cpu=[], completed=False)
+    attempts = [failed] * 16
+    assert helper("scan-result", runs=attempts, elapsed_seconds=1200, **scan)["next"]
+    stopped = helper("scan-result", runs=attempts, elapsed_seconds=1600, **scan)
+    assert stopped["time_limited"] and stopped["next"] is None
+
+    # Synthetic native telemetry with headroom. Both scans should try Light
+    # only when the runtime supports it and the player allows foveation.
+    headset = dict(active, width=[1680, 1680], height=[1680, 1680])
+    scan = dict(hz=90, headset=headset, hardware={"dlss": True, "vram": 16 << 30})
+    base = helper("scan-result", thorough=False, runs=[], **scan)["next"]
+    log = root / "foveation.log"
+    window = ("VR gpu frame: 300 game frames: GPU busy per frame avg 8.0 / p50 8.0 / p99 8.1\n"
+              "VR native stereo: 300 pairs, 1120x1120 per-eye source\n"
+              "VR temporal native: frame 31 both eyes recorded 1680x1680, raster 1120x1120 -> 1680x1680,\n"
+              "VR perf: game frames 125/s, XR frames 90/s; VRAM 4000/15000 MB\n"
+              "class locomotion\nVR melee: #1 right open (attack ok=1\n"
+              "VR frame times: 300 intervals (ms):" + " 8.0" * 300 + "\n")
+    run = dict(id=base["id"], candidate=base, log=str(log), cpu=[], completed=True)
+    for available in (True, False):
+        log.write_text(("VR foveation: available\n" if available else "") +
+                       "VR resolution: headset L 1680x1680 R 1680x1680, scale +0%, scene/post/output 1120x1120\n"
+                       "VR resolution: S1 (FAST bit 51) whole frame 1120x1120 per eye, reconstructed by "
+                       "DLSS preset 2 to 1680x1680 after the composite\n"
+                       "VR projection: image 1120x1120,\n" + window * 8)
+        for thorough in (False, True):
+            for level in (0, 1):
+                result = helper("scan-result", thorough=thorough, ini=f"foveation={level}\n",
+                                runs=[run] * (2 if thorough else 1), **scan)
+                assert result["results"][0]["meets_target"]
+                assert (result["next"] or {}).get("light_foveation", False) == (available and level == 1)
+
     handle = importlib.util.spec_from_file_location("saved", pkg / "saves.py")
     saved = importlib.util.module_from_spec(handle)
     handle.loader.exec_module(saved)
@@ -348,6 +462,36 @@ else:
     assert perf_scan.same_setup(dict(setup,headset=dict(setup["headset"],refresh_hz=80)),setup)
     assert not perf_scan.same_setup(dict(setup,runtime="B"),setup)
     assert not perf_scan.same_setup(dict(setup,headset=dict(setup["headset"],refresh_hz=90)),setup)
+
+    # Light is measured in the isolated scan, then applied only when its report says so.
+    assert choice["light_foveation"] is False
+    light = dict(choice, light_foveation=True)
+    assert perf_scan.confirmed(dict(summary,recommended=light),hardware,[measured]) is None
+    assert perf_scan.confirmed(dict(summary,recommended=light),hardware,
+                               [dict(measured,light_foveation=True)]) == light
+    options = dict(graphics=light["graphics"], native=light["native"], focus=light["focus"],
+                   light_foveation=True, hz=80)
+    original = "foveation=1\ncolor_gamma=5\n"
+    trial = helper("scan-config", ini=original, patch=(pkg/"bbvr_patch.xml").read_text(), **options)
+    assert "foveation=3" in trial["ini"].splitlines()
+    edited = helper("apply-scan", ini=original, **options)
+    assert "foveation=3" in edited.splitlines() and "color_gamma=5" in edited.splitlines()
+    preview = dict(options, before_stereo="DIBR", before_hz="80")
+    assert helper("scan-preview", ini=edited, **preview)["in_use"]
+    assert not helper("scan-preview", ini=edited.replace("foveation=3","foveation=1"), **preview)["in_use"]
+
+    def picture_setup(ini):
+        return dict(setup, picture=helper("picture-settings", ini=ini))
+    def compare(request):
+        return helper(**request)
+    previous = picture_setup(original)
+    recoloured = picture_setup("foveation=1\ncolor_contrast=20\ncolor_saturation=-10\n")
+    assert recoloured != previous and perf_scan.same_setup(recoloured, previous, compare)
+    assert not perf_scan.same_setup(dict(recoloured, runtime="B"), previous, compare)
+    assert not perf_scan.same_setup(picture_setup(edited), previous, compare)
+    assert perf_scan.same_setup(picture_setup(edited), previous, compare, light_foveation=True)
+    assert not perf_scan.same_setup(picture_setup(edited+"\nnative_turn_warp=1\n"), previous, compare,
+                                    light_foveation=True)
 
     test_desktop = root / "My desktop"
     with patch("desktop_shortcut.shutil.which",return_value="/mock/xdg-user-dir"), patch(

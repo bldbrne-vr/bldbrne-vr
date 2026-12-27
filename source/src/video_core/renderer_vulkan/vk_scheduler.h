@@ -524,6 +524,10 @@ public:
     void SetPreSubmitHook(Common::UniqueFunction<void>&& hook) {
         pre_submit_hook = std::move(hook);
     }
+    /// The same for the constant ring (vk_constant_ring.h SendToGpu), which the rasterizer owns.
+    void SetConstantSendHook(Common::UniqueFunction<void>&& hook) {
+        constant_send_hook = std::move(hook);
+    }
 
     /// Sparse buffers (buffer_cache/sparse_pool.h): `submit(queue)` sends the binds queued so far
     /// in one vkQueueBindSparse on this scheduler's queue, under the queue lock, right before each
@@ -1055,6 +1059,7 @@ private:
     bool verify_empty_submit{}; // the next SubmitExecution tells the replay what to expect
     std::atomic<u64> empty_checked{}, empty_mismatches{}; // replay owner, read by the report
     Common::UniqueFunction<void> pre_submit_hook{};
+    Common::UniqueFunction<void> constant_send_hook{};
     std::function<u64(vk::Queue)> sparse_binds{};
     vk::Semaphore sparse_timeline{};
     tracy::VkCtxScope* profiler_scope{};

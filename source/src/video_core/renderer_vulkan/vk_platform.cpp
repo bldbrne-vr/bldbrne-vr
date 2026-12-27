@@ -310,7 +310,7 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
         // its driver address space is prepared only when VR is on (emulator.cpp), so asking for
         // DLSS there made the GPU refuse the device and the game abort at boot (2026-12-13).
         VrDlssRuntime::Get().PrepareInstance(
-            extensions, VR::IsEnabled() &&
+            extensions, VR::HasHeadset() &&
                             VR::Graphics::Accepted().upscaler == VR::Graphics::Upscaler::Dlss);
     }
 

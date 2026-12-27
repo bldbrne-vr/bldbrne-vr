@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
 // SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -8,6 +9,7 @@
 #include <span>
 #include <tsl/robin_map.h>
 #include "core/vr/graphics_settings.h"
+#include "core/vr/vr_session.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 #include "video_core/renderer_vulkan/vr_depth_rescale.h"
 #include "shader_recompiler/vr_motion.h"
@@ -18,14 +20,18 @@ namespace Vulkan::DibrUpscale {
 // at the upscaler's input size since boot (memory_patcher.cpp, the S1 patch), is reconstructed
 // once before the DIBR warp. Native stereo never enters it (its S1 reconstructs both eyes).
 // VR_DIBR_UPSCALE=0 turns it off: nothing is allocated or loaded then.
+// The flat screen has neither: no headset, no DIBR.
 inline bool Enabled() {
-    static const bool enabled =
+    static const bool allowed =
         !std::getenv("VR_NATIVE_STEREO") && VR::Graphics::DibrUpscaleAllowed();
-    return enabled;
+    return allowed && VR::HasHeadset();
 }
 inline bool Requested() {
     return Enabled() && VR::Graphics::DibrUpscaleSupports(VR::Graphics::Accepted());
 }
+// The centres reconstructed since the presenter's last "VR dibr gpu" line, which prints them (a
+// Perf Scan's proof that the upscaler ran).
+inline std::atomic<std::uint32_t> reconstructed{};
 } // namespace Vulkan::DibrUpscale
 
 namespace VR { struct CameraRecord; }

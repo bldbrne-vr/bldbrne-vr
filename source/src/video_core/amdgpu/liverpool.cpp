@@ -27,6 +27,7 @@
 #include "core/libraries/videoout/video_out.h"
 #include "core/memory.h"
 #include "core/platform.h"
+#include "core/vr/hidden_scenery.h"
 #include "core/vr/s1_dynamic_resolution.h"
 #include "core/vr/vr_session.h"
 #include "video_core/amdgpu/liverpool.h"
@@ -550,7 +551,8 @@ void Liverpool::Process(std::stop_token stoken) {
                     self.rasterizer->FlushFrameEnd();
                 }
             };
-            if (!rasterizer || !rasterizer->QueueOrderedTask(finish, this, {}, true)) {
+            // Clean-up, downloads and the frame's submit: nothing of the guest's memory is read.
+            if (!rasterizer || !rasterizer->QueueOrderedTask(finish, this, {}, true, false)) {
                 if (rasterizer)
                     rasterizer->DrainDrawPipe(5);
                 finish(this, {});
@@ -1614,8 +1616,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     MarkRegisterWrite(regs.cp_strmout_cntl);
                 } else if (event->event_index.Value() == EventIndex::ZpassDone) {
                     if (event->event_type.Value() == EventType::PixelPipeStatDump) {
-                        static constexpr u64 OcclusionCounterValidMask = 0x8000000000000000ULL;
-                        static constexpr u64 OcclusionCounterStep = 0x2FFFFFFULL;
+                        static constexpr u64 OcclusionCounterValidMask =
+                            VR::HiddenScenery::CounterValid;
+                        static constexpr u64 OcclusionCounterStep = VR::HiddenScenery::CounterStep;
                         // The synthetic counter belongs to A; the memory side effect belongs
                         // to B. Snapshot the value/count so later packets cannot change this task.
                         struct QueryWrite {
@@ -1633,6 +1636,10 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                 self.rasterizer->GetScheduler().FlushGuestSignals("zpass_order");
                             QueryWrite query;
                             std::memcpy(&query, bytes.data(), sizeof(query));
+                            // Skip hidden scenery: in order with the draws, before the game can
+                            // read this value.
+                            if (self.rasterizer)
+                                self.rasterizer->NotePixelCounter(query.address, query.value);
                             auto* results = reinterpret_cast<u64*>(query.address);
                             for (u32 i = 0; i < query.pairs; ++i, results += 2)
                                 *results = query.value;
@@ -1770,7 +1777,13 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     }
                 };
                 pending_fence = {};
-                const auto dma_ticket = rasterizer->QueueOrderedTask(execute, this, bytes, true);
+                // What it reads of the guest's memory: its source, when that is memory.
+                const bool from_memory = dma_data->src_sel == DmaDataSrc::Memory ||
+                                         dma_data->src_sel == DmaDataSrc::MemoryUsingL2;
+                const auto dma_ticket = rasterizer->QueueOrderedTask(
+                    execute, this, bytes, true, from_memory,
+                    from_memory ? dma_data->SrcAddress<VAddr>() : 0,
+                    from_memory ? dma_data->NumBytes() : 0);
                 if (dma_data->dst_sel == DmaDataDst::Memory || dma_data->dst_sel == DmaDataDst::MemoryUsingL2)
                     rasterizer->GuardConstantWrite(dma_data->DstAddress<VAddr>(), dma_data->NumBytes(), dma_ticket);
                 if (DA::Enabled() && (dma_data->dst_sel == DmaDataDst::Memory ||

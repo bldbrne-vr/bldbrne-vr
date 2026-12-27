@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "video_core/native_stereo/native_stereo.h"
+#include <string_view>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -19,14 +20,17 @@
 #include "common/rdtsc.h"
 #include "core/memory.h"
 #include "shader_recompiler/info.h"
+#include "video_core/buffer_cache/copy_hash.h"
 #include "video_core/fast_render.h"
 #include "video_core/host_shaders/vr_hle_multi_copy_comp.h"
+#include "video_core/renderer_vulkan/copy_shader_bounds.h"
 #include "video_core/renderer_vulkan/vk_gpu_pass_profiler.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
+#include "video_core/renderer_vulkan/vr_perf.h"
 
 extern std::unique_ptr<AmdGpu::Liverpool> liverpool;
 
@@ -840,7 +844,7 @@ static const bool g_copy_mirror = [] {
 }();
 
 static void MirrorNewCopies(VideoCore::BufferCache& buffer_cache, VAddr src_base, VAddr dst_base,
-                            std::span<const vk::BufferCopy> copies) {
+                            std::span<const vk::BufferCopy> copies, VAddr src_lo, VAddr src_hi) {
     // A call's destination (its first copy's), the last frame a call wrote it and that frame's
     // verdict, so a frame's later calls there get its first one's: one probe a call in an
     // open-addressed table (stage B only, as `copies`). A half-full one is emptied, never grown:
@@ -878,11 +882,6 @@ static void MirrorNewCopies(VideoCore::BufferCache& buffer_cache, VAddr src_base
         return;
     }
     // A source the GPU wrote is stale in the game's memory: nothing to copy from there.
-    VAddr src_lo = ~VAddr{0}, src_hi = 0;
-    for (const auto& c : copies) {
-        src_lo = std::min<VAddr>(src_lo, c.srcOffset);
-        src_hi = std::max<VAddr>(src_hi, c.srcOffset + c.size);
-    }
     if (buffer_cache.IsRegionGpuModified(src_base + src_lo, src_hi - src_lo)) {
         return;
     }
@@ -899,7 +898,7 @@ static void MirrorNewCopies(VideoCore::BufferCache& buffer_cache, VAddr src_base
         if (to < from + size && from < to + size) {
             continue; // overlapping: the GPU's order of bytes is not a plain copy's
         }
-        memory->TryWriteBacking(std::bit_cast<void*>(to), std::bit_cast<const void*>(from), size);
+        memory->TryMirrorBacking(to, from, size);
     }
 }
 
@@ -1362,8 +1361,15 @@ bool TryKeep(Rasterizer& rasterizer, VAddr src_base, VAddr dst_base,
 
 /// Whether this call may wait (read per call; the switches may change between calls).
 bool MayKeep(const Scheduler& scheduler, size_t copies, bool stats) {
-    static const bool test_modes = std::getenv("VR_COPY_MERGE_KB") != nullptr ||
-                                   std::getenv("FAST_HLE_COPY_GROUPS_VERIFY") != nullptr;
+    // (The launcher itself names the merge span in use, 16 KiB: until 2026-12-23 that counted as a
+    // test mode here, and no launcher start ever kept a call.)
+    static const bool test_modes = [] {
+        const char* span = std::getenv("VR_COPY_MERGE_KB");
+        const bool on = (span && std::string_view{span} != "16") ||
+                        std::getenv("FAST_HLE_COPY_GROUPS_VERIFY") != nullptr;
+        LOG_INFO(Render_Vulkan, "FAST hle_copy_sink: {}", on ? "off (a copy test mode)" : "on");
+        return on;
+    }();
     if (!g_enabled || !FastRender::AbOn(AbSwitch) || copies == 0 || copies > 64 * 1024 ||
         stats || g_multi_copy || test_modes || scheduler.SplitThreaded() ||
         !FastRender::On(HleCopyGroups)) {
@@ -1380,6 +1386,152 @@ bool MayKeep(const Scheduler& scheduler, size_t copies, bool stats) {
 
 } // namespace CopySink
 
+namespace {
+// The copy shader's pieces whose place holds their bytes already (known_copies.h), left out of a
+// call before anything else of it is done. On unless VR_COPY_SAME=0; VR_COPY_SAME=2 (tests) leaves
+// none out and counts.
+class KnownCopiesCall {
+public:
+    KnownCopiesCall(VideoCore::BufferCache& cache_, VAddr src_base, VAddr dst_base,
+                    std::vector<vk::BufferCopy>& copies, VAddr lo, VAddr hi, u32 dst_bytes)
+        : cache{cache_} {
+        static const char mode = [] {
+            const char* const value = std::getenv("VR_COPY_SAME");
+            return value && (value[0] == '0' || value[0] == '2') ? value[0] : '1';
+        }();
+        if (mode == '0' || copies.empty()) {
+            return;
+        }
+        auto& known = cache.known_copies;
+        cache.TakeFresh();
+        // Buffers made, dropped or replaced, a toggle, a right eye's copy of its own gone: what was
+        // copied before may not be there any more.
+        const std::array now{cache.CopyMemoEpoch(), Perf::GlobalSeq(), NativeStereo::BufferGeneration()};
+        static std::array<u64, 3> then{};
+        if (now != then) {
+            then = now;
+            ++cleared;
+            known.Clear();
+        }
+        // Hash only independent sources whose newest bytes are in guest memory.
+        // Pin the mapping while reading. Otherwise keep the ordered copies and
+        // invalidate their destinations before the ordinary batching checks.
+        const VAddr src = src_base + lo;
+        const bool safe_to_filter =
+            !CopyShaderBounds::MayAlias(src, src_base + hi, dst_base, dst_bytes, copies) &&
+            !cache.IsRegionGpuModified(src, hi - lo) &&
+            Core::Memory::Instance()->InspectReadableRange(src, hi - lo, [&](std::span<const u8>) {
+                LeaveOutKnown(src_base, dst_base, copies, mode == '1');
+                return true;
+            });
+        if (!safe_to_filter) {
+            for (const auto& copy : copies) {
+                known.Written(dst_base + copy.dstOffset, copy.size);
+            }
+            ++passed_by;
+            return;
+        }
+        on = true;
+        read_lo = src;
+        read_size = hi - lo;
+        cache.known_copies_bind = true;
+        if constexpr (Common::Log::Enabled) {
+            if (++calls % 65536 == 0) {
+                LOG_INFO(Render_Vulkan,
+                         "Copy shader: {} calls, {} pieces, {:.1f}% unchanged; {} known, forgotten {} "
+                         "times, {} calls passed by, {} pieces changed meanwhile",
+                         calls, pieces, 100.0 * static_cast<double>(same) / static_cast<double>(pieces),
+                         known.Size(), cleared, passed_by, doubted);
+            }
+        }
+    }
+    // Once the call's bytes are taken: were they still those of the hash?
+    ~KnownCopiesCall() {
+        if (!on) {
+            return;
+        }
+        cache.known_copies_bind = false;
+        if (noted.empty()) {
+            return;
+        }
+        const auto check = [&](std::span<const u8>) {
+            for (const auto& piece : noted) {
+                if (HashOf(piece.from, piece.size) != piece.hash) {
+                    cache.known_copies.Doubt(piece.to);
+                    ++doubted;
+                }
+            }
+            return true;
+        };
+        if (!Core::Memory::Instance()->InspectReadableRange(read_lo, read_size, check)) {
+            for (const auto& piece : noted) {
+                cache.known_copies.Doubt(piece.to);
+            }
+        }
+    }
+    KnownCopiesCall(const KnownCopiesCall&) = delete;
+    KnownCopiesCall& operator=(const KnownCopiesCall&) = delete;
+
+private:
+    static u64 HashOf(VAddr address, u32 size) {
+        return VideoCore::CopyHash(reinterpret_cast<const void*>(address), size);
+    }
+    // Takes the pieces whose place holds their bytes out of `copies` (`leave_out` false: only counts
+    // them) and notes the others.
+    void LeaveOutKnown(VAddr src_base, VAddr dst_base, std::vector<vk::BufferCopy>& copies,
+                       bool leave_out) {
+        auto& known = cache.known_copies;
+        noted.clear();
+        size_t kept = 0;
+        u64 word = ~u64{0}, epoch = 0;
+        for (const auto copy : copies) {
+            const VAddr from = src_base + copy.srcOffset, to = dst_base + copy.dstOffset;
+            const auto size = static_cast<u32>(copy.size);
+            if (size == 0 || size > MostBytes) {
+                known.Written(to, copy.size);
+                copies[kept++] = copy;
+                continue;
+            }
+            // (One tracking word covers 256 KiB: most of a call's pieces lie in the same one.)
+            const u64 first = to >> WordShift, last = (to + size - 1) >> WordShift;
+            if (first != last) {
+                epoch = cache.TrackingEpoch(to, size);
+                word = ~u64{0};
+            } else if (first != word) {
+                epoch = cache.TrackingEpoch(first << WordShift, u64{1} << WordShift);
+                word = first;
+            }
+            const u64 hash = HashOf(from, size);
+            if (known.Holds(to, size, hash, epoch)) {
+                ++same;
+                if (leave_out) {
+                    continue;
+                }
+            } else {
+                noted.push_back({from, to, hash, size});
+            }
+            copies[kept++] = copy;
+        }
+        pieces += copies.size();
+        copies.resize(kept);
+    }
+
+    static constexpr u32 MostBytes = 4096;
+    static constexpr u32 WordShift = 18;
+    struct Noted {
+        VAddr from, to;
+        u64 hash;
+        u32 size;
+    };
+    VideoCore::BufferCache& cache;
+    bool on = false;
+    VAddr read_lo{};
+    u64 read_size{};
+    static inline std::vector<Noted> noted;
+    static inline u64 calls{}, pieces{}, same{}, cleared{}, passed_by{}, doubted{};
+};
+} // namespace
+
 static bool ExecuteCopyShaderHLE(const Shader::Info& info, const AmdGpu::ComputeProgram& cs_program,
                                  Rasterizer& rasterizer) {
     auto& scheduler = rasterizer.GetScheduler();
@@ -1390,35 +1542,62 @@ static bool ExecuteCopyShaderHLE(const Shader::Info& info, const AmdGpu::Compute
                                 : std::chrono::steady_clock::time_point{};
 
     // Copy shader defines three formatted buffers as inputs: control, source, and destination.
+    if (info.buffers.size() < 3) {
+        return false;
+    }
     const auto ctl_buf_sharp = info.buffers[0].GetSharp(info);
     const auto src_buf_sharp = info.buffers[1].GetSharp(info);
     const auto dst_buf_sharp = info.buffers[2].GetSharp(info);
     const auto buf_stride = src_buf_sharp.GetStride();
-    ASSERT(buf_stride == dst_buf_sharp.GetStride());
-
-    struct CopyShaderControl {
-        u32 dst_idx;
-        u32 src_idx;
-        u32 end;
-    };
-    static_assert(sizeof(CopyShaderControl) == 12);
-    ASSERT(ctl_buf_sharp.GetStride() == sizeof(CopyShaderControl));
-    const auto ctl_buf = reinterpret_cast<const CopyShaderControl*>(ctl_buf_sharp.base_address);
-
+    const u32 count = cs_program.dim_x;
+    if (!count) {
+        return true;
+    }
+    // Validate the complete dispatch before touching the tracker, mirror or copy cache.
+    // Unsupported layouts fall through to the game's compute shader as a single unit.
+    using CopyShaderBounds::Control;
+    if (buf_stride != dst_buf_sharp.GetStride() ||
+        !CopyShaderBounds::ValidControls(ctl_buf_sharp.base_address, ctl_buf_sharp.GetStride(),
+                                         ctl_buf_sharp.num_records, count) ||
+        !CopyShaderBounds::ValidBuffer(src_buf_sharp.base_address, buf_stride, src_buf_sharp.num_records) ||
+        !CopyShaderBounds::ValidBuffer(dst_buf_sharp.base_address, buf_stride, dst_buf_sharp.num_records)) {
+        return false;
+    }
     static std::vector<vk::BufferCopy> copies;
     copies.clear();
-    copies.reserve(cs_program.dim_x);
-
-    for (u32 i = 0; i < cs_program.dim_x; i++) {
-        const auto& [dst_idx, src_idx, end] = ctl_buf[i];
-        const u32 local_dst_offset = dst_idx * buf_stride;
-        const u32 local_src_offset = src_idx * buf_stride;
-        const u32 local_size = (end + 1) * buf_stride;
-        copies.emplace_back(local_src_offset, local_dst_offset, local_size);
+    copies.reserve(count);
+    VAddr lo = ~VAddr{0}, hi = 0;
+    // One mapping pin per dispatch. Decode in place and collect the hash span here
+    // instead of walking the copy list again in KnownCopiesCall.
+    const bool valid = Core::Memory::Instance()->InspectReadableRange(
+        ctl_buf_sharp.base_address, count * sizeof(Control), [&](std::span<const u8> bytes) {
+            for (u32 i = 0; i < count; ++i) {
+                Control c;
+                std::memcpy(&c, bytes.data() + i * sizeof(c), sizeof(c));
+                if (!c.Fits(src_buf_sharp.num_records, dst_buf_sharp.num_records)) {
+                    return false;
+                }
+                const u32 src = c.src_idx * buf_stride;
+                const u32 size = (c.end + 1) * buf_stride;
+                copies.emplace_back(src, c.dst_idx * buf_stride, size);
+                lo = std::min<VAddr>(lo, src);
+                hi = std::max<VAddr>(hi, src + size);
+            }
+            return true;
+        });
+    if (!valid) {
+        return false;
     }
     if (g_copy_mirror) {
         MirrorNewCopies(buffer_cache, src_buf_sharp.base_address, dst_buf_sharp.base_address,
-                        copies);
+                        copies, lo, hi);
+    }
+
+    const KnownCopiesCall known_copies{buffer_cache, src_buf_sharp.base_address,
+                                       dst_buf_sharp.base_address, copies, lo, hi,
+                                       dst_buf_sharp.GetSize()};
+    if (copies.empty()) {
+        return true; // everything is where it goes already
     }
 
     if (stats) {

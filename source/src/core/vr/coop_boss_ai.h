@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later OR LicenseRef-GPTL-1.0
 #pragma once
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstring>
 #include <span>
 #include "common/types.h"
@@ -99,14 +101,53 @@ struct Group {
 };
 } // namespace Scope
 
-// Host-side, three hunters, a bounded four-bucket history. No player pointers are retained.
+// Up to three hunters' ids, written by the game thread and read as one by its AI threads. The used
+// ones come first.
+class HunterIds {
+public:
+    using Ids = std::array<u32, MaxGuests>;
+    // One writer.
+    void Store(const Ids& next) {
+        const u32 v = version.load(std::memory_order_relaxed);
+        version.store(v + 1, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+        for (size_t i = 0; i < next.size(); ++i)
+            ids[i].store(next[i], std::memory_order_relaxed);
+        version.store(v + 2, std::memory_order_release);
+    }
+    // False while they change: the caller leaves the game's own choice.
+    bool Load(Ids& out, u32& seen) const {
+        seen = version.load(std::memory_order_acquire);
+        if (seen & 1)
+            return false;
+        for (size_t i = 0; i < out.size(); ++i)
+            out[i] = ids[i].load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return version.load(std::memory_order_relaxed) == seen;
+    }
+    bool Unchanged(u32 seen) const {
+        return version.load(std::memory_order_acquire) == seen;
+    }
+    bool Any() const {
+        return ids[0].load(std::memory_order_relaxed) != 0;
+    }
+    static bool Has(const Ids& list, u32 id) {
+        return id && std::find(list.begin(), list.end(), id) != list.end();
+    }
+
+private:
+    std::atomic<u32> version{};
+    std::array<std::atomic<u32>, MaxGuests> ids{};
+};
+
+// Host-side, the whole party, a bounded four-bucket history. No player pointers are retained.
 struct Pressure {
     struct Entry {
         u32 id{}, hits[4]{};
         u32 Sum() const {
             return hits[0] + hits[1] + hits[2] + hits[3];
         }
-    } hunters[3]{};
+    } hunters[MaxGuests + 1]{};
     s64 stamp{}, next{}, end{};
     u32 chosen{};
     bool committed{};
@@ -221,6 +262,6 @@ struct Trial {
     u64 room{}, round{};
     u32 npc{}, boss{}, sent{}, stream{}, baseline{};
     s64 start{}, refresh{}, echo{};
-    Credit credits[2]{};
+    Credit credits[MaxGuests]{};
 };
 } // namespace VR::Coop::BossAI

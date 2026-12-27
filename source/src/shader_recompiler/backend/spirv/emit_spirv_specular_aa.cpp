@@ -44,7 +44,7 @@ Id EmitVrSpecularAa(EmitContext& ctx, Id gloss, Id normal, Id depth, u32 matrix)
     const Id f1 = ctx.F32[1];
     const auto F = [&](float v) { return ctx.ConstF32(v); };
     const auto read = [&](u32 dword) {
-        return ctx.OpBitcast(f1, EmitReadConstBuffer(ctx, matrix, ctx.ConstU32(dword)));
+        return ctx.OpBitcast(f1, ReadBufferDword(ctx, matrix, ctx.ConstU32(dword)));
     };
     const auto row = [&](u32 r) {
         return ctx.OpCompositeConstruct(

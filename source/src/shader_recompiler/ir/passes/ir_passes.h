@@ -23,6 +23,7 @@ void FlattenExtendedUserdataPass(IR::Program& program, SrtSnapshot* snapshot = n
 void ReadLaneEliminationPass(IR::Program& program);
 void ResourceTrackingPass(IR::Program& program, const Profile& profile);
 void CollectShaderInfoPass(IR::Program& program, const Profile& profile);
+void UniformConstantsPass(IR::Program& program, const Profile& profile);
 void LowerBufferFormatToRaw(IR::Program& program);
 void LowerUserClipPlanes(IR::Program& program, const RuntimeInfo& runtime_info);
 void BillboardFaceEyePass(IR::Program& program, const RuntimeInfo& runtime_info);

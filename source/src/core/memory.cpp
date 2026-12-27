@@ -1,6 +1,8 @@
 #include "video_core/host_copies.h"
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
+#include <boost/container/small_vector.hpp>
 #include "video_core/native_stereo/parallel_copy.h"
 #include "video_core/native_stereo/profile_scopes.h"
 #include "video_core/fast/b_handler_profile.h"
@@ -477,6 +479,58 @@ bool MemoryManager::VerifySparseHit(const ScratchSparse::RangeCache::Entry& hit,
                   vma->second.size, vma->second.IsMapped(), n);
     }
     return false;
+}
+
+bool MemoryManager::TryMirrorBacking(VAddr dst, VAddr src, u64 size) {
+    AreaReadHold lk{mutex, sparse_fast};
+    FastRender::WaitHostCopies(FastRender::CopyWait::Mapping);
+    if (!ReadableLocked(src, size) || dst < vma_lower || dst >= vma_upper ||
+        size > vma_upper - dst || (dst < src + size && src < dst + size)) {
+        return false;
+    }
+
+    // Validate the complete destination before writing any of it. Most mirrors fit one
+    // physical span. Keep the spans inline instead of copying entire area maps.
+    boost::container::small_vector<std::span<u8>, 2> spans;
+    const u64 capacity = impl.BackingSizeBytes();
+    const VAddr end = dst + size;
+    for (VAddr at = dst; at < end;) {
+        const auto& area = FindVMA(at)->second;
+        const u64 offset = at - area.base;
+        if (!HasPhysicalBacking(area) || offset >= area.size) {
+            return false;
+        }
+        auto part = area.phys_areas.upper_bound(offset);
+        if (part == area.phys_areas.begin()) {
+            return false;
+        }
+        --part;
+        const auto& physical = part->second;
+        const u64 within = offset - part->first;
+        if (within >= physical.size || physical.base >= capacity ||
+            within >= capacity - physical.base) {
+            return false;
+        }
+        const u64 bytes = std::min<u64>({end - at, area.size - offset, physical.size - within});
+        if (bytes > capacity - physical.base - within) {
+            return false;
+        }
+        spans.emplace_back(impl.BackingBase() + physical.base + within, bytes);
+        at += bytes;
+    }
+
+    Common::MemoryWriteTrace::Event("backing.begin", dst, size,
+        Common::MemoryWriteTrace::SourceWord(reinterpret_cast<const void*>(src), size));
+    for (const auto span : spans) {
+        const auto* data = reinterpret_cast<const u8*>(src);
+        Common::MemoryWriteTrace::Event("backing.copy", dst, span.size(),
+            reinterpret_cast<std::uintptr_t>(span.data()),
+            Common::MemoryWriteTrace::SourceWord(data, span.size()));
+        std::memcpy(span.data(), data, span.size());
+        src += span.size();
+        dst += span.size();
+    }
+    return true;
 }
 
 bool MemoryManager::TryWriteBacking(void* address, const void* data, u64 size) {

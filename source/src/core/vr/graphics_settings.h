@@ -253,6 +253,15 @@ struct Extent {
 };
 inline std::array<std::atomic<uint64_t>, 2> headset{};
 inline std::atomic<uint64_t> headset_limit{uint64_t(8192) << 32 | 8192};
+// The game's light tiles (how many across and down the frame): each tile is lit by its own list
+// of lights. Its VR template has 2x2; 3x6 leaves each pixel fewer lights to go through (1-2% of
+// the frame on the GPU, the same picture). Only native stereo with VrPushData asks for it
+// (PipelineCache): without the push each tile's bounds are baked into shaders of its own.
+inline constexpr Extent TemplateLightTiles{2, 2}, FineLightTiles{3, 6};
+inline std::atomic<bool> fine_light_tiles{false};
+inline Extent LightTiles() {
+    return fine_light_tiles.load(std::memory_order_relaxed) ? FineLightTiles : TemplateLightTiles;
+}
 inline void SetHeadsetLimit(uint32_t width, uint32_t height) {
     headset_limit.store(uint64_t(width) << 32 | height, std::memory_order_relaxed);
 }

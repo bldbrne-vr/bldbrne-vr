@@ -69,6 +69,39 @@ int main(int argc, char **argv) {
         Check(TargetRate(0, 0) == 90 && TargetRate(0, std::nanf("")) == 90,
               "missing headset rate falls back to 90");
         Check(TargetRate(72, 120) == 72, "manual target overrides detected rate");
+        {
+            const Headset previous{"Quest", {1800,1800}, {1900,1900}, 4096, 4096, 90};
+            auto now = previous;
+            now.refresh_hz = 79.99f;
+            Check(!RescanError(previous, now) && TargetRate(0, now.refresh_hz) == 80 &&
+                      TargetRate(90, now.refresh_hz) == 90 && !RescanError(now, previous),
+                  "rescan follows rate changes in either direction and preserves manual targets");
+            now.refresh_hz = 0;
+            Check(RescanError(previous, now) && !RescanError(now, now) && !RescanError(now, previous),
+                  "missing rate after a known rate cannot silently select the fallback");
+            Check(MatchesScanRate(0, 0) && MatchesScanRate(79.99f, 80) &&
+                      !MatchesScanRate(90, 80) && !MatchesScanRate(90, 0) &&
+                      !MatchesScanRate(0, 72) && !MatchesScanRate(90, 90.5f) &&
+                      !MatchesScanRate(90, std::nanf("")),
+                  "Apply tolerates rounding but cannot substitute an unknown or changed rate");
+            now.refresh_hz = std::nanf("");
+            Check(RescanError(previous, now) != nullptr, "invalid rescan rate is rejected");
+            now.refresh_hz = 72;
+            now.width[1]++;
+            Check(RescanError(previous, now) != nullptr, "a different eye resolution still needs detection");
+            now.width = previous.width;
+            const Json hardware{{"eye_width", previous.width}, {"eye_height", previous.height},
+                                {"max_eye_width", previous.max_width}, {"max_eye_height", previous.max_height}};
+            Check(MatchesScanResolution(hardware, now), "Apply accepts unchanged headset dimensions");
+            now.max_width--;
+            Check(!MatchesScanResolution(hardware, now), "Apply checks the width limit even with unchanged eye sizes");
+            now.max_width = previous.max_width;
+            now.max_height--;
+            Check(!MatchesScanResolution(hardware, now), "Apply checks the height limit too");
+            now.max_height = previous.max_height;
+            now.name = "Other";
+            Check(RescanError(previous, now) != nullptr, "a different headset still needs detection");
+        }
         Check(!UsePresentationStartup(Json::object(),"missing.dll"),"legacy package retains timed startup");
         Throws([&] { UsePresentationStartup(Json{{"startup_navigation","unknown"}},"missing.dll"); },
                "unknown startup protocol rejected");
@@ -138,8 +171,9 @@ int main(int argc, char **argv) {
         Check(!Recommend({Summarize(candidates[0], {invalid}, 90)}, true), "invalid cannot recommend provisionally");
         Check(!Recommend({Summarize(candidates[0], {a, variable}, 90)}, true), "inconsistent repeats cannot become provisional");
         auto lower = Summarize(candidates[2], {variable, variable}, 90);
-        Check(Recommend({lower, r}) == 1,
-              "prefer conservative full resolution when it meets target");
+        Check(Recommend({lower, Summarize(candidates[1], {a, a}, 90)}) == 1,
+              "prefer the better picture when it meets target, not the most FPS");
+        Check(Recommend({r, lower}) == 1, "but an upscaler comes before full resolution without one");
         auto near_sample = a;
         near_sample.fps = 82.8;
         near_sample.frame_p99 = 11.9;
@@ -169,6 +203,65 @@ int main(int argc, char **argv) {
               "tolerance scales with headset target");
         Check(!r.near_target && ToJson(near_result).at("target_tolerance_percent") == 8,
               "headroom and near target are distinct and report tolerance");
+        {
+            Check(std::string_view(Stability(r)) == "Excellent" &&
+                      std::string_view(Stability(near_result)) == "Limited" &&
+                      std::string_view(Stability(provisional)) == "Unconfirmed",
+                  "a single run never gets a confirmed stability grade");
+            auto hitch = a;
+            hitch.frame_times.assign(3000, 8.0);
+            hitch.frame_p99 = 8;
+            for (size_t i = 0; i < hitch.frame_times.size(); i += 600)
+                hitch.frame_times[i] = 90;
+            const auto hitched = Summarize(candidates[0], {a, hitch}, 90);
+            Check(hitched.meets_target && std::string_view(Stability(hitched)) == "Good" &&
+                      ToJson(hitched).at("long_hitch") == true,
+                  "90 ms hitches hidden by p99 affect the grade only");
+            hitch.valid = false;
+            Check(std::string_view(Stability(Summarize(candidates[0], {a, a, hitch}, 90))) == "Excellent",
+                  "an excluded hitch cannot spoil the grade");
+            auto modest = a;
+            modest.fps = 105;
+            Check(std::string_view(Stability(Summarize(candidates[0], {modest, modest}, 90))) == "Good",
+                  "passes the required reserve without the extra margin");
+            auto eighties = a;
+            eighties.fps = 94;
+            eighties.frame_p99 = 12;
+            eighties.peak_device_heap_mib = 4096;
+            auto excluded = invalid;
+            excluded.frame_p99 = 190;
+            excluded.peak_device_heap_mib = 14500;
+            excluded.memory_pressure = 1;
+            const auto estimate = Summarize(candidates[0], {eighties, excluded, eighties}, 90);
+            Check(Peaks(estimate).frame_p99 == 12 && Peaks(estimate).memory_mib == 4096 &&
+                      estimate.suggested_hz == 80 && estimate.target_hz == 90 && estimate.near_target &&
+                      ToJson(estimate).at("suggested_hz") == 80,
+                  "exclude bad runs from peaks and suggest the highest lower rate without changing the target");
+            Check(estimate.reason.find("FPS") != std::string::npos &&
+                      estimate.reason.find("unevenly") != std::string::npos &&
+                      estimate.reason.find("video memory") == std::string::npos,
+                  "explain exactly which checks failed");
+            auto gpu = a;
+            gpu.gpu_ms = 11.5;
+            const auto gpu_result = Summarize(candidates[0], {gpu, gpu}, 90);
+            Check(gpu_result.suggested_hz == 72 && gpu_result.reason.find("GPU") != std::string::npos &&
+                      gpu_result.reason.find("FPS") == std::string::npos,
+                  "GPU time can rule out 80 Hz even with enough game FPS");
+            const auto vram = Summarize(candidates[0], {pressure, pressure}, 90);
+            Check(!vram.suggested_hz && vram.reason.find("video memory") != std::string::npos &&
+                      std::string_view(Stability(vram)) == "Unstable",
+                  "never suggest changing refresh rate to fix memory pressure");
+            Check(!Summarize(candidates[0], {eighties}, 90).suggested_hz &&
+                      !Summarize(candidates[0], {eighties, variable}, 90).suggested_hz &&
+                      !Summarize(candidates[0], {pacing, pacing}, 90).suggested_hz &&
+                      !Summarize(candidates[0], {invalid, invalid}, 90).suggested_hz && !r.suggested_hz,
+                  "no lower-rate advice for incomplete, conflicting, still choppy or passing results");
+            auto burst = a;
+            burst.frame_times.assign(500, 8);
+            std::fill_n(burst.frame_times.begin(), 6, 18);
+            Check(!Summarize(candidates[0], {a, burst}, 90).suggested_hz,
+                  "a burst over 100 ms in one repeat rules out even a lower rate");
+        }
         auto dips = a;
         dips.frame_times.assign(1000, 10.0);
         for (size_t i = 0; i < 1000; i += 100)
@@ -214,15 +307,16 @@ int main(int argc, char **argv) {
             auto limited=quick_system; limited.nvidia=false;
             limited.multiview_known=limited.multiview_limited=true;
             const auto quick_limited=NextQuickCandidate(limited,true,true,{},90,true,true,&quest);
-            Check(quick_limited && quick_limited->stereo==StereoPreset::Dibr,
-                  "limited multiview: the quick scan starts in DIBR");
+            Check(quick_limited && quick_limited->stereo==StereoPreset::Dibr && quick_limited->graphics[2]==3 &&
+                      quick_limited->graphics[4]==2,
+                  "limited multiview: the quick scan starts in DIBR with FSR Quality");
             const auto all=Candidates(limited,true,true,true);
             Check(!all.empty() && std::none_of(all.begin(),all.end(),[](const Candidate& c){
                       return c.stereo==StereoPreset::Native;}),
                   "limited multiview: no native-stereo candidates");
             const auto thorough=NextCandidate(limited,true,true,{},90,true,&quest);
-            Check(thorough && thorough->stereo==StereoPreset::Dibr,
-                  "limited multiview: the thorough scan proposes DIBR");
+            Check(thorough && thorough->stereo==StereoPreset::Dibr && thorough->graphics[2]==3,
+                  "limited multiview: the thorough scan proposes DIBR with an upscaler");
             const auto plain=NextCandidate(limited,true,true,{},90,true,nullptr);
             Check(!plain || plain->stereo==StereoPreset::Dibr,
                   "limited multiview: the fixed scan never proposes native stereo");
@@ -327,9 +421,12 @@ int main(int argc, char **argv) {
                   "slow first run descends to 50% and confirms comfortable performance");
             Check(down_runs==3, "downward recovery confirms the comfortable floor without a needless climb");
             const auto [near_choice,near_runs]=scan([](int o){ return o<=60 ? 90.0 : 68.0; });
-            Check(near_choice && near_choice->meets_target && near_choice->candidate.graphics[1]==-50 && near_choice->candidate.stereo==StereoPreset::Dibr,
-                  "ineffective preset reduction tests DIBR at a conservative output to find headroom");
-            Check(near_runs==4, "detecting ineffective preset reductions saves a measured run");
+            Check(near_choice && near_choice->meets_target && near_choice->candidate.graphics[1]==-40 && near_choice->candidate.stereo==StereoPreset::Native,
+                  "a near miss takes one output step down and stays in native stereo");
+            Check(near_runs==3, "one step down, then its confirmation");
+            const auto [cpu_choice,cpu_runs]=scan([](int){ return 68.0; });
+            Check(!cpu_choice || cpu_choice->candidate.graphics[2]!=0, "a processor limit still ends with an upscaler or no answer");
+            Check(cpu_runs<=QuickScanMaxRuns, "and in time");
             const auto [unreachable,unreachable_runs]=scan([](int){ return 30.0; });
             Check(!unreachable && unreachable_runs<=QuickScanMaxRuns,
                   "unreachable target stops within the limits without recommending a slow choice");
@@ -354,8 +451,8 @@ int main(int argc, char **argv) {
             auto near_pass=a; near_pass.fps=88; near_pass.gpu_ms=10.5; near_pass.frame_p99=11;
             auto at100=quick;at100.graphics[1]=0;at100.id="upscale-1-2-100";
             const auto step=NextQuickCandidate(quick_system,true,true,{Summarize(at100,{near_pass},90)},90,true,true);
-            Check(step && step->graphics[1]==0 && step->graphics[2]==1 && step->graphics[3]==1,
-                  "near-target pass tries one preset step down before confirming");
+            Check(step && step->graphics[1]==-10 && step->graphics[2]==1 && step->graphics[3]==2,
+                  "near-target pass tries one output step down before confirming, still at Quality");
             // That step passing with headroom is confirmed ahead of the higher-ranked near pass.
             auto roomy=a; roomy.fps=104; roomy.gpu_ms=8.5; roomy.frame_p99=10;
             const auto confirm=NextQuickCandidate(quick_system,true,true,
@@ -374,14 +471,96 @@ int main(int argc, char **argv) {
                       Rank(StereoPreset::Native,80,1,2)>Rank(StereoPreset::Dibr,100,0,2),
                   "rank: Quality 90% > Performance 100%, native 100% > Balanced, DLSS Quality > native");
         }
-        auto perf=at80; perf.graphics[3]=perf.graphics[4]=0; perf.id="upscale-1-0-80";
-        next_quick=NextQuickCandidate(quick_system,true,true,{Summarize(perf,{slow_probe},90)},90,true,true);
-        Check(next_quick && next_quick->graphics[1]<-20 && next_quick->graphics[3]==0,
-              "Performance shortfall reduces output using measured estimate");
+        {
+            // Room to spare at 100%: Light foveation where the player's level is stronger and the
+            // card has it, then 110% only with a lot left. Each is measured, then confirmed.
+            auto roomy=high; roomy.fps=168; roomy.gpu_ms=5.66; roomy.frame_p99=6.9; roomy.foveation_available=true;
+            const auto ask=[&](std::vector<Result> seen, bool light, int target=90, const Headset* on=nullptr) {
+                return NextQuickCandidate(quick_system,true,true,seen,target,true,true,on,light);
+            };
+            const auto first=Summarize(quick,{roomy},90);
+            const auto light=ask({first},true);
+            Check(light && light->light_foveation && light->graphics==quick.graphics && light->quality>quick.quality &&
+                      light->label=="DLSS Quality, 100% output, Light foveation",
+                  "room at full output tries Light foveation");
+            auto lit=roomy; lit.fps=158; lit.gpu_ms=6.0;
+            const auto more=ask({first,Summarize(*light,{lit},90)},true);
+            Check(more && more->light_foveation && more->graphics[1]==10 && more->quality>light->quality,
+                  "a lot of room goes on to 110% with it");
+            const auto own=ask({first},false);
+            Check(own && !own->light_foveation && own->graphics[1]==10,
+                  "a player on Light or Off keeps it and goes to 110%");
+            auto bare=roomy; bare.foveation_available=false;
+            const auto no_card=ask({Summarize(quick,{bare},90)},true);
+            Check(no_card && !no_card->light_foveation, "no Light on a card without foveated rendering");
+            const auto at120=ask({Summarize(quick,{roomy},120)},true,120);
+            Check(at120 && at120->id==light->id, "168 FPS at 120 Hz has room for Light");
+            const auto settled=ask({Summarize(quick,{roomy},120),Summarize(*light,{lit},120)},true,120);
+            Check(settled && settled->id==light->id, "but not for 110%: Light is confirmed");
+            auto poor=lit; poor.fps=100; poor.gpu_ms=9.8;
+            const auto back=ask({first,Summarize(*light,{poor},90)},true);
+            Check(back && back->id==quick.id, "Light that spends the reserve gives way to the first choice");
+            Headset tight{"tight",{2000,2000},{2160,2160},2100,2300,90};
+            const auto fits=ask({first},false,90,&tight);
+            Check(fits && fits->id==quick.id, "no 110% on a headset whose images cannot be that big");
+            // The upscaler does not run: the next one, and no upscaler only when none does.
+            std::vector<Result> broken{Summarize(quick,{invalid,invalid},90)};
+            for(const int expected:{3,2,0}) {
+                const auto another=ask(broken,true);
+                Check(another && another->graphics[2]==expected, "a missing upscaler gives way to the next");
+                broken.push_back(Summarize(*another,{invalid,invalid},90));
+            }
+            Check(!ask(broken,true), "nothing runs: the scan ends");
+            // An upscaled choice wins over full resolution without one.
+            auto bare_native=quick; bare_native.graphics[2]=0; bare_native.id="base-native-100";
+            bare_native.quality=Rank(StereoPreset::Native,100,0,2)+500;
+            Check(Recommend({Summarize(bare_native,{roomy,roomy},90),Summarize(small,{roomy,roomy},90)})==1u,
+                  "the suggestion always has an upscaler when one ran");
+            // Applying it, and the report staying valid afterwards.
+            const auto lit_edits=VR::Ini::ApplyEdits("foveation=1\naa_mode=fxaa\n",SettingEdits(*more,90));
+            Check(VR::Ini::ValueOf(lit_edits,"foveation")=="3" && VR::Ini::ValueOf(lit_edits,"aa_mode")=="fxaa" &&
+                      ParseGraphics(VR::Ini::ValueOf(lit_edits,"graphics_config"))[1]==10,
+                  "Apply writes Light foveation and 110%");
+            Check(!VR::Ini::ValueOf(VR::Ini::ApplyEdits("",SettingEdits(quick,90)),"foveation"),
+                  "a choice without it leaves the player's foveation alone");
+            Check(CandidatePicture({{"foveation","1"},{"aa_mode","fxaa"}},*more)==PictureLines{{"aa_mode","fxaa"},{"foveation","3"}} &&
+                      CandidatePicture({{"foveation","1"}},quick)==PictureLines{{"foveation","1"}},
+                  "it is measured with the foveation it suggests");
+            for(const char* stronger:{"","foveation=-1\n","foveation=1\n","foveation=2\n","foveation=auto\n"})
+                Check(LighterFoveationPossible(stronger),"Auto, On and Performance can go down to Light");
+            for(const char* kept:{"foveation=0\n","foveation=3\n","foveation=off\n","foveation=light\n"})
+                Check(!LighterFoveationPossible(kept),"Off and Light are kept");
+            for(const char* before:{"aa_mode=fxaa\nlod_bias=-1\n","aa_mode=fxaa\nfoveation=1\nlod_bias=-1\n",
+                                    "frame_overlap=0\nlod_bias=-1\n"}) {
+                Profile player;
+                Report done; done.picture=PictureSettings(before); done.native_views=player.native_views;
+                done.frame_hooks=ScanFrameHooks(before); done.intel_sfx_workaround=player.intel_sfx_workaround;
+                done.results={Summarize(quick,{roomy,roomy},90),Summarize(*more,{lit,lit},90)}; done.recommended=1;
+                const auto after=VR::Ini::ApplyEdits(before,SettingEdits(*more,90));
+                Check(!ScanMismatch(done,player,before) && !ScanMismatch(done,player,after),
+                      "applying the suggestion does not make its own scan outdated");
+                const auto tinted=VR::Ini::ApplyEdits(after,{{"color_contrast","9"},{"color_gamma","12"}});
+                Check(!ScanMismatch(done,player,tinted) &&
+                      ScanMismatch(done,player,VR::Ini::ApplyEdits(tinted,{{"lod_bias","0"}})),
+                      "color edits after applying Light neither invalidate a scan nor hide a real change");
+                Check(SettingsInUse(AppliedProfile(player,*more,90),after,*more,90) &&
+                          !SettingsInUse(AppliedProfile(player,*more,90),VR::Ini::ApplyEdits(after,{{"foveation","1"}}),*more,90),
+                      "in use only with its foveation");
+                Check(ScanMismatch(done,player,VR::Ini::ApplyEdits(before,{{"foveation","2"}})) &&
+                          ScanMismatch(done,player,VR::Ini::ApplyEdits(after,{{"lod_bias","0"}})),
+                      "any other picture change still does");
+                done.recommended=0;
+                Check(ScanMismatch(done,player,after)!=nullptr,"a suggestion without Light is outdated by it");
+                bool named=false;
+                for(const auto& row:AppliedSettings(player,before,*more,90))
+                    named|=row.name=="Foveated rendering" && row.value=="Light" && !row.before.empty();
+                Check(named,"the applied list names the foveation change");
+            }
+        }
         auto cpu=slow_probe;cpu.fps=50;cpu.gpu_ms=5;
         next_quick=NextQuickCandidate(quick_system,true,true,{Summarize(at80,{cpu},90)},90,false,true);
-        Check(next_quick && next_quick->stereo==StereoPreset::Dibr && next_quick->graphics[2]==0,
-              "severe CPU dominated shortfall tests DIBR without unsupported upscaler");
+        Check(next_quick && next_quick->stereo==StereoPreset::Dibr && next_quick->graphics[2]==1 && next_quick->graphics[3]==2,
+              "severe CPU dominated shortfall tests DIBR, with the upscaler");
         std::vector<Result> probes{Summarize(small,{high},90)};
         next_quick=NextQuickCandidate(quick_system,true,true,probes,90,false,true);
         Check(next_quick && next_quick->id==small.id,
@@ -416,9 +595,9 @@ int main(int argc, char **argv) {
         auto pressure_probe=high;pressure_probe.memory_pressure=.95;
         next_quick=NextQuickCandidate(quick_system,true,true,{Summarize(at80,{pressure_probe},90)},90,false,true);
         Check(next_quick && next_quick->graphics[1]<at80.graphics[1],"memory pressure lowers output rather than only internal preset");
-        Check(CanStartLongPair(1600,60) && !CanStartLongPair(1700,60),
+        Check(CanStartLongPairs(1600,60) && !CanStartLongPairs(1700,60),
               "long scan reserves time for two runs");
-        Check(!CanStartLongPair(1785,1) && !CanStartLongPair(0,0),
+        Check(!CanStartLongPairs(1785,1) && !CanStartLongPairs(0,0),
               "long scan cannot start at deadline or with invalid estimate");
         Headset big_long{"large",{2448,2448},{2672,2672},8192,8192,72};
         auto long_first=NextCandidate(quick_system,true,true,{},72,true,&big_long);
@@ -426,15 +605,28 @@ int main(int argc, char **argv) {
         auto long_up=NextCandidate(quick_system,true,true,{Summarize(*long_first,{lots,lots},72)},72,true,&big_long);
         Check(long_up && long_up->graphics[1]==-20 && long_up->graphics[2]==1,"long scan raises output conservatively on headroom");
         std::vector<Result> long_history;
-        for(int provider:{1,3,2,0,-1}) {
-            auto c=*long_first;c.graphics[2]=std::max(0,provider);
-            c.stereo=provider<0?StereoPreset::Dibr:StereoPreset::Native;
-            c.id=provider>0?"upscale-"+std::to_string(provider)+"-2-70":provider==0?"base-native-70":"base-dibr-70";
-            long_history.push_back(Summarize(c,{invalid,invalid},72));
+        for(const char* expected:{"upscale-1-2-70","upscale-3-2-70","upscale-2-2-70","dibr-1-2-70","dibr-3-2-70","dibr-2-2-70","base-native-70","base-dibr-70"}) {
+            const auto c=NextCandidate(quick_system,true,true,long_history,72,true,&big_long);
+            Check(c && c->id==expected,"a long scan tries every upscaler, then Simplified Rendering with them, then none");
+            long_history.push_back(Summarize(*c,{invalid,invalid},72));
         }
-        const auto balanced_long=NextCandidate(quick_system,true,true,long_history,72,true,&big_long);
-        Check(balanced_long && balanced_long->graphics[2]==1 && balanced_long->graphics[3]==1,
-              "failed Quality and baseline runs do not block Balanced exploration");
+        Check(!NextCandidate(quick_system,true,true,long_history,72,true,&big_long),"a long scan with nothing usable ends");
+        {
+            // A card that holds the target: the three upscalers, then the best with Light, then 110%.
+            auto fine=lots; fine.fps=200; fine.gpu_ms=4.8; fine.frame_p99=6; fine.foveation_available=true;
+            Headset common{"common",{2064,2064},{2208,2208},4128,4416,90};
+            std::vector<Result> seen; std::string order;
+            while(const auto c=NextCandidate(quick_system,true,true,seen,90,true,&common,true)) {
+                order+=c->id+" ";
+                Check(seen.size()<12,"a long scan ends");
+                seen.push_back(Summarize(*c,{fine,fine},90));
+            }
+            Check(order=="upscale-1-2-90 upscale-1-2-100 upscale-3-2-100 upscale-2-2-100 "
+                         "upscale-1-2-100-light upscale-1-2-110-light ",
+                  "a long scan compares the upscalers, then betters the best one");
+            const auto best=Recommend(seen);
+            Check(best && seen[*best].candidate.id=="upscale-1-2-110-light","and suggests it");
+        }
         long_history={Summarize(*long_first,{lots,lots},72),Summarize(*long_up,{slow_probe,slow_probe},72)};
         const auto bounded_long=NextCandidate(quick_system,true,true,long_history,72,true,&big_long);
         Check(bounded_long && bounded_long->graphics[2]==3,
@@ -846,7 +1038,8 @@ int main(int argc, char **argv) {
                     "light_shadows=1\nlight_shadow_detail=high\nfog_banks=0\nmoon_shafts=1\n"
                     "ambient_occlusion=1\nbounce_light=0\nwater_reflections=1\nwet_streets=0\n"
                     "fog_light=0\nmoon_shafts_quality=0\naa_mode=fxaa\nlod_bias=-1\nfoveation=2\n"
-                    "shadows_far=reduced\ncanted_eyes=0\ndibr_eye_taa=0\n"
+                    "shadows_far=reduced\ncanted_eyes=0\ndibr_eye_taa=0\nnewgfx_096_seen=1\n"
+                    "skip_hidden=1\nshadows_busy=0\nframe_overlap=1\nframe_hooks_seen=1\n"
                     "graphics_config=1,10,1,2,2,0,1,100,80,85\nupscale_focus=3\ndynamic_resolution=1\n"
                     "dlss_model=K\nrefresh_hz=120\nframe_cap=auto\ngame_fps=120\nframe_hooks=0\n"
                     "body_mode=no_head\nsnap_turn_deg=45\nleft_handed=1\nmove_with=right\n";
@@ -866,7 +1059,8 @@ int main(int argc, char **argv) {
                           has("fog_light", "0") && has("moon_shafts_quality", "0") &&
                           has("aa_mode", "fxaa") && has("lod_bias", "-1") && has("foveation", "2") &&
                           has("shadows_far", "reduced") && has("canted_eyes", "0") &&
-                          has("dibr_eye_taa", "0"),
+                          has("skip_hidden", "1") && has("shadows_busy", "0") &&
+                          has("frame_overlap", "1") && has("dibr_eye_taa", "0"),
                       "a scan carries the player's shadows, fog, AO, reflections, AA, detail and foveation");
                 for (const char *key : {"graphics_config", "upscale_focus", "dynamic_resolution",
                                         "dlss_model", "refresh_hz", "frame_cap", "game_fps",
@@ -875,6 +1069,56 @@ int main(int argc, char **argv) {
                     Check(!mentions(key), "never what the scan sets or holds still, nor play settings");
                 Check(PictureSettings("").empty() && PictureSettings("custom_setting=keep\n").empty(),
                       "a picture line the file lacks stays the game's default");
+                Check(PictureSettings("water_reflections=1\n").empty() &&
+                          ScanFrameHooks("") && ScanFrameHooks("frame_hooks=0\n") &&
+                          !ScanFrameHooks(player),
+                      "the scan follows the same old-settings migrations as the game");
+                Report report;
+                Profile original;
+                report.picture = picture;
+                report.frame_hooks = ScanFrameHooks(player);
+                Check(!ScanMismatch(report, original, player + "unrelated_key=1\n") &&
+                          !ScanMismatch(report, original, VR::Ini::ApplyEdits(player, SettingEdits(candidates[0], 90))),
+                      "applying the recommendation and unrelated settings keep the report current");
+                for (const auto &edit : {VR::Ini::Edit{"fog_banks", "1"}, VR::Ini::Edit{"frame_overlap", "0"},
+                                         VR::Ini::Edit{"skip_hidden", "0"}, VR::Ini::Edit{"frame_hooks", "1"}})
+                    Check(ScanMismatch(report, original, VR::Ini::ApplyEdits(player, {edit})) != nullptr,
+                          "picture or timing changes invalidate the report");
+                for (const auto &edit : {VR::Ini::Edit{"color_contrast", "20"}, VR::Ini::Edit{"color_saturation", "-10"},
+                                         VR::Ini::Edit{"color_gamma", "5"}, VR::Ini::Edit{"native_turn_warp", "0"}})
+                    Check(!ScanMismatch(report, original, VR::Ini::ApplyEdits(player, {edit})),
+                          "colours and a setting put back to its default keep the report current");
+                Check(ScanMismatch(report, original, VR::Ini::ApplyEdits(player, {{"native_turn_warp", "1"}})) != nullptr,
+                      "a setting that costs the card time invalidates the report");
+                auto changed = original;
+                changed.native_views = NativeViews::Layers;
+                Check(ScanMismatch(report, changed, player) != nullptr, "different native eye path needs a new scan");
+                changed = original;
+                changed.intel_sfx_workaround = !changed.intel_sfx_workaround;
+                Check(ScanMismatch(report, changed, player) != nullptr, "effect protection changes require a new scan");
+                Profile flat;
+                flat.flat_screen = flat.flat_first_person = flat.stream_mirror = true;
+                flat.native_views = NativeViews::Layers;
+                const auto scan = ScanProfile(flat);
+                Check(!scan.flat_screen && !scan.flat_first_person && !scan.stream_mirror &&
+                          scan.native_views == NativeViews::Layers && flat.flat_screen && flat.stream_mirror,
+                      "scan privately uses VR and preserves the selected native eye path");
+                for (auto stereo : {StereoPreset::Dibr, StereoPreset::Native}) {
+                    const auto measured = ScanIni(LaunchIni("", stereo), picture, ScanFrameHooks(player),
+                                                  GraphicsText(candidates[7].graphics), 0, 90);
+                    const auto value = [&](const char *key) { return VR::Ini::ValueOf(measured, key); };
+                    Check(value("frame_hooks") == "0" && value("frame_hooks_seen") == "1" &&
+                              value("water_reflections") == "1" && value("newgfx_096_seen") == "1" &&
+                              value("frame_overlap") == "1" && value("skip_hidden") == "1" &&
+                              value("frame_cap") == "off" && value("game_fps") == "360" &&
+                              value("dynamic_resolution") == "0" && value("refresh_hz") == "90" &&
+                              value("late_warp") == (stereo == StereoPreset::Dibr ? "1" : "0"),
+                          "scan keeps renderer settings and isolates the measurement overrides");
+                    const auto normal = LaunchIni(player, stereo, 90);
+                    Check(VR::Ini::ValueOf(normal, "frame_cap") == "auto" &&
+                              VR::Ini::ValueOf(normal, "dynamic_resolution") == "1",
+                          "normal launch retains automatic pacing and dynamic resolution");
+                }
             }
             const auto before_conflict = Read(apply_paths.Profile());
             const auto actual_ini = Read(apply_paths.Ini());

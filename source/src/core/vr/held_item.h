@@ -9,6 +9,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 
 #include "core/vr/anim_classes.h"
 
@@ -134,6 +135,31 @@ struct Decision {
 // Left weapon part bytes to hide (ChrAsm form override bytes 0-3).
 constexpr std::uint8_t HideMask(std::uint8_t hide_left) {
     return hide_left == 0 ? 0 : hide_left == 1 ? 0x01 : 0x0F;
+}
+
+// In split form the Blade of Mercy and Rakuyo mount the off-hand blade on dummy 340
+// as RIGHT weapon part 3. Part 2 stays in the right hand. The game resets all eight
+// overrides each update, so never force a part back on after a vial or a weapon switch.
+constexpr std::int32_t SplitBladeStyle = 3;
+constexpr unsigned SplitBladePart = 4 + 3;
+constexpr std::uint8_t SplitBladeBit = 1u << SplitBladePart;
+
+constexpr bool SplitBlades(std::int32_t family, std::int32_t style) {
+    return style == SplitBladeStyle && (family == 40 || family == 270);
+}
+
+constexpr std::uint8_t ApplyHide(std::span<std::uint8_t, 8> parts, std::uint8_t left_mask,
+                                 Kind kind, std::int32_t family, std::int32_t style) {
+    for (unsigned i = 0; i < 4; ++i) {
+        if ((left_mask & (1u << i)) != 0) {
+            parts[i] = 0xFF;
+        }
+    }
+    if (left_mask && kind == Kind::Vial && SplitBlades(family, style)) {
+        parts[SplitBladePart] = 0xFF;
+        return left_mask | SplitBladeBit;
+    }
+    return left_mask;
 }
 
 // Classes whose animation needs the left hand for something else, or shows its own item.

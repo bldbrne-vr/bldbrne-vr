@@ -32,13 +32,19 @@ struct Grant {
     }
 };
 
+// Everyone else in a party of four (host + 3 guests: VR::Coop::MaxGuests), and
+// one more: when a partner's game crashes, the old seat stays reserved for up to
+// two minutes, and the same friend may come back beside it as a new player. (The
+// room has five seats, and the relay server lets a player hold one old link more.)
+inline constexpr size_t MaxPartners = 4;
+
 struct Invitations {
     Endpoint server{};
     Key server_key{};
     bool Auto() const { return server_key != Key{}; }
     std::int64_t expires{};
     std::string owner;
-    std::array<Grant, 2> grants{};
+    std::array<Grant, MaxPartners> grants{};
 
     bool Profile(Bytes b, bool local_only) {
         // The public profile contains just a pinned server key and IPv4 endpoint.
@@ -64,7 +70,7 @@ struct Invitations {
         if (!input)
             return false;
         struct File {
-            std::array<Byte, header + 2 * record + 1> data{};
+            std::array<Byte, header + MaxPartners * record + 1> data{};
             ~File() { OPENSSL_cleanse(data.data(), data.size()); }
         } file;
         auto& b = file.data;
@@ -74,7 +80,8 @@ struct Invitations {
             return false;
         if (size == 42)
             return Profile(Bytes(b.data(), size), local_only);
-        if ((size != header + record && size != header + 2 * record) ||
+        if (size < header + record || size > header + MaxPartners * record ||
+            (size - header) % record != 0 ||
             std::memcmp(b.data(), "BBC1", 4))
             return false;
         Seq until = 0;
@@ -115,10 +122,12 @@ struct Invitations {
             if (g.name.size() < 3 || g.name == owner || g.side > 1 || g.id == Id{} ||
                 g.seed == Key{} || g.auth == Key{} || g.seed == g.auth)
                 return false;
-            const auto& first = grants[0];
-            if (i && (g.name == first.name || g.id == first.id || g.seed == first.seed ||
-                      g.auth == first.auth || g.auth == first.seed || g.seed == first.auth))
-                return false;
+            for (size_t j = 0; j < i; ++j) {
+                const auto& other = grants[j];
+                if (g.name == other.name || g.id == other.id || g.seed == other.seed ||
+                    g.auth == other.auth || g.auth == other.seed || g.seed == other.auth)
+                    return false;
+            }
         }
         return true;
     }
@@ -277,8 +286,8 @@ class GameRoutes {
     Invitations invitations;
     Automatic device;
     // Names only change under the Friends mutex. Links have immutable copies.
-    std::array<std::string, 2> partners{};
-    std::array<Slot, 2> slots;
+    std::array<std::string, MaxPartners> partners{};
+    std::array<Slot, MaxPartners> slots;
     std::atomic<bool> enabled{};
     bool prefer_relay{}; // Immutable after configuration. For a two-sided playtest only.
     std::int64_t last_poll{-50};
@@ -400,11 +409,20 @@ public:
     }
 
     // Single writer on the discovery worker, never called from Send/Poll.
-    void Update(std::array<Candidate, 2> peers, std::int64_t wall) {
+    void Update(std::array<Candidate, MaxPartners> peers, std::int64_t wall) {
         if (!Enabled())
             return;
-        if (peers[0].peer == peers[1].peer || wall >= invitations.expires)
-            peers = {};
+        // Two partners at one address cannot be told apart: neither gets a
+        // route, and the others keep theirs. (A free place has no address.)
+        std::array<bool, MaxPartners> drop{};
+        drop.fill(wall >= invitations.expires);
+        for (size_t i = 0; i < peers.size(); ++i)
+            for (size_t j = 0; j < i; ++j)
+                if (peers[i].peer.ip && peers[i].peer == peers[j].peer)
+                    drop[i] = drop[j] = true;
+        for (size_t i = 0; i < peers.size(); ++i)
+            if (drop[i])
+                peers[i] = {};
         for (size_t i = 0; i < slots.size(); ++i) {
             auto& slot = slots[i];
             auto old = std::atomic_load(&slot.published);
@@ -450,12 +468,11 @@ public:
             const bool resume = slot.parked && slot.parked->id == t.id &&
                                 slot.parked->candidate.revision == p.revision;
             if (!resume) {
-                const auto& other = slots[i ^ 1];
-                const auto other_end = other.used.begin() + other.count;
-                const auto end = slot.used.begin() + slot.count;
-                if (p.continuation_only || end == slot.used.end() ||
-                    std::find(other.used.begin(), other_end, t.id) != other_end ||
-                    std::find(slot.used.begin(), end, t.id) != end)
+                const bool spent = std::any_of(slots.begin(), slots.end(), [&](const Slot& s) {
+                    const auto end = s.used.begin() + s.count;
+                    return std::find(s.used.begin(), end, t.id) != end;
+                });
+                if (p.continuation_only || slot.count == slot.used.size() || spent)
                     continue;
             }
             auto link = std::make_shared<Link>(g, t, p, resume ? slot.parked.get() : nullptr);

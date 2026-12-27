@@ -621,7 +621,7 @@ bool Rasterizer::VrFogGridParams(std::span<u32> out, bool past, bool atlas, bool
         // (His own place where the game's loop gave it: in third person the camera is metres
         // behind him. Flat screen: the frame's own, blended between the game's updates of him,
         // VR::FlatPoseNow; as it stood, his trail blinked as he walked. 2026-12-14.)
-        static const bool flat_trail = !VR::IsEnabled();
+        static const bool flat_trail = VR::FlatScreen();
         if (flat_trail && rec.has_player_position) {
             feet = {rec.player_position.x, rec.player_position.y, rec.player_position.z};
         } else if (std::array<float, 3> hunter{}; VR::GameArea::Hunter(hunter, 500)) {
@@ -694,7 +694,7 @@ bool Rasterizer::VrFogGridParams(std::span<u32> out, bool past, bool atlas, bool
         std::array<float, 3> feet{camera[0], camera[1] - 1.6f, camera[2]};
         // (Flat screen: the frame's own place of him, blended between the game's updates of him
         // (VR::FlatPoseNow); read as it stands, his wake blinked as he walked. 2026-12-14.)
-        static const bool flat_place = !VR::IsEnabled();
+        static const bool flat_place = VR::FlatScreen();
         if (flat_place && rec.has_player_position) {
             feet = {rec.player_position.x, rec.player_position.y, rec.player_position.z};
         } else if (std::array<float, 3> hunter{}; VR::GameArea::Hunter(hunter, 500)) {
@@ -773,7 +773,7 @@ bool Rasterizer::VrFogGridParams(std::span<u32> out, bool past, bool atlas, bool
         namespace C = VR::Body::C0000;
         std::array<VR::Vec3, VR::PlayerBoneCount> bones{};
         // (Flat screen: no record has his bones; the game's own weapon bones, VR::FlatPoseNow.)
-        static const bool flat = !VR::IsEnabled();
+        static const bool flat = VR::FlatScreen();
         VR::Vec3 flat_now{};
         // (Flat: each hand's speed in his own space; -1 in VR, where the hands' world speed counts.)
         std::array<float, 2> own_speed{-1.0f, -1.0f};
@@ -1349,7 +1349,7 @@ void Rasterizer::VrFogGridBeforeDraw(const GraphicsPipeline* pipeline) {
         VideoCore::TextureCache::ImageDesc desc = TextureDescFor(tsharp, res);
         VideoCore::ImageId image_id = texture_cache.FindImage(desc);
         auto* image = &texture_cache.GetImage(image_id);
-        if (auto depth_image_id = texture_cache.GetAssociatedDepth(*image)) {
+        if (auto depth_image_id = texture_cache.GetAssociatedDepth(*image, &desc)) {
             image_id = depth_image_id;
             image = &texture_cache.GetImage(image_id);
         }

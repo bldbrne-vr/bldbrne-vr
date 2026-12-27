@@ -123,9 +123,17 @@ struct SavedPart {
     template <class Replace>
     bool Apply(Address at, Int owner, Int base, Part part, unsigned bonus, PartRates::Entry rate,
                Replace replace) {
-        if (part.base != base || part.hp <= 0 || part.hp > part.maximum)
+        if (part.base != base || part.hp <= 0 || part.maximum < 1)
             return false;
-        const bool ours = at == address && handle == owner && part.maximum == written;
+        const bool mine = written && at == address && handle == owner;
+        const bool ours = mine && part.maximum == written;
+        // In battle the game periodically writes its own maximum again. It touches the health of an
+        // undamaged part only: a damaged 31/49 returns as 31/44, and 47/49 as 47/44. That health is
+        // still a share of our maximum, and stays one when the party changes at the same time.
+        // (Health right at the game's maximum: whole, as in a fight begun again.)
+        const bool refreshed = mine && !ours && part.hp <= written && part.hp != part.maximum;
+        if (part.hp > part.maximum && !refreshed)
+            return false;
         if (bonus && !rate.solo)
             return false;
         // The effect list and product can change between their two reads.
@@ -134,12 +142,17 @@ struct SavedPart {
         if (ours)
             rate.solo = verified_solo;
         // The game may update the part before or after the body. Accept
-        // only maxima explained by this actor at zero, one or two guests.
+        // only maxima explained by this actor with the game's own co-op
+        // rates (none, one guest's, two guests'; it has no more).
         // Test the original product first. Reconstructing it after division
         // can round to the other side of the game's integer truncation.
         const auto matches = [&](float scale) { return part.maximum == static_cast<Int>(base * scale); };
-        if (!ours && (!bonus || (!matches(rate.product) && !matches(rate.solo) &&
-                                 !matches(rate.solo * 1.5f) && !matches(rate.solo * 2.f)))) {
+        // (Without a bonus there is no rate: a refreshed part has the game's maximum and only gets its
+        // share of it.)
+        const bool known = bonus ? matches(rate.product) || matches(rate.solo) || matches(rate.solo * 1.5f) ||
+                                       matches(rate.solo * 2.f)
+                                 : refreshed;
+        if (!ours && !known) {
             *this = {}; // A different owner or native maximum superseded our write.
             return false;
         }
@@ -148,19 +161,15 @@ struct SavedPart {
         next.maximum = bonus ? static_cast<Int>(base * rate.solo * (100 + bonus) / 100.f) : baseline;
         if (next.maximum < 1)
             return false;
-        if (next.maximum != part.maximum) {
-            // In battle the game periodically refreshes just the maximum.
-            // A damaged 31/49 returns as 31/44. Scaling that fraction again
-            // would heal four points on every refresh. A genuine change of
-            // policy or native maximum still preserves the damage fraction.
-            const bool refresh = at == address && handle == owner && part.maximum == native &&
-                                 next.maximum == written && part.hp < part.maximum;
-            next.hp = refresh ? std::min(part.hp, next.maximum)
-                              : std::clamp((part.hp * next.maximum + part.maximum / 2) / part.maximum,
-                                           1, next.maximum);
-            if (!replace(part, next))
-                return false;
+        const Int whole = refreshed ? written : part.maximum;
+        // A valid 300 HP part can reach 77,376. Preserve the exact damage fraction
+        // without overflowing the intermediate or widening the game's fields.
+        if (whole != next.maximum) {
+            const auto hp = (std::int64_t{part.hp} * next.maximum + whole / 2) / whole;
+            next.hp = static_cast<Int>(std::clamp<std::int64_t>(hp, 1, next.maximum));
         }
+        if ((next.maximum != part.maximum || next.hp != part.hp) && !replace(part, next))
+            return false;
         *this = bonus ? SavedPart{at, owner, baseline, next.maximum, rate.solo} : SavedPart{};
         return true;
     }
@@ -289,6 +298,10 @@ class Tuning {
     void Parts(Address module, unsigned bonus, const PartRates& rates, Reader read, Writer write);
 
 public:
+    // The rows whose turning speed is ours to write (the other enemies': coop_turn.h).
+    static constexpr bool TurnsBoss(Int npc) {
+        return NativeTurn(npc) != 0;
+    }
     bool Active() const {
         for (const auto& t : turns)
             if (t.Owned())
@@ -305,9 +318,10 @@ public:
             return false;
         const auto agreed = PolicyFor(policy.preset, policy.guests);
         Turn(module, agreed.turning, read, write);
-        if (agreed.limb_hp || std::any_of(limbs.begin(), limbs.end(),
-                                         [](const auto& limb) { return limb.address; }))
-            Parts(module, agreed.guests * agreed.limb_hp, rates, read, write);
+        const unsigned bonus = agreed.limb_hp;
+        if (bonus || std::any_of(limbs.begin(), limbs.end(),
+                                 [](const auto& limb) { return limb.address; }))
+            Parts(module, bonus, rates, read, write);
         return true;
     }
 };

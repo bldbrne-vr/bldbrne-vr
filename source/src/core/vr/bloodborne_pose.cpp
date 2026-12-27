@@ -454,7 +454,8 @@ void WatchMarker(const u8* player, s64 now) {
 
 void InstallPose(VAddr base, u64 size) {
     const auto& st = P::GetPoseSettings();
-    if (!st.enabled) {
+    // (Tests: VR_SET_FLAGS_WARP rides on this hook, under a gamepad play style too.)
+    if (!st.enabled && std::getenv("VR_SET_FLAGS_WARP") == nullptr) {
         LOG_INFO(Core, "VR pose: pose_gestures=0, physical gestures off");
         return;
     }

@@ -17,8 +17,9 @@
         if (Finds(stereo_group, "stereo rendering simplified rendering dibr native stereo weaker graphics cards one view "
                                 "both eyes render"))
             Row("Stereo rendering", "Applies next launch.",
-                "Native stereo renders each eye. Simplified Rendering uses one view for both eyes, "
-                "reducing GPU load with possible edge artifacts. Auto uses Simplified Rendering on "
+                "Native stereo renders each eye. Simplified Rendering builds both eyes from one view "
+                "to reduce GPU load. Small edge artifacts are possible. At 90 Hz, it targets 90 FPS "
+                "and can fall back to 45 FPS until performance improves. Auto uses Simplified Rendering on "
                 "AMD RX 400, RX 500 and RX 5000 cards and when the driver lacks multiview.",
                 [&] {
                     const char *labels[] = {StartupStereo(system) == StereoPreset::Dibr
@@ -69,7 +70,9 @@
         if (Finds(stereo_group, "game frame-rate cap frame rate fps hz refresh rate follow headset "
                                 "72 80 90 120 144"))
             Row("Game frame-rate cap", "Applies next launch.",
-                "Follow headset uses the headset's refresh rate (90 if unknown). Manual sets a fixed cap. Applying a PERF SCAN sets it too.", [&] {
+                "This is the maximum game frame rate. Follow headset uses the headset's refresh rate "
+                "(90 FPS if unknown). Manual and PERF SCAN set a target. Simplified Rendering can "
+                "use a lower rate in demanding areas while head tracking continues at headset speed.", [&] {
                     bool follow=profile.follow_headset;
                     if(Checkbox("Follow headset",&follow)) Try([&] {
                         RequireStopped();
@@ -80,7 +83,7 @@
                                       : "Manual frame-rate mode saved.";
                     });
                     if(profile.follow_headset) {
-                        Hint("The headset's rate, or 90 FPS if unknown.");
+                        Hint("Up to the headset's rate, or 90 FPS if unknown.");
                         return;
                     }
                     if(!frame_rate_editing) frame_rate_draft=profile.refresh_hz;

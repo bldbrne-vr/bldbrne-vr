@@ -24,6 +24,7 @@
 #include "core/vr/bloodborne_givekit.h"
 #include "core/vr/bloodborne_heal.h"
 #include "core/vr/bloodborne_seamless.h"
+#include "core/vr/body_channel.h"
 #include "core/vr/coop_down.h"
 #include "core/vr/coop_flat_assist.h"
 #include "core/vr/game_area.h"
@@ -930,6 +931,9 @@ void OnMainPlayerUpdate(u8* player) {
     TuningUpdate(player);
     IframesSiteA(player);     // the dodge i-frame log's view of the game (VR_IFRAMES_LOG only)
     MenuUpdate(player);       // in-game menu state for the presenter
+    if (VR::FlatFirstPerson()) {
+        SeamlessFlatAssistTick(VR::Body::SteadyNowNs()); // Triangle held gives a downed partner a vial
+    }
     LampsSiteA(player);       // lamp requests: native game calls on the player update thread
     RespecSiteA(player);      // the Doll's respec: its menu closed, a crash's Blood Echoes back
     EnemyBarsUpdate();        // the enemy HP bars switch's log (ui_enemy_hp_bars)
@@ -1167,7 +1171,7 @@ bool VialGiftSupported(const u8* base, u64 size) {
 }
 
 FlatAssist::Result GiveFlatVial(u8* base, u8* player, u64 token) {
-    if (VR::IsEnabled() || !Plausible(player) || !FlatGameplayMenuClosed()) {
+    if (VR::HasHeadset() || !Plausible(player) || !FlatGameplayMenuClosed()) {
         return FlatAssist::Result::Denied;
     }
     switch (GiveVial(player, token, base, true)) {

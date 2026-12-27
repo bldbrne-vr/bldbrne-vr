@@ -329,6 +329,7 @@ Report Run(const Request &request, std::atomic_bool &cancel, const Progress &pro
     const double work_limit=quick ? QuickScanWorkSeconds : LongScanWorkSeconds;
     Report report;
     report.target_hz = q.target_hz;
+    report.detected_hz = q.headset.refresh_hz;
     try {
         Handle mutex(CreateMutexW(nullptr, TRUE, L"Local\\BldbrneVRBenchmark"));
         if (!mutex.h || GetLastError() == ERROR_ALREADY_EXISTS)
@@ -351,8 +352,9 @@ Report Run(const Request &request, std::atomic_bool &cancel, const Progress &pro
             throw std::runtime_error("Benchmark runtime manifest contains an unexpected library.");
         const auto game = GameExecutable(Path(q.profile.game));
         const auto support = GameSupportInfo(game);
-        const auto version = CheckGameBuild(game);
-        const auto save_folder = SaveDataFolder(game.parent_path() / "sce_sys" / "param.sfo");
+        const auto files = ResolveGameFiles(game);
+        const auto version = CheckGameBuild(files);
+        const auto save_folder = SaveDataFolder(files.metadata);
         if (std::find(manifest.at("game_versions").begin(), manifest.at("game_versions").end(),
                       Json(version)) == manifest.at("game_versions").end())
             throw std::runtime_error("Benchmark save is not validated for this game version.");
@@ -374,7 +376,7 @@ Report Run(const Request &request, std::atomic_bool &cancel, const Progress &pro
         if (adaptive)
             candidates.clear();
         Json metadata{{"schema", 1},
-                      {"scan_policy", 2},
+                      {"scan_policy", 3},
                       {"required_reserve_percent", RequiredReservePercent},
                       {"workload", "repeated-movement-melee-head-turns-v1"},
                       {"gpu", q.system.gpu},
@@ -431,9 +433,14 @@ Report Run(const Request &request, std::atomic_bool &cancel, const Progress &pro
         // picture settings (PictureSettings: shadows, fog, ambient occlusion...) are measured as
         // played: its runs use the same.
         const auto player_ini = Read(q.paths.Ini());
-        const auto player_hooks = VR::Ini::ValueOf(player_ini, "frame_hooks");
-        const std::string frame_hooks = player_hooks == "0" || player_hooks == "false" ? "0" : "1";
+        report.frame_hooks = ScanFrameHooks(player_ini);
+        report.native_views = q.profile.native_views;
+        report.intel_sfx_workaround = q.profile.intel_sfx_workaround;
+        metadata["frame_hooks"] = report.frame_hooks;
+        metadata["native_views"] = report.native_views == NativeViews::Auto ? "auto" :
+                                   report.native_views == NativeViews::Layers ? "layers" : "multiview";
         report.picture = PictureSettings(player_ini);
+        const bool lighter = LighterFoveationPossible(player_ini);
         metadata["picture_settings"] = Json::object();
         for (const auto &[key, value] : report.picture)
             metadata["picture_settings"][key] = value;
@@ -457,7 +464,7 @@ Report Run(const Request &request, std::atomic_bool &cancel, const Progress &pro
             return NextQuickCandidate(q.system, DlssIncluded(Path(q.profile.runtime)),
                                       Fsr4Included(Path(q.profile.runtime)), report.results,
                                       q.target_hz, screen, Fsr31Included(Path(q.profile.runtime)),
-                                      &q.headset);
+                                      &q.headset, lighter);
         };
         while (!cancel) {
             // A confirmed quick recommendation completes the search normally (only the final
@@ -478,8 +485,9 @@ Report Run(const Request &request, std::atomic_bool &cancel, const Progress &pro
                     completed_runs += samples.size();
                 // Reserve a confirmation run before spending time on another screen.
                 // A screened candidate already has its first measurement.
-                const double estimated_run = completed_runs ? elapsed() / completed_runs : 65.0;
-                if(!quick && completed_runs && !CanStartLongPair(elapsed(),estimated_run)) {
+                const double spent = elapsed();
+                const double estimated_run = completed_runs ? spent / completed_runs : 65.0;
+                if(!quick && completed_runs && !CanStartLongPairs(spent,estimated_run)) {
                     report.time_limited=true;
                     break; // Do not start a new pair which is unlikely to fit.
                 }
@@ -487,7 +495,8 @@ Report Run(const Request &request, std::atomic_bool &cancel, const Progress &pro
                                     elapsed() + 2 * estimated_run * 1.1 < QuickScanWorkSeconds;
                 auto next = quick ? next_quick(screen)
                                   : NextCandidate(q.system, DlssIncluded(Path(q.profile.runtime)),
-                                    Fsr4Included(Path(q.profile.runtime)), report.results, q.target_hz, Fsr31Included(Path(q.profile.runtime)), &q.headset);
+                                    Fsr4Included(Path(q.profile.runtime)), report.results, q.target_hz, Fsr31Included(Path(q.profile.runtime)), &q.headset, lighter,
+                                    LongScanOrder(spent, estimated_run));
                 if (!next)
                     break;
                 if (quick && completed_runs) {
@@ -514,8 +523,8 @@ Report Run(const Request &request, std::atomic_bool &cancel, const Progress &pro
                         progress("Trying a different stereo mode to compare rendering cost.");
                     else if (next->graphics[2] != previous.graphics[2])
                         progress("Comparing another upscaler/rendering option.");
-                    else if (next->graphics[next->graphics[2]==1?3:4] != previous.graphics[previous.graphics[2]==1?3:4])
-                        progress("Adjusting internal render resolution with the upscaler preset.");
+                    else if (next->light_foveation && !previous.light_foveation)
+                        progress("Trying Light foveation: a wider sharp centre.");
                     else if (next->graphics[1] > previous.graphics[1])
                         progress("Trying higher resolution to check available performance headroom.");
                     else if (next->graphics[1] < previous.graphics[1])
@@ -556,25 +565,11 @@ Report Run(const Request &request, std::atomic_bool &cancel, const Progress &pro
                     run_folders.push_back(dir.filename());
                     fs::create_directory(dir);
                     Paths isolated{dir};
-                    Profile p = q.profile;
-                    p.non_aggro = false;
-        p.free_camera = false; // benchmarks always use the normal camera
-                    p.refresh_hz = 90; // Start from the audited template before private uncapping.
-                    p.follow_headset = false; // The scan owns its controlled display cadence.
+                    Profile p = ScanProfile(q.profile);
                     p.saves = PathText(isolated.User() / "home");
-                    p.fullscreen = false;
                     fs::create_directories(Path(p.saves));
-                    std::vector<VR::Ini::Edit> lines;
-                    for (const auto &[key, value] : report.picture)
-                        lines.push_back({key, value});
-                    for (auto line : std::vector<VR::Ini::Edit>{
-                             {"graphics_config", GraphicsText(c.graphics)},
-                             {"dynamic_resolution", "0"}, // measure the candidate at its requested size
-                             {"upscale_focus", std::to_string(c.upscale_focus)},
-                             {"dlss_model", "builtin"}, // the preset's model
-                             {"frame_hooks", frame_hooks}})
-                        lines.push_back(std::move(line));
-                    Write(isolated.Ini(), VR::Ini::ApplyEdits("", lines));
+                    // Prepare reads this before building the VR_S1_DRS environment entry.
+                    Write(isolated.Ini(), "dynamic_resolution=0\n");
                     // A fresh portable user profile must never invoke migration of the
                     // player's saves.
                     Json users = Json::array();
@@ -621,13 +616,8 @@ Report Run(const Request &request, std::atomic_bool &cancel, const Progress &pro
                         config["General"][key] = PathText(asset.lexically_normal());
                     }
                     Write(isolated.Config(), config.dump(2));
-                    Write(isolated.Ini(),
-                          VR::Ini::ApplyEdits(Read(isolated.Ini()),
-                                              {{"frame_cap", "off"},
-                                               {"refresh_hz", std::to_string(q.display_hz)},
-                                               // The frame-rate hooks (frame_hooks): uncapped
-                                               // as the patch's deadline below.
-                                               {"game_fps", "360"}}));
+                    Write(isolated.Ini(), ScanIni(Read(isolated.Ini()), CandidatePicture(report.picture, c), report.frame_hooks,
+                                                 GraphicsText(c.graphics), c.upscale_focus, q.display_hz));
                     const auto patch = isolated.User() / "patches/bbvr_patch.xml";
                     Write(patch, UncapPatch(Read(patch)));
                     if (!shared_cache && !cache.empty())
