@@ -57,6 +57,7 @@ Night of the Hunt VR also runs natively on x86-64 Linux, with any OpenXR runtime
 - **Return fire with your blade.** Time your swing to send a bullet back at the shooter.
 - **Fire up the Boom Hammer.** Pump the grip and slap the hammerhead to ignite the furnace.
 - **Heal on the move.** Grab a Blood Vial from your belt and inject it into your thigh.
+- **Arcade mode.** If the Soulsborne experience is too hard, try Arcade mode.
 
 ## Controls
 
