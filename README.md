@@ -272,6 +272,17 @@ Thanks to **[ID-Gamer](https://github.com/ID-Gamer)** for the third-person gamep
 
 ## Changelog
 
+### 0.9.98
+
+[Release notes and downloads](https://github.com/bldbrne-vr/bldbrne-vr/releases/tag/v0.9.98)
+
+- **Cut many more enemies apart**: dogs, crows, rats, beasts and even giants can lose a head, leg, tail or wing, and the wounds look better.
+- **Mouse and keyboard on your monitor**: works in third person and first person. Press **Tab** to switch between them.
+- **No more rainbow blood** on enemies and clothes in VR.
+- **Radeon cards**: Simplified Rendering should no longer crash on the RX 6000 series and older. FSR 4.1.2 is updated for supported cards and still experimental.
+- **Two graphics cards in your PC?** The launcher and Perf Scan now use the one your headset runs on.
+- **Big weapons feel a bit quicker**, and more fixes in VR, on the flat screen and in the launcher.
+
 ### 0.9.97
 
 [Release notes and downloads](https://github.com/bldbrne-vr/bldbrne-vr/releases/tag/v0.9.97)
