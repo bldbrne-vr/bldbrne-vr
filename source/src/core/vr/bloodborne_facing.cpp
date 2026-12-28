@@ -208,6 +208,7 @@ std::atomic<s64> g_hold_until{0}; // HoldGameFacing
 std::atomic_flag g_busy;
 std::mutex g_reading_mutex;
 FacingReading g_reading{}; // LatestFacing
+B::FlatIdleTurn g_flat_turn{}; // also protected by g_reading_mutex
 
 struct State {
     B::FacingTracker tracker{};
@@ -313,9 +314,9 @@ u8* OwnModule(u8* chr, u32 offset) {
                                                                                    : nullptr;
 }
 
-// Standing: turns him toward `want` (his orientation's yaw, the physics module's angles) by at
-// most the idle turn rate this frame. Returns true when it turned him.
-bool IdleTurn(State& s, u8* chr, float chr_yaw, float want, float dt) {
+// Standing: the headset eases into a turn. In flat first person a mouse or stick turn
+// sets the heading directly, including the first update after Tab.
+bool IdleTurn(State& s, u8* chr, float chr_yaw, float want, float dt, bool flat) {
     u8* const flags = OwnModule(chr, OffsetActionFlagModule);
     u8* const physics = OwnModule(chr, OffsetPhysicsModule);
     if (flags == nullptr || physics == nullptr ||
@@ -323,7 +324,9 @@ bool IdleTurn(State& s, u8* chr, float chr_yaw, float want, float dt) {
         return false;
     }
     const float error = B::FacingWrap(want - chr_yaw);
-    if (std::abs(error) < IdleTurnMinDeg / 57.2957795f) {
+    // Ignore only floating-point noise on the monitor, so even fine mouse aim counts.
+    const float minimum = flat ? 1e-5f : IdleTurnMinDeg / 57.2957795f;
+    if (std::abs(error) < minimum) {
         return false;
     }
     float* const angles = reinterpret_cast<float*>(physics + OffsetPhysicsAngles);
@@ -333,10 +336,15 @@ bool IdleTurn(State& s, u8* chr, float chr_yaw, float want, float dt) {
     if (!std::isfinite(yaw) || std::abs(B::FacingWrap(yaw - Pi - chr_yaw)) > 0.05f) {
         return false;
     }
-    const float max_step = IdleTurnMaxDegS / 57.2957795f * dt;
-    const float step =
-        std::clamp(error * (1.0f - std::exp(-IdleTurnRate * dt)), -max_step, max_step);
-    const float turned = B::FacingWrap(yaw + step);
+    float turned;
+    if (flat) {
+        turned = B::FacingWrap(want + Pi);
+    } else {
+        const float max_step = IdleTurnMaxDegS / 57.2957795f * dt;
+        const float step =
+            std::clamp(error * (1.0f - std::exp(-IdleTurnRate * dt)), -max_step, max_step);
+        turned = B::FacingWrap(yaw + step);
+    }
     std::memcpy(angles + 1, &turned, sizeof(turned));
     ++s.idle_turns;
     return true;
@@ -367,7 +375,8 @@ void PS4_SYSV_ABI OnLockUpdated() {
     // The game just wrote the real lock-on state: +0xF8 set = locked on to an enemy.
     const bool locked = Read<u8>(chr + OffsetLockChosen) != 0;
     B::Anchor anchor{};
-    const bool have_anchor = B::LatestAnchor(anchor);
+    const bool flat = VR::FlatFirstPerson();
+    const bool have_anchor = B::LatestAnchor(anchor) && (!flat || std::isfinite(anchor.view_yaw));
     // Lock-on follow (core/vr/lock_follow.h): the bearing from the hunter to the game's lock
     // point, read before the facing below writes its own. From his body, not the eye: a lean or a
     // duck moves the eye (2026-11-27: "if I lean to the right then I just lean to the
@@ -385,7 +394,7 @@ void PS4_SYSV_ABI OnLockUpdated() {
             if (std::isfinite(dx) && std::isfinite(dz) && dx * dx + dz * dz > 1e-4f) {
                 target_yaw = std::atan2(dx, dz); // FacingAim's convention
                 distance = std::sqrt(dx * dx + dz * dz);
-                if (VR::FlatFirstPerson()) {
+                if (flat) {
                     const auto& settings = VR::GetSettings();
                     const float scale = settings.world_scale;
                     if (scale > 0.0f && std::isfinite(scale)) {
@@ -423,6 +432,7 @@ void PS4_SYSV_ABI OnLockUpdated() {
         s.last_ns != 0 ? std::clamp(static_cast<float>(now - s.last_ns) * 1e-9f, 0.0f, 0.1f) : 0.0f;
     s.last_ns = now;
     bool active = false;
+    bool idle_turned = false;
     float want = chr_yaw;
     if (why != nullptr || locked) {
         // The game (or its lock-on) turns him. A short gap (a hitch, a frame without a fresh view)
@@ -437,7 +447,10 @@ void PS4_SYSV_ABI OnLockUpdated() {
         }
     } else {
         s.blocked_since = 0;
-        want = s.tracker.Step({anchor.base_yaw, anchor.view_yaw}, moving, dt, Params());
+        // Blocked() excludes third person, including a flat session switched with Tab.
+        // On a monitor there is no independent head turn to absorb.
+        want = flat ? anchor.view_yaw
+                    : s.tracker.Step({anchor.base_yaw, anchor.view_yaw}, moving, dt, Params());
         active = FacingMode() != Mode::Probe;
         if (active) {
             const B::FacingPoint p =
@@ -455,8 +468,8 @@ void PS4_SYSV_ABI OnLockUpdated() {
             }
             ctrl[OffsetCtrlFreeMove] = 0;
             ++s.writes;
-            if (g_idle_turn && !moving && FacingMode() == Mode::Point) {
-                IdleTurn(s, chr, chr_yaw, want, dt);
+            if (g_idle_turn && !moving && FacingMode() == Mode::Point && !(flat && item_use)) {
+                idle_turned = IdleTurn(s, chr, chr_yaw, want, dt, flat);
             }
         }
         s.max_error = std::max(s.max_error, std::abs(B::FacingWrap(want - chr_yaw)));
@@ -476,6 +489,9 @@ void PS4_SYSV_ABI OnLockUpdated() {
         float aim_yaw = 0.0f;
         g_reading.stick_yaw = VR::LockAimYaw(aim_yaw) ? aim_yaw : anchor.view_yaw;
         g_reading.steady_ns = now;
+        if (flat) {
+            g_flat_turn = idle_turned ? B::FlatIdleTurn{chr, now, chr_yaw, want} : B::FlatIdleTurn{};
+        }
     }
     if (active && !s.was_active) {
         ++s.activations;
@@ -589,11 +605,13 @@ void InstallFacing(VAddr base, u64 size) {
         return;
     }
     g_installed = true;
+    const bool flat = VR::FlatFirstPerson();
     LOG_INFO(Core,
              "VR facing: installed after LockTgtMan::Update at {:#x} and {:#x} (deadzone {:.0f} "
              "deg, {:.0f} while moving, follow {:.0f} ms, idle turn {}, mode {}{})",
-             CallSites[0].rva, CallSites[1].rva, b.body_facing_deadzone_deg,
-             b.body_facing_moving_deg, b.body_facing_ms, g_idle_turn ? "on" : "off (no match)",
+             CallSites[0].rva, CallSites[1].rva, flat ? 0.0f : b.body_facing_deadzone_deg,
+             flat ? 0.0f : b.body_facing_moving_deg, flat ? 0.0f : b.body_facing_ms,
+             g_idle_turn ? "on" : "off (no match)",
              ModeName(FacingMode()), LogOn() ? ", log" : "");
 }
 
@@ -609,6 +627,15 @@ bool PhysicsYawNow(float& yaw) {
     }
     yaw = B::FacingWrap(Read<float>(physics + OffsetPhysicsAngles + 4) - Pi);
     return std::isfinite(yaw);
+}
+
+bool MatchesFlatIdleTurn(const u8* chr, s64 now, float world, float physics) {
+    if (!FacingActive() || VR::GetDisplayMode() != VR::DisplayMode::Auto || VR::CinematicFlat()) {
+        return false;
+    }
+    // Never wait on the pose thread. A missed sample keeps the usual rotation limit.
+    std::unique_lock lock{g_reading_mutex, std::try_to_lock};
+    return lock && g_flat_turn.Matches(chr, now, world, physics);
 }
 
 void HoldGameFacing(s64 until_ns) {

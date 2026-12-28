@@ -6,12 +6,21 @@
 // changes under the same licence, and release any model trained on this file as it requires.
 // Shared by the Windows and Linux ImGui launchers.
     void GraphicsControls(bool dlss5_file) {
+        const auto& gpu = GraphicsSystem();
         if (needle.empty() ||
             SearchFinds(needle, "perf scan benchmark test find smooth settings fps performance")) {
             Headings();
             BenchmarkPanel();
             ImGui::SameLine();
             Hint("Finds smooth settings for your PC in 3-6 minutes.");
+#ifdef _WIN32
+            if (system.multiple_gpus && !profile.flat_screen) {
+                if (Benchmark::HeadsetGpu(profile, benchmark_headset))
+                    ImGui::TextWrapped("Last OpenXR GPU: %s", gpu.gpu.c_str());
+                else
+                    Hint("Showing the estimated GPU. Open Perf Scan to detect the headset GPU.");
+            }
+#endif
         }
         const char *stereo_group = "Stereo & frame rate";
         if (Finds(stereo_group, "stereo rendering simplified rendering dibr native stereo weaker graphics cards one view "
@@ -22,7 +31,7 @@
                 "and can fall back to 45 FPS until performance improves. Auto uses Simplified Rendering on "
                 "AMD RX 400, RX 500 and RX 5000 cards and when the driver lacks multiview.",
                 [&] {
-                    const char *labels[] = {StartupStereo(system) == StereoPreset::Dibr
+                    const char *labels[] = {StartupStereo(gpu) == StereoPreset::Dibr
                                                 ? "Auto (Simplified Rendering)"
                                                 : "Auto (native stereo)",
                                             StereoLabel(StereoPreset::Dibr), StereoLabel(StereoPreset::Native)};
@@ -46,7 +55,7 @@
             Row("Native stereo eyes", "Applies next launch.",
                 "How native stereo draws the second eye. Multiview: the graphics driver repeats each draw. Layers: the game draws each eye itself; this fixes a white right eye on AMD RX 6000 cards. Auto uses layers on AMD RX 400 to RX 6000 cards and multiview on all other cards.",
                 [&] {
-                    const char *labels[] = {system.auto_layers ? "Auto (layers: this AMD card)"
+                    const char *labels[] = {gpu.auto_layers ? "Auto (layers: this AMD card)"
                                                                : "Auto (multiview)",
                                             "Multiview", "Layers"};
                     const int selected = static_cast<int>(profile.native_views);
@@ -64,7 +73,7 @@
                         }
                         ImGui::EndCombo();
                     }
-                    if (profile.SelectedStereo(system) == StereoPreset::Dibr)
+                    if (profile.SelectedStereo(gpu) == StereoPreset::Dibr)
                         Hint("Only used with native stereo.");
                 });
         if (Finds(stereo_group, "game frame-rate cap frame rate fps hz refresh rate follow headset "
@@ -101,13 +110,14 @@
                         status="Frame-rate cap saved.";
                     });
                 });
-        const bool dibr = profile.SelectedStereo(system) == StereoPreset::Dibr;
+        const bool dibr = profile.SelectedStereo(gpu) == StereoPreset::Dibr;
         auto f = PendingGraphics();
-        const bool dlss_ok = Available().dlss;
-        const bool fsr4_ok = Available().fsr4;
+        const auto& installed = Available();
+        const bool dlss_ok = installed.dlss;
+        const bool fsr4_ok = installed.fsr4;
         const bool neural = f[2] == 1 && f[5] == 1;
-        const bool rtx50 = system.nvidia && VR::Graphics::Rtx50(0x10de, system.gpu);
-        const bool dlss5_included = Available().dlss5;
+        const bool rtx50 = gpu.nvidia && VR::Graphics::Rtx50(0x10de, gpu.gpu);
+        const bool dlss5_included = installed.dlss5;
         const char *upscale_group = "Resolution & upscaling";
         if (Finds(upscale_group, "scaling resolution supersampling render size sharp sharper per "
                                  "eye panel headset graphics memory vram percent"))
@@ -157,18 +167,18 @@
                             }
                         }
                     }
-                    if (const double vram = VramMb(*h, f); vram && system.vram) {
+                    if (const double vram = VramMb(*h, f); vram && gpu.vram) {
                         const bool fits = VramFits(vram);
                         ImGui::TextColored(fits ? ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled)
                                                 : high_red,
                                            "Estimated graphics memory: %.1f of %.0f GB%s", vram / 1024,
-                                           double(system.vram >> 20) / 1024,
+                                           double(gpu.vram >> 20) / 1024,
                                            fits ? "" : ". May not fit.");
                         Details("Rough estimate from short RTX 5080 runs. Actual use varies by GPU, "
                                 "area and session length.");
                     }
                 });
-        const char *no_dlss = !system.nvidia ? "DLSS needs an NVIDIA RTX graphics card."
+        const char *no_dlss = !gpu.IsRtx() ? "DLSS needs an NVIDIA RTX graphics card."
                                              : "This package has no DLSS files.";
         // DLSS 5 (2026-10-27, the user: one setting, at full strength): NVIDIA's nvngx_dlssnr.dll
         // is never shipped, so the player adds a copy (found on the PC or picked) below.
@@ -178,7 +188,7 @@
                                : !dlss5_included ? "This package has no DLSS 5 bridge."
                                                  : "Add your DLSS 5 file first (below).";
         // FSR 4.1 (2026-10-31): AMD's own, on AMD cards only (Upscalers::fsr41).
-        const char *no_fsr41 = !system.amd ? "FSR 4.1.2 is AMD's: Radeon cards only."
+        const char *no_fsr41 = !gpu.amd ? "FSR 4.1.2 is AMD's: Radeon cards only."
                                            : "FSR 4.1.2 runtime files are missing.";
         if (Finds(upscale_group, "upscaler upscaling dlss fsr fsr 4 fsr 4.1 fsr 4.1.2 fsr 3.1.5 dlss 5 neural "
                                  "nvidia amd radeon render smaller off"))
@@ -202,8 +212,8 @@
                         {{"Off", f[2] == 0, true, ""},
                          {"DLSS", f[2] == 1 && !neural, dlss_ok, no_dlss},
                          {"FSR 4", f[2] == 2, fsr4_ok, "FSR 4 runtime files are missing."},
-                         {"FSR 4.1.2", f[2] == 4, Available().fsr41, no_fsr41},
-                         {"FSR 3.1.5", f[2] == 3, Available().fsr31,
+                         {"FSR 4.1.2", f[2] == 4, installed.fsr41, no_fsr41},
+                         {"FSR 3.1.5", f[2] == 3, installed.fsr31,
                           "FSR 3.1.5 runtime files are missing."},
                          {"DLSS 5", neural, dlss5_ok, no_dlss5}});
                     if (pick == 5) {
@@ -225,7 +235,7 @@
                     // 3.1.5 Quality 7.38, FSR 4 Quality 10.1 per frame), and an RX 9070 XT showed
                     // the HUD doubled with FSR 4 but not with FSR 3.1.5. FSR 4.1, AMD's own, has
                     // not been tried on an AMD card here yet (2026-10-31).
-                    if (system.amd)
+                    if (gpu.amd)
                         Hint("AMD: FSR 3.1.5 Quality or Balanced is the tested choice. FSR 4.1.2 is "
                              "AMD's own (RX 6000 and newer, experimental). FSR 4 is heavier and can "
                              "show a doubled HUD. Simplified Rendering helps on weaker cards.");

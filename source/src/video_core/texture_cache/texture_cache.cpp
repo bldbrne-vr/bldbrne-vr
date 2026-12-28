@@ -1391,7 +1391,7 @@ void TextureCache::UntrackImageTail(ImageId image_id) {
     tracker.UpdatePageWatchers<false>(addr, size);
 }
 
-void TextureCache::GarbageCollectImages() {
+std::optional<u64> TextureCache::GarbageCollectImages() {
     if constexpr (Common::Log::Enabled) {
         // Experiments (logs-on builds only): VR_TEXTURE_GC_FILE names a file read once a second;
         // "0" in it turns the collector off live, anything else (or no file) leaves it on.
@@ -1417,15 +1417,19 @@ void TextureCache::GarbageCollectImages() {
                 }
             }
             if (!enabled) {
-                return;
+                return std::nullopt;
             }
         }
     }
-    if (instance.CanReportMemoryUsage()) {
+    const bool reported = instance.CanReportMemoryUsage();
+    if (reported) {
         total_used_memory = instance.GetDeviceMemoryUsage();
     }
+    const auto reading = reported && TextureMemory::CanShareUsage(total_used_memory, pressure_gc_memory)
+                             ? std::optional{total_used_memory}
+                             : std::nullopt;
     if (total_used_memory < trigger_gc_memory) {
-        return;
+        return reading;
     }
     std::scoped_lock lock{mutex};
     u32 evictions = 0, writebacks = 0;
@@ -1558,6 +1562,8 @@ void TextureCache::GarbageCollectImages() {
         }
     }
 
+    // Every synchronous writeback here is followed by an eviction.
+    return evictions == 0 ? reading : std::nullopt;
 }
 
 void TextureCache::GarbageCollectSamplers() {
@@ -1603,7 +1609,7 @@ void TextureCache::GarbageCollectSamplers() {
     }
 }
 
-void TextureCache::RunGarbageCollector(u64 transition_request) {
+std::optional<u64> TextureCache::RunGarbageCollector(u64 transition_request) {
     const auto second = std::chrono::duration_cast<std::chrono::seconds>(
                             std::chrono::steady_clock::now().time_since_epoch())
                             .count();
@@ -1665,6 +1671,7 @@ void TextureCache::RunGarbageCollector(u64 transition_request) {
     } else if (live_budget.Due(static_cast<u64>(second))) {
         ReviseMemoryMarks(true); // during play too (TextureMemory::LiveBudget)
     }
+    const bool transitioning = transition_cleanup.Pending(transition_request);
     if (const auto cutoff = transition_cleanup.Step(second, transition_request, gc_tick, [&] {
             // Same threshold and accounting as normal GC. Query only when a pass is due.
             const u64 usage = instance.CanReportMemoryUsage() ? instance.GetDeviceMemoryUsage()
@@ -1682,8 +1689,9 @@ void TextureCache::RunGarbageCollector(u64 transition_request) {
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started)
                      .count());
     }
-    GarbageCollectImages();
+    const auto reading = GarbageCollectImages();
     GarbageCollectSamplers();
+    return !transitioning && total_used_samplers < trigger_gc_samplers ? reading : std::nullopt;
 }
 
 void TextureCache::TouchImage(const Image& image) {

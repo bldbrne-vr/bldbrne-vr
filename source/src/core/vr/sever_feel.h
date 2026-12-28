@@ -45,6 +45,9 @@ inline constexpr float TorsoMinUpMps = 1.0f;
 // upper body is not a head).
 inline constexpr float HeavySizeM = 0.35f;
 inline constexpr float MinHeavyScale = 0.3f;
+// ... but a head, however big, is thrown (the user, 2026-12-27, of the Cleric Beast's: "Shouldn't the
+// head fly off and fall down?"): at 0.3 it only toppled at the boss's feet.
+inline constexpr float MinHeavyHeadScale = 0.7f;
 inline constexpr float SpinPerMps = 2.2f;         // rad/s of tumble per m/s of slash across it
 inline constexpr float MinSpinRadS = 3.0f;        // always tumbling
 inline constexpr float MaxSpinRadS = 12.5f;       // about two turns a second
@@ -129,7 +132,8 @@ inline Launch PieceLaunch(Vec3 cut_normal, Vec3 tip_velocity, Limb limb, bool ch
     const float pop = charged ? ChargedPopMps : PopMps;
     const float lift = limb == Limb::Head ? HeadLiftMps : LimbLiftMps;
     const float heavy = std::isfinite(size_m) && size_m > HeavySizeM
-                            ? std::max(HeavySizeM / size_m, MinHeavyScale)
+                            ? std::max(HeavySizeM / size_m,
+                                       limb == Limb::Head ? MinHeavyHeadScale : MinHeavyScale)
                             : 1.0f;
     Launch out;
     Vec3 v = Add(Mul(Add(Mul(tip, carry), Mul(n, pop)), heavy), Vec3{0, lift, 0});

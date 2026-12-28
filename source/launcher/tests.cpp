@@ -1468,8 +1468,37 @@ int main() {
                   !VR::NativeViews::LayersByDefault(0x10de, 0x2c02, "NVIDIA GeForce RTX 5080") &&
                   !VR::NativeViews::LayersByDefault(0x8086, 0x56a0, "Intel(R) Arc(TM) A770"),
               "layers by default on AMD RX 400 to RX 6000 only (RX 7000 and 9000 keep multiview)");
+        Check(VR::NativeViews::ObjectMotionLosesGpu(0x1002, 0x73df) &&      // RX 6700 / 6750 XT (#63)
+                  VR::NativeViews::ObjectMotionLosesGpu(0x1002, 0x73bf) &&  // RX 6900 XT
+                  VR::NativeViews::ObjectMotionLosesGpu(0x1002, 0x73ff) &&  // RX 6600
+                  VR::NativeViews::ObjectMotionLosesGpu(0x1002, 0x743f) &&  // RX 6500 XT
+                  VR::NativeViews::ObjectMotionLosesGpu(0x1002, 0x731f) &&  // RX 5700 XT
+                  VR::NativeViews::ObjectMotionLosesGpu(0x1002, 0x67df) &&  // RX 480 / 580
+                  VR::NativeViews::ObjectMotionLosesGpu(0x1002, 0x687f) &&  // RX Vega
+                  VR::NativeViews::ObjectMotionLosesGpu(0x1002, 0x1681) &&  // 680M
+                  VR::NativeViews::ObjectMotionLosesGpu(0x1002, 0x163f) &&  // Steam Deck
+                  !VR::NativeViews::ObjectMotionLosesGpu(0x1002, 0x0000) && // unknown
+                  !VR::NativeViews::ObjectMotionLosesGpu(0x1002, 0x15bf) && // 780M
+                  !VR::NativeViews::ObjectMotionLosesGpu(0x1002, 0x150e) && // 890M
+                  !VR::NativeViews::ObjectMotionLosesGpu(0x1002, 0x1586) && // 8060S
+                  !VR::NativeViews::ObjectMotionLosesGpu(0x1002, 0x73a8) && // GFX11
+                  !VR::NativeViews::ObjectMotionLosesGpu(0x1002, 0x73f0) && // 7600M XT
+                  !VR::NativeViews::ObjectMotionLosesGpu(0x10de, 0x73df) && // other vendor
+                  !VR::NativeViews::ObjectMotionLosesGpu(0x1002, 0x744c) && // RX 7900 XTX
+                  !VR::NativeViews::ObjectMotionLosesGpu(0x1002, 0x7480) && // RX 7600
+                  !VR::NativeViews::ObjectMotionLosesGpu(0x1002, 0x7550) && // RX 9070 XT
+                  !VR::NativeViews::ObjectMotionLosesGpu(0x10de, 0x2c02) && // RTX 5080
+                  !VR::NativeViews::ObjectMotionLosesGpu(0x8086, 0x56a0),   // Arc A770
+              "DIBR camera-only fallback is limited to known older Radeon families");
         {
             namespace V = VR::NativeViews;
+            Check(V::ChooseDibrMotion(0x1002, 0x73df, nullptr) == V::DibrMotion::RadeonFallback &&
+                      V::ChooseDibrMotion(0x1002, 0x73df, "0") == V::DibrMotion::CameraOnly &&
+                      V::ChooseDibrMotion(0x1002, 0x73df, "1") == V::DibrMotion::Objects &&
+                      V::ChooseDibrMotion(0x1002, 0x73df, "") == V::DibrMotion::RadeonFallback &&
+                      V::ChooseDibrMotion(0x1002, 0x1586, nullptr) == V::DibrMotion::Objects &&
+                      V::ChooseDibrMotion(0x10de, 0x2c02, "0") == V::DibrMotion::CameraOnly,
+                  "DIBR respects overrides and distinguishes manual from automatic fallback");
             // Every Polaris and RDNA 1 chip in pci.ids, and the model in a name without a device id.
             bool older = true;
             for (const uint32_t id : {0x67c0u, 0x67dfu, 0x67e0u, 0x67efu, 0x67ffu, 0x6980u, 0x6987u,
@@ -1518,8 +1547,9 @@ int main() {
                 const auto flat_plan = Prepare(flat, paths);
                 int n{};
                 auto args = CommandLineToArgvW(flat_plan.command.c_str(), &n);
-                Check(n == 8 && std::wstring(args[1]) == L"--flat-graphics" &&
-                          std::wstring(args[2]) == L"--fullscreen" && std::wstring(args[3]) == L"true" &&
+                Check(n == 9 && std::wstring(args[1]) == L"--flat-graphics" &&
+                          std::wstring(args[2]) == L"--flat-third-person" &&
+                          std::wstring(args[3]) == L"--fullscreen" && std::wstring(args[4]) == L"true" &&
                           flat_plan.command.find(L"--openxr") == std::wstring::npos,
                       "A flat screen launch starts no headset session and asks for our graphics");
                 LocalFree(args);
@@ -1528,7 +1558,7 @@ int main() {
                 Check(Prepare(first, paths).command.find(
                           L"--flat-graphics --flat-first-person --fullscreen true") != std::wstring::npos &&
                           flat_plan.command.find(L"--flat-first-person") == std::wstring::npos,
-                      "Flat first person asks the game for it, the plain flat screen does not");
+                      "Each flat launch requests only its starting camera");
                 first.flat_screen = false;
                 Check(Prepare(first, paths).command.find(L"--flat") == std::wstring::npos,
                       "A headset launch stays a headset launch");

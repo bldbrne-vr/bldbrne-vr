@@ -16,6 +16,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 #include <Zydis/Zydis.h>
 #include <xbyak/xbyak.h>
@@ -61,6 +62,7 @@
 #include "core/vr/game_reflections.h"
 #include "core/vr/bloodborne_respec.h"
 #include "core/vr/soft_save.h"
+#include "input/flat_mouse.h"
 #include "core/vr/bloodborne_motion.h"
 #include "core/vr/bloodborne_levers.h"
 #include "core/vr/bloodborne_pickup.h"
@@ -205,6 +207,12 @@ constexpr u32 OffsetManagerFollowCam = 0x60;
 // update at 0x143BAE1) and the chrOrgOffset vector itself (LockCamParam, y = 1.42 m).
 constexpr u32 OffsetFollowPivot = 0xA0;
 constexpr u32 OffsetFollowOrgOffset = 0x160;
+// Its place on the spring after the angles, and the last update's (its angles are read back from
+// there); how far up and down it goes (LockCamParam, radians, + = down).
+constexpr u32 OffsetFollowPlace = 0x100;
+constexpr u32 OffsetFollowPlaceLast = 0x310;
+constexpr u32 OffsetFollowLowest = 0x1EC;
+constexpr u32 OffsetFollowHighest = 0x1F0;
 constexpr u32 OffsetAspect = 0x54; // render camera: width / height of the projection
 constexpr u32 OffsetNear = 0x58;
 constexpr u32 OffsetFar = 0x5C;
@@ -249,6 +257,8 @@ float g_follow_pitch = 0.0f;
 float g_follow_yaw = 0.0f;
 float g_follow_fov = 0.0f;
 bool g_follow_lock = false;
+// The flat screen: the picture is the follow camera's (no Monocular, no blend to it).
+bool g_flat_follow = false;
 // Last tick result: drives the follow-camera orbit on the next update.
 VR::CameraOverride g_last{};
 bool g_render_hook = false;
@@ -420,6 +430,78 @@ void SetStoreNops(bool enable) {
     g_nops_active = enable;
 }
 
+// The flat screen in third person: the mouse turns the game's follow camera itself
+// (input/flat_mouse.h Orbit), once in each of its updates, where its angles for this one are ready
+// and its place is not. Its collision with the walls comes after, as ever. Locked on, or with
+// another camera (the Monocular), the mouse stays the right stick (pad.cpp ApplyFlatMouse).
+void FlatOrbit(u8* camera, bool handoff) {
+    using namespace Input::FlatMouse;
+    static u8* last{};
+    float lock_flag{};
+    std::memcpy(&lock_flag, camera + OffsetLockOn, sizeof(lock_flag));
+    if (lock_flag == 1.0f || !g_flat_follow || std::exchange(last, camera) != camera) {
+        third_person_orbit.Release();
+        return;
+    }
+    const auto& s = VR::GetSettings();
+    const s64 now = NowNs();
+    const float dt = third_person_orbit.BeginFrame(now, handoff);
+    Delta mouse = motion.Third(s.flat_mouse_speed * RadPerCount, s.flat_mouse_invert, Motion::Clock::now());
+    if ((mouse.x != 0.0f || mouse.y != 0.0f) && !FlatMouseGameplay()) {
+        mouse = {}; // a menu is open
+    }
+    Orbit::Angles game{};
+    float limits[2]; // LockCamParam's: up (-40 degrees), down (70)
+    std::memcpy(&game.pitch, camera + OffsetPitch, sizeof(float));
+    std::memcpy(&game.yaw, camera + OffsetYaw, sizeof(float));
+    std::memcpy(&limits[0], camera + OffsetFollowHighest, sizeof(float));
+    std::memcpy(&limits[1], camera + OffsetFollowLowest, sizeof(float));
+    if (!(limits[0] > -1.5f && limits[0] < 0.0f && limits[1] > 0.0f && limits[1] < 1.5f)) {
+        limits[0] = -0.698f;
+        limits[1] = 1.221f;
+    }
+    const bool game_turns = now - recentre_ns.load(std::memory_order_relaxed) < 600'000'000;
+    const auto step = third_person_orbit.Update(
+        game, mouse, desktop_last.load(std::memory_order_relaxed), game_turns, limits[0], limits[1]);
+    if (!step.drive) {
+        return;
+    }
+    std::memcpy(camera + OffsetYaw, &step.angles.yaw, sizeof(float));
+    std::memcpy(camera + OffsetPitch, &step.angles.pitch, sizeof(float));
+    std::memcpy(camera + OffsetPitchCopy, &step.angles.pitch, sizeof(float));
+    std::array<float, 3> pivot, place;
+    std::memcpy(pivot.data(), camera + OffsetFollowPivot, sizeof(pivot));
+    for (const u32 at : {OffsetFollowPlace, OffsetFollowPlaceLast}) {
+        std::memcpy(place.data(), camera + at, sizeof(place));
+        Orbit::TurnAbout(place, pivot, step.turn);
+        if (!game_turns) {
+            Orbit::TurnAbout(place, pivot, {Orbit::Settle(place, pivot, step.angles.yaw, dt), 0.0f});
+        }
+        std::memcpy(camera + at, place.data(), sizeof(place));
+    }
+}
+
+void PS4_SYSV_ABI FlatOrbitHook(u8* camera, u8* /*saved_ymm*/) {
+    FlatOrbit(camera, false);
+}
+
+void InstallFlatOrbit(u8* module) {
+    u8* const site = module + CameraHookRva;
+    if (std::memcmp(site, CameraHookSig.data(), CameraHookSig.size()) != 0 ||
+        !MakeWritable(site, CameraHookSig.size())) {
+        LOG_WARNING(Core, "VR flat mouse: the follow camera is not as expected: the mouse stays the "
+                          "right stick in third person");
+        return;
+    }
+    static Xbyak::CodeGenerator code(1024);
+    using Xbyak::util::r13;
+    void* const stub = EmitHostCallStub(code, reinterpret_cast<void*>(&FlatOrbitHook),
+                                        CameraHookSig.data(), CameraHookSig.size(),
+                                        reinterpret_cast<u64>(site + CameraHookSig.size()), r13);
+    WriteJump(site, CameraHookSig.size(), stub);
+    LOG_INFO(Core, "VR flat mouse: it turns the third-person camera itself");
+}
+
 void PS4_SYSV_ABI CameraHook(u8* camera, u8* /*saved_ymm*/) {
     auto* pitch = reinterpret_cast<float*>(camera + OffsetPitch);
     auto* yaw = reinterpret_cast<float*>(camera + OffsetYaw);
@@ -455,14 +537,16 @@ void PS4_SYSV_ABI CameraHook(u8* camera, u8* /*saved_ymm*/) {
     // the orbit pitch was the head's, so a downward glance would start the flat view from
     // overhead: it starts at the normal orbit pitch instead. The FOV eases from the VR FOV to the
     // game's over many frames: the next FOV hook call snaps it.
-    const bool flat = VR::CinematicFlat();
+    const bool flat = VR::CinematicFlat() ||
+                      (VR::FlatFirstPerson() && VR::GetDisplayMode() == VR::DisplayMode::Screen);
     if (flat && !g_cinematic_flat) {
         g_flat_handoff = true;
     }
     g_cinematic_flat = flat;
+    const bool handoff = flat && g_flat_handoff && !result.active;
     if (!flat) {
         g_flat_handoff = false;
-    } else if (g_flat_handoff && !result.active) {
+    } else if (handoff) {
         // The first update the game drives again (the stores are still disabled from the last
         // driven frame).
         g_flat_handoff = false;
@@ -471,7 +555,11 @@ void PS4_SYSV_ABI CameraHook(u8* camera, u8* /*saved_ymm*/) {
             *pitch = orbit_pitch;
             *pitch_copy = orbit_pitch;
         }
-        g_fov_snap = true;
+        // A third-person launch has no first-person FOV to undo. Leave the game's
+        // initial zoom alone, but still snap back when Tab returns the camera.
+        if (!VR::FlatFirstPerson() || g_fov_override.load(std::memory_order_relaxed) > 0.0f) {
+            g_fov_snap = true;
+        }
     }
     if (result.active) {
         if (g_nops_active != result.orbit) {
@@ -504,6 +592,9 @@ void PS4_SYSV_ABI CameraHook(u8* camera, u8* /*saved_ymm*/) {
         }
         g_fov_override.store(0.0f, std::memory_order_relaxed);
         g_view_active = false;
+        if (VR::FlatFirstPerson()) {
+            FlatOrbit(camera, handoff); // Tab back to the game's third person
+        }
     }
 
     ++g_hits;
@@ -770,7 +861,14 @@ constexpr u32 HandBackFrames = 4;
 u32 g_game_frames = 0;     // rendered frames in a row with the game's camera
 bool g_handed_back = false; // handed back, not driven or flat-ticked since
 
+void RecordFlatCamera(const u8* render, u64 record);
+
 void HandBack(const u8* render, const char* why) {
+    // The game's scripted cameras can keep moving for many frames after the hand-back.
+    const bool desktop = VR::FlatFirstPerson() && render != nullptr;
+    if (desktop) {
+        RecordFlatCamera(render, 0);
+    }
     g_comfort_reset = true;
     if (g_handed_back) {
         return;
@@ -788,7 +886,9 @@ void HandBack(const u8* render, const char* why) {
         std::memcpy(&fov, render + OffsetFov, sizeof(fov));
         std::memcpy(&aspect, render + OffsetAspect, sizeof(aspect));
     }
-    VR::OnGameCamera(fov, aspect);
+    if (!desktop) {
+        VR::OnGameCamera(fov, aspect);
+    }
     LOG_INFO(Core,
              "VR camera: handed back to the game ({}): no VR orientation, FOV or eye frustum from "
              "here; render camera fov={:.1f} deg aspect={:.3f}{}",
@@ -845,6 +945,10 @@ void GameFrame(u8* render, const char* why) {
     if (g_game_frames >= HandBackFrames) {
         HandBack(render, why);
         BandFov(render);
+    } else if (VR::FlatFirstPerson() && VR::GetDisplayMode() == VR::DisplayMode::Screen) {
+        // Third person already belongs to the game. Keep fog and shadows in sync
+        // during the brief wait that protects first person from camera hitches.
+        RecordFlatCamera(render, 0);
     }
 }
 
@@ -948,7 +1052,7 @@ void PS4_SYSV_ABI RenderFinalHook(u8* render, u8*) {
 // 2026-12-14: in flat "the fog reacts to the camera ... when I walk it feels as if it is moving":
 // with no camera place the fog was drawn from his head, not from the camera behind him).
 std::unique_ptr<Xbyak::CodeGenerator> g_flat_code;
-void PS4_SYSV_ABI FlatRenderCameraHook(u8* /*field_camera*/, u8* /*saved_ymm*/, u8* render) {
+void RecordFlatCamera(const u8* render, u64 record) {
     if (render == nullptr) {
         return;
     }
@@ -959,7 +1063,9 @@ void PS4_SYSV_ABI FlatRenderCameraHook(u8* /*field_camera*/, u8* /*saved_ymm*/, 
     std::memcpy(&proj[1], render + OffsetAspect, sizeof(float));
     std::memcpy(&proj[2], render + OffsetNear, sizeof(float));
     std::memcpy(&proj[3], render + OffsetFar, sizeof(float));
-    const u64 record = VR::OnGameCamera(proj[0], proj[1]);
+    if (!record) {
+        record = VR::OnGameCamera(proj[0], proj[1]);
+    }
     if (std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2])) {
         VR::SetRecordRenderPosition(record, VR::Vec3{p[0], p[1], p[2]});
     }
@@ -970,6 +1076,17 @@ void PS4_SYSV_ABI FlatRenderCameraHook(u8* /*field_camera*/, u8* /*saved_ymm*/, 
     } else if (std::array<float, 3> hunter{}; VR::GameArea::Hunter(hunter, 500)) {
         VR::SetRecordPlayerPosition(record, VR::Vec3{hunter[0], hunter[1], hunter[2]});
     }
+}
+
+void PS4_SYSV_ABI FlatRenderCameraHook(u8* field_camera, u8* /*saved_ymm*/, u8* render) {
+    u8* manager = nullptr;
+    std::memcpy(&manager, field_camera + OffsetFieldManager, sizeof(manager));
+    u32 mode = 1;
+    if (manager != nullptr) {
+        std::memcpy(&mode, manager + OffsetManagerMode, sizeof(mode));
+    }
+    g_flat_follow = mode == 0;
+    RecordFlatCamera(render, 0);
 }
 
 void InstallFlatRenderCamera(u64 base, u64 size) {
@@ -991,6 +1108,7 @@ void InstallFlatRenderCamera(u64 base, u64 size) {
     WriteJump(render, RenderHookSig.size(), stub);
     LOG_INFO(Core, "VR flat graphics: the render camera's place and projection recorded each frame "
                    "(read only)");
+    InstallFlatOrbit(module);
 }
 
 void PS4_SYSV_ABI RenderCameraHook(u8* field_camera, u8* /*saved_ymm*/, u8* render) {
@@ -1022,6 +1140,7 @@ void PS4_SYSV_ABI RenderCameraHook(u8* field_camera, u8* /*saved_ymm*/, u8* rend
     }
     u32 mode{};
     std::memcpy(&mode, manager + OffsetManagerMode, sizeof(mode));
+    g_flat_follow = mode == 0;
     // Never written by us: the presenter crops each eye out of the image with it.
     float aspect{};
     std::memcpy(&aspect, render + OffsetAspect, sizeof(aspect));
@@ -1107,7 +1226,13 @@ void PS4_SYSV_ABI RenderCameraHook(u8* field_camera, u8* /*saved_ymm*/, u8* rend
     }
     if (!result.active) {
         g_comfort_reset = true; // cinematic flat mode, virtual screen, VR off
-        BandFov(render);        // the game's camera on the virtual screen
+        if (VR::FlatFirstPerson()) {
+            // OnCameraTick already opened this frame. Keep the actual orbit camera's position
+            // and projection for fog and shadows without making a second record.
+            RecordFlatCamera(render, result.record_id);
+        } else {
+            BandFov(render); // the game's camera on the virtual screen
+        }
         grab_position.Reset();
         throw_camera.Reset();
         BodyRenderTick(nullptr, nullptr, false);

@@ -247,6 +247,10 @@ inline std::array<float,2> RemapScreenPoint(float u, float v, const Transform& t
 // A pixel rectangle [x0, x1) x [y0, y1) of a width x height image on the flat game's screen, where
 // one eye sees it: the corners as RemapScreenPoint, widened by `parallax` pixels on the side the
 // eye's shift moves near things to (the left eye: right). Rounded outward, clamped to the image.
+// An edge on the image's own edge stays there: what the rectangle covers goes on past the flat
+// screen, where this eye may see further. (A whole image stays whole: until 2026-12-27 a copy of
+// all of it lost the strips outside the flat screen's place in each eye, the haze's grab at the
+// view's edges and, on bodies with fresh blood, the edges of their blood texture: rainbow colours.)
 inline std::array<std::uint32_t,4> RemapScreenRect(const std::array<std::uint32_t,4>& r,
                                                   std::uint32_t width, std::uint32_t height,
                                                   const Transform& t, bool left_eye, float parallax) {
@@ -254,8 +258,10 @@ inline std::array<std::uint32_t,4> RemapScreenRect(const std::array<std::uint32_
     const auto a = RemapScreenPoint(float(r[0])/w, float(r[1])/h, t);
     const auto b = RemapScreenPoint(float(r[2])/w, float(r[3])/h, t);
     const auto edge = [](float v, float hi) { return std::uint32_t(std::clamp(v, 0.f, hi)); };
-    return {edge(std::floor(a[0]*w - (left_eye ? 0.f : parallax)), w), edge(std::floor(a[1]*h), h),
-            edge(std::ceil(b[0]*w + (left_eye ? parallax : 0.f)), w), edge(std::ceil(b[1]*h), h)};
+    return {r[0] == 0 ? 0u : edge(std::floor(a[0]*w - (left_eye ? 0.f : parallax)), w),
+            r[1] == 0 ? 0u : edge(std::floor(a[1]*h), h),
+            r[2] == width ? width : edge(std::ceil(b[0]*w + (left_eye ? parallax : 0.f)), w),
+            r[3] == height ? height : edge(std::ceil(b[1]*h), h)};
 }
 // FAST_GPU_LIGHT_EYE. The deferred point and spot lights: fragment programs over the light
 // rectangles (LightRectangleShader) with two buffers, the light208 camera (RecognizeLighting's

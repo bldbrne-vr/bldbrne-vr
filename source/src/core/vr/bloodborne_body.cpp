@@ -135,6 +135,8 @@
 
 namespace VR::Bloodborne {
 
+static void FlatPoseTick(const u8* chr, const VR::Body::ChrFrame& at);
+
 namespace {
 
 namespace B = VR::Body;
@@ -4577,14 +4579,21 @@ void MainPoseWritten(u8* chr) {
     s.frame = {};
     if (ReadWorld(chr, rows)) {
         B::ChrFrameFromRows(rows, s.frame);
+        // The game owns the pose in third person. Reuse its validated frame for the fog wake.
+        if (s.frame.valid && VR::FlatFirstPerson() && VR::GetDisplayMode() == VR::DisplayMode::Screen) {
+            FlatPoseTick(chr, s.frame);
+        }
         // W as it is drawn: the game applies the heading in his physics module (the facing's turn,
         // the game's own) to W after this copy, so the arms are placed in that frame (MockXR
         // 2026-10-18: that heading is W's at render to 0.000 deg over every turning frame; W read
         // here was up to 5 deg behind: the hands carried into each turn, then settling).
         float phys = 0.0f;
         if (s.frame.valid && PhysicsYawNow(phys)) {
-            const float d = std::remainder(phys - B::ChrYaw(s.frame), 2.0f * 3.14159265f);
-            if (std::abs(d) > 1e-5f && std::abs(d) < 0.6f) {
+            const float world = B::ChrYaw(s.frame);
+            const float d = std::remainder(phys - world, 2.0f * 3.14159265f);
+            if (std::abs(d) > 1e-5f &&
+                (std::abs(d) < 0.6f || (VR::FlatFirstPerson() &&
+                                        MatchesFlatIdleTurn(chr, now, world, phys)))) {
                 const float c = std::cos(d), sn = std::sin(d);
                 std::array<float, 12> turned = rows;
                 for (int k = 0; k < 3; ++k) {
@@ -8135,14 +8144,16 @@ void BodyRenderTick(const VR::CameraOverride* result, const float* position, boo
                      result->aer ? 1 : 0);
         }
     } else if (chr != nullptr) {
-        // A frame without the first-person camera (a cutscene, the aim camera, the virtual screen,
-        // flat play): the map he stands in and the fog it was loaded with all the same (the
-        // 2026-11-21 review: the Fog row switched there, then a travel, left the new area's fog
-        // undrawn until the first-person camera came back). Not the lamps' walls or the banks'
-        // floors: those measure round his place, the active camera's work.
+        // Keep the map and its fog current even when the game owns the camera. A flat
+        // third-person game still needs the nearby lamp walls and mist ground measurements.
         VR::GameArea::Publish(Read<u32>(chr + VR::GameArea::PlayerMapOffset));
         StrangeMoonTick();
-        FogStateFrame();
+        if (w_ok && VR::FlatFirstPerson() && VR::GetDisplayMode() == VR::DisplayMode::Screen) {
+            VR::GameArea::PublishHunter(frame.t.x, frame.t.y, frame.t.z);
+            FogLampReachTick(frame.t.x, frame.t.y, frame.t.z);
+        } else {
+            FogStateFrame();
+        }
     }
     if (!anchor.valid) throw_rig.Reset();
     B::PublishAnchor(anchor);

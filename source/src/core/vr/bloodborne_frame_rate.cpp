@@ -782,6 +782,10 @@ float GameStepSeconds() {
     return g_step_seconds.load(std::memory_order_relaxed);
 }
 
+u64 GameStepNumber() {
+    return g_frames.load(std::memory_order_relaxed);
+}
+
 int GameFrameRate() {
     return g_rate.load(std::memory_order_relaxed);
 }

@@ -34,6 +34,8 @@ set(SHADER_FILES
     vr_dlss_focus_crop.comp
     vr_eye_taa.comp
     vr_eye_upscale.comp
+    vr_gore.frag
+    vr_gore.vert
     vr_inframe.frag
     vr_inframe.vert
     vr_late_classify.comp
@@ -81,6 +83,9 @@ foreach(FILENAME IN ITEMS ${SHADER_FILES})
     endif()
     if(FILENAME STREQUAL "vr_eye_upscale.comp" OR FILENAME STREQUAL "post_process.frag")
         list(APPEND COLOR_DEPENDENCY ${CMAKE_CURRENT_SOURCE_DIR}/vr_kos_ritual.glsl)
+    endif()
+    if(FILENAME STREQUAL "vr_gore.frag")
+        list(APPEND COLOR_DEPENDENCY ${CMAKE_CURRENT_SOURCE_DIR}/vr_flesh.glsl)
     endif()
     if(FILENAME STREQUAL "vr_overlay.frag" OR FILENAME STREQUAL "vr_eye_upscale.comp")
         list(APPEND COLOR_DEPENDENCY ${CMAKE_CURRENT_SOURCE_DIR}/vr_status_veins.glsl)

@@ -207,6 +207,16 @@ struct Item {
     // Radius <= 0 keeps legacy behavior. Holsters use this to skip wholly off-screen groups
     // before texture/probe/depth work; visible geometry and materials are unchanged.
     std::array<float, 4> cull_sphere{};
+    // Producer::Sever, a model in the game's scene pass (renderer_vulkan/vr_gore_scene.h): the
+    // wound's flesh (else the enemy's own skin and clothes), and the seconds since its cut.
+    bool flesh{false};
+    bool stump{false}; // on the body the piece came off
+    std::uint8_t bend{0}; // the first of its bones in the frame's Bends (a model with skin)
+    float age{0.0f};
+    float opacity{1.0f}; // its body's: a boss's cut parts dissolve with it (a dither)
+    // Where the body it came off stands (world): it is lit as that character is (vr_gore_light.h).
+    // Not finite: not known.
+    std::array<float, 3> body{NAN, NAN, NAN};
 };
 
 // Negative bolt width identifies the small arcs attached to the charged tool;
@@ -348,6 +358,8 @@ struct ItemList {
     float world_storm{};  // Tonitrus' strike: lightning's flash over the world (0..1; no gray)
     Producer producer{Producer::Quick};
     Probe probe{};
+    // Producer::Sever: world <- this view, 3 rows of 4 [R | t].
+    std::array<float, 12> world_view{};
 
     // Appends (false when full).
     bool Add(const Item& item) {
@@ -625,6 +637,19 @@ bool Take(std::uint64_t record, RenderList& out);
 // GPU thread: a depth probe's answer; any thread: the newest one.
 void PublishProbe(const ProbeResult& result);
 bool LatestProbe(ProbeResult& out);
+// GPU thread: the severed pieces' list of `record`, left where it is (the game's scene pass draws
+// them before the frame's own items are taken); false: none.
+bool PeekSever(std::uint64_t record, List& out);
+// How the bones a stump's own skin hangs on have turned since its cut: 3 rows of 4 [R | t] each,
+// in the model's own space. A list of its own (few frames have any): one a camera record.
+struct Bends {
+    static constexpr std::uint32_t Max = 128;
+    std::uint64_t record{0};
+    std::uint32_t count{0};
+    std::array<std::array<float, 12>, Max> rows{};
+};
+void SubmitBends(const Bends& bends);
+bool PeekBends(std::uint64_t record, Bends& out); // GPU thread; false: none
 // GPU thread: a list of `record` is waiting (cheap; a frame without one skips the target tracking).
 bool Has(std::uint64_t record);
 // GPU thread: the Tonitrus flash `record`'s quick list asks for (List::world_storm; 0: none), read

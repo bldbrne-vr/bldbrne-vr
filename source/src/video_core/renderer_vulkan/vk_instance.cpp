@@ -13,6 +13,7 @@
 #include "common/debug.h"
 #include "common/types.h"
 #include "core/vr/desktop_mirror.h"
+#include "core/vr/vulkan_device_uuid.h"
 #include "core/vr/vr_session.h"
 #include "imgui/renderer/imgui_core.h"
 #include "sdl_window.h"
@@ -26,6 +27,7 @@
 #include "video_core/renderer_vulkan/vr_dlss_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vr_foveation.h"
+#include "video_core/renderer_vulkan/vr_fsr41_features.h"
 #include "video_core/renderer_vulkan/vr_xr_queue_policy.h"
 
 #include <vk_mem_alloc.h>
@@ -276,6 +278,13 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceVulkan12Properties, vk::PhysicalDeviceVulkan13Properties,
         vk::PhysicalDevicePushDescriptorPropertiesKHR>();
     vk11_props = properties_chain.get<vk::PhysicalDeviceVulkan11Properties>();
+#ifdef _WIN32
+    // Reuse the renderer's device ID to verify the scan, including with older benchmark DLLs.
+    if (Common::Log::BenchmarkEnabled()) {
+        const VkPhysicalDeviceVulkan11Properties& properties11 = vk11_props;
+        LOG_BENCHMARK_INFO(Render_Vulkan, "GPU_UUID: {}", VR::VulkanDeviceUuid(properties11.deviceUUID));
+    }
+#endif
     if (vk11_props.deviceLUIDValid) {
         std::array<u8, 8> luid{};
         std::copy_n(vk11_props.deviceLUID.begin(), luid.size(), luid.begin());
@@ -652,6 +661,14 @@ bool Instance::CreateDevice() {
     // (In the headset only, as DLSS above: the flat screen has no upscaler.)
     const bool fsr41 =
         VR::HasHeadset() && VR::Graphics::Accepted().upscaler == VR::Graphics::Upscaler::Fsr41;
+    const auto vk11_features = feature_chain.get<vk::PhysicalDeviceVulkan11Features>();
+    vk12_features = feature_chain.get<vk::PhysicalDeviceVulkan12Features>();
+#ifdef _WIN32
+    const auto fsr_core =
+        ChooseFsr41Features(fsr41, properties.vendorID, vk11_features, vk12_features);
+#else
+    constexpr Fsr41Features fsr_core{};
+#endif
     const auto available = [&](std::string_view extension) {
         return std::ranges::find(available_extensions, extension) != available_extensions.end();
     };
@@ -670,7 +687,7 @@ bool Instance::CreateDevice() {
         add_once(VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME);
         if (available(VK_AMD_BUFFER_MARKER_EXTENSION_NAME))
             add_once(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
-        if (available(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) {
+        if (fsr_core.allow_matrix && available(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) {
             fsr41_matrix = physical_device.getFeatures2<vk::PhysicalDeviceFeatures2,
                 vk::PhysicalDeviceCooperativeMatrixFeaturesKHR>()
                 .get<vk::PhysicalDeviceCooperativeMatrixFeaturesKHR>();
@@ -703,8 +720,6 @@ bool Instance::CreateDevice() {
     }
     fsr41_matrix.pNext = fsr41_float8.pNext = fsr41_coherent.pNext = nullptr;
 
-    const auto vk11_features = feature_chain.get<vk::PhysicalDeviceVulkan11Features>();
-    vk12_features = feature_chain.get<vk::PhysicalDeviceVulkan12Features>();
     vk13_features = feature_chain.get<vk::PhysicalDeviceVulkan13Features>();
     static_assert(Shader::UniformConstants::MaxBindings == Shader::NUM_BUFFERS);
     const auto& limits = properties.limits;
@@ -784,6 +799,8 @@ bool Instance::CreateDevice() {
             .multiview = (std::getenv("VR_FOREGROUND_PROBE") || NativeStereo::Enabled()) && vk11_features.multiview,
             .multiviewGeometryShader = NativeStereo::Enabled() && vk11_features.multiviewGeometryShader,
             .multiviewTessellationShader = NativeStereo::Enabled() && vk11_features.multiviewTessellationShader,
+            .variablePointersStorageBuffer = fsr_core.storage_pointers,
+            .variablePointers = fsr_core.variable_pointers,
             .shaderDrawParameters = vk11_features.shaderDrawParameters,
         },
         vk::PhysicalDeviceVulkan12Features{
@@ -813,6 +830,8 @@ bool Instance::CreateDevice() {
             .hostQueryReset = vk12_features.hostQueryReset,
             .timelineSemaphore = vk12_features.timelineSemaphore,
             .bufferDeviceAddress = vk12_features.bufferDeviceAddress,
+            .vulkanMemoryModel = fsr_core.memory_model,
+            .vulkanMemoryModelDeviceScope = fsr_core.device_scope,
             .shaderOutputLayer = vk12_features.shaderOutputLayer,
         },
         vk::PhysicalDeviceVulkan13Features{

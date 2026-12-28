@@ -391,13 +391,14 @@ void GameControllers::TryOpenSDLControllers() {
                 controllers[i]->DisconnectController();
                 controllers[i]->user_id = -1;
                 slot_taken[i] = false;
-                if (i == 0 && VR::IsEnabled()) {
+                if (i == 0 && (VR::IsEnabled() || VR::FlatScreen())) {
                     // VR controllers and the keyboard feed slot 0: keep it connected.
                     if (auto u = UserManagement.GetUserByPlayerIndex(1)) {
                         controllers[0]->user_id = u->user_id;
                         controllers[0]->ConnectController(nullptr);
                     }
                 }
+                if (VR::FlatScreen()) Input::FlatPadDisconnected(static_cast<u8>(i));
             }
         }
     }

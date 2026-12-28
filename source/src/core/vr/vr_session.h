@@ -1519,12 +1519,14 @@ struct Settings {
     // --flat-graphics only (vr.ini flat_fps, default 120; the user, 2026-12-08: "the 16:9 session
     // should run at 120fps"): the most frames a second on the flat screen (30..480).
     int flat_fps{120};
-    // --flat-first-person only: the field of view across, in degrees (vr.ini flat_fp_fov), how fast
+    // Flat first-person view: the field of view across, in degrees (vr.ini flat_fp_fov), how fast
     // the right stick turns at full push (degrees a second; up and down take FlatLook::PitchShare
     // of it), and up / down swapped.
     float flat_fp_fov{90.0f};
     float flat_fp_turn_deg_per_s{200.0f};
     bool flat_fp_invert{false};
+    float flat_mouse_speed{1.f};
+    bool flat_mouse_invert{};
     // The flat screen's small FPS counter at the start (vr.ini flat_fps_counter; the user,
     // 2026-12-13: "a tiny fps counter for flat"): the emulator's own (F10 shows or hides it).
     bool flat_fps_counter{false};
@@ -1755,12 +1757,10 @@ void SetFlatGraphics(bool on);
 [[nodiscard]] bool GraphicsOn();
 // --flat-graphics, third or first person: the picture is a 16:9 screen's.
 [[nodiscard]] bool FlatScreen();
-// ... in first person (--flat-first-person; the user, 2026-12-24: "flat / first person / gamepad",
-// "can't we just reuse stuff from there?"): the headset's first person without a headset. The
-// session counts as VR (IsEnabled()): its camera, body, facing and scene rules run as in gamepad
-// first person, for one view, with a head that stays still and looks up and down with the right
-// stick (FlatLook). Set before LoadSettings.
-void SetFlatFirstPerson();
+// Both launcher views install the same single-view camera and body hooks before LoadSettings.
+// FlatFirstPerson() means the session supports first person, even while Tab leaves the
+// camera to the game (DisplayMode::Screen). No headset or motion controls are involved.
+void SetFlatCamera(DisplayMode initial);
 [[nodiscard]] bool FlatFirstPerson();
 // A real headset: IsEnabled() and no flat screen. What needs its eyes, controllers or presenter
 // asks this.

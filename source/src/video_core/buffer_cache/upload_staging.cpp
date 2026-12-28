@@ -144,7 +144,8 @@ UploadStagingPool::Allocation UploadStagingPool::Request(u64 size, u64 alignment
             &block.state};
 }
 
-void UploadStagingPool::TickFrame() {
+bool UploadStagingPool::TickFrame() {
+    const auto previous = allocated_bytes;
     ++frame;
     const u64 tick = scheduler.CurrentTick();
     // Retain the working set across loads; trim at most one retired allocation
@@ -166,6 +167,7 @@ void UploadStagingPool::TickFrame() {
                  requests, upload_bytes >> 20, allocations, blocks.size(), allocated_bytes >> 20,
                  peak_bytes >> 20);
     }
+    return allocated_bytes != previous;
 }
 
 } // namespace VideoCore

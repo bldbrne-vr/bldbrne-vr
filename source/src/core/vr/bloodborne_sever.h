@@ -98,8 +98,9 @@ float SeverRoll();
 // The final-damage detour, a lethal hit Decide said severs: the enemy's pose copied and
 // queued. `heavy`: too heavy to cut in half (sever_policy.h MaxHalfKg): a torso blow takes the
 // head or the nearest limb instead. A projectile keeps the wound and splash with no melee
-// hit-stop or hand feedback. False (logged) when it cannot be read or the queue is full.
-bool SeverKill(const u8* target, const VR::Sever::Site& site, const std::array<float, 3>& contact,
+// hit-stop or hand feedback. False (logged) when this enemy never loses what was struck
+// (sever_parts.h), it cannot be read or the queue is full.
+bool SeverKill(const u8* target, const VR::Sever::Site& struck, const std::array<float, 3>& contact,
                const MeleeHitInfo& info, bool heavy, bool projectile = false);
 
 } // namespace VR::Bloodborne

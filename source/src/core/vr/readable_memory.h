@@ -9,9 +9,10 @@
 // Whether memory reached through a game structure can be read, asked before it is read: a stale
 // or odd pointer that passes Hook::Plausible (in range, aligned) may still point at nothing, and
 // reading it would end the game. For reads on a rare path (a cut's pose at its killing blow), never
-// per frame: each region not yet seen costs one system query (about a microsecond); the last few
-// found are remembered, so a skeleton's arrays and its names cost one or two. One object per read
-// (what it remembers is only as fresh as that read); one thread.
+// per frame: each page not yet seen costs one system query (about a microsecond); the last ones
+// found are remembered. One object per read (what it remembers is only as fresh as that read); one
+// thread. Never the whole region: Windows walks every page of it to say where it ends, 12 ms for a
+// gigabyte of the game's memory (2026-12-27: 1 to 7 ms on the game's thread at every cut).
 namespace VR {
 
 class ReadableMemory {
@@ -26,13 +27,15 @@ public:
     struct Region {
         std::uintptr_t lo{0}, hi{0}; // [lo, hi); empty: none
     };
-    // The readable region holding `at` right now (committed, readable, not a guard page), or none.
+    // What is readable round `at` right now (committed, readable, not a guard page), or none: its
+    // page, when that is in memory; else its region.
     // On hosts other than Windows and Linux: all of it (the reads stay as Hook::Plausible allows).
     static Region At(std::uintptr_t at);
 
 private:
-    static constexpr std::size_t Known = 8;
-    static constexpr int MaxRegions = 8; // one read across more than these: not read
+    static constexpr std::size_t Known = 16;
+    static constexpr int MaxRegions = 40; // one read across more than these: not read (a pose of
+                                          // the most bones is 26 pages)
     std::array<Region, Known> known_{};
     std::size_t next_{0};
 };

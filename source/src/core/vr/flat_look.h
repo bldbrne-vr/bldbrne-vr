@@ -46,8 +46,25 @@ inline constexpr std::array<std::pair<std::string_view, std::string_view>, 16> F
     {"cinematic_ladder_skip", "0"},
 }};
 
+// Both flat cameras share the original gameplay rules. Leave the headset's
+// configured assists in vr.ini untouched, regardless of the starting view.
+inline constexpr std::array<std::pair<std::string_view, std::string_view>, 11> GameplayRules{{
+    {"player_hp_bonus_pct", "0"},
+    {"offhand_damage_pct", "0"},
+    {"outgoing_damage_pct", "0"},
+    {"gun_headshot_multiplier", "1"},
+    {"dodge_iframes_extra", "0"},
+    {"dodge_steer_deg", "0"},
+    {"stagger_shorten_ms", "0"},
+    {"status_drain_pct", "0"},
+    {"pickup_reach", "1"},
+    {"pickup_instant", "0"},
+    {"vr_interactions", "0"},
+}};
+
 [[nodiscard]] inline bool IsForced(std::string_view key) {
-    return std::ranges::any_of(Forced, [key](const auto& forced) { return forced.first == key; });
+    const auto matches = [key](const auto& forced) { return forced.first == key; };
+    return std::ranges::any_of(Forced, matches) || std::ranges::any_of(GameplayRules, matches);
 }
 
 inline constexpr float DeadZone = 0.14f;  // of the stick's throw, round its middle
@@ -103,14 +120,47 @@ public:
     static constexpr float HoldS = 0.3f, TapS = 0.08f, TurnS = 0.22f, PauseS = 0.5f;
     static constexpr int TapReads = 2;
 
+    // A quick round trip through third person must not resume a half-finished turn
+    // or deliver a delayed lock-on tap. The next camera tick decides who owns R3.
+    void ChangeView(bool first_person) {
+        std::scoped_lock lock{mutex};
+        in_first_person = first_person;
+        // The current press stays hidden until release or a fresh edge. A menu's
+        // capture (blocked) still requires a pad read with the button released.
+        cancelled_press |= pressed_at != 0 || spent;
+        CancelInput();
+        spent = false;
+        allowed = false;
+        done = 1.0f;
+        paused = 0.0f;
+    }
+
+    // Focus loss, mouse release or binding reload. Only a falling edge caused
+    // by removing desktop inputs cancels a gesture. A held gamepad still owns R3.
+    void DesktopRelease(bool was_down, bool still_down) {
+        if (!was_down || still_down) return;
+        std::scoped_lock lock{mutex};
+        CancelInput();
+        spent = false;
+        // A pad poll may already have copied the old, down state.
+        cancelled_press = true;
+    }
+
+    // A fresh R3 edge can arrive before the first poll after Tab or focus loss.
+    void NewPress() {
+        std::scoped_lock lock{mutex};
+        cancelled_press = false;
+    }
+
     /// The pad's side: whether the game sees R3 in this read.
     bool Filter(bool down, std::int64_t now_ns, bool captured = false) {
         std::scoped_lock lock{mutex};
         // A page can take and return the pad between camera ticks. Keep its press hidden
         // through release, even if the game owns the camera when the page closes.
-        if (captured || blocked) {
+        if (captured || blocked || cancelled_press) {
             CancelInput();
-            blocked = down;
+            blocked = (captured || blocked) && down;
+            cancelled_press &= down;
             spent = false;
             return false;
         }
@@ -147,6 +197,8 @@ public:
     /// The camera's side, once a frame: how much of the turn this frame takes (radians).
     float Step(bool may_turn, float dt, std::int64_t now_ns = 0) {
         std::scoped_lock lock{mutex};
+        // The camera may have sampled the old view just before Tab handed R3 back.
+        if (!in_first_person) return 0.0f;
         if (stepped_at != 0 && Seconds(now_ns - stepped_at) > PauseS) {
             CancelInput(); // the game had the camera meanwhile
             done = 1.0f;
@@ -189,7 +241,8 @@ private:
         return t * t * (3.0f - 2.0f * t);
     }
     std::mutex mutex;
-    bool allowed{}, spent{}, asked{}, blocked{};
+    bool in_first_person{true};
+    bool allowed{}, spent{}, asked{}, blocked{}, cancelled_press{};
     std::int64_t pressed_at{}, tap_until{}, stepped_at{};
     int tap_reads{};
     float done{1.0f}, paused{};

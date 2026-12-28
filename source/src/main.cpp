@@ -104,8 +104,11 @@ int main(int argc, char* argv[]) {
     app.add_flag("--flat-graphics", flatGraphics,
                  "The flat screen with the VR build's lighting, shadows and fog (vr.ini is read)");
     bool flatFirstPerson = false;
-    app.add_flag("--flat-first-person", flatFirstPerson,
-                 "With --flat-graphics: first person with a gamepad, the headset's without one");
+    bool flatThirdPerson = false;
+    auto* firstView = app.add_flag("--flat-first-person", flatFirstPerson,
+                                   "With --flat-graphics: start in first person, Tab switches views");
+    app.add_flag("--flat-third-person", flatThirdPerson,
+                 "With --flat-graphics: start in third person, Tab switches views")->excludes(firstView);
 
     app.add_option("--override-root", overrideRoot)->check(CLI::ExistingDirectory);
 
@@ -165,8 +168,15 @@ int main(int argc, char* argv[]) {
         nlohmann::json report{{"schema", 1}, {"benchmark_telemetry", 1}, {"name", info.name},
             {"width", info.width}, {"height", info.height},
             {"max_width", info.max_width}, {"max_height", info.max_height}, {"refresh_hz",info.refresh_hz}};
-#ifdef __linux__
         if (!info.gpu_uuid.empty()) report["gpu_uuid"] = info.gpu_uuid;
+#ifdef _WIN32
+        if (!info.gpu_name.empty()) {
+            report["gpu"] = {{"name", info.gpu_name}, {"vendor", info.gpu_vendor},
+                             {"device", info.gpu_device}, {"driver", info.gpu_driver},
+                             {"vram", info.gpu_vram}, {"integrated", info.gpu_integrated},
+                             {"discrete_available", info.discrete_available},
+                             {"multiview_limited", info.multiview_limited}};
+        }
 #endif
         std::ofstream out(std::filesystem::u8path(benchmark_headset), std::ios::binary);
         out << report.dump(2);
@@ -258,8 +268,10 @@ int main(int argc, char* argv[]) {
     }
     if (flatGraphics && !openXr && !vrSim) {
         VR::SetFlatGraphics(true); // before the settings: its defaults differ (shadows High)
-        if (flatFirstPerson)
-            VR::SetFlatFirstPerson();
+        // Plain --flat-graphics keeps the original read-only camera path.
+        if (flatFirstPerson || flatThirdPerson) {
+            VR::SetFlatCamera(flatFirstPerson ? VR::DisplayMode::Auto : VR::DisplayMode::Screen);
+        }
         VR::LoadSettings();
         Shader::Optimization::FogGrid::flat_large.store(VR::FlatFineFog());
         Shader::Optimization::LightShadow::SceneMaps::flat_mask.store(true); // (the flat mask)

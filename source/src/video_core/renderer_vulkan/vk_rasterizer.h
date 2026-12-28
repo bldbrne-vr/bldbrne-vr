@@ -34,6 +34,7 @@
 #include "video_core/renderer_vulkan/vk_recorder.h"
 #include "video_core/renderer_vulkan/vr_body_maps.h"
 #include "video_core/renderer_vulkan/vr_depth_pyramid.h"
+#include "video_core/renderer_vulkan/vr_lamp_maps.h"
 #include "video_core/renderer_vulkan/vr_shadow_edges.h"
 #include "video_core/renderer_vulkan/vr_fog_grid.h"
 #include "video_core/texture_cache/download_log.h"
@@ -49,6 +50,11 @@ class MemoryManager;
 
 namespace Shader::Optimization::FogLight {
 class ListView;
+}
+
+namespace VR::InFrame {
+template <std::size_t Capacity>
+struct ItemList; // (RenderList: ItemList<MaxRenderItems>)
 }
 
 namespace Vulkan {
@@ -1074,9 +1080,7 @@ private:
     /// game-shadowed lamp shader of ours reads as lit (Info::VrLightShadow::game_shadowed).
     bool GameLampMapSkipped();
     void NoteGameLampMap(VAddr address);
-    std::mutex vr_lamp_maps_mutex;
-    std::vector<VAddr> vr_lamp_maps;        // (a handful: the game's pool of cube maps)
-    std::atomic<u32> vr_lamp_map_count{};
+    LampMaps vr_lamp_maps;
     // FAST_GPU_PASS_PROFILE_DRAWS: this frame's lamp draws so far, by shader.
     u64 lamp_draw_frame{~0ull};
     std::unordered_map<u64, u32> lamp_draw_seen;
@@ -1269,6 +1273,15 @@ private:
     // of X, after it (VrDibrCaptureAtMarker).
     bool VrInjectInFrame(bool upscaled = false);
     void VrDibrCaptureAtMarker();
+    // Severed pieces in the game's own scene pass, under its lights (vr_gore_scene.h,
+    // vk_rasterizer_gore.cpp): after a character's draw into the scene's G-buffer.
+    void VrGoreAfterDraw(const GraphicsPipeline* pipeline, const RenderState& state);
+    void VrGoreEndFrame();
+    void VrGoreSceneExtent(vk::Extent2D extent);
+    // The pieces that pass drew this frame, out of the frame's items.
+    void VrGoreStrip(VR::InFrame::ItemList<192>& list);
+    // The camera update our own things of this frame are drawn with, in either pass.
+    VR::CameraRecord VrItemRecord() const;
     // UI layer: arming at the composite, the per-draw decision and the K/W passes.
     void VrUiArm(s32 mode);
     bool VrUiPrepare(const GraphicsPipeline* pipeline, const RenderState& state);
@@ -1779,6 +1792,16 @@ private:
         std::array<u32, 6> offsets{}; // the update used minus the first draw's: <=-3 .. +2
         u32 ambiguous{};
     } vr_camera_match{};
+    // (vr_gore_on: this frame a weapon that cuts is held or pieces are about; else nothing of it
+    // runs.)
+    struct VrGore;
+    struct VrGoreFree {
+        void operator()(VrGore* gore) const;
+    };
+    std::unique_ptr<VrGore, VrGoreFree> vr_gore;
+    bool vr_gore_on{};
+    // The draws it looks at: into the scene's G-buffer, six targets (no shadow map's, no effect's).
+    static bool VrGorePass(const GraphicsPipeline& pipeline);
     std::unique_ptr<VrInFrame> vr_inframe; // created at the first composite in VR
     std::unique_ptr<VrInFrame> vr_inframe_right; // native eye has its own depth and lighting probe
     // vr.ini aa_mode (vk_rasterizer_vr_aa.cpp): what VrFilterDraw decided for the current draw,

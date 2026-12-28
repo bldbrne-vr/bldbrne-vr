@@ -24,6 +24,7 @@
 #include "video_core/native_stereo/native_stereo.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -1079,6 +1080,7 @@ void Presenter::RecordVrUiEyes(vk::CommandBuffer cmdbuf, Frame& frame, vk::Exten
         VrUiLayer::SceneRef scene{};
         if (info.scene_in_warp) {
             const auto warp_scene = vr_warp->Scene();
+            scene.image = warp_scene.image;
             scene.decoded = warp_scene.decoded;
             scene.sampled = warp_scene.raw;
             scene.extent = warp_scene.extent;
@@ -1095,7 +1097,8 @@ void Presenter::RecordVrUiEyes(vk::CommandBuffer cmdbuf, Frame& frame, vk::Exten
                 .levelCount = 1,
                 .layerCount = 1,
             };
-            const vk::ImageMemoryBarrier2 to_attachment{
+            std::array<vk::ImageMemoryBarrier2, 2> before{};
+            before[0] = vk::ImageMemoryBarrier2{
                 .srcStageMask = vk::PipelineStageFlagBits2::eAllTransfer,
                 .srcAccessMask = vk::AccessFlagBits2::eNone,
                 .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
@@ -1105,9 +1108,31 @@ void Presenter::RecordVrUiEyes(vk::CommandBuffer cmdbuf, Frame& frame, vk::Exten
                 .image = eye.image,
                 .subresourceRange = range,
             };
+            vk::PipelineStageFlags2 finished = vk::PipelineStageFlagBits2::eColorAttachmentOutput;
+            if (info.scene_in_warp) {
+                // CopyInto normally feeds a compute warp. This fallback samples the copy in a
+                // fragment shader, with or without an intervening UI veil compute write.
+                before[1] = vk::ImageMemoryBarrier2{
+                    .srcStageMask = vk::PipelineStageFlagBits2::eAllTransfer |
+                                    vk::PipelineStageFlagBits2::eComputeShader,
+                    .srcAccessMask = vk::AccessFlagBits2::eTransferWrite |
+                                     vk::AccessFlagBits2::eShaderStorageWrite,
+                    .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
+                    .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead,
+                    .oldLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                    .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .image = scene.image,
+                    .subresourceRange = range,
+                };
+                // Order the fragment read before a later copy reuses this slot. A read
+                // followed by a write only needs the post-pass execution dependency.
+                finished |= vk::PipelineStageFlagBits2::eFragmentShader;
+            }
             cmdbuf.pipelineBarrier2(vk::DependencyInfo{
-                .imageMemoryBarrierCount = 1,
-                .pImageMemoryBarriers = &to_attachment,
+                .imageMemoryBarrierCount = info.scene_in_warp ? 2u : 1u,
+                .pImageMemoryBarriers = before.data(),
             });
             Frame target{};
             target.width = frame.width;
@@ -1119,7 +1144,7 @@ void Presenter::RecordVrUiEyes(vk::CommandBuffer cmdbuf, Frame& frame, vk::Exten
             pp_pass.Render(cmdbuf, input, game_size, target, scene_settings);
             // The pass leaves its target in eGeneral (PostProcessingPass::Render's post barrier).
             const vk::ImageMemoryBarrier2 to_read{
-                .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                .srcStageMask = finished,
                 .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
                 .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
                 .dstAccessMask =

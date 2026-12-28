@@ -387,6 +387,9 @@ ModelTexture::Format TpfFormat(u8 format, u32& block_bytes) {
     case 109:
         block_bytes = 8;
         return ModelTexture::Format::Bc1;
+    case 103:
+        block_bytes = 8;
+        return ModelTexture::Format::Bc4;
     case 5:
     case 23:
     case 33:

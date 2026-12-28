@@ -202,6 +202,53 @@ static bool TakeList(std::uint64_t record, ItemList<Capacity>& out) {
 bool Take(std::uint64_t record, List& out) { return TakeList(record, out); }
 bool Take(std::uint64_t record, RenderList& out) { return TakeList(record, out); }
 
+namespace {
+std::mutex g_bends_mutex;
+std::array<Bends, 16> g_bends{};
+std::size_t g_bends_next{0};
+} // Anonymous namespace
+
+void SubmitBends(const Bends& bends) {
+    std::scoped_lock lock{g_bends_mutex};
+    Bends& slot = g_bends[g_bends_next];
+    g_bends_next = (g_bends_next + 1) % g_bends.size();
+    slot.record = bends.record;
+    slot.count = std::min(bends.count, Bends::Max);
+    std::copy_n(bends.rows.begin(), slot.count, slot.rows.begin());
+}
+
+bool PeekBends(std::uint64_t record, Bends& out) {
+    std::scoped_lock lock{g_bends_mutex};
+    for (const Bends& b : g_bends) {
+        if (b.record == record && b.count != 0) {
+            out.record = b.record;
+            out.count = b.count;
+            std::copy_n(b.rows.begin(), b.count, out.rows.begin());
+            return true;
+        }
+    }
+    out.count = 0;
+    return false;
+}
+
+bool PeekSever(std::uint64_t record, List& out) {
+    auto& r = R();
+    if (record == 0) {
+        return false;
+    }
+    std::scoped_lock lock{r.mutex};
+    for (const auto& list : r.lists) {
+        if (list.record == record && list.producer == Producer::Sever) {
+            out.record = list.record;
+            out.count = list.count;
+            out.world_view = list.world_view;
+            std::copy_n(list.items.begin(), list.count, out.items.begin());
+            return list.count != 0;
+        }
+    }
+    return false;
+}
+
 void PublishProbe(const ProbeResult& result) {
     g_probe.Store(result);
 }

@@ -558,7 +558,7 @@ VrInFrame::~VrInFrame() {
         }
     }
     for (auto& [id, model] : models) {
-        for (Buffer* b : {&model.vertices, &model.indices, &model.animation}) {
+        for (Buffer* b : {&model.vertices, &model.indices, &model.animation, &model.skin}) {
             if (b->buffer) {
                 vmaDestroyBuffer(instance.GetAllocator(), static_cast<VkBuffer>(b->buffer),
                                  b->allocation);
@@ -1240,23 +1240,200 @@ vk::ImageView VrInFrame::IconView(const RecorderProxy& cmdbuf, u32 icon_id) {
     return v;
 }
 
+void VrInFrame::ReleaseShared(u64 key) {
+    const auto it = shared_images.find(key);
+    if (it != shared_images.end() && --it->second.users == 0) {
+        scheduler.DeferOperation([image = std::move(it->second.image),
+                                  view = std::move(it->second.view)]() mutable {
+            view.reset();
+            image.Destroy();
+        });
+        shared_images.erase(it);
+    }
+}
+
+vk::ImageView VrInFrame::SharedMap(const RecorderProxy& cmdbuf,
+                                   const VR::Assets::ModelTexture& t, bool srgb) {
+    if (t.share_key == 0 || t.levels == 0) {
+        return {};
+    }
+    if (const auto it = shared_images.find(t.share_key); it != shared_images.end()) {
+        ++it->second.users;
+        return *it->second.view;
+    }
+    using TF = VR::Assets::ModelTexture::Format;
+    const vk::Format format =
+        t.format == TF::Bc1   ? srgb ? vk::Format::eBc1RgbaSrgbBlock : vk::Format::eBc1RgbaUnormBlock
+        : t.format == TF::Bc3 ? srgb ? vk::Format::eBc3SrgbBlock : vk::Format::eBc3UnormBlock
+        : t.format == TF::Bc7 ? srgb ? vk::Format::eBc7SrgbBlock : vk::Format::eBc7UnormBlock
+        : t.format == TF::Bc4 ? vk::Format::eBc4UnormBlock
+                              : vk::Format::eUndefined;
+    if (format == vk::Format::eUndefined ||
+        !(instance.GetPhysicalDevice().getFormatProperties(format).optimalTilingFeatures &
+          vk::FormatFeatureFlagBits::eSampledImage)) {
+        return {};
+    }
+    SharedImage s;
+    s.image = VideoCore::UniqueImage(device, instance.GetAllocator());
+    if (!s.image.TryCreate(vk::ImageCreateInfo{
+            .imageType = vk::ImageType::e2D,
+            .format = format,
+            .extent = {t.width, t.height, 1},
+            .mipLevels = t.levels,
+            .arrayLayers = 1,
+            .samples = vk::SampleCountFlagBits::e1,
+            .tiling = vk::ImageTiling::eOptimal,
+            .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
+            .initialLayout = vk::ImageLayout::eUndefined,
+        })) {
+        return {};
+    }
+    const vk::ImageSubresourceRange all{vk::ImageAspectFlagBits::eColor, 0, t.levels, 0, 1};
+    auto view = device.createImageViewUnique({
+        .image = s.image,
+        .viewType = vk::ImageViewType::e2D,
+        .format = format,
+        .subresourceRange = all,
+    });
+    Buffer staging{};
+    const std::vector<u8>& bytes = t.Bytes();
+    if (view.result != vk::Result::eSuccess ||
+        !CreateBuffer(staging, bytes.size(), vk::BufferUsageFlagBits::eTransferSrc)) {
+        s.image.Destroy();
+        return {};
+    }
+    s.view = std::move(view.value);
+    s.users = 1;
+    std::memcpy(staging.mapped, bytes.data(), bytes.size());
+    vmaFlushAllocation(instance.GetAllocator(), staging.allocation, 0, VK_WHOLE_SIZE);
+    std::vector<vk::BufferImageCopy> regions;
+    for (u32 level = 0; level < t.levels; ++level) {
+        regions.push_back({
+            .bufferOffset = t.level_offset[level],
+            .imageSubresource = {vk::ImageAspectFlagBits::eColor, level, 0, 1},
+            .imageExtent = {std::max(t.width >> level, 1u), std::max(t.height >> level, 1u), 1},
+        });
+    }
+    const vk::ImageMemoryBarrier2 to_dst{
+        .srcStageMask = vk::PipelineStageFlagBits2::eNone,
+        .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+        .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .oldLayout = vk::ImageLayout::eUndefined,
+        .newLayout = vk::ImageLayout::eTransferDstOptimal,
+        .image = s.image,
+        .subresourceRange = all,
+    };
+    cmdbuf.pipelineBarrier2(
+        vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_dst});
+    cmdbuf.copyBufferToImage(staging.buffer, s.image, vk::ImageLayout::eTransferDstOptimal,
+                             regions);
+    const vk::ImageMemoryBarrier2 to_read{
+        .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+        .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
+        .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead,
+        .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+        .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+        .image = s.image,
+        .subresourceRange = all,
+    };
+    cmdbuf.pipelineBarrier2(
+        vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_read});
+    DestroyBufferLater(staging);
+    return *shared_images.emplace(t.share_key, std::move(s)).first->second.view;
+}
+
+void VrInFrame::MakePlain(const RecorderProxy& cmdbuf) {
+    plain_ready = true; // (once: a failure leaves them empty, and SceneModelOf says no)
+    const std::array<std::array<float, 4>, 3> values{{{0.5f, 0.5f, 1.0f, 1.0f},
+                                                      {0.04f, 0.04f, 0.04f, 1.0f},
+                                                      {0.3f, 0.3f, 0.3f, 1.0f}}};
+    for (std::size_t i = 0; i < plain.size(); ++i) {
+        plain[i] = VideoCore::UniqueImage(device, instance.GetAllocator());
+        if (!plain[i].TryCreate(vk::ImageCreateInfo{
+                .imageType = vk::ImageType::e2D,
+                .format = vk::Format::eR8G8B8A8Unorm,
+                .extent = {1, 1, 1},
+                .mipLevels = 1,
+                .arrayLayers = 1,
+                .samples = vk::SampleCountFlagBits::e1,
+                .tiling = vk::ImageTiling::eOptimal,
+                .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
+                .initialLayout = vk::ImageLayout::eUndefined,
+            })) {
+            return;
+        }
+        auto view = device.createImageViewUnique({
+            .image = plain[i],
+            .viewType = vk::ImageViewType::e2D,
+            .format = vk::Format::eR8G8B8A8Unorm,
+            .subresourceRange = ColorRange,
+        });
+        if (view.result != vk::Result::eSuccess) {
+            return;
+        }
+        plain_view[i] = std::move(view.value);
+        vk::ImageMemoryBarrier2 barrier{
+            .srcStageMask = vk::PipelineStageFlagBits2::eNone,
+            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .oldLayout = vk::ImageLayout::eUndefined,
+            .newLayout = vk::ImageLayout::eTransferDstOptimal,
+            .image = plain[i],
+            .subresourceRange = ColorRange,
+        };
+        cmdbuf.pipelineBarrier2(
+            vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+        cmdbuf.clearColorImage(plain[i], vk::ImageLayout::eTransferDstOptimal,
+                               vk::ClearColorValue{values[i]}, ColorRange);
+        barrier.srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
+        barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+        barrier.dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader;
+        barrier.dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead;
+        barrier.oldLayout = vk::ImageLayout::eTransferDstOptimal;
+        barrier.newLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
+        cmdbuf.pipelineBarrier2(
+            vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+    }
+}
+
+bool VrInFrame::SceneModelOf(s32 model_id, SceneModel& out) {
+    const auto it = models.find(model_id);
+    if (failed || !keep_maps || !white_ready || !plain_ready || !plain_view[2] ||
+        it == models.end()) {
+        return false;
+    }
+    GpuModel& m = it->second;
+    m.last_used = frame;
+    out.vertices = m.vertices.buffer;
+    out.indices = m.indices.buffer;
+    out.index_type = m.index_type;
+    out.index_count = m.index_count;
+    out.skin = m.skin.buffer;
+    out.maps[0] = m.textured ? m.View() : *white_view;
+    out.maps[1] = m.map_views[0] ? m.map_views[0] : *plain_view[0];
+    out.maps[2] = m.map_views[1] ? m.map_views[1] : *plain_view[1];
+    out.maps[3] = m.map_views[2] ? m.map_views[2] : *plain_view[2];
+    return true;
+}
+
 void VrInFrame::DestroyModelLater(GpuModel& model) {
     DestroyBufferLater(model.vertices);
     DestroyBufferLater(model.indices);
     DestroyBufferLater(model.animation);
+    DestroyBufferLater(model.skin);
     if (model.shared_key != 0) {
-        const auto it = shared_images.find(model.shared_key);
-        if (it != shared_images.end() && --it->second.users == 0) {
-            scheduler.DeferOperation([image = std::move(it->second.image),
-                                      view = std::move(it->second.view)]() mutable {
-                view.reset();
-                image.Destroy();
-            });
-            shared_images.erase(it);
-        }
+        ReleaseShared(model.shared_key);
         model.shared_key = 0;
         model.shared_view = vk::ImageView{};
     }
+    for (u64& key : model.map_keys) {
+        if (key != 0) {
+            ReleaseShared(key);
+            key = 0;
+        }
+    }
+    model.map_views = {};
     if (model.surface)
         scheduler.DeferOperation(
             [image = std::move(model.surface), view = std::move(model.surface_view)]() mutable {
@@ -1450,6 +1627,22 @@ const VrInFrame::GpuModel* VrInFrame::ModelOf(const RecorderProxy& cmdbuf, s32 m
             s.users = 1;
             g.shared_key = t.share_key;
             g.shared_view = *s.view;
+        }
+    }
+    if (keep_maps && model_id >= VR::Assets::RuntimeModelBase) {
+        for (std::size_t i = 0; i < model->maps.size(); ++i) {
+            g.map_views[i] = SharedMap(cmdbuf, model->maps[i], i == 1);
+            g.map_keys[i] = g.map_views[i] ? model->maps[i].share_key : 0;
+        }
+        if (!plain_ready) {
+            MakePlain(cmdbuf);
+        }
+        if (model->skin.size() == model->vertices.size() && !model->skin.empty()) {
+            const size_t bytes = model->skin.size() * sizeof(model->skin[0]);
+            if (CreateBuffer(g.skin, bytes, vk::BufferUsageFlagBits::eVertexBuffer)) {
+                std::memcpy(g.skin.mapped, model->skin.data(), bytes);
+                vmaFlushAllocation(instance.GetAllocator(), g.skin.allocation, 0, VK_WHOLE_SIZE);
+            } // (else rigid)
         }
     }
     if (!model->animation.empty()) {

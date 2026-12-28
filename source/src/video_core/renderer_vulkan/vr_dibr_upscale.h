@@ -9,6 +9,7 @@
 #include <span>
 #include <tsl/robin_map.h>
 #include "core/vr/graphics_settings.h"
+#include "core/vr/native_views.h"
 #include "core/vr/vr_session.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 #include "video_core/renderer_vulkan/vr_depth_rescale.h"
@@ -79,6 +80,7 @@ public:
     void ItemsDone();
     // The input size of the last reconstruction (the scene depth the draw hooks look for).
     vk::Extent2D InputSize() const;
+    bool ObjectMotionEnabled() const { return motion_mode == VR::NativeViews::DibrMotion::Objects; }
     // The draw hooks' frame state. BeginMotion at the frame's first scene draw; Objects is null
     // while the provider cannot resolve (no motion variants then).
     struct DrawState {
@@ -101,6 +103,7 @@ public:
 private:
     bool ItemsRescale(VideoCore::Image& depth, VrDepthRescale::Mode mode);
     struct State;
+    const VR::NativeViews::DibrMotion motion_mode;
     std::unique_ptr<State> state;
 };
 }

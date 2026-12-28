@@ -242,7 +242,7 @@
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 #include "video_core/renderer_vulkan/vr_benchmark_refresh.h"
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
 #include "video_core/renderer_vulkan/vr_linux_headset_probe.h"
 #endif
 #endif
@@ -19143,6 +19143,11 @@ struct OpenXRPresenter::Impl {
                                 (melee_variation == 2400 ? WhipRegisterScale : 1.0f);
             }
         }
+        // Transformed Logarius' Wheel gets its light swing back 100 ms sooner at default speed.
+        // Keep the native pace for stamina recovery and consecutive-hit penalties.
+        if (melee_variation == 1200 && melee_form_b) {
+            ti.recover[static_cast<std::size_t>(M::MoveKind::Light)] -= 0.100f;
+        }
         // The heaviest move the weapon has in this form (a heavy swing without a heavy row opens
         // the light one: Rakuyo's form B; it costs a light's charge). Simon's Bowblade: its own
         // moves (core/vr/bowblade_moves.h), so its sword's charged swing DINGs and the arrow in
@@ -31359,51 +31364,97 @@ bool OpenXRPresenter::ProbeHeadset(HeadsetInfo& info) {
         extensions.resize(extension_count,{XR_TYPE_EXTENSION_PROPERTIES});
         if(XR_FAILED(xrEnumerateInstanceExtensionProperties(nullptr,extension_count,&extension_count,extensions.data())))extensions.clear();
     }
-    const auto has=[&](const char* name){return std::any_of(extensions.begin(),extensions.end(),[&](const auto& e){return std::strcmp(e.extensionName,name)==0;});};
-#ifdef __linux__
-    const std::array<const char*,2> wanted{XR_KHR_VULKAN_ENABLE_EXTENSION_NAME, XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME};
-    const bool query_gpu = has(wanted[0]);
-    const bool query_refresh = query_gpu && has(wanted[1]);
-    if (query_gpu) {
-        create.enabledExtensionCount = query_refresh ? 2 : 1;
-        create.enabledExtensionNames = wanted.data();
-    }
-#else
-    const std::array<const char*,2> wanted{XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME,XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME};
-    const bool query_refresh=has(wanted[0]) && has(wanted[1]);
-    if(query_refresh){create.enabledExtensionCount=uint32_t(wanted.size());create.enabledExtensionNames=wanted.data();}
-#endif
-    XrInstance instance{XR_NULL_HANDLE};
-    if (XR_FAILED(xrCreateInstance(&create, &instance))) return false;
-    XrSystemGetInfo get{XR_TYPE_SYSTEM_GET_INFO};
-    get.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
-    XrSystemId system{};
-    XrSystemProperties properties{XR_TYPE_SYSTEM_PROPERTIES};
-    std::array<XrViewConfigurationView, 2> views{{{XR_TYPE_VIEW_CONFIGURATION_VIEW},
-                                                {XR_TYPE_VIEW_CONFIGURATION_VIEW}}};
-    u32 count{};
-    const bool valid = XR_SUCCEEDED(xrGetSystem(instance, &get, &system)) &&
-        XR_SUCCEEDED(xrGetSystemProperties(instance, system, &properties)) &&
-        XR_SUCCEEDED(xrEnumerateViewConfigurationViews(instance, system,
-            XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2, &count, views.data())) && count == 2;
-    if (valid) {
-#ifdef __linux__
-        if (query_gpu) BenchmarkRefresh::QueryLinux(instance, system, query_refresh, info);
-#else
-        if(query_refresh)info.refresh_hz=BenchmarkRefresh::Query(instance,system);
-#endif
-        info.name = properties.systemName;
-        info.max_width = properties.graphicsProperties.maxSwapchainImageWidth;
-        info.max_height = properties.graphicsProperties.maxSwapchainImageHeight;
+    const auto has = [&](const char* name) {
+        return std::any_of(extensions.begin(), extensions.end(),
+                           [&](const auto& e) { return std::strcmp(e.extensionName, name) == 0; });
+    };
+    const bool refresh = has(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
+    enum class Binding { Enable2, Legacy, DimensionsOnly };
+    enum class ProbeResult { Rejected, NoHeadset, Ready };
+    // Finish each attempt (including the Vulkan resources and XR instance) before
+    // trying another binding. A failed retry must not erase a usable first result.
+    const auto probe = [&](Binding binding, HeadsetInfo& out) {
+        const std::array<const char*, 2> wanted{
+            binding == Binding::Enable2 ? XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME
+                                        : XR_KHR_VULKAN_ENABLE_EXTENSION_NAME,
+            XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME};
+        auto request = create;
+        if (binding != Binding::DimensionsOnly) {
+            request.enabledExtensionCount = refresh ? 2 : 1;
+            request.enabledExtensionNames = wanted.data();
+        }
+        XrInstance instance{XR_NULL_HANDLE};
+        if (const auto made = xrCreateInstance(&request, &instance); XR_FAILED(made)) {
+            // Another binding can only help if it was this one the runtime refused. With the VR
+            // software not running each try can take seconds, before the game even starts.
+            return made == XR_ERROR_EXTENSION_NOT_PRESENT ? ProbeResult::Rejected
+                                                          : ProbeResult::NoHeadset;
+        }
+        struct Cleanup {
+            XrInstance instance;
+            ~Cleanup() { xrDestroyInstance(instance); }
+        } cleanup{instance};
+        XrSystemGetInfo get{XR_TYPE_SYSTEM_GET_INFO};
+        get.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
+        XrSystemId system{};
+        XrSystemProperties properties{XR_TYPE_SYSTEM_PROPERTIES};
+        std::array<XrViewConfigurationView, 2> views{{{XR_TYPE_VIEW_CONFIGURATION_VIEW},
+                                                    {XR_TYPE_VIEW_CONFIGURATION_VIEW}}};
+        u32 count{};
+        if (XR_FAILED(xrGetSystem(instance, &get, &system)) ||
+            XR_FAILED(xrGetSystemProperties(instance, system, &properties)) ||
+            XR_FAILED(xrEnumerateViewConfigurationViews(instance, system,
+                XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2, &count, views.data())) || count != 2)
+            return ProbeResult::NoHeadset;
+        out.name = properties.systemName;
+        out.max_width = properties.graphicsProperties.maxSwapchainImageWidth;
+        out.max_height = properties.graphicsProperties.maxSwapchainImageHeight;
         for (unsigned eye = 0; eye < 2; ++eye) {
-            info.width[eye] = views[eye].recommendedImageRectWidth;
-            info.height[eye] = views[eye].recommendedImageRectHeight;
-            info.max_width = std::min(info.max_width, views[eye].maxImageRectWidth);
-            info.max_height = std::min(info.max_height, views[eye].maxImageRectHeight);
+            out.width[eye] = views[eye].recommendedImageRectWidth;
+            out.height[eye] = views[eye].recommendedImageRectHeight;
+            if (!out.width[eye] || !out.height[eye]) return ProbeResult::NoHeadset;
+            out.max_width = std::min(out.max_width, views[eye].maxImageRectWidth);
+            out.max_height = std::min(out.max_height, views[eye].maxImageRectHeight);
+        }
+#ifdef _WIN32
+        if (binding == Binding::Enable2)
+            out.refresh_hz = BenchmarkRefresh::Query(instance, system, refresh, out);
+#endif
+#if defined(__linux__) || defined(_WIN32)
+        if (binding == Binding::Legacy)
+            BenchmarkRefresh::QueryLegacy(instance, system, refresh, out);
+#endif
+        return ProbeResult::Ready;
+    };
+    const bool legacy = has(XR_KHR_VULKAN_ENABLE_EXTENSION_NAME);
+#ifdef _WIN32
+    // Retry a rejected binding or missing identity, never an absent headset or
+    // a missing refresh rate alone. Reuse a known rate only for matching views.
+    bool have_views = false;
+    if (has(XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME)) {
+        const auto result = probe(Binding::Enable2, info);
+        if (result == ProbeResult::NoHeadset) return false;
+        have_views = result == ProbeResult::Ready;
+        if (have_views && !info.gpu_uuid.empty()) return true;
+    }
+    if (legacy) {
+        HeadsetInfo retry{};
+        const auto result = probe(Binding::Legacy, retry);
+        if (result == ProbeResult::NoHeadset) return have_views;
+        if (result == ProbeResult::Ready && (!have_views || !retry.gpu_uuid.empty())) {
+            if (have_views && !retry.refresh_hz && retry.name == info.name &&
+                retry.width == info.width && retry.height == info.height &&
+                retry.max_width == info.max_width && retry.max_height == info.max_height)
+                retry.refresh_hz = info.refresh_hz;
+            info = std::move(retry);
+            return true;
         }
     }
-    xrDestroyInstance(instance);
-    return valid && info.width[0] && info.width[1] && info.height[0] && info.height[1];
+    // Keep dimensions available if the runtime rejects its advertised extensions.
+    return have_views || probe(Binding::DimensionsOnly, info) == ProbeResult::Ready;
+#else
+    return probe(legacy ? Binding::Legacy : Binding::DimensionsOnly, info) == ProbeResult::Ready;
+#endif
 }
 
 static XrResult ReadBootHeadsetSystem(XrInstance instance, XrSystemId& system) {

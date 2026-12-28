@@ -72,6 +72,7 @@
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vr_inframe.h"
+#include "video_core/renderer_vulkan/vr_item_projection.h"
 #include "video_core/renderer_vulkan/vr_render_taa.h"
 #include "video_core/renderer_vulkan/vr_dibr_upscale.h"
 #include "video_core/renderer_vulkan/vr_stereo_warp.h"
@@ -1101,6 +1102,23 @@ void Rasterizer::VrDibrCaptureAtMarker() {
     }
 }
 
+VR::CameraRecord Rasterizer::VrItemRecord() const {
+    // The camera update the frame was built with (as VrCaptureDepth picks it).
+    VR::CameraRecord rec = VR::DrawFrameRecord();
+    if (vr_dibr.first_draw_record != 0 && vr_dibr.first_draw_record != rec.id) {
+        VR::CameraRecord first{};
+        if (VR::GetRecord(vr_dibr.first_draw_record, first) && first.has_projection) {
+            rec = first;
+        }
+    }
+    if (S1Drs::enabled && drs.drop && !rec.s1_render_drop) {
+        // GetRecord can return the original pose, without the draw copy's wider FOV.
+        for (u32 eye = 0; eye < 2; ++eye)
+            rec.eye_fov[eye] = S1Drs::Expanded(rec.eye_fov[eye], drs.drop, eye);
+    }
+    return rec;
+}
+
 bool Rasterizer::VrInjectInFrame(bool upscaled) {
     vr_dibr.inframe = false;
     if (!VR::Quick::GetQuickSettings().inframe) {
@@ -1118,14 +1136,7 @@ bool Rasterizer::VrInjectInFrame(bool upscaled) {
         return false;
     }
     vr_inframe->LogStats();
-    // The camera update the frame was built with (as VrCaptureDepth picks it).
-    VR::CameraRecord rec = VR::DrawFrameRecord();
-    if (vr_dibr.first_draw_record != 0 && vr_dibr.first_draw_record != rec.id) {
-        VR::CameraRecord first{};
-        if (VR::GetRecord(vr_dibr.first_draw_record, first) && first.has_projection) {
-            rec = first;
-        }
-    }
+    VR::CameraRecord rec = VrItemRecord();
     if (rec.menu || !rec.driven || !rec.has_projection) {
         return false;
     }
@@ -1232,41 +1243,14 @@ bool Rasterizer::VrInjectInFrame(bool upscaled) {
     if (stereo && !vr_inframe_right->Active()) {
         return false;
     }
-    if (S1Drs::enabled && drs.drop && !rec.s1_render_drop) {
-        // GetRecord can return the original pose, without the draw copy's wider FOV.
-        for (u32 eye = 0; eye < 2; ++eye)
-            rec.eye_fov[eye] = S1Drs::Expanded(rec.eye_fov[eye], drs.drop, eye);
-    }
     VR::InFrame::RenderList list{};
     const float aspect = rec.proj_aspect > 0.0f ? rec.proj_aspect
                              : static_cast<float>(depth_extent.width) / depth_extent.height;
-    const auto item_projections = [&] {
-        std::array<NativeProjection::Transform, 2> projections{};
-        if (!stereo || !NativeStereo::AsymmetricProjection()) return projections;
-        // Items share the world's full eye projection even when the guest camera is narrower.
-        const float tan_y = std::tan(rec.proj_vfov * 0.5f);
-        for (u32 eye = 0; eye < 2; ++eye) {
-            const auto fov = NativeStereo::SceneEyeFov(rec, eye);
-            projections[eye] = NativeProjection::Make(
-                {fov.angle_left, fov.angle_right, fov.angle_up, fov.angle_down},
-                tan_y * aspect, tan_y, /*require_coverage=*/false);
-        }
-        if (!projections[0].valid || !projections[1].valid) {
-            projections = {}; // same all-or-neither fallback as the scene camera
-        }
-        return projections;
-    };
-    auto projections = item_projections();
-    const float eye_half_width = stereo ? 0.5f * NativeStereo::Ipd(rec) * rec.world_scale : 0.0f;
-    float horizontal_extent = 1.0f, vertical_extent = 1.0f;
-    for (const auto& projection : projections) {
-        if (projection.valid) {
-            horizontal_extent = std::max(horizontal_extent,
-                (1.0f + std::abs(projection.x_offset)) / projection.x_scale);
-            vertical_extent = std::max(vertical_extent,
-                (1.0f + std::abs(projection.y_offset)) / projection.y_scale);
-        }
-    }
+    // Items share the world's full eye projection even when the guest camera is narrower.
+    auto projections = ItemProjection::Eyes(rec, aspect, stereo);
+    const float eye_half_width = ItemProjection::EyeHalfWidth(rec, stereo);
+    const auto [horizontal_extent, vertical_extent] = ItemProjection::Reach(projections);
+    VrGoreSceneExtent(depth_extent);
     // Whole off-screen holsters need neither the light probe nor a private depth copy.
     // Use this frame's actual render projection, before any command-buffer transitions.
     const bool taken = VR::InFrame::Take(rec.id, list);
@@ -1284,6 +1268,16 @@ bool Rasterizer::VrInjectInFrame(bool upscaled) {
                          rec.id, newest, newest - rec.id);
             }
         }
+    }
+    // Severed pieces the game's scene pass drew under its lights: not again here.
+    const u32 listed = list.count;
+    if (taken) {
+        VrGoreStrip(list);
+    }
+    if (taken && listed != 0 && list.count == 0 && list.world_gray <= 0.0f &&
+        list.world_storm <= 0.0f) {
+        VR::InFrame::NoteDrawn(); // (the frame does take our items)
+        return false;
     }
     if (!taken || (VR::InFrame::CullInvisible(list, rec.proj_vfov, aspect, eye_half_width,
                                               horizontal_extent, vertical_extent) == 0 &&
@@ -1457,7 +1451,7 @@ bool Rasterizer::VrInjectInFrame(bool upscaled) {
         if (S1Drs::enabled && drs.drop) {
             // Only the successfully reconstructed target has the headset projection.
             rec.eye_fov = rec.eye_located_fov;
-            projections = item_projections();
+            projections = ItemProjection::Eyes(rec, aspect, stereo);
         }
     }
     if (up) {
@@ -2972,6 +2966,7 @@ void Rasterizer::VrEndFrame(bool used_layer_scene) {
     vr_ui_solid.clear();
     vr_ui_hud_snap = false;
     VrDrawsEndFrame();
+    VrGoreEndFrame();
 }
 
 } // namespace Vulkan

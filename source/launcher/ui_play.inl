@@ -88,7 +88,7 @@
                 line += "   /   " + std::to_string(count) +
                         (count == 1 ? " imported mod enabled" : " imported mods enabled");
             line += std::string("   /   ") +
-                    (profile.flat_screen ? profile.flat_first_person ? "Flat screen, first person" : "Flat screen" : StereoLabel(profile.SelectedStereo(system)));
+                    (profile.flat_screen ? profile.flat_first_person ? "Flat screen, first person" : "Flat screen" : StereoLabel(profile.SelectedStereo(GraphicsSystem())));
             ImGui::TextUnformatted(line.c_str());
         }
         if (previewing) {

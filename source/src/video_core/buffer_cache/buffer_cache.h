@@ -451,7 +451,8 @@ public:
 
     /// Runs the garbage collector.
     /// `transition_request`: VR::TakeTransitionTextureCleanupRequest (a warp, death or new map).
-    void RunGarbageCollector(u64 transition_request = 0);
+    void RunGarbageCollector(u64 transition_request = 0,
+                             std::optional<u64> same_submit_usage = std::nullopt);
     /// Frames so far (RunGarbageCollector calls).
     [[nodiscard]] u64 GcTick() const noexcept {
         return gc_tick;
@@ -688,7 +689,7 @@ private:
     u64 settle_logs{};
     std::vector<std::pair<VAddr, u64>> readback_requests; // settle_mutex
     void NoteGpuWrite(VAddr addr, u64 size);
-    void SettleGpuWrites();
+    bool SettleGpuWrites(); // true if readback could have changed device memory usage
     Common::LeastRecentlyUsedCache<BufferId, u64> lru_cache;
     RangeSet gpu_modified_ranges;
     SplitRangeMap<BufferId> buffer_ranges;

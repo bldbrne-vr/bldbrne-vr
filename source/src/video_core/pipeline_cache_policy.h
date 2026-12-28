@@ -123,8 +123,12 @@ constexpr Word Encode(Word upstream, Word scoped, Word revision) {
     return (upstream & 0xFu) | ((scoped & 0xFFFFu) << 4) | ((revision & 0xFFu) << 20) | (Tag << 28);
 }
 
-// The body-cutaway permutations' scoped revision: the fragment programs' (theirs too) in its low 12
-// bits, the cut's own above (never 0: never the game's own fragment programs' word).
+// Fragment scope: revision in bits 0..9, lit smoke in bit 10, zero bounce in bit 11,
+// and the cut in bits 12..15.
+// A cut revision is never zero, keeping body cutaway permutations separate.
+constexpr Word LitSmokeBit = Word{1} << 10;
+constexpr Word ZeroBounceBit = Word{1} << 11;
+static_assert((LitSmokeBit & ZeroBounceBit) == 0);
 constexpr Word CutScopedRevision() {
     return (VrCutRevision << 12) | VrFragmentRevision;
 }
@@ -133,7 +137,7 @@ static_assert(Fits(VrKeyLayoutRevision, RevisionBits) && Fits(VrMetaLayoutRevisi
               Fits(VrKeyLayoutRevisionIndexed, RevisionBits) &&
               Fits(VrMetaLayoutRevisionIndexed, RevisionBits) && Fits(VrRevision, RevisionBits),
               "a revision past its field: widen the word (and retire the old one), never wrap");
-static_assert(Fits(VrVertexRevision, ScopedBits) && Fits(VrFragmentRevision, 12u) &&
+static_assert(Fits(VrVertexRevision, ScopedBits) && VrFragmentRevision < LitSmokeBit &&
                   VrCutRevision > 0 && Fits(VrCutRevision, ScopedBits - 12u),
               "a scoped revision past its field: widen the word (and retire the old one), never wrap");
 
@@ -189,7 +193,7 @@ enum class LampBinary : Word {
 constexpr Word ShaderBinaryVersion(Scope scope, LampBinary lamp = LampBinary::None,
                                    bool fog_composite = false, bool unrolled_ao = false,
                                    bool moon_shadow = false, bool stable_bounce = false,
-                                   bool split_moon = false) {
+                                   bool split_moon = false, bool lit_smoke = false) {
     static_assert((Tag & 1u) == 0);
     // The surface composite reads the sign of the shared light's core as its shadow mode: its own
     // bit of the revision, above every lamp kind, so every kind with or without it has a word of
@@ -211,7 +215,12 @@ constexpr Word ShaderBinaryVersion(Scope scope, LampBinary lamp = LampBinary::No
          (fog_composite ? FogFillRevision : 0u) + (moon_shadow && split_moon ? 1u : 0u)) |
         (fog_composite ? FogCompositeBit : 0u) |
         (unrolled_ao ? UnrolledAoBit : 0u) | (moon_shadow ? MoonShadowBit : 0u);
-    return Encode(UpstreamShaderVersion, ScopedRevision(scope), revision) |
+    // The lamp revision range is full. Use independent fragment bits for the zero
+    // receiver shortcut and the optional lit-smoke variant.
+    const bool fragment = scope == Scope::Fragment || scope == Scope::FragmentCut;
+    const Word scoped = ScopedRevision(scope) | (stable_bounce ? ZeroBounceBit : 0u) |
+                        (fragment && lit_smoke ? LitSmokeBit : 0u);
+    return Encode(UpstreamShaderVersion, scoped, revision) |
            (lamp != LampBinary::None ? Word{1} << 28 : 0u);
 }
 

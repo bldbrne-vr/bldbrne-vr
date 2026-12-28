@@ -4,6 +4,7 @@
 #include <cmath>
 #include <vk_mem_alloc.h>
 #include "common/logging/log.h"
+#include "common/render_diagnostic.h"
 #include "core/vr/graphics_status.h"
 #include "core/vr/render_taa.h"
 #include "core/vr/vr_session.h"
@@ -172,7 +173,10 @@ struct VrDibrUpscale::State {
     }
 };
 
-VrDibrUpscale::VrDibrUpscale(const Instance& i, Scheduler& s) : state(std::make_unique<State>(i, s)) {}
+VrDibrUpscale::VrDibrUpscale(const Instance& i, Scheduler& s)
+    : motion_mode(VR::NativeViews::ChooseDibrMotion(i.GetVendorID(), i.GetDeviceID(),
+                                                   std::getenv("VR_DIBR_OBJECT_MOTION"))),
+      state(std::make_unique<State>(i, s)) {}
 VrDibrUpscale::~VrDibrUpscale() = default;
 bool VrDibrUpscale::Ready() const { return DibrUpscale::Requested() && state->ready; }
 vk::Extent2D VrDibrUpscale::DesiredSize(vk::Extent2D input) const {
@@ -508,6 +512,11 @@ VrDibrUpscale::Output VrDibrUpscale::Record(VideoCore::Image& color, VideoCore::
     VR::Graphics::PublishStatus(config, VR::Graphics::RunState::Active, {input.width, input.height},
                                 {output.width, output.height});
     if (!s.logged || ++s.resolved % 600 == 0) {
+        // Only report the automatic fallback once a frame actually used this upscaler.
+        if (!s.logged && motion_mode == VR::NativeViews::DibrMotion::RadeonFallback) {
+            RENDER_DIAGNOSTIC_ONCE("VR DIBR upscale: camera motion only (Radeon compatibility "
+                                   "workaround, device {:#06x})", s.instance.GetDeviceID());
+        }
         s.logged = true;
         LOG_INFO(Render_Vulkan, "VR DIBR upscale: {} {}x{} -> {}x{} ({}), jitter {} ({} phases, {}), "
                  "{} inputs, {} output, object motion {} (draws {}/{}, characters {}, player {}, "

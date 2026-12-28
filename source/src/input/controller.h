@@ -198,4 +198,7 @@ inline bool UsesXboxNames(SDL_GamepadType type) {
 // for none.
 SDL_GamepadType FirstGamepadType();
 
+// Reapply held desktop inputs after the disconnected slot's physical state is cleared.
+void FlatPadDisconnected(u8 slot);
+
 } // namespace Input

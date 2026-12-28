@@ -22,7 +22,7 @@ int main() try {
     if (action == "hardware" || action == "initial-graphics") {
         const auto hw = ReadSystem(request.value("gpu_uuid", std::string{}));
         const auto base = fs::read_symlink("/proc/self/exe").parent_path();
-        const bool dlss = hw.nvidia && hw.gpu.find("RTX") != std::string::npos &&
+        const bool dlss = hw.IsRtx() &&
             fs::is_regular_file(base/"dlss"/VR::ProviderFiles::Dlss) && fs::is_regular_file(base/"dlss"/VR::ProviderFiles::Ngx);
         const bool fsr4 = hw.fsr4_supported && fs::is_regular_file(base/"fsr4"/VR::ProviderFiles::Fsr4) &&
             fs::is_regular_file(base/"fsr4/fsr4_shaders/LICENSE-FSR4-v07.txt");

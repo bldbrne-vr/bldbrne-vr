@@ -147,7 +147,7 @@
                                                             {h.max_width, h.max_height});
         const auto config = VR::Graphics::Parse(GraphicsText(f));
         const bool upscaled = config && config->upscaler != VR::Graphics::Upscaler::Off &&
-                              profile.SelectedStereo(system) == StereoPreset::Native;
+                              profile.SelectedStereo(GraphicsSystem()) == StereoPreset::Native;
         return {output, upscaled ? VR::Graphics::WholeFrameResolution(output, *config) : output};
     }
     // The headset's panel (core/vr/headset_panels.h): the player's pick, else the one the
@@ -200,7 +200,7 @@
     // The game's estimated graphics memory for these fields (EstimateVramMb), MB; 0 when it does
     // not apply (DIBR renders one view: the fit is for native stereo).
     double VramMb(const HeadsetRequest &h, const GraphicsFields &f) {
-        if (profile.SelectedStereo(system) != StereoPreset::Native)
+        if (profile.SelectedStereo(GraphicsSystem()) != StereoPreset::Native)
             return 0;
         const auto [output, render] = EyeSizes(h, f);
         return EstimateVramMb(render.width, render.height, output.width, output.height,
@@ -208,7 +208,7 @@
     }
     // Whether that estimate leaves the headset software and Windows their share of the card.
     bool VramFits(double mb) const {
-        return VramFitsCard(mb, system.vram);
+        return VramFitsCard(mb, GraphicsSystem().vram);
     }
     static std::string Signed(int value, const char *unit) {
         return (value > 0 ? "+" : "") + std::to_string(value) + unit;

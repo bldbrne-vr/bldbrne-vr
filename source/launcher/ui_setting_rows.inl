@@ -154,7 +154,7 @@
         bool locked = style_locked || fog_locked || turn_locked || stone_locked;
         if (!locked && (key == "aa_mode" || key == "upscale_focus")) {
             const auto graphics = PendingGraphics();
-            const auto stereo = profile.SelectedStereo(system);
+            const auto stereo = profile.SelectedStereo(GraphicsSystem());
             locked = key == "aa_mode"
                 ? UpscalerBypassesAa(graphics, stereo)
                 : !FoveatedUpscaleAvailable(graphics, stereo);
@@ -206,7 +206,7 @@
         // Anti-aliasing is left alone while an upscaler bypasses it, as the page does (DIBR
         // runs every upscaler but DLSS 5).
         const auto pending = PendingGraphics();
-        const bool aa_locked = UpscalerBypassesAa(pending, profile.SelectedStereo(system));
+        const bool aa_locked = UpscalerBypassesAa(pending, profile.SelectedStereo(GraphicsSystem()));
         // Rows a gamepad play style sets are left alone too: they hold the player's motion values,
         // which come back as they were on Motion.
         for (const auto &row : Settings())

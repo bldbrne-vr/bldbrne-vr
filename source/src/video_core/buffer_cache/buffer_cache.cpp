@@ -3498,7 +3498,8 @@ void BufferCache::RequestReadback(VAddr addr, u64 size) {
     readback_requests.emplace_back(addr, size);
 }
 
-void BufferCache::SettleGpuWrites() {
+bool BufferCache::SettleGpuWrites() {
+    bool readback = false;
     {
         std::vector<std::pair<VAddr, u64>> requests;
         {
@@ -3506,6 +3507,7 @@ void BufferCache::SettleGpuWrites() {
             requests.swap(readback_requests);
         }
         for (const auto& [addr, size] : requests) {
+            readback = true;
             const bool gpu = IsRegionRegistered(addr, size) && IsRegionGpuModified(addr, size);
             LOG_INFO(Render_Vulkan, "VR draws: gpumem {:#x}+{}: {}", addr, size,
                      gpu ? "GPU-written, copied back" : "not GPU-written (guest memory as is)");
@@ -3517,7 +3519,7 @@ void BufferCache::SettleGpuWrites() {
         }
     }
     if (!g_gpu_settle || gc_tick % SettleScanEvery != 0) {
-        return;
+        return readback;
     }
     boost::container::small_vector<std::pair<VAddr, u64>, 16> ready;
     {
@@ -3560,6 +3562,7 @@ void BufferCache::SettleGpuWrites() {
                      ranges, copied >> 10, SettleFrames, n + 1);
         }
     }
+    return readback || ranges != 0;
 }
 
 // FAST_BUFFER_EVICT=0 turns the buffer cache's eviction off (read once).
@@ -3568,13 +3571,13 @@ static const bool g_buffer_evict = [] {
     return !(value && value[0] == '0');
 }();
 
-void BufferCache::RunGarbageCollector(u64 transition_request) {
-    staging_pool.TickFrame();
+void BufferCache::RunGarbageCollector(u64 transition_request, std::optional<u64> same_submit_usage) {
+    const bool trimmed = staging_pool.TickFrame();
     SCOPE_EXIT {
         ++gc_tick;
     };
     PollBufferGrowSwitch();
-    SettleGpuWrites();
+    const bool readback = SettleGpuWrites();
     // VR_VRAM_REPORT: every 10 s, the cache's buffers (and their right-eye twins) by time since
     // last lookup or bind (last_used_tick). Under pressure EvictIdleBuffers frees idle ones.
     if (VramReport::Enabled()) {
@@ -3639,12 +3642,18 @@ void BufferCache::RunGarbageCollector(u64 transition_request) {
             LOG_INFO(Render_Vulkan, "VR VRAM report: buffers idle over 10 s, largest:{}", list);
         }
     }
-    if (instance.CanReportMemoryUsage()) {
-        total_used_memory = instance.GetDeviceMemoryUsage();
-    }
     const u64 second = static_cast<u64>(std::chrono::duration_cast<std::chrono::seconds>(
                                             std::chrono::steady_clock::now().time_since_epoch())
                                             .count());
+    const u64 sequence = transition_request >> 1;
+    const bool revise_live = sequence == revised_sequence && live_budget.Due(second);
+    if (instance.CanReportMemoryUsage()) {
+        // A shared reading must never trigger an eviction or outlive a budget change.
+        const bool reuse = same_submit_usage && !trimmed && !readback && !revise_live &&
+                           !transition_cleanup.Pending(transition_request) &&
+                           TextureMemory::CanShareUsage(*same_submit_usage, trigger_gc_memory);
+        total_used_memory = reuse ? *same_submit_usage : instance.GetDeviceMemoryUsage();
+    }
     gc_seconds.Record(second, gc_tick);
     if (sparse_pool.Enabled()) {
         // Slabs no view binds any more go back to the driver after a while (SparsePool).
@@ -3654,10 +3663,10 @@ void BufferCache::RunGarbageCollector(u64 transition_request) {
     }
     // A load: the marks follow Windows' budget for the game now (ReviseMemoryMarks), once per
     // request, as the texture cache's.
-    if (const u64 sequence = transition_request >> 1; sequence != revised_sequence) {
+    if (sequence != revised_sequence) {
         revised_sequence = sequence;
         ReviseMemoryMarks();
-    } else if (live_budget.Due(second)) {
+    } else if (revise_live) {
         ReviseMemoryMarks(true); // during play too (TextureMemory::LiveBudget)
     }
     // Trim before Windows needs to page. A typical first visit already uses about 600 MiB of

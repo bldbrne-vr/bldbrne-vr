@@ -24,10 +24,15 @@
 #include "core/vr/lamp_channel.h"
 #include "core/vr/soft_save.h"
 #include "core/vr/lamp_travel.h"
+#include "core/vr/linux_game_memory.h"
 #include "core/vr/bloodborne_vrtile.h"
 #include "core/vr/hook_util.h"
 #include "core/vr/vr_session.h"
 #include "core/vr/ui_layout.h"
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace VR::Bloodborne {
 
@@ -466,14 +471,39 @@ bool MenuOpenNow() {
     return Read<u64>(system + OffsetModalMenu) != 0;
 }
 
-bool FlatGameplayMenuClosed() {
+static u8* FlatMenuSystem() {
     if (!g_base || g_size < MenuSystemCopyRva + 8 || !Read<u8>(g_base + NewSystemRva)) {
-        return false;
+        return nullptr;
     }
     u8* const system = Read<u8*>(g_base + MenuSystemRva);
-    return Plausible(system) && Read<u8*>(g_base + MenuSystemCopyRva) == system &&
-           Read<u8*>(system) == g_base + MenuSystemVtableRva &&
+    return Plausible(system) && Read<u8*>(g_base + MenuSystemCopyRva) == system ? system : nullptr;
+}
+
+bool FlatGameplayMenuClosed() {
+    u8* const system = FlatMenuSystem();
+    return system && Read<u8*>(system) == g_base + MenuSystemVtableRva &&
            Read<u64>(system + OffsetModalMenu) == 0;
+}
+
+bool FlatMouseGameplay() {
+    // Only while moving the mouse. The two globals live in the mapped eboot,
+    // but a pad read during load/teardown must not dereference a stale object.
+    const auto system = reinterpret_cast<uintptr_t>(FlatMenuSystem());
+    if (!system) return false;
+    const auto read = [](uintptr_t address, u64& out) -> bool {
+#ifdef _WIN32
+        SIZE_T copied{};
+        return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address),
+                                 &out, sizeof(out), &copied) && copied == sizeof(out);
+#elif defined(__linux__)
+        return VR::LinuxGameMemory::Copy(address, &out, sizeof(out));
+#else
+        return false;
+#endif
+    };
+    u64 vtable{}, modal{};
+    return read(system, vtable) && vtable == reinterpret_cast<uintptr_t>(g_base + MenuSystemVtableRva) &&
+           read(system + OffsetModalMenu, modal) && modal == 0;
 }
 
 bool MenuIsMessageBox(u64 serial) {

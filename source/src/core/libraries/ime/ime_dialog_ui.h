@@ -144,6 +144,7 @@ class ImeDialogUi final : public ImGui::Layer {
     bool panel_layout_anchor_initialized = false;
     bool panel_drag_active = false;
     bool gamepad_input_capture_active = false;
+    bool keyboard_ready = false; // flat screen: every key was up once since the box opened
     ImVec2 panel_position{};
     ImVec2 panel_layout_anchor{};
     ImVec2 panel_drag_press_offset{};

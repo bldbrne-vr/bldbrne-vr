@@ -13,7 +13,7 @@
 namespace VR::Sever {
 namespace {
 constexpr std::uint64_t MaxInflated = 256ull << 20;
-constexpr std::uint32_t MaxModelBones = 2048, MaxMeshes = 64, MaxVertices = 65536,
+constexpr std::uint32_t MaxModelBones = 2048, MaxMeshes = 64, MaxVertices = 131072,
                         MaxTriangles = 262144, MaxMembers = 32, MaxSets = 16, MaxBuffers = 8;
 
 // A bounds-checked little-endian view: every read is checked against the data it views.
@@ -216,7 +216,7 @@ ModelError Mesh_(const View& f, std::uint32_t version, std::uint32_t data, std::
     // Its vertex buffers: one vertex count, each buffer's members by its layout.
     std::uint32_t count = 0;
     std::array<std::uint8_t, 4> have{}; // position, normal, skin, uv
-    std::vector<std::array<std::uint8_t, 4>> indices;
+    std::vector<std::array<std::uint16_t, 4>> indices;
     std::vector<std::array<float, 4>> weights;
     for (std::int32_t b = 0; b < nvb; ++b) {
         std::int32_t vb{};
@@ -288,14 +288,9 @@ ModelError Mesh_(const View& f, std::uint32_t version, std::uint32_t data, std::
                     indices[i] = {p[0], p[1], p[2], p[3]};
                     have[2] |= 1;
                 } else if (m.semantic == Indices && m.type == ShortBoneIndices) {
-                    std::int16_t s[4];
-                    std::memcpy(s, p, 8);
-                    for (int k = 0; k < 4; ++k) {
-                        if (s[k] < 0 || s[k] > 255) {
-                            return ModelError::Layout;
-                        }
-                        indices[i][k] = static_cast<std::uint8_t>(s[k]);
-                    }
+                    // (A skeleton of more than 256 bones, 17 of the game's enemies; each number is
+                    // checked against the mesh's bones below, where its weight counts.)
+                    std::memcpy(indices[i].data(), p, 8);
                     have[2] |= 1;
                 } else if (m.semantic == Weights && Byte4(m.type)) {
                     weights[i] = {p[0] / 255.0f, p[1] / 255.0f, p[2] / 255.0f, p[3] / 255.0f};
@@ -528,7 +523,20 @@ ModelError Flver(const View& f, Model& out) {
         }
         out.meshes[m].group =
             group >= 0 && static_cast<std::uint32_t>(group) < bones ? out.bones[group].name : "";
-        // Its material's diffuse texture (a type with "Diffuse": "g_Diffuse"), by base name.
+        // Its material's textures by base name: "g_DiffuseTexture", "g_BumpmapTexture" (not the
+        // detail's), "g_SpecularTexture" and "g_ShininessTexture".
+        const auto place = [&](std::string_view kind) -> std::string* {
+            ModelMesh& mesh = out.meshes[m];
+            if (kind.find("Diffuse") != std::string_view::npos) {
+                return &mesh.diffuse;
+            }
+            if (kind.find("Bumpmap") != std::string_view::npos) {
+                return kind.find("Detail") == std::string_view::npos ? &mesh.maps[0] : nullptr;
+            }
+            return kind.find("Specular") != std::string_view::npos    ? &mesh.maps[1]
+                   : kind.find("Shininess") != std::string_view::npos ? &mesh.maps[2]
+                                                                      : nullptr;
+        };
         std::int32_t tex_count{}, tex_first{};
         if (f.Get(mat_at + 0x20ull * material + 0x08, tex_count) &&
             f.Get(mat_at + 0x20ull * material + 0x0C, tex_first)) {
@@ -537,10 +545,11 @@ ModelError Flver(const View& f, Model& out) {
                  t >= 0 && t < tex_end && static_cast<std::uint32_t>(t) < textures; ++t) {
                 std::uint32_t path{}, type{};
                 std::string type_name, path_name;
+                std::string* to = nullptr;
                 if (!f.Get(tex_at + 0x20ull * static_cast<std::uint32_t>(t), path) ||
                     !f.Get(tex_at + 0x20ull * static_cast<std::uint32_t>(t) + 4, type) ||
                     !Name(f, type, unicode != 0, type_name) ||
-                    type_name.find("Diffuse") == std::string::npos ||
+                    (to = place(type_name)) == nullptr || !to->empty() ||
                     !Name(f, path, unicode != 0, path_name)) {
                     continue;
                 }
@@ -553,8 +562,7 @@ ModelError Flver(const View& f, Model& out) {
                 for (char& c : path_name) {
                     c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
                 }
-                out.meshes[m].diffuse = std::move(path_name);
-                break;
+                *to = std::move(path_name);
             }
         }
     }
@@ -611,6 +619,113 @@ std::vector<std::uint8_t> TexturesOf(std::span<const std::uint8_t> bnd) {
         return {bnd.begin() + offset, bnd.begin() + offset + static_cast<std::ptrdiff_t>(size)};
     }
     return {};
+}
+
+std::array<std::int32_t, 3> TextureOwners(std::int32_t chr, std::string_view name) {
+    std::array<std::int32_t, 3> owners{chr / 10 * 10 + 9, -1, -1};
+    if (name.size() > 5 && name[0] == 'c' && name[5] == '_') {
+        std::int32_t id = 0;
+        bool digits = true;
+        for (std::size_t i = 1; i < 5; ++i) {
+            digits = digits && name[i] >= '0' && name[i] <= '9';
+            id = id * 10 + (name[i] - '0');
+        }
+        if (digits) {
+            owners[1] = id;
+            owners[2] = id / 10 * 10 + 9;
+        }
+    }
+    for (std::size_t i = 0; i < owners.size(); ++i) {
+        if (owners[i] == chr || std::find(owners.begin(), owners.begin() + i, owners[i]) !=
+                                    owners.begin() + i) {
+            owners[i] = -1;
+        }
+    }
+    return owners;
+}
+
+namespace {
+// A TPF: a header of 0x10, entries of 0x24 ({u32 offset, s32 size, .., +0x18 u32 name offset}),
+// the names (UTF-16 when +0x0E is 1), the textures.
+constexpr std::size_t TpfHead = 0x10, TpfEntry = 0x24;
+struct TpfFound {
+    std::size_t entry, name, name_bytes;
+    std::uint32_t offset, size;
+};
+// Its textures of these names; those go from `names`.
+std::vector<TpfFound> FindTextures(std::span<const std::uint8_t> tpf,
+                                   std::vector<std::string>& names) {
+    constexpr std::size_t Head = TpfHead, Entry = TpfEntry;
+    std::int32_t count{};
+    if (names.empty() || tpf.size() < 0x40 || std::memcmp(tpf.data(), "TPF\0", 4) != 0) {
+        return {};
+    }
+    std::memcpy(&count, tpf.data() + 8, sizeof(count));
+    if (count < 1 || count > 4096 || Head + Entry * static_cast<std::size_t>(count) > tpf.size()) {
+        return {};
+    }
+    const bool wide = tpf[0x0E] == 1;
+    const std::size_t unit = wide ? 2 : 1;
+    std::vector<TpfFound> found;
+    for (std::int32_t k = 0; k < count; ++k) {
+        const std::size_t e = Head + Entry * static_cast<std::size_t>(k);
+        std::uint32_t offset{}, size{}, at{};
+        std::memcpy(&offset, tpf.data() + e, sizeof(offset));
+        std::memcpy(&size, tpf.data() + e + 4, sizeof(size));
+        std::memcpy(&at, tpf.data() + e + 0x18, sizeof(at));
+        std::string name;
+        std::size_t p = at;
+        for (; p + unit <= tpf.size() && name.size() < 256; p += unit) {
+            const unsigned c = wide ? tpf[p] | (tpf[p + 1] << 8) : tpf[p];
+            if (c == 0) {
+                break;
+            }
+            name.push_back(c < 128 ? static_cast<char>(std::tolower(static_cast<int>(c))) : '?');
+        }
+        const auto it = std::find(names.begin(), names.end(), name);
+        if (it == names.end() || p + unit > tpf.size() || offset > tpf.size() ||
+            size > tpf.size() - offset) {
+            continue;
+        }
+        found.push_back({e, at, p + unit - at, offset, size});
+        names.erase(it);
+    }
+    return found;
+}
+} // namespace
+
+void DropTextureNames(std::span<const std::uint8_t> tpf, std::vector<std::string>& names) {
+    (void)FindTextures(tpf, names);
+}
+
+std::vector<std::uint8_t> PickTextures(std::span<const std::uint8_t> tpf,
+                                       std::vector<std::string>& names) {
+    constexpr std::size_t Head = TpfHead, Entry = TpfEntry;
+    const std::vector<TpfFound> found = FindTextures(tpf, names);
+    if (found.empty()) {
+        return {};
+    }
+    std::vector<std::uint8_t> out(Head + Entry * found.size());
+    std::memcpy(out.data(), tpf.data(), Head);
+    const auto n = static_cast<std::int32_t>(found.size());
+    std::memcpy(out.data() + 8, &n, sizeof(n));
+    const auto put = [&](std::size_t at, std::size_t value) {
+        const auto v = static_cast<std::uint32_t>(value);
+        std::memcpy(out.data() + at, &v, sizeof(v));
+    };
+    for (std::size_t k = 0; k < found.size(); ++k) {
+        std::memcpy(out.data() + Head + Entry * k, tpf.data() + found[k].entry, Entry);
+        put(Head + Entry * k + 0x18, out.size());
+        out.insert(out.end(), tpf.begin() + static_cast<std::ptrdiff_t>(found[k].name),
+                   tpf.begin() + static_cast<std::ptrdiff_t>(found[k].name + found[k].name_bytes));
+    }
+    for (std::size_t k = 0; k < found.size(); ++k) {
+        put(Head + Entry * k, out.size());
+        out.insert(out.end(), tpf.begin() + static_cast<std::ptrdiff_t>(found[k].offset),
+                   tpf.begin() + static_cast<std::ptrdiff_t>(found[k].offset) +
+                       static_cast<std::ptrdiff_t>(found[k].size));
+    }
+    return out;
 }
 
 ModelError InflateDcx(std::span<const std::uint8_t> file, std::vector<std::uint8_t>& out) {

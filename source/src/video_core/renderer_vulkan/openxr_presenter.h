@@ -56,8 +56,12 @@ public:
     [[nodiscard]] static BootHeadset PollBootHeadset(bool settle_meta = false);
     struct HeadsetInfo {
         std::string name;
-#ifdef __linux__
         std::string gpu_uuid;
+#ifdef _WIN32
+        std::string gpu_name;
+        u32 gpu_vendor{}, gpu_device{}, gpu_driver{};
+        u64 gpu_vram{};
+        bool gpu_integrated{}, discrete_available{}, multiview_limited{};
 #endif
         std::array<u32, 2> width{}, height{};
         u32 max_width{}, max_height{};

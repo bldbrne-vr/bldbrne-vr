@@ -10,6 +10,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <unordered_set>
 #include <boost/container/small_vector.hpp>
@@ -351,8 +352,8 @@ public:
         return ranges;
     }
 
-    /// Runs the garbage collector.
-    void RunGarbageCollector(u64 transition_request = 0);
+    /// Returns a low-pressure driver reading for the immediately following buffer GC only.
+    std::optional<u64> RunGarbageCollector(u64 transition_request = 0);
 
     template <typename Func>
     void ForEachImageInRegion(VAddr cpu_addr, size_t size, Func&& func) {
@@ -474,7 +475,7 @@ private:
     /// (the chest items' scene depth changing identity, 2026-10-18).
     void NoteTargetFreed(ImageId image_id, u32 line);
 
-    void GarbageCollectImages();
+    std::optional<u64> GarbageCollectImages();
     void GarbageCollectSamplers();
     /// The eviction marks from a budget (the start's, or a load's revision).
     void SetMemoryMarks(s64 budget);

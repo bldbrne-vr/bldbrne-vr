@@ -25,6 +25,10 @@
 
 VK_DEFINE_HANDLE(VmaAllocation)
 
+namespace VR::Assets {
+struct ModelTexture;
+}
+
 namespace Vulkan {
 
 class Instance;
@@ -145,6 +149,27 @@ public:
     [[nodiscard]] bool Active() const {
         return !failed;
     }
+    // The severed pieces drawn by the game's scene pass (renderer_vulkan/vr_gore_scene.h) from
+    // this renderer's copies of their models: with KeepMaps their whole material is uploaded, not
+    // the diffuse alone (one eye's renderer: the scene pass draws both from it).
+    void KeepMaps() {
+        keep_maps = true;
+    }
+    struct SceneModel {
+        vk::Buffer vertices{};
+        vk::Buffer indices{};
+        vk::IndexType index_type{};
+        u32 index_count{0};
+        // The diffuse, then VR::Assets::Model::maps: a plain stand-in (white, a flat normal, a
+        // dull surface) where it has none.
+        std::array<vk::ImageView, 4> maps{};
+        vk::Buffer skin{}; // VR::Assets::Model::skin; null: rigid
+    };
+    // A model already up (never an upload; counted as used); false: not there.
+    bool SceneModelOf(s32 model_id, SceneModel& out);
+    [[nodiscard]] vk::Sampler ModelSampler() const {
+        return *model_sampler;
+    }
     // Once every 10 s: a STATS line (lists drawn, items, labels, GPU and CPU time).
     void LogStats();
 
@@ -177,6 +202,7 @@ private:
         Buffer vertices{};
         Buffer indices{};
         Buffer animation{};
+        Buffer skin{};
         vk::IndexType index_type{vk::IndexType::eUint32};
         VideoCore::UniqueImage surface;
         vk::UniqueImageView surface_view;
@@ -187,6 +213,8 @@ private:
         vk::UniqueImageView view;
         u64 shared_key{0};          // its texture is shared_images' (ModelTexture::share_key)
         vk::ImageView shared_view{}; // ... its view
+        std::array<u64, 3> map_keys{};           // its other maps (KeepMaps), in shared_images
+        std::array<vk::ImageView, 3> map_views{};
         bool textured{false};
         bool single_surface{false};
         u64 last_used{0};
@@ -233,6 +261,11 @@ private:
     // The model's GPU copy (uploaded on first use); nullptr while it loads or when it is missing.
     const GpuModel* ModelOf(const RecorderProxy& cmdbuf, s32 model_id, u32 reveal_token = 0);
     void DestroyModelLater(GpuModel& model);
+    // A user of shared_images' `key` gone: the last one's image with it.
+    void ReleaseShared(u64 key);
+    // One of a severed piece's other maps, up and shared by its key; null: not there, or refused.
+    vk::ImageView SharedMap(const RecorderProxy& cmdbuf, const VR::Assets::ModelTexture& texture,
+                            bool srgb);
     // The atlas row of a label (rasterised and uploaded on first use); -1 when not ready.
     int LabelRowOf(const RecorderProxy& cmdbuf, const VR::InFrame::Label& label);
     bool Upload(const RecorderProxy& cmdbuf, vk::Image image, const void* data, size_t size,
@@ -288,6 +321,12 @@ private:
     std::unordered_map<s32, GpuModel> models;
     std::unordered_map<s32, bool> model_missing; // the game files have no such model
     std::unordered_map<u64, SharedImage> shared_images;
+    bool keep_maps{false};
+    // SceneModelOf's stand-ins: a flat normal, a plain specular colour (4%), a low gloss.
+    std::array<VideoCore::UniqueImage, 3> plain;
+    std::array<vk::UniqueImageView, 3> plain_view;
+    bool plain_ready{false};
+    void MakePlain(const RecorderProxy& cmdbuf);
     u32 dropped_models{0}; // VR::Assets::DroppedModels as last checked
     bool runtime_held{false}; // a runtime model uploaded (or refused) and maybe not dropped yet
     u32 model_uploads{0};  // new models uploaded this frame (MaxModelUploadsPerFrame)

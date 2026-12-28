@@ -36,6 +36,7 @@ struct ModelMesh {
     std::string group;    // its group bone's name ("c2000_Head", "mantle")
     std::string material; // its material's name ("hood_cloth")
     std::string diffuse;  // its material's diffuse texture: the TPF's name (lower case), or ""
+    std::array<std::string, 3> maps; // ... its normal map, specular colour and gloss, or ""
     // No positions in the file (the game's cloth simulation moves them: a hood, a mantle's
     // cloth): it cannot be cut here.
     bool simulated{false};
@@ -106,6 +107,21 @@ ModelError LoadNpcSizes(std::span<const std::uint8_t> file,
 
 // A DCX (DFLT) file's contents, inflated (at most 256 MiB): e.g. a character's own texture file,
 // c<id>_2.tpf.dcx, a PS4 TPF kept beside its chrbnd (24 of the game's characters keep theirs so).
+// The other characters' files a model's texture may be in, when it is not in its own (the game
+// keeps what a family shares, weapons, skin, whole outfits, in one of them: c2630's axe is in
+// c2639, c1090's every texture in c1099, c1260's in c1259): the family's (c...9), the one the
+// name says ("c1250_body_a"), and that one's family's. -1: none.
+std::array<std::int32_t, 3> TextureOwners(std::int32_t chr, std::string_view name);
+
+// A PS4 TPF's textures of these names alone (lower case), as a TPF of their own; empty: none of
+// them there. The names found go from `names`.
+std::vector<std::uint8_t> PickTextures(std::span<const std::uint8_t> tpf,
+                                       std::vector<std::string>& names);
+// The names a TPF has go from `names`.
+void DropTextureNames(std::span<const std::uint8_t> tpf, std::vector<std::string>& names);
+// A character bnd's own TPF (unpacked: InflateDcx), copied; empty: none inside.
+std::vector<std::uint8_t> TexturesOf(std::span<const std::uint8_t> bnd);
+
 ModelError InflateDcx(std::span<const std::uint8_t> file, std::vector<std::uint8_t>& out);
 
 // Reads a chrbnd.dcx (its bytes, or its file). Ceilings: 256 MiB inflated, 2048 bones, 64 meshes,

@@ -118,6 +118,10 @@ const char *RescanError(const Headset &previous, const Headset &current) {
         current.height != previous.height || current.max_width != previous.max_width ||
         current.max_height != previous.max_height)
         return "Headset or resolution changed. Detect the headset again.";
+#ifdef _WIN32
+    if (previous.adapter.gpu_uuid != current.adapter.gpu_uuid)
+        return "OpenXR graphics card changed. Detect the headset again.";
+#endif
     // Preserve the 90 FPS fallback for runtimes that never report a rate. Don't silently
     // use it when a previously readable rate disappears during a refresh change.
     if (current.refresh_hz == 0 && previous.refresh_hz == 0)

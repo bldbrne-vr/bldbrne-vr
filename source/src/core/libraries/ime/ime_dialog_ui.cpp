@@ -25,8 +25,11 @@
 #include "core/libraries/pad/pad.h"
 #include "core/memory.h"
 #include "core/tls.h"
+#include "core/vr/vr_session.h"
 #include "imgui/imgui_std.h"
 #include "imgui/renderer/imgui_core.h"
+#include "input/flat_text.h"
+#include "input/input_handler.h"
 
 using namespace ImGui;
 
@@ -39,6 +42,18 @@ constexpr float kSelectorInnerMargin = 2.0f;
 constexpr const char* kSelectorInputId = "##ImeDialogSelectorInput";
 constexpr const char* kSelectorPredictId = "##ImeDialogSelectorPredict";
 constexpr const char* kSelectorCloseId = "##ImeDialogSelectorClose";
+
+// The flat screen's window gives the keyboard and the pointer to the box while it is open
+// (WindowSDL::FlatTextBox, on its own thread).
+void TellFlatWindow(bool open) {
+    if (!VR::FlatScreen()) {
+        return;
+    }
+    SDL_Event event{};
+    event.type = SDL_EVENT_FLAT_TEXT_BOX;
+    event.user.code = open ? 1 : 0;
+    SDL_PushEvent(&event);
+}
 
 using Libraries::Ime::BrightenColor;
 using Libraries::Ime::ClampInputBufferToUtf16Limit;
@@ -409,6 +424,7 @@ ImeDialogUi::ImeDialogUi(ImeDialogState* state, OrbisImeDialogStatus* status,
         AddLayer(this);
         ImGui::Core::AcquireGamepadInputCapture();
         gamepad_input_capture_active = true;
+        TellFlatWindow(true);
     }
 }
 
@@ -516,6 +532,7 @@ ImeDialogUi::ImeDialogUi(ImeDialogUi&& other) noexcept
         if (!gamepad_input_capture_active) {
             ImGui::Core::AcquireGamepadInputCapture();
             gamepad_input_capture_active = true;
+            TellFlatWindow(true);
         }
     }
 }
@@ -587,6 +604,7 @@ ImeDialogUi& ImeDialogUi::operator=(ImeDialogUi&& other) {
     nav_layout_selection_initialized = other.nav_layout_selection_initialized;
     kb_alpha_family = other.kb_alpha_family;
     gamepad_input_capture_active = other.gamepad_input_capture_active;
+    keyboard_ready = false;
     other.state = nullptr;
     other.status = nullptr;
     other.result = nullptr;
@@ -629,6 +647,7 @@ ImeDialogUi& ImeDialogUi::operator=(ImeDialogUi&& other) {
             ImGui::Core::AcquireGamepadInputCapture();
             gamepad_input_capture_active = true;
         }
+        TellFlatWindow(true); // after Free() above, which may have said an older box closed
     }
 
     return *this;
@@ -639,6 +658,7 @@ void ImeDialogUi::Free() {
     if (gamepad_input_capture_active) {
         ImGui::Core::ReleaseGamepadInputCapture();
         gamepad_input_capture_active = false;
+        TellFlatWindow(false);
     }
 }
 
@@ -682,6 +702,20 @@ void ImeDialogUi::Draw() {
 
     const auto& ctx = *GetCurrentContext();
     const auto& io = ctx.IO;
+    // Flat screen: what the keyboard typed since the last frame, taken before the text field below
+    // can drop it. Nothing until the key that opened the box is up.
+    const bool flat_keyboard = VR::FlatScreen();
+    ImVector<ImWchar> typed;
+    if (flat_keyboard) {
+        if (keyboard_ready) {
+            typed = io.InputQueueCharacters;
+        } else {
+            keyboard_ready = true;
+            for (int key = ImGuiKey_NamedKey_BEGIN; key < ImGuiKey_GamepadStart; ++key) {
+                keyboard_ready = keyboard_ready && !IsKeyDown(static_cast<ImGuiKey>(key));
+            }
+        }
+    }
     const bool imgui_typing_mode_active =
         native_input_active || request_input_focus || pending_input_selection_apply;
     const bool ps4_typing_mode_active = !imgui_typing_mode_active;
@@ -1777,6 +1811,33 @@ void ImeDialogUi::Draw() {
         if (kb_state.done_pressed) {
             accept_pressed = true;
         }
+        if (flat_keyboard && keyboard_ready && edit_menu_popup == EditMenuPopup::None) {
+            for (const ImWchar c : typed) {
+                if (Input::FlatText::Accepts(c, state->is_numeric)) {
+                    char utf8[5]{};
+                    (void)insert_text_at_caret(ImTextCharToUtf8(utf8, c));
+                }
+            }
+            if (IsKeyPressed(ImGuiKey_Backspace, true)) {
+                (void)backspace_at_caret();
+            }
+            if (IsKeyPressed(ImGuiKey_LeftArrow, true)) {
+                (void)move_text_caret(-1, false);
+            }
+            if (IsKeyPressed(ImGuiKey_RightArrow, true)) {
+                (void)move_text_caret(1, false);
+            }
+            if (IsKeyPressed(ImGuiKey_Enter, false) || IsKeyPressed(ImGuiKey_KeypadEnter, false)) {
+                if (state->is_multi_line) {
+                    (void)insert_text_at_caret("\n");
+                } else {
+                    accept_pressed = true;
+                }
+            }
+            if (IsKeyPressed(ImGuiKey_Escape, false)) {
+                cancel_pressed = true;
+            }
+        }
 
         if (text_select_mode && edit_menu_popup == EditMenuPopup::None &&
             !pointer_navigation_active) {
@@ -1893,7 +1954,7 @@ bool ImeDialogUi::DrawInputText(const Libraries::Ime::ImePanelMetrics& metrics,
     const ImVec2 rect_max{rect_min.x + input_size.x, rect_min.y + input_size.y};
     const bool clicked_input = IsMouseClicked(ImGuiMouseButton_Left, false) &&
                                IsMouseHoveringRect(rect_min, rect_max, false);
-    if (clicked_input) {
+    if (clicked_input && !VR::FlatScreen()) { // (there the keyboard types without a click)
         native_input_active = true;
         SetKeyboardFocusHere();
     }
@@ -1934,6 +1995,9 @@ bool ImeDialogUi::DrawInputText(const Libraries::Ime::ImePanelMetrics& metrics,
     }
     PopItemFlag();
     PopStyleColor(4);
+    if (VR::FlatScreen() && IsItemActive()) {
+        ClearActiveID(); // (a click: the caret stays the box's own)
+    }
     const ImRect frame_rect = {GetItemRectMin(), GetItemRectMax()};
     if (!IsItemActive()) {
         DrawInactiveCaretOverlay(frame_rect, state->current_text.begin(), input_cursor_byte,
@@ -1990,7 +2054,7 @@ bool ImeDialogUi::DrawMultiLineInputText(const Libraries::Ime::ImePanelMetrics& 
     const ImVec2 rect_max{rect_min.x + input_size.x, rect_min.y + input_size.y};
     const bool clicked_input = IsMouseClicked(ImGuiMouseButton_Left, false) &&
                                IsMouseHoveringRect(rect_min, rect_max, false);
-    if (clicked_input) {
+    if (clicked_input && !VR::FlatScreen()) { // (there the keyboard types without a click)
         native_input_active = true;
         SetKeyboardFocusHere();
     }
@@ -2028,6 +2092,9 @@ bool ImeDialogUi::DrawMultiLineInputText(const Libraries::Ime::ImePanelMetrics& 
     }
     PopItemFlag();
     PopStyleColor(4);
+    if (VR::FlatScreen() && IsItemActive()) {
+        ClearActiveID(); // (a click: the caret stays the box's own)
+    }
     const ImRect frame_rect = {GetItemRectMin(), GetItemRectMax()};
     if (!IsItemActive()) {
         DrawInactiveCaretOverlay(frame_rect, state->current_text.begin(), input_cursor_byte,

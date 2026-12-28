@@ -65,11 +65,21 @@ inline constexpr float MinBoneM = 0.02f;    // a shorter bone (or none): no cut
 // user, 2026-11-13: 180 kg). A heavier enemy's torso blow takes its head or the limb nearest the
 // blow instead: every enemy loses something.
 inline constexpr float MaxHalfKg = 180.0f;
+// The most one blow takes off (the user, 2026-12-27: "it should be realistic in terms of the max size
+// of what can be cut, especially for bosses and the biggest enemies"; then "the head could actually be
+// fun"): a limb or a tail as thick as this where it is cut, and as big, thickness and length together,
+// as a Brick troll's whole leg. So the Cleric Beast loses its head, its hands and its feet, not a leg
+// 4 m long; a giant spider still loses its long thin legs. Heads always; in half: MaxHalfKg.
+// (Which part of which enemy that leaves is a table made ahead with it: sever_parts.h.)
+inline constexpr float MaxCutThickM = 0.52f;
+inline constexpr float MaxPieceM3 = 0.28f;
+inline constexpr float MaxUnknownLongM = 2.0f; // its thickness not measured: no longer than this
 // The share of the way to the nearer joint a tilted cut may reach at the limb's surface.
 inline constexpr float JointClearance = 0.8f;
 
 // Torso: cut in half at the waist (the upper body, arms and head with it, comes off the legs).
-enum class Limb : std::uint8_t { None, Head, LeftArm, RightArm, LeftLeg, RightLeg, Torso };
+// Tail: a chain with no side, a tail, a tentacle, a worm's end: off where it was struck (NearestChain).
+enum class Limb : std::uint8_t { None, Head, LeftArm, RightArm, LeftLeg, RightLeg, Torso, Tail };
 // The bone a limb's cut crosses (the live adapter finds it by name in the enemy's skeleton;
 // DetachedMask gives the detached piece's bones).
 // Segment: a creature's limb bone by its own name (Site::key), "L_leg3_2" or "L_Arm_1".
@@ -93,6 +103,10 @@ struct Site {
     // "Neck3", c1210's "L_Leg004" bone "L_Leg04"): tried after the key, exactly, as written and
     // zero-padded (KeyChain). -1: none.
     std::int16_t key_number{-1};
+    // The cut goes at the bone's far joint, the wrist or the ankle: only what hangs from there, the
+    // hand or the foot, comes off (AtEnd, PieceRoot). Else the bone and all below it: the skin's
+    // blend decides (sever_mesh.h by_skin), so a cut anywhere on a forearm opens at the elbow.
+    bool end{false};
 };
 
 namespace Detail {
@@ -207,6 +221,13 @@ constexpr std::int16_t GluedNumber(std::string_view name) {
     }
     return n;
 }
+constexpr std::size_t KeyLength(const Key& key) {
+    std::size_t n = 0;
+    while (n < KeyChars && key[n] != 0) {
+        ++n;
+    }
+    return n;
+}
 // How a bone's name meets a key: 2 the same, 1 a key ending in a segment's number then another
 // digit ("l_arm4_1" meets "L_Arm4_11": a model numbering its segments 11, 12, 2; "l_arm" never
 // meets "L_Arm4_Collarbone"), 0 not.
@@ -235,6 +256,43 @@ constexpr bool LimbChain(std::string_view name) {
 }
 } // namespace Detail
 
+// Ghosts are never cut (the user, 2026-12-27: "Nor ghosts"): Cainhurst's (c2150, its materials an
+// ordinary enemy's), the glowing woman (c3120), and the see-through copies of other characters
+// (every material C_Ghost_SP*.mtd; they have no ragdoll, so no hit of theirs names a body either).
+constexpr bool Ghost(std::int32_t chr) {
+    switch (chr) {
+    case 2150: case 3120:
+    case 1095: case 1115: case 1135: case 2525: case 4025: case 4026: case 4027:
+    case 4055: case 4095: case 4515: case 5045: case 5135: case 8035: case 8045:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// The one boss never cut (the user, 2026-12-27: "Ludwig should be exempt: the only exempt boss"): the
+// game takes his head off itself after the fight, and it talks (c4511); a second one would lie there.
+constexpr bool KeptWhole(std::int32_t chr) {
+    return chr == 4510 || chr == 4511;
+}
+
+// The cut at the far joint of the site's bone (Site::end), and the whole bone's again.
+constexpr Site AtEnd(Site site) {
+    site.t_min = site.t_max = 1.0f;
+    site.max_tilt_deg = EndTiltDeg;
+    site.end = true;
+    return site;
+}
+constexpr Site WholeBone(Site site) {
+    if (site.end) {
+        site.t_min = 0.3f;
+        site.t_max = 0.7f;
+        site.max_tilt_deg = MaxTiltDeg;
+        site.end = false;
+    }
+    return site;
+}
+
 // The cut site of a struck ragdoll body, by its name. Unverified per enemy: the live adapter
 // still checks the bone exists in that enemy's skeleton before anything is cut.
 constexpr Site SiteOf(std::string_view body) {
@@ -255,16 +313,28 @@ constexpr Site SiteOf(std::string_view body) {
         // In half: the spine's lowest segment, clear of the pelvis' skin and of the chest's.
         return keyed({Limb::Torso, Bone::Spine, 0.3f, 0.7f, MaxTiltDeg});
     }
-    if (Has(body, "clavicle") || Has(body, "collarbone") || Has(body, "shoulder") ||
-        Has(body, "tail")) {
-        return {};
+    // What a head carries: the head (no key: the plain head's cut, never the jaw's own bone).
+    if (Has(body, "jaw") || Has(body, "horn") || Has(body, "tongue") || Has(body, "lip_") ||
+        Has(body, "palate") || Has(body, "_ear_") || Has(body, "eyelid")) {
+        return {Limb::Head, Bone::Neck, 0.3f, 0.6f, NeckTiltDeg};
     }
+    // A chain with no side of its own (a creature's: "Tail003", "tentacle_E_002", "UrosomeB_002",
+    // "Wing_L001" too): off at the segment nearest the blow.
     const int side = Detail::Side(body);
+    if (Has(body, "tail") || Has(body, "tentacle") || Has(body, "urosome") ||
+        (side == 0 && (Has(body, "wing") || Has(body, "leg") || Has(body, "bone_chain")))) {
+        return keyed({Limb::Tail, Bone::Segment, 0.3f, 0.7f, MaxTiltDeg});
+    }
     if (side == 0) {
         return {};
     }
     const Limb arm = side < 0 ? Limb::LeftArm : Limb::RightArm;
     const Limb leg = side < 0 ? Limb::LeftLeg : Limb::RightLeg;
+    if (Has(body, "clavicle") || Has(body, "collarbone") || Has(body, "shoulder")) {
+        // The shoulder's blow takes its arm, at the upper arm (no key: a skeleton with no such arm
+        // is not cut there; the clavicle's own subtree is no limb).
+        return {arm, Bone::UpperArm, 0.3f, 0.7f, MaxTiltDeg};
+    }
     if (Has(body, "upperarm")) {
         return keyed({arm, Bone::UpperArm, 0.3f, 0.7f, MaxTiltDeg});
     }
@@ -272,7 +342,7 @@ constexpr Site SiteOf(std::string_view body) {
         return keyed({arm, Bone::Forearm, 0.3f, 0.7f, MaxTiltDeg});
     }
     if (Has(body, "hand") || Has(body, "wrist") || Has(body, "finger")) {
-        return keyed({arm, Bone::Forearm, 0.75f, 0.8f, EndTiltDeg}); // the wrist: the hand comes off
+        return AtEnd(keyed({arm, Bone::Forearm})); // the wrist: the hand comes off
     }
     if (Has(body, "thigh")) {
         return keyed({leg, Bone::Thigh, 0.3f, 0.7f, MaxTiltDeg});
@@ -280,8 +350,15 @@ constexpr Site SiteOf(std::string_view body) {
     if (Has(body, "calf") || Has(body, "shin") || Has(body, "knee")) {
         return keyed({leg, Bone::Calf, 0.3f, 0.7f, MaxTiltDeg});
     }
+    if (Has(body, "horselink")) {
+        // A dog's or a horse's hock: the leg's lowest long bone.
+        return keyed({leg, Bone::Segment, 0.3f, 0.7f, MaxTiltDeg});
+    }
+    if (Has(body, "wing")) {
+        return keyed({arm, Bone::Segment, 0.3f, 0.7f, MaxTiltDeg});
+    }
     if (Has(body, "foot") || Has(body, "toe") || Has(body, "ankle")) {
-        return keyed({leg, Bone::Calf, 0.75f, 0.8f, EndTiltDeg}); // the ankle
+        return AtEnd(keyed({leg, Bone::Calf})); // the ankle
     }
     // A creature's own limb names ("L_leg3_002", "L_Leg_A_001", "L_Arm_002"): its struck
     // segment, by its bone (Site::key).
@@ -292,6 +369,14 @@ constexpr Site SiteOf(std::string_view body) {
         return keyed({arm, Bone::Segment, 0.3f, 0.7f, MaxTiltDeg});
     }
     return {};
+}
+
+// A forearm struck by its wrist loses the hand, a shin by its ankle the foot (the user,
+// 2026-12-27: "like cutting a hand at the wrist"): `t` is where along the bone the blow landed.
+inline constexpr float EndFromT = 0.72f;
+constexpr Site NearEnd(Site site, float t) {
+    return (site.bone == Bone::Forearm || site.bone == Bone::Calf) && t > EndFromT ? AtEnd(site)
+                                                                                   : site;
 }
 
 // The facts of one hit, gathered by the damage detour (no reads here).
@@ -490,6 +575,8 @@ constexpr const char* LimbName(Limb l) {
         return "right leg";
     case Limb::Torso:
         return "upper body";
+    case Limb::Tail:
+        return "tail";
     }
     return "?";
 }
@@ -604,7 +691,7 @@ constexpr bool IsChild(std::string_view name, Bone b) {
     case Bone::Thigh:
         return Own(name) && Has(name, "calf");
     case Bone::Calf:
-        return Own(name) && Has(name, "foot");
+        return Own(name) && (Has(name, "foot") || Has(name, "horselink")); // (a dog's hock)
     case Bone::Spine:
         return Own(name) && Has(name, "spine"); // the next segment ("Spine" -> "Spine1")
     case Bone::Segment:
@@ -648,6 +735,176 @@ constexpr int SideOf(Limb l) {
 }
 } // namespace Detail
 
+namespace Detail {
+// Through bone `b` to its child down the limb: one of `side` (any for a chain with none), no
+// helper, the most of its name in common. Invalid: no such child.
+inline Chain ChildOf(std::span<const BoneRef> bones, std::int32_t b, int side, bool any_side) {
+    const auto n = static_cast<std::int32_t>(bones.size());
+    if (b < 0 || b >= n || (!any_side && Side(bones[b].name) != side)) {
+        return {};
+    }
+    std::int32_t child = -1;
+    std::size_t best = 0;
+    for (std::int32_t i = 0; i < n; ++i) {
+        if (bones[i].parent != b || !Own(bones[i].name) ||
+            (!any_side && Side(bones[i].name) != side)) {
+            continue;
+        }
+        std::size_t k = 0;
+        const std::string_view x = bones[i].name, y = bones[b].name;
+        while (k < x.size() && k < y.size() && Lower(x[k]) == Lower(y[k])) {
+            ++k;
+        }
+        if (child < 0 || k > best) {
+            child = i;
+            best = k;
+        }
+    }
+    return child >= 0 ? Chain{b, child} : Chain{};
+}
+// How much of its name a bone shares with another of its chain: all of it but the numbers
+// ("SpineA_03" and "SpineA_04", "Tail" and "Tail02").
+constexpr bool SameChain(std::string_view x, std::string_view y) {
+    const auto stem = [](std::string_view s) {
+        while (!s.empty() && ((s.back() >= '0' && s.back() <= '9') || s.back() == '_')) {
+            s.remove_suffix(1);
+        }
+        return s;
+    };
+    x = stem(x);
+    y = stem(y);
+    if (x.empty() || x.size() != y.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < x.size(); ++i) {
+        if (Lower(x[i]) != Lower(y[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+} // namespace Detail
+
+// A body that is one long chain (a worm, a leech, a snake: four segments or more, no arm or leg on
+// it): struck anywhere, it is cut in two there.
+inline bool WormLike(std::span<const BoneRef> bones) {
+    std::size_t segments = 0;
+    for (const BoneRef& b : bones) {
+        if (Detail::LimbRoot(b.name) || Detail::LimbChain(b.name)) {
+            return false;
+        }
+        segments += b.parent >= 0 && Detail::Own(b.name) &&
+                    (Detail::Has(b.name, "spine") || Detail::Has(b.name, "neck"));
+    }
+    return segments >= 4;
+}
+
+// More than one head on a neck of its own (a coach's two horses): the one struck is the one cut.
+inline bool ManyHeaded(std::span<const BoneRef> bones) {
+    std::size_t heads = 0;
+    for (const BoneRef& b : bones) {
+        heads += b.parent >= 0 && static_cast<std::size_t>(b.parent) < bones.size() &&
+                 Detail::IsChild(b.name, Bone::Neck) &&
+                 Detail::IsBone(bones[static_cast<std::size_t>(b.parent)].name, Bone::Neck);
+    }
+    return heads > 1;
+}
+
+// Whether where the blow landed decides the bone (NearestChain).
+inline bool ByContact(const Site& site, std::span<const BoneRef> bones) {
+    return site.limb == Limb::Tail ||
+           ((site.limb == Limb::Torso || site.limb == Limb::Head) && WormLike(bones));
+}
+
+// The segment nearest `contact` of the chain `start` begins (a tail's, down from the struck name's
+// first bone), or of a worm's whole body; `joints` are the bones' posed joints. No known contact,
+// or none of it long enough to cut: `start`. A worm's loose end is at most MaxWormPieceM long (half
+// of a snake 30 m long would lie there as a stiff log): struck further back, it is cut there.
+inline constexpr float MaxWormPieceM = 3.5f;
+// `keeps` (0 / 1 a bone, empty: none): the bones it is never cut through (sever_parts.h: a spider's
+// back end where it is too thick): the nearest of the others, or none.
+inline Chain NearestChain(const Site& site, std::span<const BoneRef> bones, const Chain& start,
+                          std::span<const Vec3> joints, Vec3 contact,
+                          std::span<const std::uint8_t> keeps = {}) {
+    const bool known =
+        std::isfinite(contact.x) && std::isfinite(contact.y) && std::isfinite(contact.z);
+    if (!ByContact(site, bones)) {
+        return start;
+    }
+    const auto kept = [&](const Chain& c) {
+        return static_cast<std::size_t>(c.cut) < keeps.size() &&
+               keeps[static_cast<std::size_t>(c.cut)] != 0;
+    };
+    // Even without a contact point, the worm length limit reads the whole chain.
+    if (joints.size() < bones.size()) {
+        return {};
+    }
+    if (!known && !(start.Valid() && kept(start))) {
+        return start;
+    }
+    Chain best = start.Valid() && kept(start) ? Chain{} : start;
+    float best_d2 = INFINITY;
+    const auto offer = [&](const Chain& c) {
+        if (kept(c)) {
+            return;
+        }
+        if (!known) { // (nowhere known: the first that may be cut)
+            if (!best.Valid()) {
+                best = c;
+            }
+            return;
+        }
+        const Vec3 a = joints[static_cast<std::size_t>(c.cut)];
+        const Vec3 b = joints[static_cast<std::size_t>(c.child)];
+        const Vec3 d{b.x - a.x, b.y - a.y, b.z - a.z};
+        const Vec3 p{contact.x - a.x, contact.y - a.y, contact.z - a.z};
+        const float len2 = d.x * d.x + d.y * d.y + d.z * d.z;
+        if (!(len2 >= MinBoneM * MinBoneM)) {
+            return;
+        }
+        const float t = std::clamp((p.x * d.x + p.y * d.y + p.z * d.z) / len2, 0.0f, 1.0f);
+        const Vec3 q{p.x - t * d.x, p.y - t * d.y, p.z - t * d.z};
+        const float d2 = q.x * q.x + q.y * q.y + q.z * q.z;
+        if (d2 < best_d2) {
+            best = c;
+            best_d2 = d2;
+        }
+    };
+    if (site.limb == Limb::Tail && !WormLike(bones)) {
+        // Down from its first bone, one child at a time (at most once a bone: a loop ends).
+        Chain c = start;
+        for (std::size_t steps = 0; c.Valid() && steps < bones.size(); ++steps) {
+            offer(c);
+            c = Detail::ChildOf(bones, c.child, 0, true);
+        }
+        return best;
+    }
+    for (std::int32_t i = 0; i < static_cast<std::int32_t>(bones.size()); ++i) {
+        if (!Detail::Own(bones[i].name) ||
+            !(Detail::Has(bones[i].name, "spine") || Detail::Has(bones[i].name, "neck"))) {
+            continue;
+        }
+        const Chain c = Detail::ChildOf(bones, i, 0, true);
+        if (!c.Valid() || !Detail::SameChain(bones[c.cut].name, bones[c.child].name)) {
+            continue;
+        }
+        float length = 0.0f; // from the cut to the end of the chain
+        Chain down = c;
+        for (std::size_t steps = 0;
+             down.Valid() && length <= MaxWormPieceM && steps < bones.size(); ++steps) {
+            const Vec3 a = joints[static_cast<std::size_t>(down.cut)];
+            const Vec3 b = joints[static_cast<std::size_t>(down.child)];
+            length += std::sqrt((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y) +
+                                (b.z - a.z) * (b.z - a.z));
+            down = Detail::ChildOf(bones, down.child, 0, true);
+        }
+        if (length <= MaxWormPieceM) {
+            offer(c);
+        }
+    }
+    return best;
+}
+
 // A creature's cut by the struck body's own bone (Site::key; for a head, else the bone named
 // head: a skull hung straight off the body, no neck): through it to its child down the limb
 // (its side's, the most of its name in common, no helper), its own subtree detached. A bone at a
@@ -657,6 +914,7 @@ inline Chain KeyChain(const Site& site, std::span<const BoneRef> bones) {
     using namespace Detail;
     const auto n = static_cast<std::int32_t>(bones.size());
     const int side = SideOf(site.limb);
+    const bool any_side = site.limb == Limb::Tail; // ("Wing_L" is one, "Wing_L02" none)
     // exact: the name alone; loose: a number after it too, whatever the key ("head": "Head1").
     const auto find = [&](const Key& key, bool exact, bool loose = false) {
         std::int32_t best = -1;
@@ -670,34 +928,16 @@ inline Chain KeyChain(const Site& site, std::span<const BoneRef> bones) {
         }
         return best;
     };
-    const auto common = [](std::string_view x, std::string_view y) {
-        std::size_t k = 0;
-        while (k < x.size() && k < y.size() && Lower(x[k]) == Lower(y[k])) {
-            ++k;
-        }
-        return k;
-    };
     const auto chain_at = [&](std::int32_t b) -> Chain {
-        if (b < 0 || Side(bones[b].name) != side) {
+        if (b < 0 || (!any_side && Side(bones[b].name) != side)) {
             return {};
         }
-        std::int32_t child = -1;
-        std::size_t best = 0;
-        for (std::int32_t i = 0; i < n; ++i) {
-            if (bones[i].parent != b || !Own(bones[i].name) || Side(bones[i].name) != side) {
-                continue;
-            }
-            const std::size_t k = common(bones[i].name, bones[b].name);
-            if (child < 0 || k > best) {
-                child = i;
-                best = k;
-            }
-        }
-        if (child >= 0) {
-            return {b, child};
+        if (const Chain c = ChildOf(bones, b, side, any_side); c.Valid()) {
+            return c;
         }
         const std::int32_t p = bones[b].parent;
-        if (p < 0 || p >= n || !Own(bones[p].name) || Side(bones[p].name) != side) {
+        if (p < 0 || p >= n || !Own(bones[p].name) ||
+            (!any_side && Side(bones[p].name) != side)) {
             return {};
         }
         for (std::int32_t i = 0; i < n; ++i) {
@@ -757,6 +997,23 @@ inline Chain FindChain(const Site& site, std::span<const BoneRef> bones) {
         return {};
     }
     const int side = Detail::SideOf(site.limb);
+    // A foot struck where a hock lies between it and the shin (a dog's): off at the hock's bone.
+    if (site.bone == Bone::Calf && site.end) {
+        for (std::size_t i = 0; i < bones.size(); ++i) {
+            const std::int32_t p = bones[i].parent;
+            if (p >= 0 && static_cast<std::size_t>(p) < bones.size() &&
+                Detail::Own(bones[i].name) && Detail::Has(bones[i].name, "foot") &&
+                Detail::Side(bones[i].name) == side && Detail::Own(bones[p].name) &&
+                Detail::Has(bones[p].name, "horselink") && Detail::Side(bones[p].name) == side) {
+                return {p, static_cast<std::int32_t>(i)};
+            }
+        }
+    }
+    if (site.limb == Limb::Head && ManyHeaded(bones)) {
+        if (const Chain c = KeyChain(site, bones); c.Valid()) {
+            return c;
+        }
+    }
     bool named = false; // a bone of the kind in this skeleton, joined to it: a broken chain, no cut
     for (std::size_t c = 0; c < bones.size(); ++c) {
         if (!Detail::IsBone(bones[c].name, site.bone) || Detail::Side(bones[c].name) != side) {
@@ -776,10 +1033,26 @@ inline Chain FindChain(const Site& site, std::span<const BoneRef> bones) {
     // none): the struck body's own bone. A head always may (c5510's neck of five, no head bone
     // joined to it: the struck neck's own bone); a limb with a broken chain is not cut. Never in
     // half by a key: a creature's pelvis is its root, the whole of it (the review, 2026-11-16).
-    if (site.limb == Limb::Torso || (named && site.limb != Limb::Head)) {
-        return {};
+    if (site.limb != Limb::Torso && (!named || site.limb == Limb::Head)) {
+        if (const Chain c = KeyChain(site, bones); c.Valid()) {
+            return c;
+        }
     }
-    return KeyChain(site, bones);
+    // A worm's body by any name (c5033's ragdoll says "Neck_B_003", its bones "SpineA_07"): its
+    // first segment; where the blow landed then decides (NearestChain).
+    if (ByContact(site, bones) && WormLike(bones)) {
+        for (std::size_t i = 0; i < bones.size(); ++i) {
+            if (!Detail::Own(bones[i].name) ||
+                !(Detail::Has(bones[i].name, "spine") || Detail::Has(bones[i].name, "neck"))) {
+                continue;
+            }
+            const Chain c = Detail::ChildOf(bones, static_cast<std::int32_t>(i), 0, true);
+            if (c.Valid() && Detail::SameChain(bones[c.cut].name, bones[c.child].name)) {
+                return c;
+            }
+        }
+    }
+    return {};
 }
 
 // Whether the struck body's own bone (Site::key) decides this site's cut in this skeleton: then
@@ -787,7 +1060,7 @@ inline Chain FindChain(const Site& site, std::span<const BoneRef> bones) {
 // one did not, and a failure says nothing of the model's other hits there (the uncuttable table
 // keeps one bit a limb and kind: it is not marked; the review, 2026-11-16).
 inline bool KeyDecides(const Site& site, std::span<const BoneRef> bones) {
-    if (site.bone == Bone::Segment || site.limb == Limb::Head) {
+    if (site.bone == Bone::Segment || site.limb == Limb::Head || ByContact(site, bones)) {
         return true;
     }
     if (site.limb == Limb::Torso || bones.size() > MaxBones) {
@@ -844,12 +1117,18 @@ inline bool EveryHeadHitCutsAs(const Chain& got, std::span<const BoneRef> bones)
 // What a failure every kill here would repeat (no bones to cut through; no mesh blending into them
 // in any look) says, for the kill hook's tables (no bite where no cut can come): Model, the
 // model's at this limb and kind (Cache::Uncuttable: every hit there ends alike); Body, this struck
-// body's alone (Cache::FailedHits: its own bone decided, another of the limb may cut); None, a
-// heavy blow's (its site the worker's choice, not the struck one: never remembered).
+// body's alone (Cache::FailedHits: its own bone decided, another of the limb may cut).
 enum class FailScope : std::uint8_t { None, Model, Body };
 inline FailScope FailureScope(const Site& site, bool heavy, const Chain& got,
                               std::span<const BoneRef> bones) {
-    if (heavy) {
+    // Neither cache distinguishes wrist from forearm or ankle from shin. A heavy blow's
+    // replacement site and a contact-selected segment can also change on the next kill.
+    if (heavy || site.bone == Bone::Forearm || site.bone == Bone::Calf || ByContact(site, bones)) {
+        return FailScope::None;
+    }
+    // CutChain can reject a real chain because the allowed joint is too far from this blow.
+    // Only recheck on failure, so a genuinely missing chain can still be remembered.
+    if (!got.Valid() && FindChain(site, bones).Valid()) {
         return FailScope::None;
     }
     if (!KeyDecides(site, bones)) {
@@ -859,7 +1138,20 @@ inline FailScope FailureScope(const Site& site, bool heavy, const Chain& got,
                                                                      : FailScope::Body;
 }
 
-// The detached piece's bones (sever_mesh.h Split's mask, 0 / 1 per bone): the cut bone and
+// A wrist's or an ankle's cut only where the chain is the forearm's or the shin's own (a dog's foot
+// comes off at its hock: that segment, whole).
+inline Site Settle(const Site& site, std::span<const BoneRef> bones, const Chain& chain) {
+    return site.end && chain.Valid() &&
+                   !Detail::IsBone(bones[static_cast<std::size_t>(chain.cut)].name, site.bone)
+               ? WholeBone(site)
+               : site;
+}
+// The first bone that comes off: the cut bone, or the hand (the foot) below it (Site::end).
+constexpr std::int32_t PieceRoot(const Site& site, const Chain& chain) {
+    return site.end ? chain.child : chain.cut;
+}
+
+// The detached piece's bones (sever_mesh.h Split's mask, 0 / 1 per bone): PieceRoot and
 // everything below it, except another limb hanging from it (the arms off the neck: a head comes
 // off alone; cut in half, the arms go with the upper body and only a leg's bones stay), and the
 // segment's own twist bones of its side wherever they hang. Every bone is
@@ -877,6 +1169,9 @@ inline bool DetachedMask(const Site& site, std::span<const BoneRef> bones, const
     // A head cut through a neck leaves another limb hung off it on the body; one through the head's
     // own bone (a creature's, by its key) takes everything on the head (ears, mandibles).
     const bool neck_cut = site.limb == Limb::Head && Detail::IsBone(bones[chain.cut].name, Bone::Neck);
+    const std::int32_t root = PieceRoot(site, chain);
+    // The segment's own twist bones: not a hock's, which keeps the shin's; not a wrist's.
+    const bool twists = !site.end && Detail::IsBone(bones[chain.cut].name, site.bone);
     // (Bit 2: the bone has a child, for the head's rule below; cleared at the end.)
     for (std::int32_t i = 0; i < n; ++i) {
         if (bones[i].parent >= 0 && bones[i].parent < n) {
@@ -885,10 +1180,10 @@ inline bool DetachedMask(const Site& site, std::span<const BoneRef> bones, const
     }
     for (std::int32_t i = 0; i < n; ++i) {
         const std::string_view name = bones[i].name;
-        bool in = Detail::IsTwist(name, site.bone) && Detail::Side(name) == side;
+        bool in = twists && Detail::IsTwist(name, site.bone) && Detail::Side(name) == side;
         std::int32_t at = i;
         for (std::int32_t steps = 0; !in && at >= 0 && at < n && steps <= n; ++steps) {
-            if (at == chain.cut) {
+            if (at == root) {
                 in = true;
             } else if (site.limb == Limb::Torso ? Detail::Has(bones[at].name, "thigh")
                                                 : Detail::LimbRoot(bones[at].name)) {
@@ -982,6 +1277,82 @@ inline float TiltRoom(float t, float length, float radius_m, float site_deg) {
     const float room = std::min(t, 1.0f - t) * length * JointClearance;
     const float deg = std::atan(std::max(room, 0.0f) / radius_m) * 57.29578f;
     return std::min(site_deg, deg);
+}
+
+// Whether what a cut takes off is too big for one blow: `thick_m` across where it is cut (0: not
+// known), `long_m` from there to its far end.
+constexpr bool TooBig(Limb limb, bool worm, float thick_m, float long_m) {
+    if (!worm && (limb == Limb::Head || limb == Limb::Torso)) {
+        return false;
+    }
+    if (!(thick_m > 0.0f)) {
+        return long_m > MaxUnknownLongM;
+    }
+    return thick_m > MaxCutThickM || 0.7853982f * thick_m * thick_m * long_m > MaxPieceM3;
+}
+
+// Prefer the first surviving mapped ancestor, then the nearest surviving joint. The offline
+// model tool has no live skeleton and omits both spans. -1 means no safe attachment.
+inline std::int32_t BodyBone(std::span<const BoneRef> bones, std::span<const Vec3> joints,
+                             std::span<const std::uint8_t> mask, std::int32_t root,
+                             std::span<const std::int16_t> map = {},
+                             std::span<const std::uint8_t> hidden = {}) {
+    const auto n = static_cast<std::int32_t>(std::min({bones.size(), joints.size(), mask.size()}));
+    if (root < 0 || root >= n) {
+        return -1;
+    }
+    const auto available = [&](std::size_t b) {
+        if (map.empty() && hidden.empty()) {
+            return true;
+        }
+        if (b >= map.size() || map[b] < 0) {
+            return false;
+        }
+        const auto h = static_cast<std::size_t>(map[b]);
+        return h < hidden.size() && !hidden[h];
+    };
+    std::int32_t parent = bones[static_cast<std::size_t>(root)].parent;
+    for (std::int32_t steps = 0; parent >= 0 && parent < n && steps < n; ++steps) {
+        const auto b = static_cast<std::size_t>(parent);
+        if (mask[b] != 0) {
+            break;
+        }
+        if (available(b)) {
+            return parent;
+        }
+        parent = bones[b].parent;
+    }
+    std::int32_t best = -1;
+    float best_d2 = INFINITY;
+    for (std::int32_t i = 0; i < n; ++i) {
+        const auto b = static_cast<std::size_t>(i);
+        if (mask[b] != 0 || !available(b) || !Detail::Own(bones[b].name)) {
+            continue;
+        }
+        const Vec3 d = Detail::Sub(joints[b], joints[static_cast<std::size_t>(root)]);
+        const float d2 = Detail::Dot(d, d);
+        if (d2 < best_d2) {
+            best = i;
+            best_d2 = d2;
+        }
+    }
+    return best;
+}
+
+// How far the bones that come off reach from `joint` (m): how long the piece is.
+inline float ReachM(std::span<const BoneRef> bones, std::span<const Vec3> joints,
+                    std::span<const std::uint8_t> mask, Vec3 joint) {
+    float far2 = 0.0f;
+    for (std::size_t i = 0; i < bones.size() && i < joints.size() && i < mask.size(); ++i) {
+        if (mask[i] == 0 || !Detail::Own(bones[i].name) || Detail::Has(bones[i].name, "weapon")) {
+            continue;
+        }
+        const Vec3 d = Detail::Sub(joints[i], joint);
+        if (Detail::Finite(d)) {
+            far2 = std::max(far2, Detail::Dot(d, d));
+        }
+    }
+    return std::sqrt(far2);
 }
 
 // The cut across a bone from `joint0` (its parent end) to `joint1` (toward the detached side),

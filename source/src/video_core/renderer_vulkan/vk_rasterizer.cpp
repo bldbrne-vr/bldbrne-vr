@@ -8052,13 +8052,10 @@ const std::array<u32, 452>& Rasterizer::VrShadowCastersUpload() {
 // into them (the per-face clear, any scenery, the blur) are skipped once that shader has bound
 // them. One our pass did not take never notes its maps: they are drawn as ever.
 void Rasterizer::NoteGameLampMap(VAddr address) {
-    std::scoped_lock lock{vr_lamp_maps_mutex};
-    if (std::ranges::find(vr_lamp_maps, address) == vr_lamp_maps.end() && vr_lamp_maps.size() < 64) {
-        vr_lamp_maps.push_back(address);
-        vr_lamp_map_count.store(static_cast<u32>(vr_lamp_maps.size()), std::memory_order_relaxed);
+    if (const u32 count = vr_lamp_maps.Note(address)) {
         LOG_INFO(Render_Vulkan, "VR lamp shadows: the game's lamp shadow map at {:#x} is no longer "
                                 "drawn ({} known)",
-                 address, vr_lamp_maps.size());
+                 address, count);
     }
 }
 
@@ -8068,7 +8065,11 @@ bool Rasterizer::GameLampMapSkipped() {
         const char* const env = std::getenv("VR_LAMP_MAP_SKIP");
         return env == nullptr || env[0] != '0';
     }();
-    if (!on || vr_lamp_map_count.load(std::memory_order_relaxed) == 0) {
+    if (!on) {
+        return false;
+    }
+    const auto maps = vr_lamp_maps.Snapshot();
+    if (maps.empty()) {
         return false;
     }
     const auto& regs = std::as_const(ScratchDraw::Registers(liverpool));
@@ -8077,11 +8078,7 @@ bool Rasterizer::GameLampMapSkipped() {
         return false;
     }
     const VAddr address = cb.Address();
-    bool skip;
-    {
-        std::scoped_lock lock{vr_lamp_maps_mutex};
-        skip = std::ranges::find(vr_lamp_maps, address) != vr_lamp_maps.end();
-    }
+    const bool skip = std::ranges::find(maps, address) != maps.end();
     if constexpr (Common::Log::Enabled) {
         if (skip && ++vr_lamp_maps_skipped % 20000 == 0) {
             LOG_INFO(Render_Vulkan, "VR lamp shadows: {} draws into the game's lamp shadow maps skipped",
@@ -8732,6 +8729,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, bool is_indexed, u
             return nullptr;
         if (vr_shadow_near_clear && vr_shadow_near_serial != vr_shadow_near_done)
             return nullptr; // (its clear goes into this pass, before its draw)
+        if (vr_gore_on && VrGorePass(*pipeline))
+            return nullptr; // (severed pieces may follow this draw in its pass)
         if (vr_warp && vr_aa_action != 0)
             return nullptr;
         if (vr_ui_layer && vr_ui.armed && !vr_ui.incomplete)
@@ -9096,6 +9095,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, bool is_indexed, u
     if (shadow_after) {
         FastRender::BProfile::Scope b_extra{FastRender::BProfile::RecVrExtra};
         VrUiShadowDraw(pipeline, state, VrDrawCall::Of(issue), true, ui_mask);
+    }
+    if (vr_gore_on && VrGorePass(*pipeline)) [[unlikely]] {
+        VrGoreAfterDraw(pipeline, state);
     }
     DebugState.IncDrawCall();
     if (vr_warp) {
@@ -10617,8 +10619,8 @@ void Rasterizer::OnSubmit() {
     texture_cache.ProcessDownloadImages();
     // A warp, a death or a new map: both caches clean up after it (the same request).
     const u64 transition_request = VR::TakeTransitionTextureCleanupRequest();
-    texture_cache.RunGarbageCollector(transition_request);
-    buffer_cache.RunGarbageCollector(transition_request);
+    const auto usage = texture_cache.RunGarbageCollector(transition_request);
+    buffer_cache.RunGarbageCollector(transition_request, usage);
 }
 
 // Fast bit 25: native stereo right handles carried through binding instead of registry lookups

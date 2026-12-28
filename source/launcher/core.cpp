@@ -1339,10 +1339,14 @@ SystemInfo ReadSystem(bool probe_multiview) {
     Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
     if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
         Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
-        for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
+        bool have_adapter = false;
+        for (UINT i = 0; SUCCEEDED(factory->EnumAdapters1(i, &adapter)); ++i) {
             DXGI_ADAPTER_DESC1 d{};
-            adapter->GetDesc1(&d);
-            if (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE || d.DedicatedVideoMemory <= out.vram)
+            if (FAILED(adapter->GetDesc1(&d)) || (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+                continue;
+            out.multiple_gpus |= have_adapter;
+            have_adapter = true;
+            if (d.DedicatedVideoMemory <= out.vram)
                 continue;
             out.gpu = Utf8(d.Description);
             out.nvidia = d.VendorId == 0x10de;
@@ -1569,7 +1573,8 @@ LaunchPlan Prepare(const Profile &profile, const Paths &paths, StereoPreset pres
     // The flat screen: no headset session, the VR build's graphics, the game in its own fullscreen.
     plan.command = Quote(runtime_argument) +
                    (profile.flat_screen ? std::wstring(L" --flat-graphics") +
-                                              (profile.flat_first_person ? L" --flat-first-person" : L"") +
+                                              (profile.flat_first_person ? L" --flat-first-person"
+                                                                         : L" --flat-third-person") +
                                               L" --fullscreen true"
                                         : std::wstring(L" --openxr --fullscreen ") +
                                               (profile.stream_mirror ? L"true" : L"false")) +

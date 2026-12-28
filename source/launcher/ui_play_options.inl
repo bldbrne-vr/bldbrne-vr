@@ -23,12 +23,13 @@
         return changed;
     }
     void SimplifiedRenderingOption() {
+        const auto& gpu = GraphicsSystem();
         constexpr const char* help =
             "Builds both eyes from one view to reduce GPU load. At 90 Hz, it aims for 90 FPS "
             "and can drop to 45 FPS in demanding areas, then try 90 again. "
             "Small artifacts can appear near object edges. Applies on the next launch.";
-        const bool auto_dibr = StartupStereo(system) == StereoPreset::Dibr;
-        bool dibr = profile.SelectedStereo(system) == StereoPreset::Dibr;
+        const bool auto_dibr = StartupStereo(gpu) == StereoPreset::Dibr;
+        bool dibr = profile.SelectedStereo(gpu) == StereoPreset::Dibr;
         if (Checkbox(StereoLabel(StereoPreset::Dibr), &dibr))
             Try([&] {
                 RequireStopped();
@@ -38,7 +39,7 @@
                                              : StereoChoice::Auto;
                 SaveUiProfile(updated);
                 profile.stereo = updated.stereo;
-                status = std::string(StereoLabel(profile.SelectedStereo(system))) +
+                status = std::string(StereoLabel(profile.SelectedStereo(gpu))) +
                          " applies on the next launch.";
             });
         Details(help);
@@ -46,7 +47,7 @@
         ImGui::SameLine();
         ImGui::AlignTextToFramePadding();
         ImGui::TextColored(gold, "8 GB card or very poor performance? Try it.");
-        Hint(system.multiview_limited && profile.stereo == StereoChoice::Auto
+        Hint(gpu.multiview_limited && profile.stereo == StereoChoice::Auto
                  ? "Auto uses Simplified Rendering because this driver lacks multiview."
              : auto_dibr && profile.stereo == StereoChoice::Auto
                  ? "Simplified Rendering is the default on this AMD card. Untick it for native stereo."
@@ -67,9 +68,9 @@
         // Flat Screen (no headset: the user, 2026-12-09, "an option in the main, under third
         // person/gamepad"): not a VR play style but the launch's own choice (profile.flat_screen),
         // shown as the box's fourth entry; its two settings appear under the box while it is picked.
-        static constexpr const char *FlatLabel = "Flat Screen / Gamepad";
+        static constexpr const char *FlatLabel = "Flat / Third Person";
         // ... and in first person (the user, 2026-12-24: "under flat / gamepad").
-        static constexpr const char *FlatFirstLabel = "Flat / First Person / Gamepad";
+        static constexpr const char *FlatFirstLabel = "Flat / First Person";
 #ifdef _WIN32
         const bool flat = profile.flat_screen, flat_first = flat && profile.flat_first_person;
 #else
@@ -92,7 +93,7 @@
             "Use motion controllers in first person or a gamepad in first or third person. "
             "Your motion settings return when you switch back. "
 #ifdef _WIN32
-            "Flat Screen plays on your monitor without a headset. "
+            "Both flat views let you switch freely between a gamepad and mouse and keyboard. "
 #endif
             "Applies on the next launch.";
         HelpMarker(help);
@@ -109,7 +110,7 @@
         // Left-handed right beside it (the user, 2026-11-25), centred on the box's height.
         ImGui::SameLine(0.f, S(18));
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (row_height - ImGui::GetFrameHeight()) * .5f);
-        ImGui::BeginDisabled(flat); // (the flat screen plays with a gamepad: no hands to swap)
+        ImGui::BeginDisabled(flat); // Flat play has no tracked hands to swap.
         LeftHandedOption(current);
         ImGui::EndDisabled();
 #ifdef _WIN32
@@ -137,15 +138,16 @@
         // (Third person as the game reads first_person: VR::Mirror::ThirdPersonWord, "0" or "0.0".)
         const auto first_person = Value("first_person");
         if (flat) {
-            Hint(flat_first
-                     ? "No headset: first person on your monitor at 16:9 with a gamepad. The right "
-                       "stick looks around, its press locks on, and held it turns you round. Tab "
-                       "on the keyboard switches to third person and back. The headset settings "
-                       "are kept."
-                     : "No headset: the game on your monitor at 16:9, third person with a gamepad, "
-                       "with this build's lighting, shadows and fog. The headset settings are kept.");
+            Hint("Press Tab to switch between first and third person. "
+                 "Click the mouse wheel or press R3 to lock on. "
+                 "In first person, hold either to turn around.");
             FlatScreenOptions();
-            if (flat_first) FlatFirstPersonOptions();
+            FlatLookOptions(true);
+            Hint("First-person camera");
+            FlatLookOptions(false);
+            Hint("Use a gamepad or keyboard and mouse. F1 releases or captures the mouse. "
+                 "WASD moves, Space dodges or sprints, E interacts, R uses an item and C heals. "
+                 "Left click attacks, Shift + left click charges, right click fires and F transforms.");
             ImGui::SetCursorPosY(ImGui::GetCursorPosY() + S(4));
             return;
         }
@@ -197,23 +199,34 @@
     }
     // Flat first person's own settings, under the flat screen's (vr.ini flat_fp_fov,
     // flat_fp_turn_deg_per_s, flat_fp_invert: vr_session.h).
-    void FlatFirstPersonOptions() {
+    void FlatLookOptions(bool mouse) {
         struct Row {
             const char *label, *key, *help, *otherwise;
             std::vector<std::pair<const char *, const char *>> choices;
             float width;
         };
-        static const std::array<Row, 3> rows{{
+        static const std::array<Row, 3> stick_rows{{
             {"Field of view", "flat_fp_fov",
-             "How much you see from side to side, in degrees. Applies on the next launch.", "90",
+             "Horizontal field of view in first person, in degrees. Applies on the next launch.", "90",
              {{"80", "80"}, {"90", "90"}, {"100", "100"}, {"110", "110"}}, 100.f},
             {"Look speed", "flat_fp_turn_deg_per_s",
-             "How fast the right stick turns you. Applies on the next launch.", "200",
+             "How fast the right stick turns you in first person. Applies on the next launch.", "200",
              {{"Slow", "130"}, {"Normal", "200"}, {"Fast", "290"}, {"Very fast", "400"}}, 130.f},
             {"Up and down", "flat_fp_invert",
              "Inverted: push the right stick up to look down. Applies on the next launch.", "0",
              {{"Normal", "0"}, {"Inverted", "1"}}, 120.f},
         }};
+        static const std::array<Row, 2> mouse_rows{{
+            {"Mouse speed", "flat_mouse_speed",
+             "Applies to both flat views on the next launch. Edit input_config/flat_keyboard.ini "
+             "to rebind keys after the first flat launch. Press F8 in the game to reload.", "1",
+             {{"50%", "0.5"}, {"75%", "0.75"}, {"100%", "1"}, {"125%", "1.25"},
+              {"150%", "1.5"}, {"200%", "2"}}, 110.f},
+            {"Mouse Y", "flat_mouse_invert",
+             "Inverted moves the view down when you move the mouse forward.", "0",
+             {{"Normal", "0"}, {"Inverted", "1"}}, 120.f},
+        }};
+        const auto rows = mouse ? std::span<const Row>(mouse_rows) : std::span<const Row>(stick_rows);
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {S(12), S(7)});
         for (size_t i = 0; i < rows.size(); ++i) {
             const Row &row = rows[i];

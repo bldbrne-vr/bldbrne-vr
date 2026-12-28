@@ -457,6 +457,16 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
             dispatch.vkGetInstanceProcAddr(*instance, "vkCreateWaylandSurfaceKHR"));
         ASSERT_MSG(dispatch.vkCreateWaylandSurfaceKHR, "Vulkan driver has no Wayland surface entry point");
     }
+#elif defined(VK_USE_PLATFORM_WIN32_KHR)
+    // As on Linux: only this file names the window system, and the linker may keep another file's
+    // copy of that initialization (since 75f30544b openxr_presenter.cpp's headset probe has one),
+    // which leaves this entry point null: a crash at the first surface.
+    if (window_type == Frontend::WindowSystemType::Windows) {
+        auto& dispatch = VULKAN_HPP_DEFAULT_DISPATCHER;
+        dispatch.vkCreateWin32SurfaceKHR = reinterpret_cast<PFN_vkCreateWin32SurfaceKHR>(
+            dispatch.vkGetInstanceProcAddr(*instance, "vkCreateWin32SurfaceKHR"));
+        ASSERT_MSG(dispatch.vkCreateWin32SurfaceKHR, "Vulkan driver has no Win32 surface entry point");
+    }
 #endif
 
     return std::move(instance);

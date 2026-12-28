@@ -6,6 +6,7 @@
 // changes under the same licence, and release any model trained on this file as it requires.
 #include "common/shader_cache_lock.h"
 #include "benchmark.h"
+#include "benchmark_gpu.h"
 #include "benchmark_runtime/file_io.h"
 #include <cmath>
 #include <iostream>
@@ -29,6 +30,100 @@ template <class F> void Throws(F f, const char *message) {
     }
     Check(yes, message);
 }
+static void TestScanGpu() {
+    const std::string first = "11223344556677889900aabbccddeeff";
+    const std::string second = "11223344556677889900aabbccddee00";
+    SystemInfo desktop;
+    desktop.gpu = "Desktop NVIDIA";
+    desktop.driver = "600.00";
+    desktop.nvidia = true;
+    desktop.vram = 16ull << 30;
+    desktop.ram = 32ull << 30;
+    const Json old{{"gpu", desktop.gpu}, {"driver", desktop.driver}};
+    Headset h{"Test", {2000,2000}, {2000,2000}, 4096, 4096, 90};
+    ReadHeadsetGpu(Json::object(), h);
+    Check(ScanSystem(h, desktop).gpu == desktop.gpu && MatchesScanGpu(old, h, desktop),
+          "legacy single-GPU detection and history");
+    Check(MeasuredGpuMatches("GPU_Model: Desktop NVIDIA\r\n", desktop) &&
+          !MeasuredGpuMatches("GPU_Model: Desktop NVIDIA Ti\n", desktop), "exact legacy name");
+    desktop.multiple_gpus = true;
+    Throws([&] { ScanSystem(h, desktop); }, "ambiguous legacy scan cannot pick an arbitrary card");
+    Check(!MatchesScanGpu(old, h, desktop), "ambiguous legacy result cannot be applied");
+
+    Json probe{{"gpu_uuid", first}, {"gpu", {{"name","Integrated"}, {"vendor",0x8086},
+        {"device",1}, {"driver",123}, {"vram",0}, {"integrated",true},
+        {"multiview_limited",true}, {"discrete_available",true}}}};
+    ReadHeadsetGpu(probe, h);
+    Profile play;
+    Check(NeedsLaunchProbe(play, false) && !HeadsetGpu(play, std::nullopt),
+          "follow-headset launches probe and tolerate missing detection");
+    std::optional<Headset> detected = h;
+    Check(HeadsetGpu(play, detected) == &detected->adapter &&
+              play.SelectedStereo(*HeadsetGpu(play, detected)) == StereoPreset::Dibr,
+          "Auto honors the detected GPU's multiview limit");
+    play.flat_screen = true;
+    Check(!NeedsLaunchProbe(play, true) && !HeadsetGpu(play, detected),
+          "flat mode ignores a previous headset and needs no OpenXR probe");
+    play.flat_screen = false;
+    play.follow_headset = false;
+    Check(!NeedsLaunchProbe(play, false) && NeedsLaunchProbe(play, true) &&
+              GameRefreshRate(play.follow_headset, 72, 90) == 72,
+          "manual FPS stays fixed when resolving Auto on multiple GPUs");
+    play.stereo = StereoChoice::Native;
+    Check(!NeedsLaunchProbe(play, true) &&
+              play.SelectedStereo(*HeadsetGpu(play, detected)) == StereoPreset::Native,
+          "manual stereo stays native even on a limited card");
+    detected->adapter.gpu_uuid.clear();
+    Check(!HeadsetGpu(play, detected), "a partial probe cannot change Play");
+    const auto selected = ScanSystem(h, desktop);
+    Check(!ScanGpuError(h, desktop) && selected.gpu == "Integrated" && selected.gpu_uuid == first &&
+          selected.integrated && h.discrete_available && selected.multiview_limited &&
+          selected.ram == desktop.ram && !selected.vram, "headset GPU wins over desktop estimate");
+    Check(ScanUpscalers(selected, true, false, false).empty() &&
+          InitialScale(selected, h, 90) < InitialScale(desktop, h, 90),
+          "recommendations use the selected card's vendor and memory");
+    Check(MeasuredGpuMatches("GPU_UUID: " + first + "\r\n", selected) &&
+          !MeasuredGpuMatches("GPU_Model: Integrated\n", selected) &&
+          !MeasuredGpuMatches("GPU_UUID: " + second, selected), "verify renderer identity");
+    Check(!MeasuredGpuMatches("GPU_UUID: " + first + "\nGPU_UUID: " + second, selected),
+          "mixed renderer identities invalidate the run");
+    Check(MeasuredGpuMatches("GPU_UUID: " + first + "\nGPU_UUID: " + first, selected),
+          "repeated evidence for one renderer is consistent");
+    Json hardware{{"gpu_uuid",first}, {"gpu","Integrated"}, {"driver","123"}};
+    Check(MatchesScanGpu(hardware, h, desktop), "same GPU and driver");
+    auto changed = h;
+    changed.adapter.gpu_uuid = second;
+    Check(RescanError(h, changed) && !MatchesScanGpu(hardware, changed, desktop),
+          "same model with different UUID requires fresh scan");
+    changed = h;
+    changed.adapter.driver = "124";
+    Check(!MatchesScanGpu(hardware, changed, desktop), "driver change invalidates history");
+    probe.erase("gpu_uuid");
+    ReadHeadsetGpu(probe, changed);
+    Check(ScanGpuError(changed, desktop) && RescanError(h, changed), "probe lost its GPU UUID");
+    probe["gpu_uuid"] = std::string(32,'0');
+    Throws([&] { ReadHeadsetGpu(probe, changed); }, "zero UUID rejected");
+    probe["gpu_uuid"] = first + "x";
+    Throws([&] { ReadHeadsetGpu(probe, changed); }, "malformed UUID rejected");
+    probe["gpu_uuid"] = second;
+    probe["gpu"].update(Json{{"name","Dedicated"}, {"vendor",0x10de}, {"integrated",false},
+                             {"vram",12ull << 30}, {"discrete_available",false}, {"multiview_limited",false}});
+    ReadHeadsetGpu(probe, changed);
+    detected = changed;
+    play.stereo = StereoChoice::Auto;
+    Check(HeadsetGpu(play, detected)->nvidia &&
+              play.SelectedStereo(*HeadsetGpu(play, detected)) == StereoPreset::Native,
+          "a new GPU replaces the integrated card for Auto");
+    Check(ScanSystem(changed, desktop).nvidia && !changed.adapter.integrated &&
+          !RescanError(changed, changed), "discrete GPU stays selected");
+    changed.adapter.gpu = "NVIDIA GeForce GTX 1080 Ti";
+    Check(!changed.adapter.IsRtx(), "a discrete GTX cannot use DLSS");
+    changed.adapter.gpu = "NVIDIA GeForce RTX 2070 SUPER";
+    Check(changed.adapter.IsRtx(), "an RTX adapter can use DLSS");
+    changed.adapter.nvidia = false;
+    Check(!changed.adapter.IsRtx(), "a model name alone cannot enable DLSS");
+}
+
 int main(int argc, char **argv) {
     // CPU-only fake OpenXR probe: a service it starts must outlive probe cleanup.
     if (argc > 1 && std::string_view(argv[1]) == "--probe-service") { Sleep(60000); return 0; }
@@ -46,6 +141,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     try {
+        TestScanGpu();
         const auto probe = ScanHeadset(ExecutableDirectory() / "benchmark_tests.exe");
         const auto service = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, std::stoul(probe.name));
         const bool service_alive = service && WaitForSingleObject(service,0) == WAIT_TIMEOUT;

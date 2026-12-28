@@ -292,9 +292,7 @@ EXPORT void BbvrBenchmarkStartupV1() {}
 #include <zlib.h>
 
 #include "core/vr/body_presets.h"
-#ifdef __linux__
 #include "core/vr/vulkan_device_uuid.h"
-#endif
 #include "file_io.h"
 
 
@@ -1827,14 +1825,12 @@ XrResult XRAPI_CALL GetVulkanDeviceExtensions(XrInstance, XrSystemId, uint32_t c
                                               uint32_t* count, char* buf) {
     return FillString("VK_KHR_swapchain", cap, count, buf);
 }
-#ifdef __linux__
 bool MatchesGpuUuid(VkPhysicalDevice device, const char* uuid) {
     VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
     VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &id};
     vkGetPhysicalDeviceProperties2(device, &properties);
     return VR::VulkanDeviceUuid(id.deviceUUID) == uuid;
 }
-#endif
 XrResult XRAPI_CALL GetVulkanGraphicsDevice(XrInstance, XrSystemId, VkInstance vk,
                                             VkPhysicalDevice* pd) {
     uint32_t n = 0;
@@ -1844,7 +1840,6 @@ XrResult XRAPI_CALL GetVulkanGraphicsDevice(XrInstance, XrSystemId, VkInstance v
     if (vkEnumeratePhysicalDevices(vk, &n, devices.data()) != VK_SUCCESS || !n)
         return XR_ERROR_GRAPHICS_DEVICE_INVALID;
     devices.resize(n);
-#ifdef __linux__
     if (const char* uuid = std::getenv("MOCKXR_GPU_UUID"); uuid && *uuid) {
         for (auto d : devices) {
             if (MatchesGpuUuid(d, uuid)) {
@@ -1852,10 +1847,10 @@ XrResult XRAPI_CALL GetVulkanGraphicsDevice(XrInstance, XrSystemId, VkInstance v
                 return XR_SUCCESS;
             }
         }
+        Log("ERROR: requested headset GPU unavailable for this scan");
         *pd = VK_NULL_HANDLE;
         return XR_ERROR_GRAPHICS_DEVICE_INVALID;
     }
-#endif
     *pd = devices.empty() ? VK_NULL_HANDLE : devices[0];
     for (auto d : devices) {
         VkPhysicalDeviceProperties props;
@@ -1879,13 +1874,11 @@ XrResult XRAPI_CALL CreateSession(XrInstance, const XrSessionCreateInfo* info, X
     if (!binding || binding->type != XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR) {
         return XR_ERROR_GRAPHICS_DEVICE_INVALID;
     }
-#ifdef __linux__
     if (const char* uuid = std::getenv("MOCKXR_GPU_UUID"); uuid && *uuid &&
         (!binding->physicalDevice || !MatchesGpuUuid(binding->physicalDevice, uuid))) {
         Log("ERROR: benchmark graphics binding differs from the requested headset GPU");
         return XR_ERROR_GRAPHICS_DEVICE_INVALID;
     }
-#endif
     (void)RefreshRates(); // MOCKXR_RATES: the first period
     g_session = new Session{};
     g_session->vk_instance = binding->instance;

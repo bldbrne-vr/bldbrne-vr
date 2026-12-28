@@ -10,6 +10,7 @@
 #include "common/types.h"
 #include "core/libraries/pad/pad.h"
 #include "input/controller.h"
+#include "input/flat_mouse.h"
 
 struct SDL_Window;
 struct SDL_Gamepad;
@@ -98,6 +99,15 @@ private:
     Input::GameControllers controllers{};
     WindowSystemInfo window_info{};
     SDL_Window* window{};
+    bool flat_input{};
+    bool mouse_released{};
+    bool flat_text_box{}; // the keyboard types into a text box of the game, the pointer is free
+    Input::FlatMouse::Attack attack;
+    Input::FlatMouse::Wheel wheel;
+    void CaptureFlatMouse();
+    void DropFlatInput();
+    void FlatWheel(Input::FlatMouse::Wheel::Do what);
+    void FlatTextBox(bool open);
     bool is_shown{};
     bool is_open{true};
 };

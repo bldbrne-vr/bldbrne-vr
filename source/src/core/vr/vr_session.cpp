@@ -86,6 +86,7 @@
 #include "core/vr/transform_settings.h"
 #include "core/vr/aa_transition.h"
 #include "core/vr/flat_look.h"
+#include "input/flat_mouse.h"
 #include "core/vr/flip_ticket.h"
 #include "core/vr/two_hand_settings.h"
 #include "core/vr/vr_ini.h"
@@ -1865,6 +1866,10 @@ void ParseSettingsLine(Settings& s, const std::string& key, const std::string& v
         s.flat_fp_fov = std::clamp(finite(), 60.0f, 120.0f);
     } else if (key == "flat_fp_turn_deg_per_s") {
         s.flat_fp_turn_deg_per_s = std::clamp(finite(), 30.0f, 480.0f);
+    } else if (key == "flat_mouse_speed") {
+        s.flat_mouse_speed = std::clamp(finite(), 0.1f, 5.f);
+    } else if (key == "flat_mouse_invert") {
+        s.flat_mouse_invert = value == "1" || value == "true";
     } else if (key == "flat_fp_invert") {
         s.flat_fp_invert = value == "1" || value == "true";
     } else if (key == "flat_light_shadows") {
@@ -2123,8 +2128,8 @@ void UpdateArcade(const Settings& s) {
 }
 
 // play_style (core/vr/play_style.h): a gamepad style's settings over the file's, never saved
-// (vr.ini keeps the player's own: back on Motion they are as they were). The flat screen in first
-// person takes its own as well, whether there is a vr.ini to read or not.
+// (vr.ini keeps the player's own: back on Motion they are as they were). Both flat
+// views use the same rules, whether there is a vr.ini to read or not.
 static void ApplySessionStyle(Settings& loaded) {
     if (FlatFirstPerson()) {
         loaded.play_style = static_cast<s32>(PlayStyle::Style::PadFirst); // whatever the headset plays
@@ -2154,6 +2159,9 @@ static void ApplySessionStyle(Settings& loaded) {
     if (FlatFirstPerson()) {
         // One view, no head to lean, roll or turn the picture with, and no presenter to warp it.
         for (const auto& [key, value] : FlatLook::Forced) {
+            ParseSettingsLine(loaded, std::string{key}, std::string{value});
+        }
+        for (const auto& [key, value] : FlatLook::GameplayRules) {
             ParseSettingsLine(loaded, std::string{key}, std::string{value});
         }
         loaded.vfov_deg =
@@ -3928,6 +3936,24 @@ void LoadSettings() {
         melee.regen_1220_seen = true;
         SaveSetting("regen_1220_seen", "1");
     }
+    if (auto& melee = Melee::GetMeleeSettings(); !melee.regen_425_760_seen) {
+        // Only upgrade the exact defaults written by the previous build. Players
+        // can set either old value again after this pass.
+        const Melee::MeleeSettings d{};
+        const auto& old = Melee::MeleeSettings::OldLightRegenPause1220S;
+        if (melee.light_regen_pause_medium_s == old[1]) {
+            melee.light_regen_pause_medium_s = d.light_regen_pause_medium_s;
+            SaveSetting("melee_light_regen_pause_medium_s",
+                        fmt::format("{}", d.light_regen_pause_medium_s));
+        }
+        if (melee.light_regen_pause_large_s == old[2]) {
+            melee.light_regen_pause_large_s = d.light_regen_pause_large_s;
+            SaveSetting("melee_light_regen_pause_large_s",
+                        fmt::format("{}", d.light_regen_pause_large_s));
+        }
+        melee.regen_425_760_seen = true;
+        SaveSetting("regen_425_760_seen", "1");
+    }
     if (auto& quick = Quick::GetQuickSettings(); !quick.molotov_wide_seen) {
         // One time (the user, 2026-11-30: Molotovs easier to shoot, "strengthen that a bit"): a
         // vr.ini written before carries molotov_burst_deg=12, the old default. Another value stays.
@@ -4516,7 +4542,9 @@ bool FlatFineFog() {
 bool FlatScreen() {
     return g_flat_graphics.load(std::memory_order_relaxed);
 }
-void SetFlatFirstPerson() {
+void SetFlatCamera(DisplayMode initial) {
+    FlatLook::turnaround.ChangeView(initial == DisplayMode::Auto);
+    SetDisplayMode(initial);
     g_flat_graphics.store(true);
     g_flat_first_person.store(true);
     S().enabled.store(true);
@@ -4685,10 +4713,12 @@ void ToggleScreenMode(const char* why) {
         return;
     }
     const auto mode = GetDisplayMode();
-    if (FlatFirstPerson() && mode != DisplayMode::Auto) {
-        // (There Tab is the switch between first and third person: back in first person you look
-        // level, not where the stick had left the view.)
-        S().flat_look_pitch.store(0.0f, std::memory_order_relaxed);
+    if (FlatFirstPerson()) {
+        FlatLook::turnaround.ChangeView(mode == DisplayMode::Screen);
+        if (mode == DisplayMode::Screen) {
+            Input::FlatMouse::motion.BeginFirst(Input::FlatMouse::Motion::Clock::now());
+            S().flat_look_pitch.store(0.0f, std::memory_order_relaxed);
+        }
     }
     SetDisplayMode(mode == DisplayMode::Auto ? DisplayMode::Screen : DisplayMode::Auto);
 }
@@ -4809,7 +4839,7 @@ bool ApplyFreeCamera(const CameraOverride& camera, float* position, const Vec3* 
 // down, and R3 held turns you round (core/vr/flat_look.h). Locked on, the stick is the game's (it
 // switches targets), the view keeps the target in its middle (lockon_follow 3) and this looks up
 // or down to it.
-void PollFlatLook(float dt, bool driving, bool lock_on) {
+void PollFlatLook(float dt, bool game_orbit_mode, bool lock_on) {
     auto& st = S();
     const auto& s = st.settings;
     const auto phys = (*Common::Singleton<Input::GameControllers>::Instance())[0]->Physical();
@@ -4822,14 +4852,23 @@ void PollFlatLook(float dt, bool driving, bool lock_on) {
                                      stick(Input::Axis::RightY, "pad.right_y"),
                                      s.flat_fp_turn_deg_per_s * DegToRad, s.flat_fp_invert, dt);
     // (AddTurn takes a turn only while the view is ours: IsImmersive, !GameOwnsCamera.)
-    const bool may = driving && !lock_on && !IsFreeCamera() && !IsGameMenuOpen() &&
-                     IsImmersive() && !GameOwnsCamera() &&
-                     !FlatLook::pad_elsewhere.load(std::memory_order_relaxed);
+    const bool driving = st.driving && !game_orbit_mode;
+    const bool gameplay = !game_orbit_mode && !lock_on && !IsFreeCamera() && !IsGameMenuOpen() &&
+                          !FlatLook::pad_elsewhere.load(std::memory_order_relaxed);
+    const bool may = driving && gameplay && IsImmersive() && !GameOwnsCamera();
     const float round = FlatLook::turnaround.Step(may, dt, NowNs());
+    using Input::FlatMouse::FirstPoll;
+    auto poll = may ? FirstPoll::Ready : FirstPoll::Blocked;
+    if (!may && gameplay && !st.arrival_holding && !CinematicActive()) {
+        poll = FirstPoll::WaitingForCamera;
+    }
+    const auto mouse = Input::FlatMouse::motion.First(s.flat_mouse_speed * Input::FlatMouse::RadPerCount,
+                                                     s.flat_mouse_invert,
+                                                     Input::FlatMouse::Motion::Clock::now(), poll);
     if (may) {
-        AddTurn(look.yaw + round);
+        AddTurn(look.yaw + mouse.x + round);
         st.flat_look_pitch.store(FlatLook::Pitch(st.flat_look_pitch.load(std::memory_order_relaxed),
-                                                 look.pitch),
+                                                 look.pitch + mouse.y),
                                  std::memory_order_relaxed);
     } else if (driving && lock_on && st.lock_target_have.load(std::memory_order_relaxed)) {
         const float now = st.flat_look_pitch.load(std::memory_order_relaxed);
@@ -5175,7 +5214,11 @@ CameraOverride OnCameraTick(float game_pitch, float game_yaw, float game_vfov, b
     st.locked_on.store(lock_on, std::memory_order_relaxed);
     st.pad_pitch_fast = false;
     if (FlatFirstPerson()) {
-        PollFlatLook(dt, st.driving && !game_orbit_mode, lock_on);
+        // Tab clears the turnaround and mouse state. In third person the game reads the
+        // stick directly, so don't poll the physical pad or consume mouse input here.
+        if (GetDisplayMode() == DisplayMode::Auto) {
+            PollFlatLook(dt, game_orbit_mode, lock_on);
+        }
     } else if (IsEnabled() && st.driving && !game_orbit_mode &&
                !(lock_on && st.settings.decoupled)) {
         if (!IsFreeCamera()) PollPadTurn(dt);

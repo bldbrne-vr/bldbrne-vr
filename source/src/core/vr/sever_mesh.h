@@ -72,7 +72,7 @@ struct Cut {
 // failure. Skin mode: boundary_vertices bounds every ring's points together, and separately
 // each side's holes' points together.
 struct Limits {
-    std::uint32_t input_vertices{65536}, input_triangles{131072};
+    std::uint32_t input_vertices{98304}, input_triangles{196608};
     std::uint32_t output_vertices{524288}, output_triangles{262144}; // both pieces combined
     std::uint32_t boundary_vertices{1024}; // (skin mode: every ring together; c2000's head: 228)
 };

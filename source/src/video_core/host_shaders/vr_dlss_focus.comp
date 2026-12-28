@@ -174,7 +174,8 @@ vec3 Enlarged(vec2 pos, ivec2 p) {
         for (int x = -1; x <= 1; ++x) {
             const vec3 rgb =
                 texelFetch(render_tex, clamp(texel + ivec2(x, y), pc.bounds.xy, pc.bounds.zw), 0).rgb;
-            if (x - o.x >= 0 && x - o.x <= 1 && y - o.y >= 0 && y - o.y <= 1) {
+            // Only offsets 0 and 1 belong to the 2x2. Negative offsets cast above 1.
+            if (uint(x - o.x) < 2u && uint(y - o.y) < 2u) {
                 near_lo = min(near_lo, rgb);
                 near_hi = max(near_hi, rgb);
             }

@@ -12,8 +12,10 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <thread>
@@ -34,6 +36,7 @@
 #include "core/vr/inframe.h"
 #include "core/vr/item_audio.h"
 #include "core/vr/readable_memory.h"
+#include "core/vr/sever_parts.h"
 #include "core/vr/sever_cache.h"
 #include "core/vr/sever_enemy.h"
 #include "core/vr/sever_feel.h"
@@ -41,6 +44,7 @@
 #include "core/vr/sever_jobs.h"
 #include "core/vr/sever_model.h"
 #include "core/vr/sever_reveal.h"
+#include "core/vr/sever_wound.h"
 #include "core/vr/sever_rig.h"
 #include "core/vr/vr_session.h"
 
@@ -136,6 +140,7 @@ struct Capture {
     std::optional<std::uint32_t> disp{}; // ... its display mask (the worker's; none: every mesh)
     S::Site site{};
     bool heavy{false};   // too heavy to cut in half: the nearest limb or the head instead
+    bool whole{false};   // no cut at its wrist or ankle: the forearm or the shin instead (once)
     bool charged{false}; // a charged cut: more violent on every count (sever_feel.h)
     S::Feel::StrikeHands hands{S::Feel::StrikeHands::Weapon};
     std::vector<S::QsPose> local, reference;
@@ -365,6 +370,11 @@ struct Hidden {
     std::uint8_t keep_count{0};
     std::int16_t anchor{-1}; // the stump's bone (Havok): the drawn stump rides it (SeverPose)
     std::int16_t piece_bone{-1}; // the piece's (Havok): where it starts at the swap (Rebase)
+    // Where the hidden roots are tucked away once the cut is drawn: inside the body behind the
+    // wound, in each root's own parent's frame (the skin that blends into them would else end in a
+    // point at their joint, out through the wound). Unset: they stay at their joints.
+    std::array<S::Vec3, HideRoots> tuck{};
+    bool tucked{false};
     s64 ns{0};               // when it was cut (the killing blow: Capture::ns)
     // Its corpse (CorpseThere): checked for itself, pieces or none (CheckHiddenCorpses).
     const u8* addr{nullptr};
@@ -396,6 +406,14 @@ bool HideApplied(u32 reveal) {
 // hooks stop at one test while a cut corpse lies somewhere (not 48 loads twice a frame each).
 std::atomic<std::uint64_t> g_hidden_bits{0};
 
+// How much of a character is drawn (ChrIns+0x208: 1 as it lives, down to 0 as the game dissolves
+// it; the field the co-op revive restores too, bloodborne_seamless.cpp). Out of its range: 1.
+float OpacityOf(const u8* chr) {
+    constexpr std::size_t OffsetOpacity = 0x208;
+    const float v = Read<float>(chr + OffsetOpacity);
+    return std::isfinite(v) && v >= 0.0f && v <= 1.0f ? v : 1.0f;
+}
+
 std::uint64_t HideBit(std::uint64_t actor) {
     return std::uint64_t{1} << ((actor * 0x9E3779B97F4A7C15ull) >> 58);
 }
@@ -425,8 +443,9 @@ void CountHidden() {
 
 void Hide(const S::ActorKey& key, const std::array<std::int16_t, HideRoots>& havok,
           std::uint8_t count, const std::array<std::int16_t, HideRoots>& keeps,
-          std::uint8_t keep_count, std::int16_t anchor, std::int16_t piece_bone, const u8* addr,
-          u32 handle, s32 model, s64 cut_ns, u32 reveal) {
+          std::uint8_t keep_count, std::int16_t anchor, std::int16_t piece_bone,
+          const std::array<S::Vec3, HideRoots>& tuck, bool tucked, const u8* addr, u32 handle,
+          s32 model, s64 cut_ns, u32 reveal) {
     std::scoped_lock lock{g_hide_mutex};
     // A free slot first; all taken (32 cut corpses lying about), the oldest cut's.
     std::size_t at = g_hidden.size();
@@ -452,6 +471,8 @@ void Hide(const S::ActorKey& key, const std::array<std::int16_t, HideRoots>& hav
     h.keep_count = keep_count;
     h.anchor = anchor;
     h.piece_bone = piece_bone;
+    h.tuck = tuck;
+    h.tucked = tucked;
     h.ns = cut_ns;
     h.addr = addr;
     h.handle = handle;
@@ -540,6 +561,8 @@ struct Loaded {
     // Its own texture file beside the chrbnd (c<id>_2.tpf.dcx, inflated; empty: none): where 24
     // characters keep their textures (c2630's: the tester's 2026-11-13 untextured limbs).
     std::vector<u8> more_textures;
+    // What it takes from other characters' files (sever_model.h TextureOwners), those textures alone.
+    std::vector<std::vector<u8>> shared_textures;
     // The textures its cuts decoded (halved, as drawn; their blocks shared: ModelTexture::Share),
     // by name: the next cut's pieces share them instead of decoding again or holding a copy each.
     // Counted in `bytes` (once), never past CacheBudgetBytes.
@@ -562,7 +585,10 @@ constexpr u64 AllSites = S::Cache::Uncuttable<16>::AllSites;
 static_assert((static_cast<unsigned>(S::Limb::Torso) - 1u) * 8u + 7u < 48u);
 u64 SiteBit(const S::Site& s) {
     const auto limb = static_cast<unsigned>(s.limb), bone = static_cast<unsigned>(s.bone);
-    return limb == 0 || bone > 7 ? 0 : u64{1} << ((limb - 1u) * 8u + bone);
+    // (A tail's has none: its failures are its struck body's, g_failed_hits.)
+    return limb == 0 || s.limb > S::Limb::Torso || bone > 7
+               ? 0
+               : u64{1} << ((limb - 1u) * 8u + bone);
 }
 
 void MarkUncuttable(s32 chr, u64 sites) {
@@ -570,7 +596,10 @@ void MarkUncuttable(s32 chr, u64 sites) {
 }
 
 bool Uncuttable(s32 chr, const S::Site& site) {
-    return g_uncut.Has(chr, SiteBit(site));
+    // (No site has the last bit: only AllSites. A tail, with no bit of its own, asks for that.)
+    constexpr u64 EverySite = u64{1} << 47;
+    const u64 bit = SiteBit(site);
+    return g_uncut.Has(chr, bit != 0 ? bit : EverySite);
 }
 
 // Where one struck body can never be cut while the model's others at that limb can (a creature's
@@ -585,12 +614,16 @@ bool FailedHit(s32 chr, const S::Site& site) {
 
 std::size_t BytesOf(const Loaded& l) {
     std::size_t n = sizeof(Loaded) + l.model.textures.capacity() + l.more_textures.capacity() +
+                    std::accumulate(l.shared_textures.begin(), l.shared_textures.end(),
+                                    std::size_t{0},
+                                    [](std::size_t sum, const auto& t) { return sum + t.capacity(); }) +
                     l.model.bones.capacity() * sizeof(S::ModelBone) +
                     l.refs.capacity() * sizeof(S::BoneRef);
     for (const S::ModelMesh& m : l.model.meshes) {
         n += sizeof(m) + m.vertices.capacity() * sizeof(S::Vertex) +
              m.triangles.capacity() * sizeof(S::Triangle) + m.group.capacity() +
-             m.material.capacity() + m.diffuse.capacity();
+             m.material.capacity() + m.diffuse.capacity() + m.maps[0].capacity() +
+             m.maps[1].capacity() + m.maps[2].capacity();
     }
     for (const auto& [name, t] : l.decoded) {
         n += name.capacity() + sizeof(t) + t.Bytes().capacity() +
@@ -649,6 +682,50 @@ std::optional<std::uint32_t> DispMask(s32 npc) {
     return it == g_disp_masks->end() ? std::nullopt : std::optional<std::uint32_t>{it->second};
 }
 
+// The textures a model names that are in neither of its own files, from the files its family keeps
+// them in (sever_model.h TextureOwners; until 2026-12-27 its pieces were plain dark there: about 45
+// models, most of Yharnam's villagers among them).
+void ReadSharedTextures(Loaded& l) {
+    std::vector<std::string> names;
+    for (const S::ModelMesh& m : l.model.meshes) {
+        for (const std::string* name : {&m.diffuse, &m.maps[0], &m.maps[1], &m.maps[2]}) {
+            // (The game's own stand-ins, SYSTEX_..., are in no character's file.)
+            if (!name->empty() && !name->starts_with("systex") &&
+                std::ranges::find(names, *name) == names.end()) {
+                names.push_back(*name);
+            }
+        }
+    }
+    S::DropTextureNames(l.model.textures, names); // (those it has itself)
+    S::DropTextureNames(l.more_textures, names);
+    std::vector<s32> read;
+    auto* const mnt = Common::Singleton<Core::FileSys::MntPoints>::Instance();
+    for (std::size_t i = 0; i < names.size();) {
+        const std::string name = names[i];
+        for (const s32 owner : S::TextureOwners(l.chr, name)) {
+            if (owner < 0 || std::ranges::find(read, owner) != read.end()) {
+                continue;
+            }
+            read.push_back(owner);
+            std::vector<u8> bnd;
+            const std::optional<std::vector<u8>> file =
+                mnt->ReadFile(fmt::format("/app0/dvdroot_ps4/chr/c{:04d}.chrbnd.dcx", owner));
+            if (!file || S::InflateDcx(*file, bnd) != S::ModelError::None) {
+                continue;
+            }
+            if (auto picked = S::PickTextures(S::TexturesOf(bnd), names); !picked.empty()) {
+                l.shared_textures.push_back(std::move(picked));
+            }
+            if (std::ranges::find(names, name) == names.end()) {
+                break;
+            }
+        }
+        if (i < names.size() && names[i] == name) {
+            ++i; // (nowhere)
+        }
+    }
+}
+
 Loaded* ModelOf(s32 chr, double& read_ms, bool ahead = false) {
     for (std::size_t i = 0; i < g_models.size(); ++i) {
         if (g_models[i]->chr == chr) {
@@ -681,6 +758,7 @@ Loaded* ModelOf(s32 chr, double& read_ms, bool ahead = false) {
             loaded->more_textures.clear();
         }
     }
+    ReadSharedTextures(*loaded);
     loaded->refs.reserve(loaded->model.bones.size());
     for (const S::ModelBone& b : loaded->model.bones) {
         loaded->refs.push_back({b.name, b.parent});
@@ -768,7 +846,8 @@ bool MakePieces(const Capture& c, Loaded& l, std::span<const S::SkinTransform> s
                 const S::QsPose& anchor_kill, const S::QsPose& piece_kill, S::StumpSection section,
                 const std::array<std::int16_t, HideRoots>& roots, std::uint8_t nroots,
                 const std::array<std::int16_t, HideRoots>& keeps, std::uint8_t nkeeps,
-                std::int16_t anchor, std::int16_t piece_bone);
+                std::int16_t anchor, std::int16_t piece_bone, std::span<const S::QsPose> havok,
+                std::span<const std::int16_t> map);
 
 void Cut(Capture c) {
     const s64 t0 = NowNs();
@@ -850,11 +929,13 @@ void Cut(Capture c) {
     S::ToModel(c.world, c.contact, true, contact);
     // Too heavy to cut in half (S::MaxHalfKg): the head or the limb nearest the blow instead, by
     // the middle of its cut bone (the head without a known contact).
-    if (c.heavy && c.site.limb == S::Limb::Torso) {
+    const bool worm = c.site.limb == S::Limb::Torso && S::ByContact(c.site, l->refs);
+    const std::uint16_t kept_parts = S::KeptOf(c.chr); // (what this enemy never loses)
+    if (c.heavy && c.site.limb == S::Limb::Torso && !worm) {
         S::Site best{};
         float best_d2 = INFINITY;
         for (const char* name : {"Head", "L UpperArm", "R UpperArm", "L Thigh", "R Thigh"}) {
-            const S::Site site = S::SiteOf(name);
+            const S::Site site = S::Allowed(kept_parts, S::SiteOf(name));
             const S::Chain ch = S::FindChain(site, l->refs);
             if (!ch.Valid()) {
                 continue;
@@ -876,7 +957,41 @@ void Cut(Capture c) {
         c.site = best;
         limb = S::LimbName(c.site.limb);
     }
-    const S::Chain chain = S::FindChain(c.site, l->refs);
+    if (c.whole) {
+        c.site = S::WholeBone(c.site);
+    }
+    std::vector<S::Vec3> joints(posed.size());
+    for (std::size_t b = 0; b < posed.size(); ++b) {
+        joints[b] = S::Joint(posed[b]);
+    }
+    // (A tail, a tentacle, a worm: the segment nearest the blow; a creature's own limb, its list's.)
+    const S::Chain chain =
+        S::CutChain(c.site, l->refs, joints, contact, S::KeptBones(c.chr, l->refs));
+    if (chain.Valid() && !S::ByContact(c.site, l->refs) && std::isfinite(contact.x) && !c.whole) {
+        // A forearm struck by its wrist: the hand; a shin by its ankle: the foot.
+        const S::Vec3 a = S::Joint(posed[static_cast<std::size_t>(chain.cut)]);
+        const S::Vec3 b = S::Joint(posed[static_cast<std::size_t>(chain.child)]);
+        const S::Vec3 d{b.x - a.x, b.y - a.y, b.z - a.z};
+        const float len2 = d.x * d.x + d.y * d.y + d.z * d.z;
+        if (len2 > 0.0f) {
+            c.site = S::Allowed(
+                kept_parts, S::NearEnd(c.site, ((contact.x - a.x) * d.x + (contact.y - a.y) * d.y +
+                                                (contact.z - a.z) * d.z) / len2));
+        }
+    }
+    c.site = S::Settle(c.site, l->refs, chain);
+    // This model cannot be cut at its wrist (its ankle): the whole forearm (the shin) comes off.
+    const auto whole_instead = [&c, limb, kept_parts] {
+        if ((kept_parts & S::PartOf(S::WholeBone(c.site))) != 0) {
+            return false; // (a giant's: its hand or nothing)
+        }
+        if (c.site.end) {
+            LOG_INFO(Core, "VR sever: c{:04d}: its {} does not cut at its end: the whole of it",
+                     c.chr, limb);
+            c.whole = true;
+        }
+        return c.site.end;
+    };
     // A failure every kill here would repeat (no bones to cut through, no mesh blending in any
     // look): remembered for the model's limb and kind, or for this struck body alone (a creature's
     // segment by its own bone, one head of many: c1190's), as S::FailureScope says. The kill hook
@@ -911,11 +1026,12 @@ void Cut(Capture c) {
             flver_of[static_cast<std::size_t>(map[b])] = static_cast<std::int16_t>(b);
         }
     }
-    std::vector<std::uint8_t> below_cut(m.bones.size(), 0); // the model's subtree of the cut bone
+    const std::int32_t root = S::PieceRoot(c.site, chain);
+    std::vector<std::uint8_t> below_cut(m.bones.size(), 0); // the model's subtree of the piece's
     for (std::size_t b = 0; b < m.bones.size(); ++b) {
         std::int32_t at = static_cast<std::int32_t>(b);
         for (std::size_t steps = 0; at >= 0 && steps <= m.bones.size(); ++steps) {
-            if (at == chain.cut) {
+            if (at == root) {
                 below_cut[b] = 1;
                 break;
             }
@@ -964,6 +1080,13 @@ void Cut(Capture c) {
                  c.chr, limb);
         return;
     }
+    if (nroots == 0) {
+        // No detached bone can be hidden. FailureScope decides whether another hit could work.
+        LOG_INFO(Core, "VR sever: c{:04d}: none of its {} bones is in its skeleton: not cut", c.chr,
+                 limb);
+        remember();
+        return;
+    }
     if (taken > 0 || nkeeps > 0) {
         LOG_INFO(Core, "VR sever: c{:04d}: its skeleton's {}: {} more bones go with the piece, {} "
                        "limbs stay (scaled back)",
@@ -1002,6 +1125,9 @@ void Cut(Capture c) {
         triangles += static_cast<std::uint32_t>(mesh.triangles.size());
     }
     if (mixed.empty()) {
+        if (whole_instead()) {
+            return Cut(std::move(c));
+        }
         LOG_INFO(Core, "VR sever: c{:04d}: no mesh blends into its {}: not cut", c.chr, limb);
         // In none of the model's looks either (the display mask is this one's): never at this
         // site (c1110's head: its own mesh, no blend into the body; else a bite every head kill).
@@ -1042,8 +1168,14 @@ void Cut(Capture c) {
     snapshot.cut.bone_from = S::Joint(posed[static_cast<std::size_t>(chain.cut)]);
     snapshot.cut.bone_to = S::Joint(posed[static_cast<std::size_t>(chain.child)]);
     snapshot.cut.skin_tilt = S::SkinTiltPerM;
-    const std::int32_t parent = m.bones[static_cast<std::size_t>(chain.cut)].parent;
-    snapshot.cut.body_cap_bone = static_cast<std::uint16_t>(parent >= 0 ? parent : chain.cut);
+    const std::int32_t body_bone = S::BodyBone(l->refs, joints, det, root, map, hidden);
+    const std::int16_t anchor = body_bone < 0 ? -1 : map[static_cast<std::size_t>(body_bone)];
+    if (anchor < 0 || static_cast<std::size_t>(anchor) >= havok.size()) {
+        g_jobs.Retire(admit.ticket);
+        LOG_INFO(Core, "VR sever: c{:04d}: its {} leaves no bone of the body: not cut", c.chr, limb);
+        return;
+    }
+    snapshot.cut.body_cap_bone = static_cast<std::uint16_t>(body_bone);
     snapshot.cut.piece_cap_bone = static_cast<std::uint16_t>(chain.child);
     snapshot.parts.reserve(mixed.size());
     for (const std::size_t i : mixed) {
@@ -1084,9 +1216,19 @@ void Cut(Capture c) {
     const std::optional<S::EnemyCut> cut = g_jobs.Take(admit.ticket);
     if (!cut) {
         g_jobs.Retire(admit.ticket);
+        if (whole_instead()) {
+            g_jobs.Forget(c.key); // (this same kill's: not a second cut)
+            return Cut(std::move(c));
+        }
         LOG_INFO(Core, "VR sever: c{:04d} the {}: not cut ({}); {:.1f} ms", c.chr, limb,
                  ErrorName(error), Ms(t0, t_cut));
         return;
+    }
+    if (c.site.end && cut->loops == 0 && cut->filled == 0 && whole_instead()) {
+        // (Its hand a shell of its own, c2000's: it would come off with no wound on either side.)
+        g_jobs.Retire(admit.ticket);
+        g_jobs.Forget(c.key);
+        return Cut(std::move(c));
     }
     LOG_INFO(Core,
              "VR sever: c{:04d} the {} through the {}: CUT ({} meshes, {} rings, {} joined, {} holes "
@@ -1098,21 +1240,7 @@ void Cut(Capture c) {
              Ms(t_posed, t_cut), Ms(c.ns, t_cut));
     Dump(c, *l, skins, det, plane, *cut);
     // The piece off the corpse: its roots in the skeleton (found above) shrunk from now on.
-    std::int16_t anchor = -1;
-    for (std::int32_t b = parent >= 0 ? parent : chain.cut; b >= 0 && anchor < 0;
-         b = m.bones[static_cast<std::size_t>(b)].parent) {
-        anchor = map[static_cast<std::size_t>(b)];
-    }
-    if (nroots == 0) {
-        // (Its cut bone and every detached one missing from the skeleton: the corpse could not
-        // be hidden; a piece flying off a whole corpse would be a twin. The review, 2026-11-13.)
-        g_jobs.Retire(admit.ticket);
-        LOG_INFO(Core, "VR sever: c{:04d}: none of its {} bones is in its skeleton: not cut", c.chr,
-                 limb);
-        return;
-    }
-    const S::QsPose anchor_kill =
-        anchor >= 0 ? havok[static_cast<std::size_t>(anchor)] : S::QsPose{};
+    const S::QsPose anchor_kill = havok[static_cast<std::size_t>(anchor)];
     // Where the corpse now ends: the hidden root's joint nearest the cut (model space, the kill).
     S::StumpSection section;
     std::int16_t stump_root = -1;
@@ -1132,7 +1260,7 @@ void Cut(Capture c) {
     // the stump's (the body's bone at the cut). Never another hidden root: a skeleton without the cut
     // bone hides loose ones (cloth, twist: the 2026-11-16 mock's c9020 arm "turned 177 deg" in 52 ms
     // on one). The piece starts on it as the corpse holds it at the swap (Rebase).
-    std::int16_t piece_bone = map[static_cast<std::size_t>(chain.cut)];
+    std::int16_t piece_bone = map[static_cast<std::size_t>(root)];
     if (stump_root >= 0 && stump_root == piece_bone) {
         const auto along = S::Detail::Sub(S::Joint(posed[static_cast<std::size_t>(chain.child)]),
                                           S::Joint(posed[static_cast<std::size_t>(chain.cut)]));
@@ -1147,7 +1275,7 @@ void Cut(Capture c) {
         own_bone ? havok[static_cast<std::size_t>(piece_bone)] : anchor_kill;
     // Stage both replacement halves; hide only after their GPU uploads are ready.
     if (MakePieces(c, *l, skins, det, plane, *cut, anchor_kill, piece_kill, section, roots,
-                   nroots, keeps, nkeeps, anchor, piece_bone)) {
+                   nroots, keeps, nkeeps, anchor, piece_bone, havok, map)) {
         LOG_INFO(Core, "VR sever: c{:04d}: its {} staged for cutting ({} root bones)", c.chr,
                  limb, nroots);
     } else {
@@ -1177,6 +1305,8 @@ static_assert(2 * MaxPieceModels <= S::RevealMailbox::MaxModels);
 // never for the cut's life: a handful at once, whatever halves the cuts have.
 static_assert(MaxPieces <= S::RevealMailbox::Slots);
 constexpr float MaxDrawM = 40.0f;
+constexpr std::size_t MaxBend = 12; // bones a stump's skin hangs on (more: the cut's own)
+static_assert(MaxPieces / 2 * MaxBend <= F::Bends::Max);
 constexpr s64 CorpseCheckNs = 250'000'000;
 constexpr std::size_t ClearPoints = 128; // a piece's outermost vertices (its head clearance)
 // A piece's bone's speed before the swap: from two samples this far apart (a frame at 60 fps or
@@ -1226,6 +1356,15 @@ struct Piece {
     S::Affine anchor_kill_inverse{}; // computed once by the worker; immutable while following
     S::Affine follow{};
     bool following{false};
+    // Its own skin round the wound (sever_wound.h Collar) bends with the body's bones it hangs on:
+    // those (Havok), their poses at the kill undone, the cut's anchor then, and what each has done
+    // since against the anchor (about the stump's middle; SeverPose).
+    std::array<std::int16_t, MaxBend> bend_bones{};
+    std::uint8_t bend_count{0};
+    bool bent{false};
+    S::Affine anchor_kill{};
+    std::array<S::Affine, MaxBend> bend_kill_inverse{};
+    std::array<S::Affine, MaxBend> bend{};
     s64 ragdoll_ns{0}; // the last follow from a ragdoll's drawn pose (after the update)
     // The piece (not the stump): its own bone at the kill (inverse, model space) and, while its
     // cut is not yet seen, world <- the kill's model space as that bone holds it now (SeverPose):
@@ -1235,6 +1374,8 @@ struct Piece {
     S::Affine start_follow{};
     bool start_follow_set{false};
     bool rebased{false}; // tried at the swap (with start_follow_set: put on its bone)
+    float opacity{1.0f}; // its body's (OpacityOf, from the hide's hook): it dissolves with it
+    std::array<float, 3> body{NAN, NAN, NAN}; // where that body stands (the same hook): its light
     bool start_own_bone{true}; // its own (the cut bone), else the body's at the cut (the stump's)
     // ... and how fast that bone carries it (world, m/s: two of the hook's samples a frame or more
     // apart), so it never seems to stop as it comes off; its launch's own inputs, aimed again from
@@ -1404,40 +1545,79 @@ Group& GroupOf(std::vector<Group>& groups, const std::string& texture) {
     return groups.back();
 }
 
-// A mesh's triangles into the groups (caps to the flesh), its vertices about `middle`.
+A::ModelVertex VertexOf(const S::Vertex& v, S::Vec3 middle, std::array<float, 2> uv) {
+    return {{v.position.x - middle.x, v.position.y - middle.y, v.position.z - middle.z},
+            {v.normal.x, v.normal.y, v.normal.z},
+            {uv[0], uv[1]}};
+}
+
+// The caps of one side of a cut into the flesh's group, as the wound they are (sever_wound.h),
+// about `middle`; their rims' points into `rim`.
+void AddWound(std::vector<Group>& groups, std::span<const S::Mesh* const> meshes,
+              S::Wound::Bones bones, S::Vec3 middle, std::vector<S::Vec3>& rim) {
+    S::Wound::Surface wound;
+    S::Wound::DressAll(meshes, S::Cut{}.cap_material, bones, wound, rim);
+    if (!wound.triangles.empty()) {
+        auto& model = GroupOf(groups, FleshGroup).model;
+        const auto first = static_cast<u32>(model.vertices.size());
+        for (const S::Vertex& v : wound.vertices) {
+            // (The torn skin's own texture runs along the rim: sever_wound.h.)
+            const bool fringe = S::Wound::Detail::Length(v.normal) > S::Wound::FringeOf(-0.5f);
+            model.vertices.push_back(
+                VertexOf(v, middle, fringe ? v.uv : S::Flesh::TexCoord(v.uv[0], v.uv[1])));
+        }
+        for (const auto& t : wound.triangles) {
+            for (const u32 i : t) {
+                model.indices.push_back(first + i);
+            }
+        }
+    }
+}
+
+// A mesh's own triangles (not its caps) into the groups, its vertices about `middle`. `skin_of`:
+// what its vertices hang on (Model::skin), for a group that bends.
+using SkinOf = std::function<std::array<u8, 8>(const S::Vertex&)>;
 void AddMesh(std::vector<Group>& groups, const S::Mesh& mesh, const std::string& texture,
-             S::Vec3 middle, bool caps_only) {
-    std::vector<std::uint32_t> remap;
-    for (const bool cap : {false, true}) {
-        if (!cap && caps_only) {
+             S::Vec3 middle, const SkinOf& skin_of = {}) {
+    std::vector<std::uint32_t> remap(mesh.vertices.size(), 0xFFFFFFFFu);
+    Group* g = nullptr;
+    for (const S::Triangle& t : mesh.triangles) {
+        if (t.material == S::Cut{}.cap_material) {
             continue;
         }
-        Group* g = nullptr;
-        remap.assign(mesh.vertices.size(), 0xFFFFFFFFu);
-        for (const S::Triangle& t : mesh.triangles) {
-            if ((t.material == S::Cut{}.cap_material) != cap) {
-                continue;
-            }
-            if (g == nullptr) {
-                g = &GroupOf(groups, cap ? FleshGroup : texture);
-            }
-            for (const std::uint32_t i : t.index) {
-                if (remap[i] == 0xFFFFFFFFu) {
-                    const S::Vertex& v = mesh.vertices[i];
-                    A::ModelVertex mv{};
-                    mv.position[0] = v.position.x - middle.x;
-                    mv.position[1] = v.position.y - middle.y;
-                    mv.position[2] = v.position.z - middle.z;
-                    mv.normal[0] = v.normal.x;
-                    mv.normal[1] = v.normal.y;
-                    mv.normal[2] = v.normal.z;
-                    const auto uv = cap ? S::Flesh::TexCoord(v.uv[0], v.uv[1]) : v.uv;
-                    mv.uv[0] = uv[0];
-                    mv.uv[1] = uv[1];
-                    remap[i] = static_cast<std::uint32_t>(g->model.vertices.size());
-                    g->model.vertices.push_back(mv);
+        if (g == nullptr) {
+            g = &GroupOf(groups, texture);
+        }
+        for (const std::uint32_t i : t.index) {
+            if (remap[i] == 0xFFFFFFFFu) {
+                const S::Vertex& v = mesh.vertices[i];
+                remap[i] = static_cast<std::uint32_t>(g->model.vertices.size());
+                g->model.vertices.push_back(VertexOf(v, middle, v.uv));
+                if (skin_of) {
+                    g->model.skin.push_back(skin_of(v));
                 }
-                g->model.indices.push_back(remap[i]);
+            }
+            g->model.indices.push_back(remap[i]);
+        }
+    }
+}
+
+// The blood beside the wound, on the piece's own skin and clothes: how near the rim a vertex is,
+// in its normal's length past 1 (vr_gore.vert).
+void SoakSkin(std::vector<Group>& groups, std::span<const S::Vec3> rim, S::Vec3 middle) {
+    const S::Wound::Soak soak{rim};
+    for (Group& g : groups) {
+        if (g.texture == FleshGroup) {
+            continue;
+        }
+        for (A::ModelVertex& v : g.model.vertices) {
+            const float n = std::sqrt(v.normal[0] * v.normal[0] + v.normal[1] * v.normal[1] +
+                                      v.normal[2] * v.normal[2]);
+            const float close = S::Wound::SoakShare(n) *
+                                soak.At({v.position[0] + middle.x, v.position[1] + middle.y,
+                                         v.position[2] + middle.z});
+            for (float& c : v.normal) {
+                c *= n > 1e-6f ? (1.0f + close) / n : 0.0f;
             }
         }
     }
@@ -1455,7 +1635,10 @@ bool EnemyTexture(Loaded& l, const std::string& name, A::ModelTexture& out, std:
         }
     }
     if (!A::DecodeTpfTexture(l.model.textures, name, out, why) &&
-        (l.more_textures.empty() || !A::DecodeTpfTexture(l.more_textures, name, out, why))) {
+        (l.more_textures.empty() || !A::DecodeTpfTexture(l.more_textures, name, out, why)) &&
+        std::ranges::none_of(l.shared_textures, [&](const std::vector<u8>& t) {
+            return A::DecodeTpfTexture(t, name, out, why);
+        })) {
         return false;
     }
     HalveTexture(out);
@@ -1495,6 +1678,13 @@ bool PutPiece(std::vector<Group>& groups, Loaded& l, Piece& piece, std::string& 
             if (!EnemyTexture(l, g.texture, g.model.diffuse, why)) {
                 g.model.diffuse = DarkTexture();
                 textures += fmt::format(" {} ({})", g.texture, why);
+            }
+            // The rest of its material, for the game's scene pass (one missing: a plain stand-in).
+            const auto of = std::ranges::find(l.model.meshes, g.texture, &S::ModelMesh::diffuse);
+            for (std::size_t k = 0; of != l.model.meshes.end() && k < of->maps.size(); ++k) {
+                if (!of->maps[k].empty() && !EnemyTexture(l, of->maps[k], g.model.maps[k], why)) {
+                    g.model.maps[k] = {};
+                }
             }
         } else {
             g.model.diffuse = DarkTexture();
@@ -1674,8 +1864,13 @@ bool MakePieces(const Capture& c, Loaded& l, std::span<const S::SkinTransform> s
                 const S::QsPose& anchor_kill, const S::QsPose& piece_kill, S::StumpSection section,
                 const std::array<std::int16_t, HideRoots>& roots, std::uint8_t nroots,
                 const std::array<std::int16_t, HideRoots>& keeps, std::uint8_t nkeeps,
-                std::int16_t anchor, std::int16_t piece_bone) {
+                std::int16_t anchor, std::int16_t piece_bone, std::span<const S::QsPose> havok,
+                std::span<const std::int16_t> map) {
     const S::Model& m = l.model;
+    const S::Wound::Bones bones = c.site.bone == S::Bone::Forearm ? S::Wound::Bones::Forearm
+                                  : c.site.bone == S::Bone::Calf  ? S::Wound::Bones::Calf
+                                  : c.site.bone == S::Bone::Neck  ? S::Wound::Bones::Neck
+                                                                  : S::Wound::Bones::One;
     // The piece: the cut meshes' piece side, and every mesh wholly the piece's (posed).
     std::vector<const S::Mesh*> piece_meshes;
     std::vector<std::string> piece_textures;
@@ -1708,9 +1903,12 @@ bool MakePieces(const Capture& c, Loaded& l, std::span<const S::SkinTransform> s
     piece_textures.push_back("");
     const S::Vec3 middle = Middle(piece_meshes, false);
     std::vector<Group> groups;
+    std::vector<S::Vec3> rim;
+    AddWound(groups, piece_meshes, bones, middle, rim);
     for (std::size_t k = 0; k < piece_meshes.size(); ++k) {
-        AddMesh(groups, *piece_meshes[k], piece_textures[k], middle, false);
+        AddMesh(groups, *piece_meshes[k], piece_textures[k], middle);
     }
+    SoakSkin(groups, rim, middle);
     // World: W's rows {R_i, t_i}.
     const auto& w = c.world;
     const std::array<float, 9> lin{w[0], w[1], w[2], w[4], w[5], w[6], w[8], w[9], w[10]};
@@ -1851,8 +2049,8 @@ bool MakePieces(const Capture& c, Loaded& l, std::span<const S::SkinTransform> s
         piece.plan_top = arc.top;
         have_piece = true;
     }
-    // The stump: only the body side's flesh caps. The game's corpse keeps its exterior;
-    // there is no second named-texture decode here (FleshTexture is already cached).
+    // The stump: the body side's wound, and the body's own skin round it as it was at the cut
+    // (sever_wound.h Collar); the game's corpse keeps the rest of its exterior.
     std::vector<const S::Mesh*> stump_meshes;
     for (const S::PartCut& p : cut.parts) {
         stump_meshes.push_back(&p.body);
@@ -1860,8 +2058,118 @@ bool MakePieces(const Capture& c, Loaded& l, std::span<const S::SkinTransform> s
     stump_meshes.push_back(&cut.body_cap);
     const S::Vec3 stump_middle = Middle(stump_meshes, true);
     std::vector<Group> stump_groups;
-    for (const S::Mesh* mesh : stump_meshes) {
-        AddMesh(stump_groups, *mesh, "", stump_middle, true);
+    rim.clear();
+    AddWound(stump_groups, stump_meshes, bones, stump_middle, rim);
+    // Where the hidden part goes: behind the wound, up the body's own bone at the cut (a bent
+    // elbow's or knee's upper bone, not the cut one's line, which would leave through its back).
+    // Deep: the skin that blends half and half into it lies half way there.
+    std::array<S::Vec3, HideRoots> tuck{};
+    bool tucked = nroots > 0;
+    {
+        const float size = CapRms(stump_meshes, stump_middle);
+        S::Vec3 back{-plane.normal.x, -plane.normal.y, -plane.normal.z};
+        float depth = std::clamp(1.3f * size, 0.03f, 0.12f);
+        if (anchor >= 0) {
+            const S::Vec3 to = S::Detail::Sub(anchor_kill.t, stump_middle);
+            const float length = std::sqrt(S::Detail::Dot(to, to));
+            if (length > 0.5f * size && length > 0.03f && S::Detail::Unit(to, 0.03f, back)) {
+                // A nearby fallback joint can leave less than the usual 4 cm of room.
+                depth = std::min(std::max(3.5f * size, 0.04f), 0.85f * length);
+            }
+        }
+        const S::Vec3 inside{stump_middle.x + back.x * depth, stump_middle.y + back.y * depth,
+                             stump_middle.z + back.z * depth};
+        for (std::uint8_t i = 0; i < nroots; ++i) {
+            const auto root = static_cast<std::size_t>(roots[i]);
+            const std::int16_t up = root < c.parents.size() ? c.parents[root] : std::int16_t{-1};
+            if (up < 0 || static_cast<std::size_t>(up) >= havok.size()) {
+                tucked = false; // (a root of the skeleton itself: nothing above it to hold it)
+                break;
+            }
+            tuck[i] = S::Apply(S::InverseOf(havok[static_cast<std::size_t>(up)]), inside);
+            tucked = tucked && std::isfinite(tuck[i].x + tuck[i].y + tuck[i].z);
+        }
+    }
+    if (tucked) {
+        // A model bone's own in the skeleton, else the nearest above it that has one.
+        const auto havok_of = [&](std::size_t bone) {
+            std::int32_t b = bone < m.bones.size() ? static_cast<std::int32_t>(bone) : -1;
+            for (std::size_t steps = 0; b >= 0 && steps <= m.bones.size(); ++steps) {
+                const std::int16_t h = map[static_cast<std::size_t>(b)];
+                if (h >= 0 && static_cast<std::size_t>(h) < havok.size()) {
+                    return h;
+                }
+                b = m.bones[static_cast<std::size_t>(b)].parent;
+            }
+            return anchor;
+        };
+        // Its place in the stump's list; the hidden part's share goes to the cut's anchor (first).
+        const auto slot_of = [&](std::int16_t h) -> u8 {
+            for (std::uint8_t k = 0; k < stump.bend_count; ++k) {
+                if (stump.bend_bones[k] == h) {
+                    return k;
+                }
+            }
+            if (stump.bend_count == stump.bend_bones.size()) {
+                return 0;
+            }
+            stump.bend_bones[stump.bend_count] = h;
+            stump.bend_kill_inverse[stump.bend_count] =
+                S::InverseOf(havok[static_cast<std::size_t>(h)]);
+            return stump.bend_count++;
+        };
+        SkinOf skin_of;
+        if (anchor >= 0 && static_cast<std::size_t>(anchor) < havok.size()) {
+            (void)slot_of(anchor);
+            stump.anchor_kill = S::AffineOf(anchor_kill);
+            skin_of = [&](const S::Vertex& v) {
+                std::array<float, MaxBend> share{};
+                for (const S::Influence& i : v.skin) {
+                    if (i.weight > 0.0f) {
+                        const bool gone = i.bone < det.size() && det[i.bone];
+                        share[gone ? 0 : slot_of(havok_of(i.bone))] += i.weight;
+                    }
+                }
+                std::array<u8, 8> out{};
+                int left = 255;
+                for (int k = 0; k < 4; ++k) {
+                    const auto best = std::max_element(share.begin(), share.end());
+                    const int w = k == 3 ? 0 : std::min(left, static_cast<int>(*best * 255.0f + 0.5f));
+                    out[k] = static_cast<u8>(best - share.begin());
+                    out[k + 4] = static_cast<u8>(w);
+                    left -= w;
+                    *best = 0.0f;
+                }
+                out[4] = static_cast<u8>(out[4] + left); // (all told 255: the largest takes the rest)
+                return out;
+            };
+        }
+        const auto collar = [&](const S::Mesh& mesh, const std::string& texture) {
+            const S::Mesh skin = S::Wound::Collar(mesh, S::Cut{}.cap_material, det);
+            if (!skin.triangles.empty()) {
+                AddMesh(stump_groups, skin, texture, stump_middle, skin_of);
+            }
+        };
+        for (const S::PartCut& p : cut.parts) {
+            collar(p.body, m.meshes[p.mesh].diffuse);
+        }
+        // The meshes wholly the body's that still blend a little into the cut part.
+        for (std::size_t i = 0; i < m.meshes.size(); ++i) {
+            const S::ModelMesh& mesh = m.meshes[i];
+            if (cut_mesh[i] || mesh.simulated || mesh.vertices.empty() ||
+                !S::Drawn(mesh, c.disp) || S::Classify(mesh.vertices, det) != S::Side::Body ||
+                std::ranges::none_of(mesh.vertices, [&](const S::Vertex& v) {
+                    return S::Wound::DetachedShare(v, det) >= S::Wound::CollarFrom;
+                })) {
+                continue;
+            }
+            S::Mesh posed;
+            if (S::Pose(mesh.vertices, skins, posed.vertices)) {
+                posed.triangles = mesh.triangles;
+                collar(posed, mesh.diffuse);
+            }
+        }
+        SoakSkin(stump_groups, rim, stump_middle);
     }
     unplaced.pieces[1] = &stump;
     stump.on = true;
@@ -1873,7 +2181,8 @@ bool MakePieces(const Capture& c, Loaded& l, std::span<const S::SkinTransform> s
     // contours and cuts whose flesh already spans the joint. Measured once at the kill.
     stump.wound = CapRms(stump_meshes, stump_middle,
                          S::Detail::Dot(section.axis, section.axis) > 0 ? &section : nullptr);
-    const S::Vec3 stump_where = section.Place(stump_middle);
+    // (With the hidden part tucked away and the skin drawn up to it, the wound is where the cut is.)
+    const S::Vec3 stump_where = tucked ? stump_middle : section.Place(stump_middle);
     stump.addr = c.addr;
     stump.handle = c.handle;
     stump.model = c.chr;
@@ -1921,7 +2230,7 @@ bool MakePieces(const Capture& c, Loaded& l, std::span<const S::SkinTransform> s
     // The hooks are armed now, but do not shrink anything until all models are uploaded
     // for both active eyes. The pending camera lists only preload; their clock is stopped.
     Hide(c.key, roots, nroots, keeps, nkeeps, anchor, have_piece ? piece_bone : std::int16_t{-1},
-         c.addr, c.handle, c.chr, c.ns, reservation.token);
+         tuck, tucked && have_stump, c.addr, c.handle, c.chr, c.ns, reservation.token);
     reservation.token = 0; // Hidden owns the reservation until retirement/unhide
     LOG_INFO(Core, "VR sever: c{:04d}: staged piece: {} models ({:.2f} m across), "
                    "stump: {}; launch speed {:.1f} m/s{}{}{}",
@@ -2043,8 +2352,9 @@ void TestTick() {
         }
         for (s32 i = 0; i < count; ++i) {
             const u8* const chr = Read<const u8*>(entries + ChrEntrySize * static_cast<u32>(i));
+            // (c9000 up: the maps' invisible helpers, no body to cut.)
             if (!Plausible(chr) || chr == player || Read<s32>(chr + OffsetChrId) <= 0 ||
-                g_jobs.Known(KeyOf(chr))) {
+                Read<s32>(chr + OffsetChrId) >= 9000 || g_jobs.Known(KeyOf(chr))) {
                 continue;
             }
             S::Vec3 p{};
@@ -2375,6 +2685,8 @@ static void ApplyHide(u8* chr, bool after_update) {
     std::array<std::int16_t, HideRoots> roots{}, keeps{};
     std::uint8_t count = 0, keep_count = 0;
     std::int16_t anchor = -1, piece_bone = -1;
+    std::array<S::Vec3, HideRoots> tuck{};
+    bool tucked = false;
     s64 cut_ns = 0;
     u32 reveal = 0;
     bool revealed = false;
@@ -2393,6 +2705,9 @@ static void ApplyHide(u8* chr, bool after_update) {
                 cut_ns = h.ns;
                 reveal = h.reveal;
                 revealed = h.revealed;
+                // (Only once its cut is drawn: until then the piece reads its bone's place there.)
+                tucked = h.tucked && h.revealed;
+                tuck = h.tuck;
                 slot = i;
                 break;
             }
@@ -2432,8 +2747,12 @@ static void ApplyHide(u8* chr, bool after_update) {
             : NAN;
     for (std::uint8_t i = 0; i < count; ++i) {
         if (roots[i] >= 0 && roots[i] < n) {
-            std::memcpy(local + static_cast<std::size_t>(roots[i]) * HkQsBytes + 0x20, scale,
-                        sizeof(scale));
+            u8* const at = local + static_cast<std::size_t>(roots[i]) * HkQsBytes;
+            std::memcpy(at + 0x20, scale, sizeof(scale));
+            if (tucked && keep_count == 0) { // (a kept limb hangs off it: it stays for its sake)
+                const float t[3] = {tuck[i].x, tuck[i].y, tuck[i].z};
+                std::memcpy(at, t, sizeof(t));
+            }
         }
     }
     const float back[3] = {1.0f / HideScale, 1.0f / HideScale, 1.0f / HideScale};
@@ -2484,6 +2803,19 @@ static void ApplyHide(u8* chr, bool after_update) {
                 continue;
             }
             u8* const at = model + static_cast<std::size_t>(b) * HkQsBytes;
+            if (r == b && tucked && parent >= 0 && parent < b) {
+                const auto i = static_cast<std::size_t>(
+                    std::find(roots.begin(), roots.begin() + count, r) - roots.begin());
+                float f[12];
+                std::memcpy(f, model + static_cast<std::size_t>(parent) * HkQsBytes, sizeof(f));
+                const S::Vec3 in = S::Rig::Rotate({f[4], f[5], f[6], f[7]},
+                                                  {tuck[i].x * f[8], tuck[i].y * f[9],
+                                                   tuck[i].z * f[10]});
+                const float t[3] = {f[0] + in.x, f[1] + in.y, f[2] + in.z};
+                if (std::isfinite(t[0] + t[1] + t[2])) {
+                    std::memcpy(at, t, sizeof(t));
+                }
+            }
             if (r != b) {
                 float joint[3];
                 std::memcpy(joint, model + static_cast<std::size_t>(r) * HkQsBytes, sizeof(joint));
@@ -2593,6 +2925,7 @@ static void ApplyHide(u8* chr, bool after_update) {
     // A ragdoll's pose (after the update) is the one drawn: while it drives the corpse, the pose
     // copy's (its death animation's, not drawn) never moves the stump.
     const s64 follow_now = NowNs();
+    const float opacity = OpacityOf(chr);
     // (The render tick holds this lock for its whole loop: an NPC update never waits on it; the
     // stump follows next frame instead.)
     std::unique_lock lock{g_piece_mutex, std::try_to_lock};
@@ -2605,6 +2938,8 @@ static void ApplyHide(u8* chr, bool after_update) {
         if (!p.on || !(p.key == key) || p.reveal != reveal) {
             continue;
         }
+        p.opacity = opacity;
+        p.body = {world[3], world[7], world[11]};
         if (!p.still) {
             // The piece, not yet seen: where its bone holds it now (the latest hook's: after the
             // update, the ragdoll's drawn pose), for its start at the swap. Seen, it flies free.
@@ -2637,6 +2972,25 @@ static void ApplyHide(u8* chr, bool after_update) {
         }
         p.follow = S::Mul(S::Mul(world, S::AffineOf(bone)), p.anchor_kill_inverse);
         p.following = true;
+        if (p.bend_count > 1) {
+            const S::Affine from_anchor = S::Mul(p.anchor_kill, S::InverseOf(bone));
+            const S::Vec3& mid = p.middle_model;
+            for (std::uint8_t k = 0; k < p.bend_count; ++k) {
+                S::QsPose b = p.bend_bones[k] >= 0 && p.bend_bones[k] < n ? bone_now(p.bend_bones[k])
+                                                                         : bone;
+                b.s = {1.0f, 1.0f, 1.0f};
+                if (!S::Rig::Finite(b)) {
+                    b = bone;
+                }
+                S::Affine a = S::Mul(S::Mul(from_anchor, S::AffineOf(b)), p.bend_kill_inverse[k]);
+                const S::Vec3 at = S::Apply(a, mid); // about the stump's middle
+                a[3] = at.x - mid.x;
+                a[7] = at.y - mid.y;
+                a[11] = at.z - mid.z;
+                p.bend[k] = a;
+            }
+            p.bent = true;
+        }
         if (after_update && model_ok) {
             p.ragdoll_ns = follow_now;
         }
@@ -2855,7 +3209,9 @@ void AddGush(F::List& list, const float* rows, S::Vec3 at, S::Vec3 dir, float sc
 
 // Cut corpses no longer in the world (the area left, a lamp's rest, a death): their entries go,
 // pieces of theirs or none (a newer cut may have taken their slots), so nothing of a cut stays
-// listed. Four times a second while any is hidden.
+// listed. A corpse the game has faded out (a boss dissolving, a body cleared away) takes its pieces
+// and its wound with it (until 2026-12-27 its head stayed on the floor and the wound hung in the
+// air); its part stays hidden. Four times a second while any is hidden.
 static void CheckHiddenCorpses() {
     static s64 next_ns = 0;
     const s64 now = NowNs();
@@ -2884,6 +3240,11 @@ static void CheckHiddenCorpses() {
             Unhide(seen[i].key);
             g_jobs.Forget(seen[i].key);
             RetirePieces(seen[i].key);
+            continue;
+        }
+        if (OpacityOf(seen[i].addr) < 0.05f) {
+            RetirePieces(seen[i].key); // (they faded with it: Piece::opacity)
+            DropAnchor(seen[i].key);   // (still staging: its reveal's slot too)
         }
     }
 }
@@ -3000,11 +3361,19 @@ void SeverRenderTick(u64 record_id, const float* rows, const float* position) {
         return;
     }
     const s64 now = NowNs();
+    F::Bends bends;
+    bends.record = record_id;
     F::List list{};
     list.record = record_id;
     list.steady_ns = now;
     list.producer = F::Producer::Sever;
     list.exposure = 1.0f;
+    for (int i = 0; i < 3; ++i) { // (the view's rows are unit and square: its transpose turns back)
+        for (int j = 0; j < 3; ++j) {
+            list.world_view[i * 4 + j] = rows[j * 4 + i];
+        }
+        list.world_view[i * 4 + 3] = position[i];
+    }
     std::vector<s32> gone;
     std::vector<std::pair<s32, float>> gone_corpses; // (model, seconds kept), logged
     std::vector<std::pair<s32, bool>> slumps;        // (model, landed): a piece slumping over
@@ -3107,6 +3476,7 @@ void SeverRenderTick(u64 record_id, const float* rows, const float* position) {
                 }
             }
         }
+        constexpr S::Affine StillBend{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
         S::RevealFrame reveal_frame;
         S::RevealFrame drawn_frame;
         const auto reveal_order = S::RevealOrder(g_pieces);
@@ -3298,6 +3668,13 @@ void SeverRenderTick(u64 record_id, const float* rows, const float* position) {
             if (list.count + p.count > F::MaxItems) {
                 continue;
             }
+            std::uint8_t bend = 0;
+            if (p.still && p.bend_count > 0 && bends.count + p.bend_count <= F::Bends::Max) {
+                bend = static_cast<std::uint8_t>(bends.count);
+                for (std::uint8_t k = 0; k < p.bend_count; ++k) {
+                    bends.rows[bends.count++] = p.bent ? p.bend[k] : StillBend;
+                }
+            }
             for (std::uint8_t k = 0; k < p.count; ++k) {
                 F::Item item{};
                 item.mesh = F::MeshId::Model;
@@ -3307,6 +3684,13 @@ void SeverRenderTick(u64 record_id, const float* rows, const float* position) {
                 item.tex_key = static_cast<std::uint32_t>(p.models[k]);
                 item.shade = F::Shade::Model;
                 item.mv = mv;
+                item.flesh = p.has_cap && k == 0; // (PutPiece puts the flesh first)
+                item.stump = p.still;
+                item.bend = bend;
+                item.age = since;
+                item.opacity = p.opacity;
+                item.color[3] = p.opacity; // (the fallback pass's own)
+                item.body = p.body;
                 if (p.gpu_seen) item.cull_sphere = {mv[3], mv[7], mv[11], p.reach * 1.2f};
                 list.Add(item);
             }
@@ -3385,6 +3769,9 @@ void SeverRenderTick(u64 record_id, const float* rows, const float* position) {
         }
     }
     if (list.count > 0) {
+        if (bends.count > 0) {
+            F::SubmitBends(bends);
+        }
         F::Submit(list);
     }
 }
@@ -3420,7 +3807,10 @@ bool SeverCutsCharacter(const u8* target) {
     }
     // c0000 (the hunters' human body: an NPC hunter, a phantom): its look is its armour's parts,
     // not in its chrbnd, and its class may not be the hooked one: never cut (no bare twin).
-    return Read<s32>(target + OffsetChrId) != 0 && SeverHookedCharacter(target);
+    // A ghost neither (S::Ghost), nor Ludwig (S::KeptWhole), nor a heap left whole (S::KeptOf).
+    const s32 chr = Read<s32>(target + OffsetChrId);
+    return chr != 0 && !S::Ghost(chr) && !S::KeptWhole(chr) && S::KeptOf(chr) != S::Parts::Every &&
+           SeverHookedCharacter(target);
 }
 
 void SeverPrefetch(const u8* target, bool opportunistic) {
@@ -3440,7 +3830,7 @@ void SeverPrefetch(const u8* target, bool opportunistic) {
             return;
         }
     }
-    if (!SeverHookedCharacter(target)) {
+    if (!SeverCutsCharacter(target)) {
         return; // (never cut: nothing to read for it)
     }
     {
@@ -3476,13 +3866,20 @@ float SeverRoll() {
     return static_cast<float>(z >> 40) * (1.0f / 16777216.0f);
 }
 
-bool SeverKill(const u8* target, const S::Site& site, const std::array<float, 3>& contact,
+bool SeverKill(const u8* target, const S::Site& struck, const std::array<float, 3>& contact,
                const MeleeHitInfo& info, bool heavy, bool projectile) {
     const s64 t0 = NowNs();
     if (!SeverCutsCharacter(target)) {
-        LOG_INFO(Core, "VR sever: c{:04d}: not one of the hooked enemy classes (or a human "
-                       "body): not cut",
+        LOG_INFO(Core, "VR sever: c{:04d}: not one of the hooked enemy classes, a human body, or "
+                       "one left whole: not cut",
                  Plausible(target) ? Read<s32>(target + OffsetChrId) : -1);
+        return false;
+    }
+    // What this enemy never loses (sever_parts.h): decided here, before the claw bites.
+    const S::Site site = S::Allowed(S::KeptOf(Read<s32>(target + OffsetChrId)), struck);
+    if (site.limb == S::Limb::None) {
+        LOG_INFO(Core, "VR sever: c{:04d}: it never loses its {} ({}): a plain kill",
+                 Read<s32>(target + OffsetChrId), S::LimbName(struck.limb), S::CutName(struck));
         return false;
     }
     // A site its model can never be cut at (an earlier cut found out): a plain kill, no bite. (A

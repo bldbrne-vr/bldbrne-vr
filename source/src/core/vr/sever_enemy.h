@@ -32,13 +32,13 @@
 namespace VR::Sever {
 
 // One cut's ceilings, per mesh (sever_mesh.h's own). The game files (217 enemies): the largest
-// single mesh is 13.4k vertices at the median, 37.5k at the 90th percentile; 6 are over 65,536
-// (those meshes: no cut). Memory is bounded by Jobs' budget and slots, not by these.
+// single mesh is 13.4k vertices at the median, 37.5k at the 90th percentile; the Cleric Beast's is
+// 76.6k (larger: no cut). Memory is bounded by Jobs' budget and slots, not by these.
 inline constexpr Limits EnemyLimits{
-    .input_vertices = 65536,
-    .input_triangles = 131072,
-    .output_vertices = 65536 + 2048,
-    .output_triangles = 131072 + 2048,
+    .input_vertices = 98304,
+    .input_triangles = 196608,
+    .output_vertices = 98304 + 2048,
+    .output_triangles = 196608 + 2048,
     .boundary_vertices = 1024, // every ring of a mesh together (c2000's head: 228 in 19 rings)
 };
 inline constexpr std::size_t MaxParts = 16;             // mixed meshes one cut may cross
@@ -185,6 +185,67 @@ struct EnemyCut {
         return error == Error::None;
     }
 };
+
+// How thick the limb is where it is cut (m; 0: not known), of flesh and not of what it wears: the
+// lower quarter of how far the skin there lies from the bone's line (`joint`, along unit `axis`; fur
+// and sleeves flare out from it), and no more than a circle of its wound's area. Once a cut, on the
+// worker.
+inline float SkinThicknessM(const Snapshot& in, Vec3 joint, Vec3 axis) {
+    std::vector<float> from_bone;
+    std::vector<std::uint8_t> up;
+    for (const Part& part : in.parts) {
+        if (part.cloth) {
+            continue;
+        }
+        up.resize(part.vertices.size());
+        for (std::size_t i = 0; i < part.vertices.size(); ++i) {
+            float w = 0.0f;
+            for (const Influence& s : part.vertices[i].skin) {
+                if (s.weight > 0.0f && s.bone < in.detached_bones.size() && in.detached_bones[s.bone]) {
+                    w += s.weight;
+                }
+            }
+            up[i] = w >= 0.5f;
+        }
+        for (const Triangle& t : part.triangles) {
+            const auto [a, b, c] = t.index;
+            if (a >= up.size() || b >= up.size() || c >= up.size() || (up[a] == up[b] && up[b] == up[c])) {
+                continue;
+            }
+            for (const std::uint32_t i : t.index) {
+                const Vec3 d = Detail::Sub(part.vertices[i].position, joint);
+                const Vec3 r = Detail::Sub(d, Detail::Mul(axis, Detail::Dot(d, axis)));
+                from_bone.push_back(std::sqrt(Detail::Dot(r, r)));
+            }
+        }
+    }
+    if (from_bone.empty()) {
+        return 0.0f;
+    }
+    const auto quarter = from_bone.begin() + static_cast<std::ptrdiff_t>(from_bone.size() / 4);
+    std::nth_element(from_bone.begin(), quarter, from_bone.end());
+    return 2.0f * *quarter;
+}
+inline float WoundThicknessM(const EnemyCut& cut, float skin_m) {
+    const auto area = [](const Mesh& m, bool all) {
+        float sum = 0.0f;
+        for (const Triangle& t : m.triangles) {
+            if (all || t.material == Cut{}.cap_material) {
+                const Vec3 a = m.vertices[t.index[0]].position;
+                const Vec3 n = Detail::Cross(Detail::Sub(m.vertices[t.index[1]].position, a),
+                                             Detail::Sub(m.vertices[t.index[2]].position, a));
+                sum += 0.5f * std::sqrt(Detail::Dot(n, n));
+            }
+        }
+        return sum;
+    };
+    float most = area(cut.body_cap, true);
+    for (const PartCut& p : cut.parts) {
+        most = std::max(most, area(p.body, false));
+    }
+    const float wound_m = 2.0f * std::sqrt(most / 3.14159265f);
+    return !(wound_m > 0.0f) ? skin_m : !(skin_m > 0.0f) ? wound_m : std::min(skin_m, wound_m);
+}
 
 // Chain ends this close meet: a seam's shared vertices give the same crossing to both meshes.
 inline constexpr float JoinM = 0.0002f;

@@ -80,7 +80,7 @@
         if (!VramFits(vram))
             ImGui::TextWrapped("These settings need about %.1f of your card's %.0f GB of video "
                                "memory: expect stutters and missing textures.",
-                               vram / 1024, double(system.vram >> 20) / 1024);
+                               vram / 1024, double(GraphicsSystem().vram >> 20) / 1024);
         ImGui::TextWrapped("Run a PERF SCAN: in 3-6 minutes it finds the smoothest settings for "
                            "your PC (nothing changes until you press Apply). Or scale it down.");
         ImGui::Dummy({0, S(4)});

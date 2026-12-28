@@ -29,6 +29,7 @@ param(
     [string]$Fsr4,
     [switch]$NoFsr4,
     [string]$Fsr31,
+    # Include FSR 4.1.2 and rebuild our bridge. A custom package supplies only the pinned AMD DLLs.
     [string]$Fsr41,
     # The startup shader build's list; -NoShaderList leaves it out.
     [string]$ShaderList,
@@ -109,19 +110,37 @@ if ($Fsr31) {
     }
 }
 
-# Optional verified FSR 4.1 package (temporal-staging/build_fsr41.cmd): our bridge and AMD's
-# signed FSR SDK 2.4.0 Vulkan loader and upscaler. It falls back to the fsr31 bridge beside it.
+# A cached package can pass verification with an older bridge. Build and test from this
+# checkout in a fresh directory, separate from both the runtime and any developer build.
 if ($Fsr41) {
     if (!(Test-Path -LiteralPath (Join-Path $runtimeDir 'fsr31/vr_fsr31_stereo.dll') -PathType Leaf)) {
         throw 'FSR 4.1 requires the adjacent FSR 3.1.5 fallback package; supply -Fsr31 too.'
     }
-    & python (Join-Path $repo 'tools/upscalers/package_fsr41.py') --check-only $Fsr41
-    if ($LASTEXITCODE) { throw 'FSR 4.1 package verification failed.' }
-    $target = Join-Path $runtimeDir 'fsr41'
-    New-Item -ItemType Directory -Path $target -Force | Out-Null
-    foreach ($file in @('vr_fsr41_stereo.dll','amd_fidelityfx_loader_vk.dll','amd_fidelityfx_upscaler_vk.dll','LICENSE-AMD-FSR-SDK.md','LICENSE-bridge.txt','package.json')) {
-        Copy-Item -LiteralPath (Join-Path $Fsr41 $file) -Destination $target
+    $temporal = Join-Path $repo 'tools/upscalers'
+    $verify = Join-Path $temporal 'package_fsr41.py'
+    $defaultPackage = [IO.Path]::GetFullPath((Join-Path $temporal 'local/runtimes/fsr41'))
+    $requested = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Fsr41)
+    $customPackage = [IO.Path]::GetFullPath($requested).TrimEnd('\', '/') -ne $defaultPackage
+    if ($customPackage) {
+        & python -I $verify --check-only $requested
+        if ($LASTEXITCODE) { throw 'Custom FSR 4.1 package verification failed.' }
     }
+
+    $build = Join-Path $work 'fsr41'
+    & (Join-Path $temporal 'build_fsr41.cmd') --release $build
+    if ($LASTEXITCODE) { throw 'FSR 4.1 bridge build, tests or packaging failed.' }
+    $fresh = Join-Path $build 'package'
+    $target = Join-Path $runtimeDir 'fsr41'
+    New-Item -ItemType Directory -Path $target | Out-Null
+    foreach ($file in @('vr_fsr41_stereo.dll','LICENSE-AMD-FSR-SDK.md','LICENSE-bridge.txt','package.json')) {
+        Copy-Item -LiteralPath (Join-Path $fresh $file) -Destination $target
+    }
+    $amdSource = if ($customPackage) { $requested } else { $fresh }
+    foreach ($file in @('amd_fidelityfx_loader_vk.dll','amd_fidelityfx_upscaler_vk.dll')) {
+        Copy-Item -LiteralPath (Join-Path $amdSource $file) -Destination $target
+    }
+    & python -I $verify --check-only $target
+    if ($LASTEXITCODE) { throw 'Staged FSR 4.1 package verification failed.' }
 }
 
 # The shader lists beside shadps4.exe, where the runtime looks for them (package.ps1 checks them).

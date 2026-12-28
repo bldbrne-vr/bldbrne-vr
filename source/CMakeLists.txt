@@ -1049,6 +1049,7 @@ set(CORE src/core/aerolib/stubs.cpp
          src/core/vr/sever_mesh.h
          src/core/vr/sever_model.cpp
          src/core/vr/sever_model.h
+         src/core/vr/sever_parts.h
          src/core/vr/sever_policy.h
          src/core/vr/sever_pose.h
          src/core/vr/sever_rig.h
@@ -1706,6 +1707,11 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/renderer_vulkan/vk_rasterizer_vr.cpp
                src/video_core/renderer_vulkan/vk_rasterizer_moon.cpp
                src/video_core/renderer_vulkan/vk_rasterizer_air.cpp
+               src/video_core/renderer_vulkan/vk_rasterizer_gore.cpp
+               src/video_core/renderer_vulkan/vr_gore_light.h
+               src/video_core/renderer_vulkan/vr_gore_scene.cpp
+               src/video_core/renderer_vulkan/vr_gore_scene.h
+               src/video_core/renderer_vulkan/vr_item_projection.h
                src/video_core/renderer_vulkan/vk_rasterizer_fog_grid.cpp
                src/video_core/renderer_vulkan/vk_rasterizer_vr_draws.cpp
                src/video_core/renderer_vulkan/vk_rasterizer_vr_aa.cpp

@@ -44,6 +44,7 @@ void InstallFacing(VAddr base, u64 size);
 // The hunter's heading as his physics module has it now (what W shows once the game applies it;
 // the facing's idle turn writes it): radians in W's yaw convention. False when not readable.
 bool PhysicsYawNow(float& yaw);
+[[nodiscard]] bool MatchesFlatIdleTurn(const u8* chr, s64 now, float world, float physics);
 
 // The hunter's facing against the game's left-stick reference at the last LockTgtMan update (any
 // thread; core/vr/left_locomotion.h: a stick pushed sideways or back of him is the game's strafe

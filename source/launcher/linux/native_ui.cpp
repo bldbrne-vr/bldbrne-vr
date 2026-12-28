@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LicenseRef-GPTL-1.0
 // The Tk host owns the window, platform dialogs and background jobs. This child
 // draws the same ImGui controls as Windows and returns user actions to that host.
+#include <span>
 #include "../core.h"
 #include "../benchmark.h"
 #include "../controls_guide.h"
@@ -38,6 +39,7 @@ struct Pages {
     AssetDevice artwork_root;
     AssetDevice* ArtDevice() { return &artwork_root; }
     Profile profile;
+    const SystemInfo& GraphicsSystem() const { return system; }
     SystemInfo system;
     struct { bool dlss{}, fsr4{}, fsr31{}, fsr41{}, dlss5{}; } providers;
     GraphicsFields graphics = DefaultGraphics;

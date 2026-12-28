@@ -141,11 +141,9 @@ struct Profile {
     bool follow_headset=true;
     bool intel_sfx_workaround = true;
     bool non_aggro = false;
-    // Play on the flat screen (no headset): the game's own third-person view at 16:9 with the VR
-    // build's lighting, shadows and fog (--flat-graphics), e.g. to join a VR player in co-op.
+    // Play on the monitor with the mod's graphics and no headset.
     bool flat_screen = false;
-    // ... in first person (--flat-first-person; the user, 2026-12-24: "another mode... flat / first
-    // person / gamepad"). Only with flat_screen.
+    // Starting view only. In flat play Tab switches between both cameras.
     bool flat_first_person = false;
     bool free_camera = false; // launcher-only; implies non-aggro for this launch // Non-aggro mode (PatchNonAggro); never in a PERF SCAN
     // The headset the player picked from core/vr/headset_panels.h (its id); empty: the one the
@@ -364,9 +362,11 @@ struct SystemInfo {
     std::vector<std::string> notes; // what has not been tested, plainly
 #ifdef __linux__
     bool fsr4_supported{}, fsr31_supported{};
+#endif
     bool multiple_gpus{};
     std::string gpu_uuid;
-#endif
+
+    bool IsRtx() const { return nvidia && gpu.find("RTX") != std::string::npos; }
 };
 // `probe_multiview`: also create a Vulkan instance to read multiview support (about 0.1 s the
 // first time, then cached); false leaves multiview_known false.

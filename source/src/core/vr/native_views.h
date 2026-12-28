@@ -62,4 +62,45 @@ inline bool LayersByDefault(uint32_t vendor_id, uint32_t device_id, std::string_
     return vendor_id == 0x1002 && (AmdRx6000(device_id, name) || AmdRx400To5000(device_id, name));
 }
 
+// Single-view object motion can lose the GPU on older Radeon hardware (#63, RX 6750 XT).
+// PCI IDs are not generation ordered. Even the RX 6000 range above
+// contains GFX11 parts, e.g. 0x73f0. Keep this independent of native stereo's eye policy.
+// GPUOpen-Tools/device_info dff4582, supplemented by pci.ids (Deck OLED and RX 6300).
+inline bool ObjectMotionLosesGpu(uint32_t vendor_id, uint32_t device_id) {
+    if (vendor_id != 0x1002)
+        return false;
+    // Older discrete GCN families (including Vega and Fiji), Polaris and RDNA 1.
+    if ((device_id >= 0x6600 && device_id <= 0x69ff) || device_id == 0x7300 ||
+        device_id == 0x730f || AmdRx400To5000(device_id, {}))
+        return true;
+    static constexpr uint32_t affected[] = {
+        // Kaveri and Vega APUs.
+        0x1309, 0x130a, 0x130b, 0x130c, 0x130d, 0x130e, 0x130f, 0x1313,
+        0x1315, 0x1316, 0x1318, 0x131b, 0x131c, 0x131d,
+        0x15d8, 0x15d9, 0x15dd, 0x15e7, 0x1636, 0x1638, 0x164c,
+        // RDNA 2 APUs.
+        0x13c0, 0x1435, 0x1506, 0x163f, 0x164d, 0x164e, 0x1681,
+        // Navi 21, 22, 23 and 24.
+        0x73a0, 0x73a1, 0x73a2, 0x73a3, 0x73a5, 0x73ab, 0x73ae, 0x73af, 0x73bf,
+        0x73c0, 0x73c1, 0x73c3, 0x73ce, 0x73df, 0x73e0, 0x73e1, 0x73e3, 0x73ef,
+        0x73ff, 0x7420, 0x7421, 0x7422, 0x7423, 0x7424, 0x743f,
+    };
+    for (const auto id : affected) {
+        if (id == device_id)
+            return true;
+    }
+    return false;
+}
+
+enum class DibrMotion : uint8_t { Objects, CameraOnly, RadeonFallback };
+
+inline DibrMotion ChooseDibrMotion(uint32_t vendor_id, uint32_t device_id, const char* setting) {
+    if (setting && setting[0] == '0')
+        return DibrMotion::CameraOnly;
+    if (setting && setting[0] == '1')
+        return DibrMotion::Objects;
+    return ObjectMotionLosesGpu(vendor_id, device_id) ? DibrMotion::RadeonFallback
+                                                     : DibrMotion::Objects;
+}
+
 } // namespace VR::NativeViews

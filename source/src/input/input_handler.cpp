@@ -24,9 +24,12 @@
 #include "common/singleton.h"
 #include "core/devtools/layer.h"
 #include "core/emulator_settings.h"
+#include "core/vr/flat_look.h"
+#include "core/vr/vr_session.h"
 #include "core/emulator_state.h"
 #include "imgui/big_picture/settings_dialog_layer.h"
 #include "input/controller.h"
+#include "input/flat_mouse.h"
 #include "input/input_mouse.h"
 
 namespace Input {
@@ -51,6 +54,41 @@ constexpr std::string_view GetDefaultGlobalConfig() {
 # alongside the game's config or default.ini depending on your preference.
 )";
 }
+
+// Only the desktop profile replaces keyboard/mouse game bindings. Keep global
+// emulator shortcuts and the player's existing controller mappings in both modes.
+constexpr std::string_view FlatKeys = R"(# Flat screen only. Edit and press F8 to reload. F1 releases/captures the mouse.
+# shiftleftbutton stays a heavy attack until the mouse button is released.
+axis_left_x_minus = a
+axis_left_x_plus = d
+axis_left_y_minus = w
+axis_left_y_plus = s
+leftjoystick_halfmode = lalt
+circle = space
+cross = e
+r1 = leftbutton
+r2 = shiftleftbutton
+l2 = rightbutton
+l2 = lctrl
+l1 = f
+r3 = middlebutton
+r3 = q
+l3 = x
+square = r
+triangle = c
+triangle = sidebuttonback
+l1 = sidebuttonforward
+pad_left = left
+pad_right = right
+pad_up = up
+pad_down = down
+pad_down = mousewheeldown
+pad_right = mousewheelup
+options = escape
+options = enter
+touchpad_left = g
+touchpad_right = t
+)";
 
 constexpr std::string_view GetDefaultInputConfig() {
     return R"(#Feeling lost? Check out the Help section!
@@ -383,6 +421,8 @@ void ParseInputConfig(const std::string game_id = "") {
     std::ifstream config_stream(config_file);
     std::ifstream global_config_stream(global_config_file);
     std::string line = "";
+    const bool flat = VR::FlatScreen();
+    bool flat_keys = false;
     auto ProcessLine = [&]() -> void {
         lineCount++;
 
@@ -442,6 +482,13 @@ void ParseInputConfig(const std::string game_id = "") {
 
         std::size_t comma_pos = input_string.find(',');
 
+        if (flat_keys && !string_to_axis_map.contains(output_string) &&
+            !string_to_cbutton_map.contains(output_string)) return;
+        // Flat look already owns the mouse. Don't run a second emulator on its motion.
+        if (flat && (output_string == "hotkey_toggle_mouse_to_joystick" ||
+                     output_string == "hotkey_toggle_mouse_to_gyro" ||
+                     output_string == "hotkey_toggle_mouse_to_touchpad")) return;
+
         // todo make override_controller_color and analog_deadzone be controller specific
         // instead of global
         if (output_string == "mouse_to_joystick") {
@@ -458,6 +505,9 @@ void ParseInputConfig(const std::string game_id = "") {
             if (comma_pos != std::string::npos) {
                 // handle key-to-key toggling (separate list?)
                 InputBinding toggle_keys = GetBindingFromString(input_string);
+                if (flat && std::ranges::any_of(toggle_keys.keys, [](const InputID& k) {
+                        return k.type == InputType::KeyboardMouse;
+                    })) return;
                 if (toggle_keys.KeyCount() != 2) {
                     LOG_WARNING(Input,
                                 "Syntax error: Please provide exactly 2 keys: "
@@ -554,7 +604,9 @@ void ParseInputConfig(const std::string game_id = "") {
         }
 
         // normal cases
-        InputBinding binding = GetBindingFromString(input_string);
+        InputBinding binding = flat_keys && input_string == "shiftleftbutton"
+                                   ? InputBinding(InputID(InputType::KeyboardMouse, ShiftLeftClick))
+                                   : GetBindingFromString(input_string);
         if (binding.IsEmpty()) {
             LOG_WARNING(Input, "Invalid format at line: {}, data: \"{}\", skipping line.",
                         lineCount, line);
@@ -564,11 +616,20 @@ void ParseInputConfig(const std::string game_id = "") {
         auto button_it = string_to_cbutton_map.find(output_string);
         auto hotkey_it = string_to_hotkey_map.find(output_string);
         auto axis_it = string_to_axis_map.find(output_string);
+        if (flat_keys && std::ranges::any_of(binding.keys, [](const InputID& k) {
+                return k.IsValid() && k.type != InputType::KeyboardMouse;
+            })) return;
+        if (flat && hotkey_it == string_to_hotkey_map.end()) {
+            const bool keyboard = std::ranges::any_of(binding.keys, [](const InputID& k) {
+                return k.type == InputType::KeyboardMouse;
+            });
+            if (keyboard != flat_keys) return;
+        }
         if (button_it != string_to_cbutton_map.end()) {
-            connection = BindingConnection(
-                binding,
-                &*std::ranges::find(output_arrays[std::clamp(output_gamepad_id - 1, 0, 3)].data,
-                                    ControllerOutput(button_it->second)));
+            auto& outputs = output_arrays[std::clamp(output_gamepad_id - 1, 0, 3)].data;
+            auto button = std::ranges::find(outputs, ControllerOutput(button_it->second));
+            if (button == outputs.end()) return; // Some names are valid only as inputs.
+            connection = BindingConnection(binding, &*button);
         } else if (hotkey_it != string_to_hotkey_map.end()) {
             connection = BindingConnection(
                 binding,
@@ -610,7 +671,26 @@ void ParseInputConfig(const std::string game_id = "") {
         ProcessLine();
     }
     config_stream.close();
-    std::sort(connections.begin(), connections.end());
+    if (flat) {
+        flat_keys = true;
+        const auto path = config_file.parent_path() / "flat_keyboard.ini";
+        std::error_code ec;
+        if (!std::filesystem::exists(path, ec) && !ec) {
+            std::ofstream(path) << FlatKeys;
+        }
+        std::ifstream file(path);
+        std::istringstream fallback{std::string(FlatKeys)};
+        std::istream& keys = file && file.peek() != std::char_traits<char>::eof()
+                                 ? static_cast<std::istream&>(file) : fallback;
+        while (std::getline(keys, line)) ProcessLine();
+
+        // Chords take precedence over single keys, including across buttons and axes.
+        std::stable_sort(connections.begin(), connections.end(), [](const auto& a, const auto& b) {
+            return a.binding < b.binding;
+        });
+    } else {
+        std::sort(connections.begin(), connections.end());
+    }
     for (auto& c : connections) {
         LOG_DEBUG(Input, "Binding: {} : {}", c.output->ToString(), c.binding.ToString());
     }
@@ -753,12 +833,25 @@ void ControllerOutput::FinalizeUpdate(u8 gamepad_index) {
             break;
         case LEFTJOYSTICK_HALFMODE:
             leftjoystick_halfmode = new_button_state;
+            if (VR::FlatScreen()) {
+                // Re-apply a held WASD direction when Alt changes mid-stride.
+                for (auto& out : output_arrays[gamepad_index].data) {
+                    if (out.axis == SDL_GAMEPAD_AXIS_LEFTX || out.axis == SDL_GAMEPAD_AXIS_LEFTY) {
+                        // A nonzero direction must be published again at the new speed.
+                        if (*out.new_param != 0) out.old_param = 0;
+                    }
+                }
+            }
             break;
         case RIGHTJOYSTICK_HALFMODE:
             rightjoystick_halfmode = new_button_state;
             break;
         case HOTKEY_RELOAD_INPUTS:
-            ParseInputConfig(std::string(Common::ElfInfo::Instance().GameSerial()));
+            if (VR::FlatScreen()) {
+                PushSDLEvent(SDL_EVENT_RELOAD_INPUTS);
+            } else {
+                ParseInputConfig(std::string(Common::ElfInfo::Instance().GameSerial()));
+            }
             break;
         case HOTKEY_FULLSCREEN:
             PushSDLEvent(SDL_EVENT_TOGGLE_FULLSCREEN);
@@ -815,6 +908,11 @@ void ControllerOutput::FinalizeUpdate(u8 gamepad_index) {
         case MOUSE_GYRO_ROLL_MODE:
             SetMouseGyroRollMode(new_button_state);
             break;
+        case SDL_GAMEPAD_BUTTON_RIGHT_STICK:
+            if (new_button_state && gamepad_index == 0 && VR::FlatFirstPerson()) {
+                VR::FlatLook::turnaround.NewPress();
+            }
+            [[fallthrough]];
         default: // is a normal key (hopefully)
             controller->Button(SDLGamepadToOrbisButton(button), new_button_state);
             break;
@@ -986,8 +1084,46 @@ InputEvent BindingConnection::ProcessBinding() {
     return event; // All keys are active
 }
 
-void ActivateOutputsFromInputs() {
+void FlatPadDisconnected(u8 slot) {
+    // Disconnect clears the physical state. Remove only the lost device and
+    // republish keyboard controls that were already held across the unplug.
+    if (slot >= 4) return;
+    std::erase_if(pressed_keys, [slot](const auto& k) {
+        const auto& id = k.first.input;
+        return id.type != InputType::KeyboardMouse && id.gamepad_id == slot + 1;
+    });
+    FlatMouse::InvalidatePadOutputs(output_arrays[slot].data, SDL_GAMEPAD_BUTTON_TOUCHPAD_RIGHT);
+    ActivateOutputsFromInputs();
+}
 
+bool FlatShiftHeld() {
+    // Read the event stream in order. SDL_GetModState may already reflect a later release.
+    return std::ranges::any_of(pressed_keys, [](const auto& k) {
+        const auto& id = k.first.input;
+        return id.type == InputType::KeyboardMouse &&
+               (id.sdl_id == SDLK_LSHIFT || id.sdl_id == SDLK_RSHIFT);
+    });
+}
+
+template <bool ReleasingDesktop>
+static void UpdateOutputs();
+
+void ReleaseFlatKeys() {
+    // Recompute from the remaining controller inputs, including held triggers.
+    const auto keyboard = [](const InputID& k) { return k.type == InputType::KeyboardMouse; };
+    const auto toggles = std::erase_if(toggled_keys, keyboard);
+    if (std::erase_if(pressed_keys, [&](const auto& k) { return keyboard(k.first.input); }) ||
+        toggles != 0) {
+        UpdateOutputs<true>();
+    }
+}
+
+void ActivateOutputsFromInputs() {
+    UpdateOutputs<false>();
+}
+
+template <bool ReleasingDesktop>
+static void UpdateOutputs() {
     // todo find a better solution
     for (int i = 0; i < output_arrays.size(); i++) {
 
@@ -1010,6 +1146,17 @@ void ActivateOutputsFromInputs() {
             }
         }
 
+        if constexpr (ReleasingDesktop) {
+            if (i == 0 && VR::FlatFirstPerson()) {
+                for (const auto& out : output_arrays[i].data) {
+                    if (out.button == SDL_GAMEPAD_BUTTON_RIGHT_STICK) {
+                        VR::FlatLook::turnaround.DesktopRelease(out.old_button_state,
+                                                               out.new_button_state);
+                        break;
+                    }
+                }
+            }
+        }
         // Update all outputs
         for (auto& it : output_arrays[i].data) {
             it.FinalizeUpdate(i);

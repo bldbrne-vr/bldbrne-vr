@@ -1624,12 +1624,8 @@ uint32_t Rasterizer::VrTemporalPrepareDraw(const GraphicsPipeline* pipeline, uin
 // for its pixels: the frame is still reconstructed.
 void Rasterizer::VrDibrMotionBeforeDraw(const GraphicsPipeline* pipeline, bool indirect,
                                         bool indexed, u32 index_offset) {
-    // VR_DIBR_OBJECT_MOTION=0 (A/B, fallback): camera motion only.
-    static const bool object_motion = [] {
-        const char* value = std::getenv("VR_DIBR_OBJECT_MOTION");
-        return !(value && value[0] == '0');
-    }();
-    if (!object_motion || !vr_dibr_upscale || !VR::DibrFrameActive()) return;
+    if (!vr_dibr_upscale || !vr_dibr_upscale->ObjectMotionEnabled() || !VR::DibrFrameActive())
+        return;
     auto& d = vr_dibr_upscale->draws;
     d.gbuffer = d.object_candidate = false;
     d.index_data = {};

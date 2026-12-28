@@ -203,6 +203,11 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controller
     Input::ControllerOutput::LinkJoystickAxes();
     Input::ParseInputConfig(std::string(Common::ElfInfo::Instance().GameSerial()));
 
+    flat_input = VR::FlatScreen() && !Input::BenchmarkInputLocked();
+    if (flat_input && SDL_GetKeyboardFocus() == window) {
+        SDL_SetWindowRelativeMouseMode(window, true);
+    }
+
     // Always (VR first): with the headset on, the desktop's focus is on the launcher, the headset's
     // own app or a streamer more often than on this window, and a gamepad was then dead or
     // worked in fits (a player's report of the gamepad play styles, 2026-12-07). The picture and
@@ -235,7 +240,37 @@ void WindowSDL::WaitEvent() {
         return;
     }
 
-    if (Libraries::Mouse::PushSDLEvent(event)) {
+    if (flat_input) {
+        if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST && event.window.windowID == SDL_GetWindowID(window)) {
+            SDL_SetWindowRelativeMouseMode(window, false);
+            DropFlatInput();
+        } else if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED &&
+                   event.window.windowID == SDL_GetWindowID(window)) {
+            Input::FlatMouse::motion.Reset();
+            CaptureFlatMouse();
+        }
+        const bool key = event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP;
+        const bool mouse = event.type >= SDL_EVENT_MOUSE_MOTION && event.type <= SDL_EVENT_MOUSE_WHEEL;
+        if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ||
+            (event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && std::abs(int{event.gaxis.value}) > 8000)) {
+            Input::FlatMouse::desktop_last.store(false, std::memory_order_relaxed);
+        }
+        if ((key || mouse) && (SDL_GetKeyboardFocus() != window ||
+            SDL_GetWindowFromEvent(&event) != window)) return;
+        if (key && event.key.repeat && event.key.down) return;
+        if (key && event.key.key == SDLK_F1 && event.key.down) {
+            mouse_released = !mouse_released;
+            CaptureFlatMouse();
+            DropFlatInput();
+            return;
+        }
+        if (key || (mouse && event.type != SDL_EVENT_MOUSE_MOTION && !mouse_released)) {
+            Input::FlatMouse::desktop_last.store(true, std::memory_order_relaxed);
+        }
+    }
+
+    // Flat mode owns mouse input even if the emulator has native mouse passthrough enabled.
+    if (!flat_input && Libraries::Mouse::PushSDLEvent(event)) {
         return;
     }
 
@@ -243,16 +278,44 @@ void WindowSDL::WaitEvent() {
         return;
     }
 
+    if (flat_input) {
+        // A text box has the keyboard and the pointer (ImGui took them above): no letter is a
+        // button of the pad, which would press the on-screen keyboard. Releases still go on, and
+        // the emulator's own F keys.
+        if (flat_text_box &&
+            ((event.type == SDL_EVENT_KEY_DOWN &&
+              (event.key.key < SDLK_F1 || event.key.key > SDLK_F12)) ||
+             event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_WHEEL)) return;
+        if (mouse_released && event.type >= SDL_EVENT_MOUSE_MOTION &&
+            event.type <= SDL_EVENT_MOUSE_WHEEL) return;
+        if (event.type == SDL_EVENT_MOUSE_WHEEL && event.wheel.y != 0) {
+            // Whole clicks: a fine wheel sends a click in many small parts.
+            FlatWheel(wheel.Turn(event.wheel.integer_y));
+            return;
+        }
+        if (event.type == SDL_EVENT_MOUSE_MOTION) {
+            using namespace Input::FlatMouse;
+            if (SDL_GetWindowRelativeMouseMode(window) && !ImGui::Core::IsGamepadInputCaptured()) {
+                const bool first = VR::FlatFirstPerson() && VR::GetDisplayMode() == VR::DisplayMode::Auto;
+                const Route route = first ? (VR::IsLockedOn() ? Route::Target : Route::First)
+                                          : Route::Orbit;
+                motion.Add(route, event.motion.xrel, event.motion.yrel, Motion::Clock::now());
+                desktop_last.store(true, std::memory_order_relaxed);
+            }
+            return;
+        }
+    }
+
     // VR: Tab (Shift+Tab too) on the keyboard toggles the virtual screen (during a cinematic: the
     // escape hatch back to first-person VR), the left Menu hold being the recenter. Only while the
     // game window has the keyboard focus; the key repeat never toggles again; Ctrl/Alt/Win+Tab are
     // left alone (Alt+Tab switches windows). The key still goes on to the keyboard mapping below
-    // (Tab is unbound there by default). On the flat screen in first person it switches to the
-    // game's own third person and back.
+    // (Tab is unbound there by default). Both flat launcher views use it to switch cameras.
     if (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_TAB && !event.key.repeat &&
         (event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) == 0 && VR::IsEnabled()) {
         LOG_INFO(Frontend, "VR: {}Tab on the keyboard: virtual screen toggle",
                  (event.key.mod & SDL_KMOD_SHIFT) != 0 ? "Shift+" : "");
+        if (flat_input) Input::FlatMouse::motion.Reset();
         VR::ToggleScreenMode();
     }
 
@@ -323,6 +386,7 @@ void WindowSDL::WaitEvent() {
         ImGui::Friends::Toggle();
         break;
     case SDL_EVENT_RELOAD_INPUTS:
+        if (flat_input) DropFlatInput();
         Input::ParseInputConfig(std::string(Common::ElfInfo::Instance().GameSerial()));
         break;
     case SDL_EVENT_MOUSE_TO_JOYSTICK:
@@ -352,9 +416,17 @@ void WindowSDL::WaitEvent() {
             }
         }
         break;
+    case SDL_EVENT_FLAT_WHEEL:
+        FlatWheel(wheel.Step(event.user.code));
+        break;
+    case SDL_EVENT_FLAT_TEXT_BOX:
+        FlatTextBox(event.user.code != 0);
+        break;
     case SDL_EVENT_REMOVE_VIRTUAL_USER:
         LOG_INFO(Input, "Remove user");
-        for (int i = 3; i >= 0; i--) {
+        // Never the first: the keyboard and the VR controllers feed that player, and F4 (next to the
+        // keys of play) left the game with none.
+        for (int i = 3; i >= (VR::IsEnabled() || VR::FlatScreen() ? 1 : 0); i--) {
             if (controllers[i]->user_id != -1) {
                 UserManagement.LogoutUser(UserManagement.GetUserByID(controllers[i]->user_id));
                 controllers[i]->DisconnectController();
@@ -424,6 +496,54 @@ Uint32 wheelOffCallback(void* og_event, Uint32 timer_id, Uint32 interval) {
     return 0;
 }
 
+// The mouse looks while the window has the keyboard, unless F1 or a text box freed the pointer.
+void WindowSDL::CaptureFlatMouse() {
+    SDL_SetWindowRelativeMouseMode(
+        window, SDL_GetKeyboardFocus() == window && !mouse_released && !flat_text_box);
+}
+
+// Nothing of the keyboard or mouse stays held or waiting; the gamepad's own buttons stay.
+void WindowSDL::DropFlatInput() {
+    Input::FlatMouse::motion.Reset();
+    wheel.Reset();
+    attack = {};
+    Input::ReleaseFlatKeys();
+}
+
+void WindowSDL::FlatWheel(Input::FlatMouse::Wheel::Do what) {
+    using Input::FlatMouse::Wheel;
+    if (what == Wheel::Do::Nothing) return;
+    const u32 id = static_cast<u32>(wheel.Up() ? SDL_MOUSE_WHEEL_UP : SDL_MOUSE_WHEEL_DOWN);
+    if (Input::UpdatePressedKeys(Input::InputEvent(Input::InputType::KeyboardMouse, id,
+                                                   what == Wheel::Do::Press, 0))) {
+        Input::ActivateOutputsFromInputs();
+    }
+    SDL_AddTimer(
+        Wheel::StepMs,
+        [](void* serial, SDL_TimerID, Uint32) -> Uint32 {
+            SDL_Event next{};
+            next.type = SDL_EVENT_FLAT_WHEEL;
+            next.user.code = static_cast<Sint32>(reinterpret_cast<std::intptr_t>(serial));
+            SDL_PushEvent(&next);
+            return 0;
+        },
+        reinterpret_cast<void*>(static_cast<std::intptr_t>(wheel.Serial())));
+}
+
+// A text box of the game opened or closed (ImeDialogUi). The keys held as it opened are let go, so
+// the one that opened it does not press on.
+void WindowSDL::FlatTextBox(bool open) {
+    if (!flat_input || open == flat_text_box) return;
+    flat_text_box = open;
+    DropFlatInput();
+    if (open) {
+        SDL_StartTextInput(window);
+    } else if (keyboard_grab == 0) {
+        SDL_StopTextInput(window);
+    }
+    CaptureFlatMouse();
+}
+
 void WindowSDL::OnKeyboardMouseInput(const SDL_Event* event) {
     using Libraries::Pad::OrbisPadButtonDataOffset;
 
@@ -432,6 +552,13 @@ void WindowSDL::OnKeyboardMouseInput(const SDL_Event* event) {
                             event->type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
                             event->type == SDL_EVENT_MOUSE_WHEEL;
     Input::InputEvent input_event = Input::InputBinding::GetInputEventFromSDLEvent(*event);
+
+    if (flat_input && (event->type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+                       event->type == SDL_EVENT_MOUSE_BUTTON_UP) &&
+        event->button.button == SDL_BUTTON_LEFT &&
+        attack.Heavy(event->button.down, Input::FlatShiftHeld())) {
+        input_event.input.sdl_id = Input::ShiftLeftClick;
+    }
 
     // if it's a wheel event, make a timer that turns it off after a set time
     if (event->type == SDL_EVENT_MOUSE_WHEEL) {

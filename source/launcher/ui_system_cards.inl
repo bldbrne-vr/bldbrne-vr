@@ -42,7 +42,26 @@
             Hint(xr_runtime.empty() ? xr_help : "Connect before launch. PERF SCAN can check again.");
         }
         ImGui::TableNextColumn();
-        ImGui::TextColored(system.notes.empty() ? gold : muted, "GRAPHICS CARD");
+#ifdef _WIN32
+        const bool detected = Benchmark::HeadsetGpu(profile, benchmark_headset) != nullptr;
+        if (detected && (benchmark_headset->adapter.gpu != system.gpu ||
+                         (benchmark_headset->adapter.integrated && benchmark_headset->discrete_available))) {
+            const auto& headset = *benchmark_headset;
+            ImGui::TextColored(gold, "LAST OPENXR GPU");
+            ImGui::TextWrapped("%s", headset.adapter.gpu.c_str());
+            if (headset.adapter.integrated && headset.discrete_available)
+                Hint("Integrated graphics selected. A dedicated GPU is available.");
+            else if (headset.adapter.vram)
+                ImGui::Text("%.0f GB VRAM", headset.adapter.vram / GB);
+            ImGui::EndTable();
+            return;
+        }
+        const char* gpu_label = detected ? "LAST OPENXR GPU" :
+            (!profile.flat_screen && system.multiple_gpus ? "ESTIMATED GPU" : "GRAPHICS CARD");
+#else
+        const char* gpu_label = "GRAPHICS CARD";
+#endif
+        ImGui::TextColored(system.notes.empty() ? gold : muted, "%s", gpu_label);
         std::string card = system.gpu.empty() ? "Not found" : system.gpu;
         if (!system.gpu.empty()) {
             char memory[40];

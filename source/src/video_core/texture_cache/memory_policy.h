@@ -239,6 +239,10 @@ private:
 // briefly off screen. The normal two-second age and GPU/binding checks still apply.
 class TransitionCleanup {
 public:
+    bool Pending(u64 request) const {
+        return remaining != 0 || (request >> 1) != seen;
+    }
+
     template <class IsPressured>
     std::optional<u64> Step(u64 second, u64 request, u64 tick, IsPressured&& is_pressured) {
         const u64 sequence = request >> 1;
@@ -269,6 +273,11 @@ private:
     unsigned remaining{};
     bool area_changed{};
 };
+
+// One submit only. Keep independent readings within 64 MiB of either pressure mark.
+constexpr bool CanShareUsage(u64 usage, u64 pressure) {
+    return usage < pressure && pressure - usage >= (u64{64} << 20);
+}
 
 struct Candidate {
     u64 lru_tick{}, submission_tick{};

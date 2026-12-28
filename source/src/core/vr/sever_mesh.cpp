@@ -252,6 +252,21 @@ bool Sheet(std::span<const Vec3> points, std::span<const std::uint32_t> rim,
         if (!(length > 1e-12))
             return true;
     }
+    // A wing's skin, a feather, a coat's tail: closed along its own outline the hole is the sheet
+    // itself, long and thin, and the cut pulls it apart in its own plane (c1220's wing: flesh a
+    // metre square over it). A wound faces its pull (0.7 of it and more; those sheets under 0.2:
+    // every cut of the game's 217 models, 2026-12-27).
+    double rim_length = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const Vec3 d = Sub(points[(i + 1) % n], points[i]);
+        rim_length += std::sqrt(Dot(d, d));
+    }
+    constexpr double Pi = 3.14159265358979;
+    const double pull = std::sqrt(Dot(toward, toward));
+    const bool across = std::abs(Dot(normal, toward)) < 0.3 * length * pull;
+    // (1: a circle; length: twice the hole's area)
+    if (across && 2 * Pi * length < 0.5 * rim_length * rim_length)
+        return true;
     double along = 0;
     for (const std::uint32_t w : rim) {
         const Vec3 m = vertices[w].normal;
@@ -382,6 +397,59 @@ void FindHoles(std::span<const Vertex> vertices, std::span<const Triangle> trian
     };
     std::vector<std::uint8_t> done(chains);
     std::vector<std::uint32_t> rim;
+    // A single feather, a tuft's card: all the surface the hole opens into, on its side of the cut,
+    // is hardly larger than the hole. Closed along its outline it would be the card again, in flesh
+    // (c1170's leg, 2026-12-27). A limb's or a coat's surface is many times its opening. The walk
+    // out from the rim ends as soon as it has seen enough.
+    std::vector<std::uint32_t> seen, open_list;
+    std::uint32_t mark = 0;
+    const auto card = [&](std::span<const Vec3> points, std::uint32_t start, bool upper) {
+        Vec3 middle{}, normal{};
+        const std::size_t n = points.size();
+        for (const Vec3& p : points)
+            middle = Add(middle, Mul(p, 1.f / n));
+        for (std::size_t i = 0; i < n; ++i)
+            normal = Add(normal, Cross(Sub(points[i], middle), Sub(points[(i + 1) % n], middle)));
+        const double enough = 1.35 * 0.5 * std::sqrt(Dot(normal, normal));
+        if (seen.empty())
+            seen.resize(triangles.size(), 0);
+        ++mark;
+        double area = 0;
+        open_list.assign(1, start);
+        while (!open_list.empty() && area < enough) {
+            const std::uint32_t w = open_list.back();
+            open_list.pop_back();
+            for (std::uint32_t k = first[w]; k < first[w + 1]; ++k) {
+                const std::uint32_t t = around[k];
+                if (seen[t] == mark)
+                    continue;
+                seen[t] = mark;
+                const auto& index = triangles[t].index;
+                const Vec3 c = Cross(Sub(vertices[index[1]].position, vertices[index[0]].position),
+                                     Sub(vertices[index[2]].position, vertices[index[0]].position));
+                // Its share on this side: the corner alone on its side is cut off by the ring.
+                unsigned here = 0;
+                for (const auto i : index)
+                    here += up(i) == upper;
+                double share = here == 3 ? 1 : 0;
+                if (here == 1 || here == 2) {
+                    unsigned lone = 0;
+                    while ((up(index[lone]) == upper) != (here == 1))
+                        ++lone;
+                    const double d = distances[index[lone]];
+                    share = d / (d - distances[index[(lone + 1) % 3]]) * d /
+                            (d - distances[index[(lone + 2) % 3]]);
+                    if (here == 2)
+                        share = 1 - share;
+                }
+                area += 0.5 * std::sqrt(Dot(c, c)) * share;
+                for (const auto i : index)
+                    if (up(i) == upper && weld[i] != w)
+                        open_list.push_back(weld[i]);
+            }
+        }
+        return area < enough;
+    };
     for (const bool upper : {false, true}) {
         std::fill(done.begin(), done.end(), std::uint8_t{0});
         std::size_t budget = limit;
@@ -441,7 +509,8 @@ void FindHoles(std::span<const Vertex> vertices, std::span<const Triangle> trian
                     break;
             }
             if (!closed || hole.points.size() > budget ||
-                Sheet(hole.points, rim, vertices, hole.toward, anatomy))
+                Sheet(hole.points, rim, vertices, hole.toward, anatomy) ||
+                card(hole.points, rim.front(), upper))
                 continue;
             budget -= hole.points.size();
             out.holes.push_back(std::move(hole));

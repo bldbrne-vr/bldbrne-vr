@@ -4481,7 +4481,30 @@ Id EmitVrBounceLight(EmitContext& ctx, Id ndc, Id uv, Id depth) {
                                          ctx.OpVectorTimesScalar(ctx.F32[3], light, weight)));
         });
     };
-    when(coloured, [&] {
+    // Crevices stay dark (bounce_light.h GuardTimes): at most that many times the pixel's own lit
+    // diffuse light, its colour kept.
+    static const float guard = [] {
+        const char* const env = std::getenv("VR_BOUNCE_GUARD");
+        return env != nullptr ? std::clamp(static_cast<float>(std::atof(env)), 0.0f, 64.0f)
+                              : (local_gather ? BounceTune::GuardTimes : BounceTune::SpiralGuardTimes);
+    }();
+    Id gather_pixel = coloured;
+    Id weights{}, most{};
+    if (guard > 0.0f) {
+        const Id own = FiniteClamp(ctx,
+                                   ctx.OpFMul(ctx.F32[3],
+                                              ctx.OpFAdd(ctx.F32[3], SampleRgb(ctx, BounceTune::DiffuseImages[0], here),
+                                                         SampleRgb(ctx, BounceTune::DiffuseImages[1], here)),
+                                              albedo),
+                                   0.0f, BounceTune::MaxLight, 3);
+        weights = ctx.ConstF32(0.3f, 0.6f, 0.1f);
+        most = mul(ctx.OpDot(ctx.F32[1], own, weights), ctx.ConstF32(guard));
+        // A zero limit makes the final bounce zero regardless of the neighbours.
+        // Keep the exact limit below for every positive value, however faint.
+        gather_pixel = ctx.OpLogicalAnd(
+            ctx.U1[1], coloured, ctx.OpFOrdGreaterThan(ctx.U1[1], most, ctx.ConstF32(0.0f)));
+    }
+    when(gather_pixel, [&] {
         const Id dir = SafeNormalize(ctx, s.p, ctx.ConstF32(0.0f, 0.0f, 1.0f));
         Id footprint{};
         normal = SurfaceNormal(ctx, ndc, dir, pixel, &footprint);
@@ -4526,22 +4549,7 @@ Id EmitVrBounceLight(EmitContext& ctx, Id ndc, Id uv, Id depth) {
         first = ctx.OpFMul(ctx.F32[3], first,
                            ctx.OpFDiv(ctx.F32[3], one3, ctx.OpFSub(ctx.F32[3], one3, gain)));
     }
-    // Crevices stay dark (bounce_light.h GuardTimes): at most that many times the pixel's own lit
-    // diffuse light, its colour kept.
-    static const float guard = [] {
-        const char* const env = std::getenv("VR_BOUNCE_GUARD");
-        return env != nullptr ? std::clamp(static_cast<float>(std::atof(env)), 0.0f, 64.0f)
-                              : (local_gather ? BounceTune::GuardTimes : BounceTune::SpiralGuardTimes);
-    }();
     if (guard > 0.0f) {
-        const Id own = FiniteClamp(ctx,
-                                   ctx.OpFMul(ctx.F32[3],
-                                              ctx.OpFAdd(ctx.F32[3], SampleRgb(ctx, BounceTune::DiffuseImages[0], here),
-                                                         SampleRgb(ctx, BounceTune::DiffuseImages[1], here)),
-                                              albedo),
-                                   0.0f, BounceTune::MaxLight, 3);
-        const Id weights = ctx.ConstF32(0.3f, 0.6f, 0.1f);
-        const Id most = mul(ctx.OpDot(ctx.F32[1], own, weights), ctx.ConstF32(guard));
         const Id has = ctx.OpFMax(ctx.F32[1], ctx.OpDot(ctx.F32[1], first, weights), ctx.ConstF32(1e-6f));
         first = ctx.OpVectorTimesScalar(ctx.F32[3], first,
                                         ctx.OpFMin(ctx.F32[1], ctx.ConstF32(1.0f), ctx.OpFDiv(ctx.F32[1], most, has)));

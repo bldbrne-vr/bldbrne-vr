@@ -5,10 +5,12 @@
 #include "common/elf_info.h"
 #include "common/logging/log.h"
 #include "common/singleton.h"
+#include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "core/libraries/libs.h"
 #include "core/libraries/pad/pad_errors.h"
 #include "core/user_settings.h"
+#include "core/vr/bloodborne_frame_rate.h"
 #include "core/vr/bloodborne_menu.h"
 #include "core/vr/coop_flat_assist.h"
 #include "core/vr/flat_look.h"
@@ -21,6 +23,7 @@
 #include "core/vr/vr_session.h"
 #include "imgui/renderer/imgui_core.h"
 #include "input/controller.h"
+#include "input/flat_mouse.h"
 #include "pad.h"
 
 #include <algorithm>
@@ -641,6 +644,45 @@ int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num,
     return num;
 }
 
+// Only the newest local copy, before the ordinary menu, lamp and overlay filters.
+// Neither controller history nor the physical stick used by PollFlatLook is changed.
+static void ApplyFlatMouse(Input::State& state) {
+    using namespace Input::FlatMouse;
+    const bool first = VR::FlatFirstPerson() && VR::GetDisplayMode() == VR::DisplayMode::Auto;
+    if (first && !VR::IsLockedOn()) return;
+    // A stick being pushed turns the camera; the mouse waits.
+    const auto pushed = [&state](Input::Axis axis) {
+        return std::abs(state.axes[static_cast<int>(axis)] - 128) > 32;
+    };
+    if (pushed(Input::Axis::RightX) || pushed(Input::Axis::RightY)) {
+        desktop_last.store(false, std::memory_order_relaxed);
+        return;
+    }
+    if (!first) {
+        static std::atomic<bool> r3_was{};
+        const bool r3 = True(state.buttonsState & OrbisPadButtonDataOffset::R3);
+        const auto now = NowNs();
+        if (r3 && !r3_was.exchange(r3, std::memory_order_relaxed)) {
+            recentre_ns.store(now, std::memory_order_relaxed);
+        } else if (!r3) {
+            r3_was.store(false, std::memory_order_relaxed);
+        }
+        // The camera takes the mouse itself (bloodborne_camera.cpp FlatOrbit).
+        if (third_person_orbit.OwnsMouse(now)) return;
+    }
+    const auto& settings = VR::GetSettings();
+    // Without the game pacer hooks, fall back to the existing flip counter.
+    const auto step = VR::Bloodborne::GameStepNumber();
+    const auto frame = step ? step : DebugState.GetFrameNum();
+    // Plain --flat-graphics launches have no player hook to publish IsGameMenuOpen.
+    const auto orbit = motion.Stick(first ? Route::Target : Route::Orbit, settings.flat_mouse_speed,
+                                    settings.flat_mouse_invert, Motion::Clock::now(), frame,
+                                    VR::Bloodborne::FlatMouseGameplay);
+    if (orbit.x == 0 && orbit.y == 0) return;
+    state.axes[static_cast<int>(Input::Axis::RightX)] = 128 + std::lround(127 * orbit.x);
+    state.axes[static_cast<int>(Input::Axis::RightY)] = 128 + std::lround(127 * orbit.y);
+}
+
 int PS4_SYSV_ABI scePadRead(s32 handle, OrbisPadData* pData, s32 num) {
     LOG_TRACE(Lib_Pad, "called");
     if (pData == nullptr || num < 1 || num > ORBIS_PAD_MAX_DATA_NUM) {
@@ -655,6 +697,10 @@ int PS4_SYSV_ABI scePadRead(s32 handle, OrbisPadData* pData, s32 num) {
     const int ret_num = controller.ReadStates(states.data(), num);
     const bool assist_pad = VR::FlatAssist::channel.WantsPad() &&
                             &controller == (*Common::Singleton<GameControllers>::Instance())[0];
+    if (VR::FlatScreen() && ret_num > 0 &&
+        &controller == (*Common::Singleton<GameControllers>::Instance())[0]) {
+        ApplyFlatMouse(states[ret_num - 1]);
+    }
     return ProcessStates(pData, states.data(), ret_num, controller.Physical(), assist_pad);
 }
 

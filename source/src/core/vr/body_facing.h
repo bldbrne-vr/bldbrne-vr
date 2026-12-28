@@ -43,6 +43,20 @@ inline float FacingWrap(float a) {
     return a - Pi;
 }
 
+// A large difference between the copied world pose and physics is normally
+// suspect. Accept it only for the exact idle turn we just wrote in flat mode.
+struct FlatIdleTurn {
+    const void* hunter{};
+    std::int64_t when_ns{};
+    float from{}, to{};
+
+    [[nodiscard]] bool Matches(const void* chr, std::int64_t now, float world, float physics) const {
+        return hunter && hunter == chr && now >= when_ns && now - when_ns <= 50'000'000 &&
+               std::abs(FacingWrap(world - from)) < 1e-3f &&
+               std::abs(FacingWrap(physics - to)) < 1e-3f;
+    }
+};
+
 // The view of one camera tick: the game heading of tracking forward (`base`, the snap / smooth
 // turns and recenters) and the view's yaw (base - the head's yaw).
 struct FacingView {

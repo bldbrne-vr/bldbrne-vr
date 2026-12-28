@@ -794,6 +794,11 @@ bool ScreenRectBuffer(VideoCore::StreamBuffer& stream, const u32* source, u32 si
     if (rect[0] >= rect[2] || rect[1] >= rect[3] || rect[2] > width || rect[3] > height ||
         (read && (source[dwords[2]] != rect[0] || source[dwords[3]] != rect[1])))
         return false;
+    // The whole image: the game's own copy is every eye's. (It may not be an eye's image at all:
+    // the caller knows it by its size, that of the last target drawn for both eyes, and a body's
+    // blood texture is copied right after it is painted.)
+    if (rect == std::array<u32, 4>{0, 0, width, height})
+        return false;
     const float ty = std::tan(record.vfov * .5f);
     const float shift = .5f * Ipd(record) * record.world_scale / (ty * record.aspect);
     std::array<std::array<u32, 4>, 2> eyes;

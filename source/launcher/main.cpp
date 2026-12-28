@@ -8,6 +8,7 @@
 #include "first_run.h"
 #include "mods.h"
 #include "benchmark.h"
+#include "benchmark_gpu.h"
 #include "controls_guide.h"
 #include "controller_diagram.h"
 #include "hunter_theme.h"
@@ -21,6 +22,7 @@
 #include "core/vr/headset_panels.h"
 #include "core/vr/mirror_world.h"
 #include "core/vr/soft_save_paths.h"
+#include <span>
 #include <mutex>
 #include "resource.h"
 #include <Velopack.hpp>
@@ -474,6 +476,7 @@ struct App {
         std::string runtime;
         bool dlss{}, fsr4{}, dlss5{}, fsr31{};
         bool fsr41{}; // AMD cards only, as DLSS is NVIDIA's
+        bool rtx{}, amd{}; // invalidate provider checks on a capability change
     } upscalers{"\x01"};
     // The player's DLSS 5 file (user/dlss5; core/vr/dlss5_file.h): checked, found or copied off the
     // UI thread. dlss5_added is empty while that runs.
@@ -509,12 +512,19 @@ struct App {
             return r;
         });
     }
+    const SystemInfo& GraphicsSystem() const {
+        if (const auto* gpu = Benchmark::HeadsetGpu(profile, benchmark_headset)) return *gpu;
+        return system;
+    }
     const Upscalers &Available() {
-        if (upscalers.runtime != profile.runtime) {
+        const auto& gpu = GraphicsSystem();
+        const bool rtx = gpu.IsRtx();
+        if (upscalers.runtime != profile.runtime || upscalers.rtx != rtx ||
+            upscalers.amd != gpu.amd) {
             const auto runtime = RuntimePath();
-            upscalers = {profile.runtime, system.nvidia && DlssIncluded(runtime),
-                         Fsr4Included(runtime), system.nvidia && Dlss5Included(runtime), Fsr31Included(runtime),
-                         system.amd && Fsr41Included(runtime)};
+            upscalers = {profile.runtime, rtx && DlssIncluded(runtime),
+                         Fsr4Included(runtime), rtx && Dlss5Included(runtime), Fsr31Included(runtime),
+                         gpu.amd && Fsr41Included(runtime), rtx, gpu.amd};
         }
         return upscalers;
     }
@@ -819,8 +829,8 @@ struct App {
                     RequireStopped();
                     if(Read(paths.Profile())!=pending.expected_profile || Read(paths.Ini())!=pending.expected_ini)
                         throw std::runtime_error("Settings changed during headset detection. Launch again.");
-                    pending.profile.refresh_hz=GameRefreshRate(true,pending.profile.refresh_hz,
-                        benchmark_headset ? benchmark_headset->refresh_hz : 0);
+                    pending.profile.refresh_hz = GameRefreshRate(pending.profile.follow_headset,
+                        pending.profile.refresh_hz, benchmark_headset ? benchmark_headset->refresh_hz : 0);
                     LaunchGame(pending.profile, pending.bypass_mods);
                 });
             }
@@ -1240,19 +1250,21 @@ struct App {
         SaveProfile();
         if (!edits.empty())
             SaveIni();
-        if(profile.follow_headset && !profile.flat_screen) { // (flat: no headset to ask)
+        if (Benchmark::NeedsLaunchProbe(profile, system.multiple_gpus)) {
             PendingGameLaunch pending{profile,Read(paths.Ini()),Read(paths.Profile()),bypass_mods};
             DetectBenchmarkHeadset();
             if(!headset_task.valid()) throw std::runtime_error("Headset detection could not start.");
             pending_game_launch=std::move(pending);
-            status="Detecting headset refresh rate before launch...";
+            status="Detecting headset settings before launch...";
             return;
         }
         LaunchGame(profile, bypass_mods);
     }
     void LaunchGame(const Profile& launch_profile, bool bypass_mods) {
         dlc_checked = false; // Refresh the picker/status even if a removed DLC folder aborts launch.
-        const auto preset = launch_profile.SelectedStereo(ReadSystem());
+        const auto* gpu = Benchmark::HeadsetGpu(launch_profile, benchmark_headset);
+        const auto preset = gpu ? launch_profile.SelectedStereo(*gpu)
+                                : launch_profile.SelectedStereo(ReadSystem());
         auto plan = Prepare(launch_profile, paths, preset, bypass_mods);
         Reload();
         shaders_ready = ShaderCacheReady(paths, ShaderCacheKind(launch_profile, preset));
@@ -1295,11 +1307,14 @@ struct App {
         out += "Windows " + std::to_string(os.dwMajorVersion) + "." +
                std::to_string(os.dwMinorVersion) + " build " + std::to_string(os.dwBuildNumber) +
                "\n";
-        out += "GPU " + system.gpu + ", driver " + system.driver + ", " +
+        out += (system.multiple_gpus ? "Desktop GPU estimate " : "GPU ") + system.gpu +
+               ", driver " + system.driver + ", " +
                std::to_string(system.vram >> 20) + " MB video memory, " +
                std::to_string(system.ram >> 20) + " MB system memory\n";
+        if (!profile.flat_screen && benchmark_headset && !benchmark_headset->adapter.gpu.empty())
+            out += "Last OpenXR probe GPU " + benchmark_headset->adapter.gpu + "\n";
         out += "OpenXR runtime " + (xr_runtime.empty() ? std::string("none") : xr_runtime) + "\n";
-        out += std::string("Stereo preset ") + StereoLabel(profile.SelectedStereo(system)) + "\n";
+        out += std::string("Stereo preset ") + StereoLabel(profile.SelectedStereo(GraphicsSystem())) + "\n";
         out += std::string("Desktop mirror ") +
                (profile.stream_mirror ? "fullscreen, full FPS wide (streaming)" : "windowed") +
                "\n";
@@ -1539,6 +1554,12 @@ struct App {
             ImGui::PushFont(brand_font);
             ImGui::TextColored(gold,"Headset: %s",h.name.c_str());
             ImGui::PopFont();
+            if (!h.adapter.gpu.empty())
+                ImGui::TextWrapped("OpenXR GPU: %s", h.adapter.gpu.c_str());
+            if (h.adapter.integrated && h.discrete_available)
+                ImGui::TextWrapped("OpenXR selected integrated graphics. A dedicated GPU is available. "
+                                   "Check Windows graphics settings for shadps4.exe and your VR software.");
+            if (const auto* error = Benchmark::ScanGpuError(h, system)) Hint(error);
             if(!benchmark_task.valid()) {
                 if(h.refresh_hz>0) ImGui::Text("Last detected refresh rate: %.0f Hz",h.refresh_hz);
                 else Hint(benchmark_auto_hz ? "Headset refresh rate unknown. Using 90 FPS."
@@ -1597,7 +1618,8 @@ struct App {
             Hint("Controls are off during the scan; it plays by itself.");
             if(Button("Cancel scan")) benchmark_cancel=true;
         } else {
-            ScanOptions(Working() || running || preview || !available || !edits.empty());
+            ScanOptions(Working() || running || preview || !available || !edits.empty() ||
+                        (benchmark_headset && Benchmark::ScanGpuError(*benchmark_headset, system)));
         }
     }
 #include "ui_scan_options.inl"
@@ -1610,6 +1632,7 @@ struct App {
         if(Working()) return "Wait for the current launcher task to finish.";
         if(!edits.empty()) return "Save or discard your setting changes to scan again.";
         if(!benchmark_headset) return "No headset detected. Open Headset and scan setup to detect it.";
+        if (const auto* error = Benchmark::ScanGpuError(*benchmark_headset, system)) return error;
         if(!ScanFilesPresent()) return "This build has no scan files.";
         return nullptr;
     }
@@ -1668,13 +1691,14 @@ struct App {
                 benchmark_apply_task=std::async(std::launch::async,[this,runtime,game,hardware] {
                     const auto current_system=ReadSystem();
                     if(FileSha256(runtime)!=hardware.at("runtime_sha256").get<std::string>() ||
-                       current_system.gpu!=hardware.at("gpu").get<std::string>() || current_system.driver!=hardware.at("driver").get<std::string>() ||
                        GameSupportInfo(GameExecutable(game))!=hardware.at("game").get<std::string>())
                         throw std::runtime_error("Hardware or runtime changed. Run a fresh benchmark.");
                     for(auto it=hardware.at("upscaler_files").begin();it!=hardware.at("upscaler_files").end();++it)
                         if(FileSha256(runtime.parent_path()/it.key())!=it.value().get<std::string>())
                             throw std::runtime_error("An upscaler library changed. Run a fresh benchmark.");
                     const auto headset=Benchmark::ScanHeadset(runtime,&benchmark_cancel);
+                    if (!Benchmark::MatchesScanGpu(hardware, headset, current_system))
+                        throw std::runtime_error("OpenXR GPU or driver changed. Run a fresh benchmark.");
                     if(headset.name!=hardware.at("headset").get<std::string>())
                         throw std::runtime_error("Headset changed. Run a fresh benchmark.");
                     if(!Benchmark::MatchesScanResolution(hardware, headset))
@@ -1701,7 +1725,8 @@ struct App {
         const bool dlss5_busy = dlss5_task.valid();
         const bool dlss5_file = dlss5_added && dlss5_added->ok;
         GraphicsControls(dlss5_file);
-        const bool rtx50 = system.nvidia && VR::Graphics::Rtx50(0x10de, system.gpu);
+        const auto& gpu = GraphicsSystem();
+        const bool rtx50 = gpu.nvidia && VR::Graphics::Rtx50(0x10de, gpu.gpu);
         auto f = PendingGraphics();
         const bool neural = f[2] == 1 && f[5] == 1;
         // The player's DLSS 5 file, on every card as the DLSS 5 tab had it (it runs on RTX 50).
@@ -2455,14 +2480,23 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                 MigrateLegacyData();
                 const auto paths = Paths::Default();
                 auto launch_profile=Profile::Load(paths);
-                if(launch_profile.follow_headset) {
-                    float refresh=0;
-                    try { refresh=Benchmark::ScanHeadset(Path(launch_profile.runtime)).refresh_hz; }
-                    catch(const std::exception&) { /* Same 90 FPS fallback as the launcher UI. */ }
-                    launch_profile.refresh_hz=GameRefreshRate(true,launch_profile.refresh_hz,refresh);
-                    if(RuntimeRunning()) throw std::runtime_error("Bldbrne-VR is already running.");
+                std::optional<Benchmark::Headset> detected;
+                // Only Auto with a manual frame cap needs the adapter count up front.
+                std::optional<SystemInfo> desktop;
+                if (!launch_profile.follow_headset && !launch_profile.flat_screen &&
+                    launch_profile.stereo == StereoChoice::Auto)
+                    desktop = ReadSystem();
+                if (Benchmark::NeedsLaunchProbe(launch_profile, desktop && desktop->multiple_gpus)) {
+                    try { detected = Benchmark::ScanHeadset(Path(launch_profile.runtime)); }
+                    catch (const std::exception&) { /* Same fallback as the launcher UI. */ }
+                    launch_profile.refresh_hz = GameRefreshRate(launch_profile.follow_headset,
+                        launch_profile.refresh_hz, detected ? detected->refresh_hz : 0);
+                    if (RuntimeRunning()) throw std::runtime_error("Bldbrne-VR is already running.");
                 }
-                CloseHandle(Launch(Prepare(launch_profile, paths)));
+                const auto* gpu = Benchmark::HeadsetGpu(launch_profile, detected);
+                if (!gpu && !desktop) desktop = ReadSystem();
+                const auto preset = launch_profile.SelectedStereo(gpu ? *gpu : *desktop);
+                CloseHandle(Launch(Prepare(launch_profile, paths, preset)));
             } catch (const std::exception &ex) {
                 MessageBoxW(nullptr,
                             (Wide(ex.what()) + L"\n\nOpen Bldbrne-VR from the Start menu to fix this.")

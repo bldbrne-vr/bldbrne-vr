@@ -43,6 +43,10 @@
 #define SDL_EVENT_RDOC_CAPTURE SDL_EVENT_USER + 13
 #define SDL_EVENT_SCREENSHOT_WITH_OVERLAYS SDL_EVENT_USER + 14
 #define SDL_EVENT_TOGGLE_FRIENDS SDL_EVENT_USER + 15
+// Flat screen: the wheel's press or pause is over (user.code: Input::FlatMouse::Wheel::Serial), and
+// a text box of the game opened (user.code 1) or closed (0).
+#define SDL_EVENT_FLAT_WHEEL SDL_EVENT_USER + 16
+#define SDL_EVENT_FLAT_TEXT_BOX SDL_EVENT_USER + 17
 
 #define LEFTJOYSTICK_HALFMODE 0x00010000
 #define RIGHTJOYSTICK_HALFMODE 0x00020000
@@ -350,6 +354,9 @@ const std::map<std::string, u32> string_to_keyboard_key_map = {
 };
 
 void ParseInputConfig(const std::string game_id);
+void ReleaseFlatKeys();
+bool FlatShiftHeld();
+inline constexpr u32 ShiftLeftClick = 0xfffffff0u;
 
 class InputBinding {
 public:

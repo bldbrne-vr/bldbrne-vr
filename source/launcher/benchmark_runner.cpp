@@ -5,6 +5,7 @@
 // LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR, offer your
 // changes under the same licence, and release any model trained on this file as it requires.
 #include "benchmark.h"
+#include "benchmark_gpu.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -228,6 +229,7 @@ Headset ScanHeadset(const fs::path &runtime, const std::atomic_bool* cancel) {
         if (h.width[i] < 64 || h.height[i] < 64 || h.width[i] > 8192 || h.height[i] > 8192 ||
             h.width[i] > h.max_width || h.height[i] > h.max_height)
             throw std::runtime_error("Headset reported unsupported dimensions.");
+    ReadHeadsetGpu(j, h);
     h.refresh_hz = j.value("refresh_hz", 0.0f);
     return h;
 }
@@ -358,12 +360,14 @@ Report Run(const Request &request, std::atomic_bool &cancel, const Progress &pro
         if (std::find(manifest.at("game_versions").begin(), manifest.at("game_versions").end(),
                       Json(version)) == manifest.at("game_versions").end())
             throw std::runtime_error("Benchmark save is not validated for this game version.");
+        q.system = ScanSystem(q.headset, q.system);
         report.folder =
             q.paths.root / "benchmarks" /
             (std::to_string(GetTickCount64()) + "-" + std::to_string(GetCurrentProcessId()));
         fs::create_directories(report.folder);
         Write(report.folder / "scan-owner.json", Json{{"kind", "bbvr-perf-scan"}, {"complete", false}}.dump());
-        auto candidates = Candidates(q.system, DlssIncluded(Path(q.profile.runtime)),
+        const bool dlss = q.system.IsRtx() && DlssIncluded(Path(q.profile.runtime));
+        auto candidates = Candidates(q.system, dlss,
                                      Fsr4Included(Path(q.profile.runtime)), Fsr31Included(Path(q.profile.runtime)));
         if (!q.candidate_ids.empty()) {
             std::erase_if(candidates, [&](auto &c) {
@@ -380,6 +384,7 @@ Report Run(const Request &request, std::atomic_bool &cancel, const Progress &pro
                       {"required_reserve_percent", RequiredReservePercent},
                       {"workload", "repeated-movement-melee-head-turns-v1"},
                       {"gpu", q.system.gpu},
+                      {"gpu_uuid", q.system.gpu_uuid},
                       {"driver", q.system.driver},
                       {"dedicated_vram_bytes", q.system.vram},
                       {"system_ram_bytes", q.system.ram},
@@ -461,7 +466,7 @@ Report Run(const Request &request, std::atomic_bool &cancel, const Progress &pro
         double run_limit = work_limit;
         // The quick scan's next step (benchmark.cpp NextQuickCandidate), from the results so far.
         const auto next_quick = [&](bool screen = false) {
-            return NextQuickCandidate(q.system, DlssIncluded(Path(q.profile.runtime)),
+            return NextQuickCandidate(q.system, dlss,
                                       Fsr4Included(Path(q.profile.runtime)), report.results,
                                       q.target_hz, screen, Fsr31Included(Path(q.profile.runtime)),
                                       &q.headset, lighter);
@@ -494,7 +499,7 @@ Report Run(const Request &request, std::atomic_bool &cancel, const Progress &pro
                 const bool screen = completed_runs == 0 ||
                                     elapsed() + 2 * estimated_run * 1.1 < QuickScanWorkSeconds;
                 auto next = quick ? next_quick(screen)
-                                  : NextCandidate(q.system, DlssIncluded(Path(q.profile.runtime)),
+                                  : NextCandidate(q.system, dlss,
                                     Fsr4Included(Path(q.profile.runtime)), report.results, q.target_hz, Fsr31Included(Path(q.profile.runtime)), &q.headset, lighter,
                                     LongScanOrder(spent, estimated_run));
                 if (!next)
@@ -648,6 +653,7 @@ Report Run(const Request &request, std::atomic_bool &cancel, const Progress &pro
                          {L"VR_FRAME_TIMES", L"1"},
                          {L"VR_MELEE_LOG", L"1"},
                          {L"VR_ANIM_LOG", L"1"},
+                         {L"MOCKXR_GPU_UUID", Wide(q.system.gpu_uuid)},
                          {L"MOCKXR_HANDS", L"rest"},
                          {L"VR_LATENCY_GPU", L"1"}});
                     if (shared_cache)
@@ -756,15 +762,29 @@ Report Run(const Request &request, std::atomic_bool &cancel, const Progress &pro
                         sample.valid=false;
                         sample.reason="Movement and at least three physical attacks were not confirmed during measurement.";
                     }
-                    if (text.find("GPU_Model: " + q.system.gpu) == std::string::npos) {
+                    const auto mock_log = Read(dir / "mockxr.log");
+                    if (!q.system.gpu_uuid.empty() &&
+                        (mock_log.find("ERROR: requested headset GPU unavailable") != std::string::npos ||
+                         mock_log.find("ERROR: benchmark graphics binding differs") != std::string::npos)) {
+                        Write(dir / "measured-log.txt", text);
+                        throw std::runtime_error("The benchmark could not open the headset GPU. "
+                                                 "Check the active OpenXR runtime and detect again.");
+                    }
+                    if (!MeasuredGpuMatches(text, q.system)) {
                         sample.valid = false;
-                        sample.reason = "Measured Vulkan GPU differs from the scanned adapter.";
+                        sample.reason = "Could not verify the measured GPU against the headset GPU.";
+                        if (!q.system.gpu_uuid.empty() &&
+                            (!early || text.find("GPU_UUID: ") != std::string::npos)) {
+                            Write(dir / "measured-log.txt", text);
+                            throw std::runtime_error("Perf Scan could not confirm the OpenXR GPU. "
+                                                     "Update the benchmark package and detect again.");
+                        }
                     }
                     if (early) {
                         sample.valid = false;
                         sample.reason = "Game exited before the measurement completed.";
                     }
-                    if (Read(dir / "mockxr.log").find("ERROR") != std::string::npos) {
+                    if (mock_log.find("ERROR") != std::string::npos) {
                         sample.valid = false;
                         sample.reason = "Controlled runtime reported an error.";
                     }

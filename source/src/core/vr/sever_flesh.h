@@ -7,11 +7,11 @@
 #include <cstdint>
 #include <vector>
 
-// Beast Claw dismemberment, the flesh as a texture: src/video_core/host_shaders/vr_flesh.glsl's
-// albedo ported line by line (the same hash, noise, bands), baked once into a small RGBA8 tile
-// with its mips. The in-frame pass draws a severed piece and its caps as game models (their own
-// texture, the scene's light): a cap samples this tile at TexCoord(its flesh uv). The shader's
-// bend and wetness need a pass of their own; this is the albedo. Pure: no Vulkan, no game memory.
+// Beast Claw dismemberment, the flesh as a texture: the first vr_flesh.glsl's albedo (2026-11;
+// the same hash, noise, bands), baked once into a small RGBA8 tile with its mips. A cap samples
+// this tile at TexCoord(its flesh uv) where the in-frame pass draws it: the fallback for a frame
+// the scene pass could not take (vr_gore_scene.h, whose vr_flesh.glsl has moved on: bones, fat,
+// fringe). Its noise also shapes the wound (sever_wound.h). Pure: no Vulkan, no game memory.
 namespace VR::Sever::Flesh {
 
 inline float Fract(float x) {

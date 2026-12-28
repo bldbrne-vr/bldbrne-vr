@@ -73,7 +73,7 @@ struct ModelVertex {
 static_assert(sizeof(ModelVertex) == 32); // the in-frame renderer's vertex layout
 
 struct ModelTexture {
-    enum class Format : u8 { None, Bc1, Bc3, Bc7, Rgba8 }; // diffuse sRGB; surface linear
+    enum class Format : u8 { None, Bc1, Bc3, Bc7, Rgba8, Bc4 }; // diffuse sRGB; surface linear
     Format format{Format::None};
     u32 width{0}; // level 0 (a multiple of 4)
     u32 height{0};
@@ -109,6 +109,12 @@ struct Model {
     bool single_surface{false};   // animated UVs directly address one repeating material
     ModelTexture surface;         // animated model: tangent normal RGB, roughness A
     ModelTexture diffuse;     // Format::None: none found (the renderer shades it plain)
+    // A severed piece's other maps, as its enemy's material has them: the tangent normal (linear),
+    // the specular colour (sRGB) and the gloss (red, linear). Read by the scene pass alone.
+    std::array<ModelTexture, 3> maps;
+    // A stump's own skin, which bends with its body (the scene pass; empty: rigid): a vertex's
+    // four bones, of the frame's list (VR::InFrame::Bends from Item::bend), and their shares.
+    std::vector<std::array<u8, 8>> skin;
     float min[3]{};
     float max[3]{};
 };

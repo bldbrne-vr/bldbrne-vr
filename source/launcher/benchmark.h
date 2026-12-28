@@ -62,6 +62,10 @@ struct Headset {
     std::array<unsigned, 2> width{}, height{};
     unsigned max_width{}, max_height{};
     float refresh_hz{}; // Zero when the runtime cannot report its active rate.
+#ifdef _WIN32
+    SystemInfo adapter{}; // OpenXR's selection, independent of the desktop estimate.
+    bool discrete_available{};
+#endif
 };
 // A new scan can follow a rate change. Applying an existing scan still checks its measured rate.
 const char *RescanError(const Headset &previous, const Headset &current);

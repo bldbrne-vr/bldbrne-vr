@@ -37,6 +37,8 @@ void MenuUpdate(u8* player);
 bool MenuOpenNow();
 // Flat gameplay has no player hook. Fail closed if the modal menu cannot be checked.
 bool FlatGameplayMenuClosed();
+// Mouse orbit/target polling also runs through scene changes. Fail closed on unreadable memory.
+bool FlatMouseGameplay();
 // Site A only: exact job identity, tied to the modal menu serial.
 bool MenuIsMessageBox(u64 serial);
 

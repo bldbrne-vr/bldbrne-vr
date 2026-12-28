@@ -31,6 +31,8 @@ void SetGameFrameRate(int fps);
 [[nodiscard]] int GameFrameRate();
 // The game's measured frame time, smoothed (tau 0.5 s), while the hooks are in.
 [[nodiscard]] float GameStepSeconds();
+// One tick per game update, zero before the first step or with frame hooks disabled.
+[[nodiscard]] u64 GameStepNumber();
 // VR_FRAME_TRACE=<ms> (tests): logs the main player's position at most every <ms> (any thread).
 void FrameTraceTick();
 

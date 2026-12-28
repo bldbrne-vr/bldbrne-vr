@@ -6,6 +6,8 @@
 #include "core/vr/linux_game_memory.h"
 #ifdef _WIN32
 #include <windows.h>
+// (after windows.h)
+#include <psapi.h>
 #endif
 
 namespace VR {
@@ -15,13 +17,26 @@ ReadableMemory::Region ReadableMemory::At(std::uintptr_t at) {
         return {};
     }
 #ifdef _WIN32
+    constexpr DWORD Readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
+                               PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    constexpr std::uintptr_t PageBytes = 4096;
+    // The page alone, when it is in memory (a living enemy's pose is): what is not (never touched,
+    // paged out, no access, a guard) says so, and is asked for as a region.
+    PSAPI_WORKING_SET_EX_INFORMATION page{};
+    page.VirtualAddress = reinterpret_cast<PVOID>(at & ~(PageBytes - 1));
+    if (K32QueryWorkingSetEx(GetCurrentProcess(), &page, sizeof(page)) != 0 &&
+        page.VirtualAttributes.Valid != 0) {
+        const DWORD protect = static_cast<DWORD>(page.VirtualAttributes.Win32Protection);
+        if ((protect & Readable) != 0 && (protect & PAGE_GUARD) == 0) {
+            const auto lo = reinterpret_cast<std::uintptr_t>(page.VirtualAddress);
+            return {lo, lo + PageBytes};
+        }
+    }
     MEMORY_BASIC_INFORMATION m{};
     if (VirtualQuery(reinterpret_cast<LPCVOID>(at), &m, sizeof(m)) != sizeof(m) ||
         m.State != MEM_COMMIT) {
         return {};
     }
-    constexpr DWORD Readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
-                               PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
     if ((m.Protect & Readable) == 0 || (m.Protect & PAGE_GUARD) != 0) {
         return {};
     }
