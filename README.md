@@ -19,7 +19,7 @@ You can download the portable version or use the Windows installer.
 - [Portable (ZIP)](https://github.com/bldbrne-vr/bldbrne-vr/releases/latest/download/Bldbrne-VR-win-Portable.zip)
 - [Installer (Windows)](https://github.com/bldbrne-vr/bldbrne-vr/releases/latest/download/Bldbrne-VR-win-Setup.exe)
 
-You can also check the [**VR Setup/Beginner’s Guide**](https://docs.google.com/document/d/1f0WRNCToFrngMoaiwINkvxm18-zY8slWpvEEiVMvZBQ) for help getting started.
+You can also check the [**VR Setup/Beginner’s Guide**](https://docs.google.com/document/d/1f0WRNCToFrngMoaiwINkvxm18-zY8slWpvEEiVMvZBQ) (by Chip) for help getting started.
 
 ## Supported game version
 
@@ -50,6 +50,8 @@ Night of the Hunt VR also runs natively on x86-64 Linux, with any OpenXR runtime
 - **Seamless co-op for up to 4 hunters.** Ring the Beckoning Bell and explore Yharnam together without multiplayer fog walls between areas.
 - **Perform visceral attacks.** Parry, feel a heartbeat in your palm, then drive your blade in and rip it free.
 - **Shoot Molotovs mid-air.** Throw one yourself or have a friend set up the shot.
+- **Wear a hunter’s watch.** Check your health, stamina, Blood Vials and bullets on your left wrist. Every pair of gloves has its own watch.
+- **Awaken the Holy Moonlight Sword.** Hold it in both hands to light it up. The fifth hit bursts and throws enemies back.
 - **Crack a whip.** Spin the Threaded Cane overhead or unfurl the Beast Cutter’s chain with a wide swing.
 - **Hook, yank and throw.** Catch enemies with the Amygdalan Arm and fling them across the street.
 - **Call for an airstrike.** Overdraw Simon’s Bowblade and fire skyward to rain down 14 arrows.
@@ -271,6 +273,17 @@ Thanks to **Dirol** (dishisolo), **BlizzardNight** and **Chip** for awesome feed
 Thanks to **[ID-Gamer](https://github.com/ID-Gamer)** for the third-person gamepad camera work behind the new Gamepad play styles.
 
 ## Changelog
+
+### 0.9.99
+
+[Release notes and downloads](https://github.com/bldbrne-vr/bldbrne-vr/releases/tag/v0.9.99)
+
+- **The Hunter's Watch**: health, stamina, Blood Vials and bullets on your left wrist. Every pair of gloves has its own watch.
+- **Awaken the Holy Moonlight Sword**: hold it in both hands and pull the left trigger. The fifth hit bursts.
+- **The Flamesprayer** sprays real fire that lights up the street.
+- **Aim guns your way**: point the barrel where your controller points, and tilt it until it feels natural.
+- **Better two-handed grip**, new moves for the Burial Blade, the Beasthunter Saif and the Amygdalan Arm, and a Beast Claw that breathes.
+- **Co-op**: hosts no longer get stuck on a loading screen when a friend leaves, so please update together.
 
 ### 0.9.98
 

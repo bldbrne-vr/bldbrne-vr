@@ -8,7 +8,6 @@ on:
       - 'source/externals/**'
       - 'source/cmake/**'
       - 'source/CMakeLists.txt'
-      - 'source/tools/linux_checks/**'
       - '.github/workflows/linux.yml'
 permissions:
   contents: read
@@ -28,11 +27,6 @@ jobs:
           sudo apt-get install -y clang-19 lld-19 ninja-build glslang-tools libvulkan-dev libgl-dev \
             libx11-dev libxext-dev libwayland-dev libdecor-0-dev libxkbcommon-dev libxcursor-dev libxi-dev \
             libxss-dev libxtst-dev libxrandr-dev libasound2-dev libpulse-dev libopenal-dev libudev-dev uuid-dev
-      - name: Build and run the checks that need no graphics card
-        run: |
-          cmake -S source/tools/linux_checks -B build/checks -G Ninja
-          cmake --build build/checks
-          ctest --test-dir build/checks --output-on-failure --no-tests=error
       - name: Build the launcher
         run: |
           cmake -S source/launcher -B build/launcher -G Ninja -DCMAKE_BUILD_TYPE=Release

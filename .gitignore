@@ -37,9 +37,6 @@ node_modules/
 
 # Local developer material and game/user data
 /scratchpad/
-/.claude/
-/.codex/
-/.agents/
 /ROM/
 /user/
 /vr_cache/
