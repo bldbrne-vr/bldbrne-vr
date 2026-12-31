@@ -19342,6 +19342,8 @@ struct OpenXRPresenter::Impl {
                                             VR::Body::SteadyNowNs(), melee_variation);
         }
         tc.onset = ms.open_onset;
+        tc.charge_heavy_s =
+            VR::BeastClaw::HeavyReadyS(tc.charge_heavy_s, melee_variation, melee_form_b);
         tc.charge_full_s = ms.charge_s;
         // A wound-up heavy at most every HeavyCooldownS (a whip form's lash keeps its own rules).
         tc.heavy_cooldown_s = whip_form ? 0.0f : M::HeavyCooldownS;

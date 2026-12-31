@@ -124,26 +124,44 @@ PacingStats EvaluatePacing(const Sample &sample, double target_hz) {
         out.acceptable = sample.frame_p99 > 0 && sample.frame_p99 <= budget;
         return out;
     }
-    double total = 0, slow_time = 0, run = 0;
-    size_t slow = 0;
+    constexpr double long_burst_ms = 100, stutter_ms = 500;
+    double total = 0, slow_time = 0, run = 0, stutter_time = 0;
+    size_t slow = 0, run_frames = 0, stutter_frames = 0;
+    const auto end_run = [&] {
+        if (run > long_burst_ms) {
+            ++out.long_bursts;
+            stutter_time = run;
+            stutter_frames = run_frames;
+        }
+        run = 0;
+        run_frames = 0;
+    };
     for (double ms : sample.frame_times) {
         if (!std::isfinite(ms) || ms <= 0)
             return out;
         total += ms;
         if (ms > budget) {
             ++slow;
+            ++run_frames;
             slow_time += ms;
             run += ms;
             out.longest_slow_ms = std::max(out.longest_slow_ms, run);
         } else {
-            run = 0;
+            end_run();
         }
     }
+    end_run();
     out.slow_frame_fraction = double(slow) / sample.frame_times.size();
     out.slow_time_fraction = slow_time / total;
+    // One stutter says nothing about a setting. Judge the run without it.
+    out.stutter = out.long_bursts == 1 && stutter_time <= stutter_ms;
+    if (out.stutter) {
+        slow -= stutter_frames;
+        slow_time -= stutter_time;
+    }
     // Tolerate brief isolated dips, not recurring misses or a perceptible long burst.
-    out.acceptable = out.slow_frame_fraction <= .05 && out.slow_time_fraction <= .05 &&
-                     out.longest_slow_ms <= 100;
+    out.acceptable = double(slow) / sample.frame_times.size() <= .05 && slow_time / total <= .05 &&
+                     (!out.long_bursts || out.stutter);
     return out;
 }
 
@@ -957,6 +975,7 @@ struct Limits {
 Limits CheckLimits(const Result &r, int hz) {
     const double required = hz * RequiredReserve;
     Limits limits;
+    unsigned stutters = 0;
     limits.fps = !(r.fps >= required);
     limits.gpu = !(r.gpu_ms <= 1000.0 / required);
     for (const auto &s : r.repeats) {
@@ -966,7 +985,9 @@ Limits CheckLimits(const Result &r, int hz) {
         if (limits.pacing)
             continue; // Still check every run for VRAM pressure.
         const auto pacing = EvaluatePacing(s, hz);
-        limits.pacing = !pacing.acceptable;
+        // A stutter in more than one run is no accident any more.
+        stutters += pacing.stutter;
+        limits.pacing = !pacing.acceptable || stutters > 1;
         // An isolated hitch can disappear from p99. Reuse the burst already timed for pacing.
         limits.long_hitch |= pacing.longest_slow_ms >= 50.0;
     }
@@ -1019,10 +1040,15 @@ Result Summarize(const Candidate &c, const std::vector<Sample> &samples, int tar
     r.long_hitch = limits.long_hitch;
     constexpr double tolerance = .08;
     const double acceptable_rate = target * (1.0 - tolerance);
+    unsigned stutters = 0;
     r.near_target = !r.meets_target && r.fps >= acceptable_rate &&
                     r.gpu_ms <= 1000.0 / acceptable_rate &&
                     std::all_of(samples.begin(), samples.end(), [&](const auto &s) {
-                        return !s.valid || (s.memory_pressure <= .9 && EvaluatePacing(s, acceptable_rate).acceptable);
+                        if (!s.valid)
+                            return true;
+                        const auto pacing = EvaluatePacing(s, acceptable_rate);
+                        stutters += pacing.stutter;
+                        return s.memory_pressure <= .9 && pacing.acceptable && stutters <= 1;
                     });
     if (!r.meets_target)
         r.reason = limits.Explanation(r.fps < target);
@@ -1080,6 +1106,7 @@ Json ToJson(const Result &r) {
                            {"slow_frame_fraction_at_tolerance", pacing.slow_frame_fraction},
                            {"slow_time_fraction_at_tolerance", pacing.slow_time_fraction},
                            {"longest_slow_burst_ms_at_tolerance", pacing.longest_slow_ms},
+                           {"forgiven_stutter_at_tolerance", pacing.stutter},
                            {"ordered_pacing_available", !s.frame_times.empty()},
                            {"peak_logged_device_heap_mib", s.peak_device_heap_mib},
                            {"device_heap_budget_mib", s.device_heap_budget_mib},

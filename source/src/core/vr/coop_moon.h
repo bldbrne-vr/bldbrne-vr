@@ -78,14 +78,18 @@ inline Glow GlowOf(Time now, bool lit, const Charge& c, const Hits& h, Time kill
     g.lit = lit;
     g.level = lit ? c.level : 0.f;
     g.flare = lit ? c.flare : 0.f;
-    // The latest hit age alone cannot describe four independent fades. Send
-    // their sum in the spare flag bits. Older peers still see the live count.
+    // A four-stack chain can keep glowing for 36 s. Keep the true hit age
+    // so a late join or a relight never replays the original impact.
     const Time start = equipped_since.load(std::memory_order_relaxed);
-    if (h.Current(start) && (!h.count || now <= h.expires[0])) {
-        g.hit_ms = ms(h.ns, KeepNs / 1'000'000 + 1); // inclusive through the final millisecond
-        if (lit && g.hit_ms != 65535) {
-            g.count = static_cast<std::uint8_t>(h.Live(now));
-            g.stacks = static_cast<std::uint8_t>(1.5f + 300.f * StackEffects(h, now).glow);
+    if (h.Current(start)) {
+        const auto effect = StackEffects(h, now);
+        if (effect.live || !h.count) {
+            const Time limit = effect.live ? ReadyHits * KeepNs : KeepNs;
+            g.hit_ms = ms(h.ns, limit / 1'000'000 + 1);
+            if (lit && g.hit_ms != 65535) {
+                g.count = static_cast<std::uint8_t>(effect.live);
+                g.stacks = static_cast<std::uint8_t>(1.5f + 300.f * effect.glow);
+            }
         }
     }
     if (h.burst >= start && h.burst > LastRoomExit()) g.burst_ms = ms(h.burst, 2'000);
@@ -124,11 +128,11 @@ public:
     bool Take(Time now, const Glow& g) {
         if (at_ && now - at_ < 1'000'000'000 && !Coop::Newer(g.seq, seq_)) return false;
         const auto when = [now](std::uint16_t ms) { return ms == 65535 ? Time{} : now - Time(ms) * 1'000'000; };
-        from_ = {Shown(0, now), Shown(1, now)};
+        from_ = Shown(now);
         // Legacy builds refreshed the whole count for six seconds on each hit.
         const float stacks = g.stacks ? float(g.stacks - 1) / 300.f
-                                      : .08f * g.count * Ease((6000.f - float(g.hit_ms)) / 600.f);
-        to_ = g.lit ? std::array<float, 2>{g.level, g.flare + stacks} : std::array<float, 2>{};
+                                      : StackUnit * g.count * Ease((6000.f - float(g.hit_ms)) / 600.f);
+        to_ = g.lit ? Envelope{g.level, g.flare + stacks, stacks} : Envelope{};
         gap_ = at_ ? std::clamp<Time>(now - at_, 16'000'000, 100'000'000) : 66'000'000;
         const bool struck = !at_ || g.serial != serial_;
         at_ = now;
@@ -155,29 +159,35 @@ public:
         return fresh;
     }
 
-    float Level(Time now) const { return Shown(0, now); }
+    float Level(Time now) const { return Shown(now).level; }
     bool Lit(Time now) const { return Level(now) > 0.f; }
 
     // His light at `world` (his blade as it is drawn here), swung at `speed`.
     Light At(Time now, const std::array<float, 3>& world, float speed) const {
-        const float level = Level(now);
-        return {now, world, level,
-                Strength(level, speed, now, kill_, Flare(now) + ImpactGlow(hits_, now))};
+        const auto shown = Shown(now);
+        const float flare = shown.flare + ImpactGlow(hits_, now);
+        Light light{now, world, shown.level, Strength(shown.level, speed, now, kill_, flare)};
+        light.ApplyStackLight(shown.stacks);
+        return light;
     }
     const Hits& Struck() const { return hits_; }
 
 private:
-    float Flare(Time now) const { return Shown(1, now); }
-    float Shown(std::size_t i, Time now) const {
-        if (!at_ || now < at_) return at_ ? from_[i] : 0.f;
+    struct Envelope {
+        float level{}, flare{}, stacks{}; // flare includes stacks, as on the original light
+    };
+    Envelope Shown(Time now) const {
+        if (!at_ || now < at_) return at_ ? from_ : Envelope{};
         const Time age = now - at_;
         const float t = std::min(1.f, float(age) / float(gap_));
         const float kept = 1.f - Ease(float(age - HoldNs) / float(GoneNs - HoldNs));
-        return (from_[i] + (to_[i] - from_[i]) * t) * kept;
+        const auto blend = [=](float a, float b) { return (a + (b - a) * t) * kept; };
+        return {blend(from_.level, to_.level), blend(from_.flare, to_.flare),
+                blend(from_.stacks, to_.stacks)};
     }
 
     Time at_{}, gap_{66'000'000};
-    std::array<float, 2> from_{}, to_{};
+    Envelope from_{}, to_{};
     std::uint8_t seq_{}, serial_{};
     Hits hits_{};
     Time kill_{}, pending_{};

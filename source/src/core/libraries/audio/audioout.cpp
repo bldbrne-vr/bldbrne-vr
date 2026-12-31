@@ -422,7 +422,9 @@ static void AudioOutputThread(std::shared_ptr<PortOut> port, const std::stop_tok
                         gulp_audio.SetPcm(VR::GameSounds::Gulp());
                     }
                     if (!charge_audio.HasPcm()) {
-                        charge_audio.SetPcm(VR::GameSounds::ChargeReady());
+                        const auto ready = VR::GameSounds::ChargeReady();
+                        charge_audio.SetPcm(ready);
+                        moon_hum.SetChime(ready);
                     }
                     if (!thunder_audio.HasPcm()) {
                         thunder_audio.SetPcm(VR::GameSounds::ThunderClap());

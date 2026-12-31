@@ -120,7 +120,10 @@ ValidPeaks Peaks(const Result &result);
 const char *Stability(const Result &result);
 struct PacingStats {
     double slow_frame_fraction{}, slow_time_fraction{}, longest_slow_ms{};
-    bool acceptable{};
+    // Slow stretches over 100 ms. One of up to half a second is a stutter that happens once
+    // (another program, a shader's first use) and is forgiven: `stutter`.
+    unsigned long_bursts{};
+    bool acceptable{}, stutter{};
 };
 PacingStats EvaluatePacing(const Sample &sample, double target_hz);
 std::string ScanInput();

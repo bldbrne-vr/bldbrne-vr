@@ -497,8 +497,11 @@ int main(int argc, char **argv) {
             auto burst = a;
             burst.frame_times.assign(500, 8);
             std::fill_n(burst.frame_times.begin(), 6, 18);
-            Check(!Summarize(candidates[0], {a, burst}, 90).suggested_hz,
-                  "a burst over 100 ms in one repeat rules out even a lower rate");
+            Check(!Summarize(candidates[0], {a, burst}, 90).suggested_hz &&
+                      Summarize(candidates[0], {a, burst}, 90).meets_target &&
+                      !Summarize(candidates[0], {burst, burst}, 90).meets_target &&
+                      !Summarize(candidates[0], {burst, burst}, 90).suggested_hz,
+                  "one repeat's stutter is forgiven, one in each repeat rules out even a lower rate");
         }
         auto dips = a;
         dips.frame_times.assign(1000, 10.0);
@@ -514,11 +517,35 @@ int main(int argc, char **argv) {
         dips.frame_times.assign(1000, 10.0);
         for (size_t i = 100; i < 106; ++i)
             dips.frame_times[i] = 20;
-        Check(!EvaluatePacing(dips, 90).acceptable,
-              "sustained 120ms slow burst fails despite low aggregate frequency");
-        dips.frame_times.assign(1000, 10.0);
+        const auto one = EvaluatePacing(dips, 90);
+        Check(one.acceptable && one.stutter && one.long_bursts == 1 && one.longest_slow_ms == 120 &&
+                  Summarize(candidates[0], {dips}, 90).meets_target,
+              "a single 120 ms stutter does not spoil a run");
+        for (size_t i = 500; i < 506; ++i)
+            dips.frame_times[i] = 20;
+        const auto two = EvaluatePacing(dips, 90);
+        Check(!two.acceptable && !two.stutter && two.long_bursts == 2,
+              "a second one does, despite low aggregate frequency");
+        dips.frame_times.assign(4000, 10.0);
         dips.frame_times[100] = 250;
-        Check(!EvaluatePacing(dips, 90).acceptable, "rare freeze is not a small dip");
+        Check(EvaluatePacing(dips, 90).acceptable && EvaluatePacing(dips, 90).stutter &&
+                  Summarize(candidates[0], {dips, a}, 90).meets_target &&
+                  !Summarize(candidates[0], {dips, dips}, 90).meets_target,
+              "one short freeze is an accident, one in every run is not");
+        dips.frame_times[3999] = 250; // the last frame counts too
+        Check(!EvaluatePacing(dips, 90).acceptable, "two freezes in one run fail");
+        dips.frame_times.assign(4000, 10.0);
+        dips.frame_times[100] = 700;
+        Check(!EvaluatePacing(dips, 90).acceptable && !EvaluatePacing(dips, 90).stutter,
+              "a freeze over half a second is no stutter");
+        dips.frame_times.assign(4000, 10.0);
+        std::fill_n(dips.frame_times.begin() + 100, 100, 20.0);
+        Check(!EvaluatePacing(dips, 90).acceptable, "two slow seconds in one place are not either");
+        dips.frame_times.assign(1000, 10.0);
+        for (size_t i = 0; i < 1000; i += 10)
+            dips.frame_times[i] = 20;
+        std::fill_n(dips.frame_times.begin() + 500, 6, 20.0);
+        Check(!EvaluatePacing(dips, 90).acceptable, "a forgiven stutter hides no frequent drops");
         dips.frame_times.assign(1000, 11.8);
         Check(!EvaluatePacing(dips, 90).acceptable && EvaluatePacing(dips, 90 * .92).acceptable,
               "pacing uses eight percent tolerance only for near target tier");

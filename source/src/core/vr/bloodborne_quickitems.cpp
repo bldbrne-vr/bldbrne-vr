@@ -8623,7 +8623,7 @@ void QuickItemsRenderTick(u64 record_id, const float* rows, const float* positio
         VR::DualBlades::LinesChannel().Load(blade_lines, 4) && blade_lines.moon_ready_ns &&
         blade_lines.model[1] != 0) {
         const float ready = VR::Moonlight::Sheen(steady, blade_lines.moon_ready_ns);
-        blade_looks[1] = {moon.strength * ready, std::min(moon.level, ready), 0.f};
+        blade_looks[1] = {moon.BladeIntensity() * ready, std::min(moon.level, ready), moon.rune_gain};
         blade_shine = ready > 0.f;
     } else if (VR::Combat::ChikageBlood blood{};
         VR::Combat::LatestChikageBlood(blood) && steady < blood.until_ns &&
@@ -9596,7 +9596,8 @@ void QuickItemsRenderTick(u64 record_id, const float* rows, const float* positio
         const float ready = VR::Moonlight::Sheen(steady, p.ready_ns);
         const u32 first = list.count;
         AddBladeShine(list, map, nullptr, p.RightBlade(),
-                      {VR::DualBlades::Look{}, {p.light.strength * ready, std::min(p.light.level, ready), 0.f}},
+                      {VR::DualBlades::Look{}, {p.light.BladeIntensity() * ready,
+                                                std::min(p.light.level, ready), p.light.rune_gain}},
                       steady, {}, {}, &p.grip);
         for (u32 k = first; k < list.count; ++k) {
             list.items[k].hand = false; // (on his hand, not ours: never carried with our play space)

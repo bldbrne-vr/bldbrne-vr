@@ -15,7 +15,7 @@ void Play(std::int64_t now, Cue cue) {
     frame.state = ClipAudio::PlayOut;
     // A shorter, higher chime for the claw's much earlier heavy threshold.
     frame.pitch = cue == Cue::ClawHeavy ? 1.45f : 1.0f;
-    frame.volume = cue == Cue::ClawHeavy ? 0.85f : 1.0f;
+    frame.volume = cue == Cue::ClawHeavy ? 0.425f : 1.0f;
     ready.Store(frame);
 }
 

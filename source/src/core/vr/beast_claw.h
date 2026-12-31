@@ -17,6 +17,10 @@ constexpr bool IsVariation(int variation) {
     return variation == Variation || variation == Embrace;
 }
 
+constexpr float HeavyReadyS(float seconds, int variation, bool transformed) {
+    return transformed && IsVariation(variation) ? 0.24f : seconds;
+}
+
 constexpr float LightPause(float seconds, int variation, bool transformed) {
     if (!transformed || variation != Embrace) return seconds;
     return seconds > 0.05f ? seconds - 0.05f : 0.0f;

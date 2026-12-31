@@ -2679,8 +2679,9 @@ void ShadeItem() {
                 if (dd.extra.z < 0.) under = under.bgr;
                 under *= .20/max(own, .20); // (what is bright already gets no brighter than this)
             }
+            // uv.w carries the rune gain (.7 before the first hit), shared by both eyes.
             const vec3 jade = vec3(.034,.32,.235)*(.03+.04*reach) +
-                              (under*vec3(.8,1.15,1.05)*.9+vec3(.01,.07,.055))*rune*(.3+.7*reach);
+                              (under*vec3(.8,1.15,1.05)*.9+vec3(.01,.07,.055))*rune*(.3+dd.uv.w*reach);
             const vec3 silver = vec3(.40,.86,.78)*(.26*edge2+.26*crest+.10*spec);
             const float cover = clamp(gain*(.04+.20*edge2),0.,.65);
             const float shade_between = .42*(1.-rune)*(1.-edge2)*reach*clamp(gain,0.,1.);

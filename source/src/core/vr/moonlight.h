@@ -114,12 +114,37 @@ struct Trigger {
     }
 };
 
+// Shared with older co-op clients, independent of how strongly the runes are drawn.
+inline constexpr float StackUnit = .08f;
+
 struct Light {
     Time ns{};
     std::array<float, 3> world{};
     float level{}; // unswelled, for the hum and the travelling highlight
-    float strength{};
+    float strength{}; // original envelope drives the light radius and hum
     float hum_dip{}; // 0..1 during a lost stack's fade
+    float intensity{strength}; // light cast onto nearby surfaces and fog
+    float rune_gain{.7f}; // coefficient of the travelling highlight in vr_inframe.frag
+
+    // The first three stacks each add .10 to rune_gain. Give only the steel
+    // another 3% per stack, capped at +10% throughout the fourth pulse.
+    // Both terms follow the trigger fade and exclude swing and impact flashes.
+    float BladeIntensity() const {
+        return intensity + std::min(.30f * (rune_gain - .7f), .10f * level);
+    }
+
+    // The existing 0..0.32 signal includes partial fades and the fourth hit's pulse.
+    // Remap once per pose, before either eye draws. Never interpret a swing or kill flash
+    // as a charge, or extend the radius of the light/shadow pass.
+    void ApplyStackLight(float glow) {
+        if (!(glow > 0.f)) return;
+        const float stacks = std::min(glow * (1.f / StackUnit), 4.f);
+        // +15%, +30%, +45%, then pulse up to +85% on nearby surfaces and fog.
+        const float fourth = std::max(stacks - 3.f, 0.f);
+        const float target = .15f * stacks + .25f * fourth;
+        intensity = strength + level * (target - glow);
+        rune_gain = .7f + level * (.10f * stacks + .20f * fourth);
+    }
 };
 
 // Single writers: OpenXR for the trigger, game pose for the blade. No guest
@@ -130,7 +155,7 @@ inline std::atomic<bool> lit{false};
 inline std::atomic<Time> last_kill{0};
 
 // The trigger gates light and damage. Stacks belong to the equipped blade,
-// so releasing it neither clears nor pauses the individual clocks.
+// so releasing it neither clears nor pauses the countdown.
 inline std::atomic<Time> equipped_since{0}; // game pose writes on entering the transformed form
 inline std::atomic<Time> last_damage{0};
 
@@ -157,8 +182,7 @@ struct Hits {
     Time burst{};
     std::array<float, 3> at{}; // where the burst's hit landed
     std::uint32_t map{}; // full map id at impact, including the Chalice block
-    // Latest deadline first. A boss hit can expire before an earlier regular hit.
-    std::array<Time, ReadyHits> expires{};
+    bool boss_bar{}; // the last counted hit sets the interval for the entire chain
 
     // The damage step remains the only writer. A confirmed local exit cuts
     // off both stacks and queued effects without racing a concurrent strike.
@@ -172,14 +196,27 @@ struct Hits {
                (!count || ns > last_damage.load(std::memory_order_relaxed));
     }
 
-    // A hit exactly on the deadline still counts. Only the damage writer
-    // compacts the history, and only on a new swing that connected.
-    int Live(Time now) const {
-        if (count <= 0 || count > ReadyHits || now > expires[0]) return 0;
+    struct Decay {
+        int count{};
+        Time left{}; // time until just the top stack falls off
+    };
+
+    // Derive decay from the last hit. No ticking writer or accumulated frame error.
+    // The exact deadline still counts, even when resuming after a long pause.
+    Decay Remaining(Time now) const {
+        if (count <= 0 || count > ReadyHits) return {};
+        const Time step = boss_bar ? BossKeepNs : KeepNs;
+        Time age = now - ns;
+        if (age > step * count) return {};
         int n = count;
-        while (n > 1 && now > expires[n - 1]) --n;
-        return n;
+        while (age > step) { // at most three steps
+            age -= step;
+            --n;
+        }
+        return {n, step - age};
     }
+
+    int Live(Time now) const { return Remaining(now).count; }
 };
 inline constexpr float BurstDamage = 1.4f; // the burst's own hit
 inline constexpr float BurstReachM = 2.2f; // who is thrown back round it: BurstPushM, a person's share
@@ -228,13 +265,8 @@ public:
         equipped = start;
         h.map = map;
         if (live < ReadyHits) {
-            const Time deadline = now + (boss_bar ? BossKeepNs : KeepNs);
-            int i = live;
-            while (i > 0 && h.expires[i - 1] < deadline) {
-                h.expires[i] = h.expires[i - 1];
-                --i;
-            }
-            h.expires[i] = deadline;
+            // Only a new damaging swing refreshes the shared countdown.
+            h.boss_bar = boss_bar;
             h.ns = now;
             h.count = live + 1;
             hits.Store(h);
@@ -256,33 +288,37 @@ inline float Pulse(Time age, float rise, float life) {
 }
 
 struct HitEffects {
-    float glow{};
+    float glow{}; // persistent stacks only, also used by the co-op wire format
     float hum_dip{};
+    float flash{};
+    int live{}; // includes a fading stack until its deadline
+
+    float TotalGlow() const { return glow + flash; }
 };
 
-// Warn during the last 600 ms without shortening the hit window. Walk only
-// the fading end of the live list. Overlapping warnings share one pitch dip.
+// Warn during the last 600 ms. Only the top stack fades.
 inline HitEffects StackEffects(const Hits& h, Time now) {
     HitEffects effect{};
-    int full = h.Live(now);
-    while (full > 0) {
-        const Time left = h.expires[full - 1] - now;
-        if (left >= GlowFadeNs) break;
-        --full;
+    const auto [live, left] = h.Remaining(now);
+    if (!live) return effect;
+    effect.live = live;
+    if (left < GlowFadeNs) {
         const float weight = Ease(float(left) / float(GlowFadeNs));
-        effect.glow += .08f * weight;
-        effect.hum_dip = std::max(effect.hum_dip, 4.f * weight * (1.f - weight));
+        effect.glow = StackUnit * (live - 1 + weight);
+        effect.hum_dip = 4.f * weight * (1.f - weight);
+        return effect;
     }
-    effect.glow += .08f * full;
+    effect.glow = StackUnit * live;
     // Settle the ready pulse before the first warning so the two never compete.
     constexpr Time start = 600'000'000;
-    constexpr Time cycle = 2'000'000'000;
+    constexpr Time cycle = 1'500'000'000;
     const Time age = now - h.ns;
-    if (full == ReadyHits && age > start) {
+    if (live == ReadyHits && age > start) {
         const float t = float((age - start) % cycle) / float(cycle);
         const float dip = 4.f * t * (1.f - t);
-        const Time until_fade = h.expires.back() - now - GlowFadeNs;
-        effect.glow -= .05f * dip * dip * Ease(float(until_fade) / float(GlowFadeNs));
+        const Time until_fade = left - GlowFadeNs;
+        // Trough at .25, above three full stacks (.24) even on the co-op wire.
+        effect.glow -= .07f * dip * dip * Ease(float(until_fade) / float(GlowFadeNs));
     }
     return effect;
 }
@@ -299,7 +335,7 @@ inline float ImpactGlow(const Hits& h, Time now) {
 inline HitEffects Feedback(const Hits& h, Time since, Time now) {
     if (!h.Current(since)) return {};
     auto effect = StackEffects(h, now);
-    effect.glow += ImpactGlow(h, now);
+    effect.flash = ImpactGlow(h, now);
     return effect;
 }
 
@@ -357,11 +393,13 @@ inline void Publish(Time now, const Charge& c, const std::array<float, 3>& world
     Hits h{};
     const auto effect = hits.Load(h, 3) ? Feedback(h, equipped_since.load(std::memory_order_relaxed), now)
                                        : HitEffects{};
-    const float strength =
-        Strength(c.level, speed, now, last_kill.load(std::memory_order_relaxed), c.flare + effect.glow);
+    const float strength = Strength(c.level, speed, now, last_kill.load(std::memory_order_relaxed),
+                                    c.flare + effect.TotalGlow());
     // Either source going stale must extinguish the light, even if the
     // other thread continues publishing.
-    blade.Store({std::min(now, c.ns), world, c.level, strength, c.held ? effect.hum_dip : 0.f});
+    Light light{std::min(now, c.ns), world, c.level, strength, c.held ? effect.hum_dip : 0.f};
+    light.ApplyStackLight(effect.glow);
+    blade.Store(light);
     lit.store(true, std::memory_order_release);
 }
 

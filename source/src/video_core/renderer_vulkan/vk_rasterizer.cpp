@@ -7311,7 +7311,7 @@ u32 Rasterizer::VrFogUpload(std::span<u32> out) {
         }
         const auto& moon = vr_fog.moon;
         if (moon.strength > 0.f) {
-            const float intensity = 2.4f * moon.strength;
+            const float intensity = 2.4f * moon.intensity;
             const std::array<float, 3> colour{Moon::Colour[0] * intensity,
                                                Moon::Colour[1] * intensity,
                                                Moon::Colour[2] * intensity};
@@ -7383,14 +7383,14 @@ u32 Rasterizer::VrFogUpload(std::span<u32> out) {
                 const std::array<float, 3> d{moon.world[0] - view[3], moon.world[1] - view[7], moon.world[2] - view[11]};
                 std::array<float, 3> p{};
                 for (u32 c = 0; c < 3; ++c) p[c] = view[c] * d[0] + view[4 + c] * d[1] + view[8 + c] * d[2];
-                const float radius = MoonRadius(moon.strength), glow = 2.4f * moon.strength * MoonMist;
+                const float radius = MoonRadius(moon.strength), glow = 2.4f * moon.intensity * MoonMist;
                 vr_fog.grid_lights[vr_fog.grid_light_count++] = {
                     p, 1.f / (radius * radius),
                     {Moon::Colour[0] * glow, Moon::Colour[1] * glow, Moon::Colour[2] * glow}, Moon::Core};
             }
         }
         if (nearest != nullptr && !slot_lit) {
-            const float intensity = 2.4f * nearest->strength;
+            const float intensity = 2.4f * nearest->intensity;
             const bool shadows = air_shadows && VrLampShadowsOn() &&
                                  VR::Tune::Get("lighting.air_shadows", 1.f) >= .5f;
             light_slot(nearest->world,
