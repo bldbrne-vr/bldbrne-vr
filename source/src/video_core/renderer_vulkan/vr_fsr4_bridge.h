@@ -83,6 +83,10 @@ typedef struct VrFsr41PrepareView {
     uint32_t width, height;
 } VrFsr41PrepareView;
 typedef int32_t (*VrFsr41PrepareViewsFn)(const VrFsr41PrepareView* views, uint32_t count);
+// Older 4.1 bridges implement PrepareViews but describe the backing image as
+// the smaller render region. Only opt in when the bridge supports both extents.
+#define VR_FSR41_DRS_EXPORT "VrFsr41SupportsDynamicResolution"
+typedef uint32_t (*VrFsr41SupportsDynamicResolutionFn)(void);
 // Optional export "VrFsr4GetStereoFlags": every VR_FSR4_FLAG_* the bridge accepts.
 typedef uint32_t (*VrFsr4GetFlagsFn)(void);
 // FAST bit 45: the lockstep pair entry is a separate, optional export (VR_FSR4_PAIR_EXPORT), so

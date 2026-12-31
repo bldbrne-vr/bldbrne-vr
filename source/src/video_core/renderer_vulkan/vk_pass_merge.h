@@ -47,10 +47,10 @@
 //    always ended explicitly (a clear asked again in a continued pass would not run);
 //  - draws another VR hook records into (the lock-on marker's pair, the HUD snapshot before the
 //    first menu draw, the foreground probe, the hunter's split draws, an AA replacement, object
-//    motion) and the HUD at S1's output size (bits 58/59: its depth twin may copy, outside a pass)
-//    keep the old order; the scaled HUD's shadow passes keep their explicit ends too.
-// Continuing a pass is bit 43's case (vk_pass_breaks.h): vkCmdEndRendering stores, the next begin
-// loads the same views, so going on gives the same memory.
+//    motion) keep the old order. A scaled HUD can merge with MergeScaledHud (bit 42).
+//    Any copy into its depth twin ends the open pass first.
+// Continuing a pass is bit 43's case (vk_pass_breaks.h). A real restart needs the previous
+// STORE visible to the next LOAD even if neither the layout nor access flags change (UiStores).
 //
 // FAST_GPU_PASS_MERGE_VERIFY=1: every swap is decided a second way (the depth/stencil writes from
 // the guest registers instead of the committed dynamic state, a target bound as a texture from the
@@ -171,6 +171,73 @@ struct Inputs {
 /// The three targets of one UI draw (K and W: VrUiLayer::Black and Grey, or the lock-on marker's
 /// pair).
 enum class Target : u8 { X, K, W };
+
+// Logical targets, independent of the view format. The marker has its own pair. A mask replay
+// binds only the scaled depth/stencil twin. Ordinary game passes include unshadowed UI draws.
+enum class UiPass : u8 { Game, Black, Grey, MarkBlack, MarkGrey, Mask };
+
+struct UiDependency {
+    bool color;
+    bool depth;
+    bool skip_depth_store;
+};
+
+// One recording owner. Account for a pass at its actual begin, after the previous pass ends.
+// A region-local memory barrier covers all earlier stores of its kind, so e.g. W K X K W
+// only needs one color dependency (before the second K). Even CLEAR must order prior writes.
+class UiStores {
+public:
+    static constexpr u8 Color(UiPass pass) {
+        return pass == UiPass::Mask ? 0 : u8(1u << static_cast<unsigned>(pass));
+    }
+
+    constexpr void Start(bool scaled, u8 unresolved) {
+        // Guest depth can predate capture. A reused twin can be bound even when no depth
+        // or stencil aspect needed copying this frame. Both may have earlier stores.
+        active = true;
+        scaled_depth = scaled;
+        pending = GuestDepth | TwinDepth | unresolved;
+    }
+
+    constexpr void Stop() {
+        active = false;
+    }
+
+    [[nodiscard]] constexpr bool Active() const {
+        return active;
+    }
+
+    [[nodiscard]] constexpr UiDependency Begin(UiPass pass, bool color, bool depth,
+                                               bool read_only_layout = false) {
+        const u8 cb = color ? Color(pass) : 0;
+        const bool twin = pass != UiPass::Game && scaled_depth;
+        const u8 ds = depth ? (twin ? TwinDepth : GuestDepth) : 0;
+        // A scaled replay can write its mask in the last shadow pass. Preserve the store
+        // for the twin, masks and game passes regardless of what the first draw does.
+        const bool read_only = read_only_layout && depth && !scaled_depth && cb != 0 &&
+                               pass != UiPass::Game;
+        // With one shared attachment the only dependency we can omit is read after
+        // read. A writer must order previous tests even when they had no store.
+        const bool shared_writer = depth && !scaled_depth && !read_only;
+        const UiDependency need{bool(pending & cb), shared_writer || (pending & ds), read_only};
+        if (need.color) {
+            pending &= ~Colors;
+        }
+        if (need.depth) {
+            pending &= ~(GuestDepth | TwinDepth);
+        }
+        pending |= cb | (read_only ? 0 : ds);
+        return need;
+    }
+
+private:
+    static constexpr u8 GuestDepth = 1u << static_cast<unsigned>(UiPass::Mask);
+    static constexpr u8 TwinDepth = GuestDepth << 1;
+    static constexpr u8 Colors = GuestDepth - 1;
+    u8 pending{};
+    bool scaled_depth{};
+    bool active{};
+};
 
 /// The order of one UI draw's three passes: W, K, then X (the draw itself), as always; or X first,
 /// then K and W (`after_draw`), so that the next draw's first pass, W, is the one this draw left

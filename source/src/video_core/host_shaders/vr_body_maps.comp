@@ -75,13 +75,18 @@ void main() {
     }
     // Its draw: the last whose first triangle is at or before it.
     const uint draws_at = maps_at + MaxMaps * TableMapDwords;
-    uint d = draws_at;
-    for (uint i = 0u; i < pc.draws; ++i) {
-        const uint at = draws_at + i * TableDrawDwords;
-        if (table[at] <= triangle) {
-            d = at;
+    // Upper bound on the sorted first-triangle offsets. The first draw starts
+    // at zero. In a tie use the last offset, exactly like the linear scan.
+    uint lo_draw = 0u, hi_draw = pc.draws;
+    while (lo_draw + 1u < hi_draw) {
+        const uint mid = (lo_draw + hi_draw) / 2u;
+        if (table[draws_at + mid * TableDrawDwords] <= triangle) {
+            lo_draw = mid;
+        } else {
+            hi_draw = mid;
         }
     }
+    const uint d = draws_at + lo_draw * TableDrawDwords;
     const uint local = triangle - table[d];
     if (local >= table[d + 1u]) {
         return;
@@ -126,11 +131,19 @@ void main() {
         return;
     }
     const ivec2 lo = ivec2(floor(min(s[0], min(s[1], s[2]))));
-    const ivec2 hi = ivec2(ceil(max(s[0], max(s[1], s[2]))));
+    const vec2 top = max(s[0], max(s[1], s[2]));
+    const ivec2 hi = ivec2(ceil(top));
     const ivec2 a = max(lo, ivec2(0));
-    const ivec2 b = min(hi, ivec2(int(pc.map_size) - 1));
-    if (b.x - a.x > MaxSpan || b.y - a.y > MaxSpan) {
+    ivec2 b = min(hi, ivec2(int(pc.map_size) - 1));
+    const int span = max(b.x - a.x, b.y - a.y);
+    if (span > MaxSpan) {
         return;
+    }
+    // A texel centre at ceil(top) + 0.5 lies at least half a texel outside.
+    // Preserve the original span test and bounds for clipped or nearly collinear
+    // triangles, where cancellation in the barycentric weights can matter.
+    if (all(equal(a, lo)) && all(equal(b, hi)) && abs(area) >= 1.0) {
+        b = ivec2(top);
     }
     const float inv_area = 1.0 / area;
     const vec3 inv_z = vec3(1.0 / q[0].z, 1.0 / q[1].z, 1.0 / q[2].z);

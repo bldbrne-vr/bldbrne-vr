@@ -3,6 +3,7 @@
 #pragma once
 
 #include <atomic>
+#include <optional>
 
 #include "core/libraries/np/friends/friends_coop.h"
 #include "core/libraries/np/np_matching2/room_authority.h"
@@ -127,9 +128,48 @@ struct LampTrip {
     }
 };
 
-constexpr bool InvalidHostReturn(s32 session, bool home, u32 forced_map) {
-    return session == 3 && home && forced_map == UINT32_MAX;
+// The trip back to one's own world, for a hunter who is in it already.
+constexpr bool InvalidHostReturn(bool home, u32 forced_map) {
+    return home && forced_map == UINT32_MAX;
 }
+
+// Each player's role in a session comes with his hunter: 0 for the host of a world, others for its
+// visitors. A shared load can make a guest's hunter again with role 0, on his PC and on ours.
+// Nothing shows until he leaves: the game then takes him for the host, has no farewell for him
+// ("?ActionEventInfo?") and sends everyone still here home, so the host's world loads again.
+class GuestRoles {
+public:
+    static constexpr s32 Cooperator = 7;
+
+    // A co-op guest by his hunter's type. A trip of his own can make even that the host's (0), but
+    // in a world of ours nobody else is its host.
+    static constexpr bool Guest(s32 type, bool our_world) {
+        return type == 1 || (our_world && type == 0);
+    }
+
+    // The role to put back, 0 when nothing is lost.
+    s32 Lost(std::size_t seat, s32 player, bool guest, s32 role) {
+        if (seat >= seats.size())
+            return 0;
+        Seat& s = seats[seat];
+        if (player != s.player)
+            s = {player, 0};
+        if (player == -1 || !guest)
+            return 0;
+        if (role != 0) {
+            s.role = role;
+            return 0;
+        }
+        return s.role ? s.role : Cooperator;
+    }
+
+private:
+    struct Seat {
+        s32 player{-1};
+        s32 role{};
+    };
+    std::array<Seat, 5> seats{}; // the four others, then our own hunter
+};
 
 // StageTransition also runs during teardown, when there is no destination.
 // A recently disconnected hunter may still have a reserved seat then.
@@ -411,9 +451,30 @@ struct SeamlessParty {
     static constexpr s64 LoadGraceNs = 120'000'000'000;
     Roster roster{};
     unsigned landing_order{};
+    std::optional<GuestRoles> guest_roles;
+
+    // The game can start and end a summon before seamless play latches or a
+    // roster arrives. A kept load or an unreadable session (-1) is only a gap.
+    GuestRoles* RolesFor(s32 state, bool kept) {
+        if (state != 3 && state != 6) {
+            if (!kept && state >= 0)
+                guest_roles.reset();
+            return nullptr;
+        }
+        if (!guest_roles)
+            guest_roles.emplace();
+        return &*guest_roles;
+    }
 
     void Observe(const Roster& room, bool in_session, std::span<const u16> partner_ids = {}) {
         if (room.room || !in_session) {
+            // A rejoin can replace our admission before the old session times out.
+            // A quiet roster during travel, endpoint changes and other joins are
+            // still the same admission. Keep roles learned before the first roster.
+            if (roster.room && (room.room != roster.room || room.local_member != roster.local_member ||
+                                room.local_since != roster.local_since)) {
+                guest_roles.reset();
+            }
             roster = room;
             landing_order = CoopLanding::OrderFor(room.local_member, partner_ids);
         }

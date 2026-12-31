@@ -54,6 +54,12 @@ void InstallTransformForFlatCoop(VAddr base, u64 size);
 void TransformCoopSend(s64 now_ns);
 bool TransformCoopPacket(u32 addr, u16 port, const u8* data, size_t size);
 void TransformCoopRemoteTick(u8* chr, u32 addr, u16 port);
+// Co-op: the lit Holy Moonlight Sword (core/vr/coop_moon.h) to and from the other players. The tick
+// runs once his arms are written, so the light sits on his blade as it is drawn. `slot`: his place
+// among the players (0 .. 3).
+void MoonCoopSend(s64 now_ns);
+void MoonCoopPacket(u32 addr, u16 port, s64 since, const u8* data, size_t size);
+void MoonCoopRemoteTick(u8* chr, size_t slot, u32 addr, u16 port, s64 since);
 
 // The pose-copy wrapper (main player, every update; physical melee's tick calls it first with the
 // same right-arm state): starts, runs and ends a transform, publishes the status.
@@ -73,7 +79,7 @@ void TransformSiteA(u8* player);
 // One of the weapon's own clip sounds (a c<id>, as its transform clips' cues play them) at the
 // right weapon, now. Game:Main (a pose tick or the body's pose copy). False: not played (the
 // sound function's signature, no grip dummy, transform_cues=0).
-bool PlayWeaponSound(u8* chr, s32 id);
+bool PlayWeaponSound(u8* chr, s32 id, bool effect = false); // (`effect`: an s<id>, else a c<id>)
 
 // The game's SpEffect `id` on the player `chr`, as a clip's TAE adds it. Game:Main. False: not
 // added (the function's signature, not the player).

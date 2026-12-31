@@ -40,7 +40,7 @@ inline constexpr std::u16string_view Caption =
     u"The distillery is now full of beasts, in delirium tremens of their glory past.\n\n"
     u"\"Best served cold. Allow the eye to settle before pouring.\"";
 
-// Our label art (scripts/make_cold_one_label.py), served from memory at boot as icon files 9001
+// Our label art, served from memory at boot as icon files 9001
 // and 9002: its left and right halves (an icon file is 400 x 400: two give the label 800 pixels
 // across; the user, 2026-11-30: "a little bit higher fidelity"). Only our code reads them (the
 // game's menus never show them): the bottle's label and the VR card.

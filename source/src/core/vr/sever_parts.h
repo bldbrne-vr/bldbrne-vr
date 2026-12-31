@@ -24,8 +24,8 @@
 //    root, or as near to it as it is thin enough; never a crumb shorter than MinPieceM, nor
 //    MaxAsideM and more out from the blow. A worm still parts where it is struck.
 //  - Tangles (a heap of bodies) are left whole.
-// The two tables below are made by tools/sever_parts from the game's own models (its rules are this
-// header's and sever_policy.h's): made again when one of those changes. An enemy not listed loses
+// The two tables below were measured on the game's own models (by the rules of this
+// header and sever_policy.h): made again when one of those changes. An enemy not listed loses
 // whatever is struck.
 namespace VR::Sever {
 
@@ -60,7 +60,7 @@ inline constexpr float MinPieceM = 0.25f;
 inline constexpr float MaxAsideM = 1.2f; // no part comes off further out from the blow than this
 
 // clang-format off
-// (tools/sever_parts: begin)
+// (tables: begin)
 inline constexpr std::array<KeptParts, 55> KeptPartsTable{{
     {1001, 0x100}, {1070, 0x100}, {1110, 0x001}, {1150, 0x3FF}, {1170, 0x300}, {1171, 0x301},
     {1180, 0x3FF}, {1190, 0x3FF}, {1250, 0x3FF}, {1260, 0x3FF}, {1270, 0x06E}, {1271, 0x06E},
@@ -122,7 +122,7 @@ inline constexpr std::array<CutPlaces, 39> CutPlacesTable{{
            "Horse_B L HorseLink|Horse_B R HorseLink"},
     {7500, "Neck1|Tail"},
 }};
-// (tools/sever_parts: end)
+// (tables: end)
 // clang-format on
 
 constexpr std::uint16_t PartOf(const Site& s) {

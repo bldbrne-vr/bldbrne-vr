@@ -44,7 +44,7 @@ class EnemyInbox {
         std::uint64_t id{};
         std::int64_t since{};
         std::uint64_t last_packet{};
-        std::array<Stream, EnemyKilled> streams{};
+        std::array<Stream, EnemyKinds> streams{};
     };
     std::array<Sender, 8> senders{};
     std::uint64_t packets{};
@@ -57,7 +57,7 @@ class EnemyInbox {
 public:
     using Batch = std::array<EnemyEvent, 32>;
     bool Push(std::uint64_t who, std::int64_t since, const EnemyEvent& e) {
-        if (e.kind < EnemyHealthDown || e.kind > EnemyKilled) {
+        if (e.kind < EnemyHealthDown || e.kind > EnemyKinds) {
             return false;
         }
         Sender* slot = &senders.front();

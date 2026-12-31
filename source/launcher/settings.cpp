@@ -61,6 +61,12 @@ static int ModelNumber(std::string_view name, std::string_view series, std::stri
     rest = {};
     return 0;
 }
+bool BaseVrLighting(const SystemInfo& system) {
+    // Includes Ti and Max-Q. The Ti's 11 GB would normally enable AO and lamp glow.
+    std::string_view rest;
+    return system.nvidia && !system.mixed_vr_lighting &&
+           ModelNumber(system.gpu, "GTX", rest) == 1080;
+}
 StartupUpscale StartupUpscaler(const SystemInfo &system) {
     constexpr uint64_t GiB = 1ull << 30;
     // A "10 GB" card reports a little under 10 GiB of dedicated memory.
@@ -294,6 +300,8 @@ std::optional<std::string> CodeDefault(const std::string &key) {
             {"controls", s.controls_classic ? "classic" : "motion"},
             {"grip_adjust", flag(b.grip_adjust)},
             {"laser", flag(s.laser)},
+            {"gun_controller_aligned", flag(VR::Gun::GunSettings{}.controller_aligned)},
+            {"gun_angle_deg", number(VR::Gun::GunSettings{}.angle_deg.Load())},
             {"left_handed", flag(s.left_handed)},
             {"swap_sticks", flag(s.swap_sticks)},
             {"seated", flag(s.seated)},
@@ -316,6 +324,7 @@ std::optional<std::string> CodeDefault(const std::string &key) {
             {"first_person", std::to_string(s.first_person)},
             {"cinematic", flag(s.cinematic)},
             // HUD & feedback
+            {"ui_look_down_hud", flag(s.ui_look_down_hud)},
             {"ui_counters", s.ui_counters == 1   ? "always"
                             : s.ui_counters == 2 ? "hidden"
                                                  : "look_down"},
@@ -342,6 +351,7 @@ std::optional<std::string> CodeDefault(const std::string &key) {
             {"raised_bricks", flag(s.raised_bricks)},
             {"stone_detail", flag(s.stone_detail.Load())},
             {"frame_overlap", flag(s.frame_overlap)},
+            {"gpu_batching", flag(s.gpu_batching)},
             // You
             {"body_cutaway", flag(b.body_cutaway)},
             {"tp_view_follows_pitch", number(s.tp_view_follows_pitch)},
@@ -447,7 +457,14 @@ std::string NumberValue(const Setting &row, int shown) {
 std::optional<int> NumberShown(const Setting &row, const std::string &value) {
     double parsed{};
     const auto *first = value.data(), *last = value.data() + value.size();
-    if (value.empty() || std::from_chars(first, last, parsed).ptr != last)
+    // Signed sliders display a leading plus, which from_chars does not accept.
+    if (row.sign && first != last && *first == '+') {
+        ++first;
+        if (first == last || *first == '-')
+            return std::nullopt;
+    }
+    const auto result = std::from_chars(first, last, parsed);
+    if (result.ec != std::errc{} || result.ptr != last || !std::isfinite(parsed))
         return std::nullopt;
     const auto shown = static_cast<int>(std::lround(parsed / row.scale));
     if (row.zero && shown == 0)
@@ -545,6 +562,11 @@ const RowNote Notes[]{
      "x button fan menu quick items vial heal"},
     {"laser", "A thin line along the gun barrel while you raise your gun hand to aim.",
      "gun aim sight pointer"},
+    {"gun_angle",
+     "Point your controller comfortably. If the gun aims high, try -10 degrees. If it aims "
+     "low, try +10. Zero uses your chosen gun alignment. The barrel, laser and shots tilt "
+     "together. This only affects guns. You can also adjust it live in VR.",
+     "gun angle tilt wrist aim barrel pistol rifle cannon comfort bend straight"},
     {"grip_adjust",
      "On: hold the grip-adjust buttons 1.2 s standing still to change how the weapon sits in your "
      "hand.",
@@ -572,11 +594,11 @@ const RowNote Notes[]{
      "default).",
      "ragdoll physics death corpse body push throw"},
     {"two_handed",
-     "Original (the default): the right grip transforms and B / Y slide your hands. Optimized: "
-     "tap the right stick to transform instead of lock-on; the left trigger near a transformed "
-     "handle attaches your left hand (Hold: while squeezed, Toggle: press to grab, press again to "
-     "let go); hold either grip to slide that hand. Motion controls only.",
-     "two hand two-handed grip trigger attach transform optimized"},
+     "With Motion controls, Original uses the right grip to transform and B / Y to slide. "
+     "In Optimized, click the turn stick to transform. Grab with the left trigger, or the left "
+     "grip for the Burial Blade and Holy Moonlight Sword. Hold to stay attached. In Toggle, "
+     "press once to grab and again to release.",
+     "two hand two-handed grip trigger attach transform optimized burial blade moonlight"},
     {"two_hand_guide",
      "Shows where your left hand can grab the handle. In Original motion controls, hold the "
      "right grip to reveal it. In Optimized, the guide appears when a two-handed handle is available.",
@@ -658,16 +680,15 @@ const RowNote Notes[]{
      "vibration haptics pouch"},
     // HUD & feedback
     {"hud_vitals",
-     "Wrist gauge: a Blood Gauge on the left wrist shows health, stamina and bullets; the game's "
-     "own health display appears when you look down. Classic: the game's HUD.",
-     "health stamina bar wrist gauge hud bullets"},
+     "Wrist gauge puts a watch on your left wrist with health, stamina, Blood Vials and bullets. "
+     "Classic keeps the game's health display visible.",
+     "health stamina bar wrist gauge watch hud blood vials quicksilver bullets"},
     {"low_hp",
-     "On: a heartbeat in both controllers and darkened edges of your view while your health is "
-     "low.",
-     "heartbeat low health warning"},
+     "With Wrist gauge, low health darkens the edges of your view and you feel a heartbeat "
+     "in your watch hand. Below 15% health, the watch face pulses too.",
+     "heartbeat low health warning watch pulse"},
     {"counters",
-     "Look down: the counters fade in when you look well below the horizon. Menus and dialogs "
-     "always show them.",
+     "The Look down option requires Look-down HUD. Menus and dialogs always show the counters.",
      "blood echoes insight currency"},
     {"hit_flash", "On: the edges of your view flash red when you take a hit.",
      "damage red flash vignette"},
@@ -884,13 +905,13 @@ Setting FromPage(const VR::Page::Row &row, const char *category, const char *gro
         s.max = row.max;
         s.step = row.step;
         s.unit = row.unit;
+        s.sign = row.signed_value;
         if (row.widget == VR::Page::Widget::Slider) {
             // A float 1/7 or 1/100 as the exact fraction (0.5 is 3.5 sevenths, shown as 4).
             const double inverse = 1.0 / row.ini_scale;
             s.scale = std::abs(inverse - std::round(inverse)) < 1e-3 ? 1.0 / std::round(inverse)
                                                                      : row.ini_scale;
         } else {
-            s.sign = row.signed_value;
             s.zero = row.zero_text;
         }
     }
@@ -940,13 +961,6 @@ std::string LeftHandedDetails(const Setting &row) {
                "the pouch and the shoulder still work. With Blood Vial: Button, A always uses a "
                "vial.";
     }
-    if (id == "two_handed") {
-        return "Original (the default): the left grip transforms and Y / B slide your hands. "
-               "Optimized: tap the left stick to transform instead of lock-on; the right trigger "
-               "near a transformed handle attaches your right hand (Hold: while squeezed, Toggle: "
-               "press to grab, press again to let go); hold either grip to slide that hand. Motion "
-               "controls only.";
-    }
     if (id == "shoulder_switch") {
         return "On: reach over a shoulder and press Y (left) or B (right) to switch that hand's "
                "weapon; hold for about 0.4 seconds to go unarmed.";
@@ -956,7 +970,7 @@ std::string LeftHandedDetails(const Setting &row) {
                "to summon. Y again cancels. Off: the game's own bell.";
     }
     if (id == "move_with" || id == "two_hand_guide" || id == "quick_arc_pick" ||
-        id == "shoulder_vial" || id == "hud_vitals") {
+        id == "two_handed" || id == "shoulder_vial" || id == "hud_vitals") {
         return VR::Mirror::SideWords(row.details);
     }
     return {};
@@ -987,8 +1001,27 @@ const std::vector<Setting> &Settings() {
                     add(id, tab.name, LauncherOnlyGroup);
             // Left-handed play (core/vr/mirror_world.h): launcher only, read at the start (the
             // controllers' bindings are made then); the page has no row for it.
-            if (std::string_view(tab.name) == "Controls")
+            if (std::string_view(tab.name) == "Controls") {
                 out.push_back(LeftHandedRow());
+                auto aim = Choice(
+                    tab.name, "Gun alignment", "Choose how guns point when you hold your controller.",
+                    {"gun_controller_aligned"}, {{"Original", {"0"}}, {"Controller-aligned", {"1"}}},
+                    "Original keeps each weapon's grip. Controller-aligned points the barrel along "
+                    "your controller's aiming direction when available. Start with Gun angle at "
+                    "zero, then fine-tune it in VR. Applies next launch.");
+                aim.group = LauncherOnlyGroup;
+                aim.words = "gun aim angle wrist pitch laser pistol rifle cannon calibration";
+                out.push_back(std::move(aim));
+            }
+            if (std::string_view(tab.name) == "HUD & feedback") {
+                auto look_down = Choice(
+                    tab.name, "Look-down HUD", "Show the HUD when you look down.",
+                    {"ui_look_down_hud"}, {{"On", {"1"}}, {"Off", {"0"}}},
+                    "Off hides the pop-up and keeps the wrist gauge. Applies next launch.");
+                look_down.group = LauncherOnlyGroup;
+                look_down.words = "hide tray glance down wrist health items vials counters echoes insight";
+                out.push_back(std::move(look_down));
+            }
         }
         // The performance choice that needs a restart; the live ones (foveated rendering among
         // them since 2026-11-01) are on the page's Picture tab (its Performance page).
@@ -997,12 +1030,25 @@ const std::vector<Setting> &Settings() {
             "Graphics", "Dynamic Resolution", "Lower scene resolution when the GPU is under sustained load.",
             {"dynamic_resolution"}, {{"On", {"1"}}, {"Off", {"0"}}},
             "On (default) lets both eyes drop up to 30% per dimension and return to full resolution "
-            "when GPU time allows. The shorter side stays at or above 1,160 pixels. Smaller inputs "
-            "keep their chosen size. Applies next launch in native stereo with the upscaler off or "
-            "with regular DLSS, Foveated upscale included.");
+            "when GPU time allows. It drops at once when the game gets heavy or pictures keep reaching "
+            "the headset late (Air Link uses the graphics card too), then stays there for at "
+            "least 15 seconds so the picture doesn't keep changing. The shorter side stays at or "
+            "above 1,024 pixels. Smaller inputs keep their chosen size. Applies next launch in "
+            "native stereo with the upscaler off, with regular DLSS or with FSR, Foveated upscale "
+            "included.");
         dynamic_resolution.group = "Performance";
         dynamic_resolution.words = "adaptive resolution scale gpu frame time fps performance";
         out.push_back(std::move(dynamic_resolution));
+        // Launcher only (read once at the start): vk_rasterizer.cpp HoldGuestFlush.
+        auto batching = Choice(
+            "Graphics", "GPU Batching", "Send the graphics card fewer, larger batches of work.",
+            {"gpu_batching"}, {{"On", {"1"}}, {"Off", {"0"}}},
+            "On (default) gives a little more FPS when the graphics card is the limit. The picture "
+            "stays the same. It only works on processors with 12 or more threads and turns itself "
+            "off on smaller ones. Try Off if you notice stutter. Applies next launch.");
+        batching.group = "Performance";
+        batching.words = "fps performance gpu batches submissions idle stutter";
+        out.push_back(std::move(batching));
         add("upscale_focus", "Graphics", "Upscaling"); // the in-game Upscaling tab's own row
         add("native_turn_warp", "Graphics", "Headset");
         add("canted_eyes", "Graphics", "Headset");

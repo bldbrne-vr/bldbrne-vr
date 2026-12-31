@@ -69,6 +69,7 @@ void VrObjectMotion::SetViews(uint32_t count) {
     views = count;
 }
 void VrObjectMotion::Release() {
+    failures = {};
     for (auto& target : targets)
         Retire(target);
     if (parameters || positions) {
@@ -178,12 +179,12 @@ bool VrObjectMotion::Begin(const VR::Graphics::Config& accepted, bool provider_r
 Shader::VrMotion VrObjectMotion::Specialization() const {
     return active ? specialization : Shader::VrMotion{};
 }
-uint32_t VrObjectMotion::Prepare(const Motion::Draw& draw) {
+uint32_t VrObjectMotion::Prepare(const Motion::Draw& draw, Motion::Origin origin) {
     ScratchProfile::Cpu scratch_motion(44, "VrObjectMotion::Prepare");
     if (!active)
         return 0;
     const auto exhausted = history->Stats().exhausted;
-    const auto p = history->Prepare(draw, scheduler.CurrentTick());
+    const auto p = history->Prepare(draw, scheduler.CurrentTick(), origin);
     if (history->Stats().exhausted != exhausted) {
         grow_pending = true;
         return 0; // Camera motion for this draw; rebuild a larger history next frame.
@@ -216,6 +217,21 @@ VrObjectMotion::Target* VrObjectMotion::GetTarget(uint32_t w, uint32_t h) {
             t.used_frame = frame;
             return &t;
         }
+    return CreateTarget(w, h);
+}
+VrObjectMotion::Target* VrObjectMotion::CreateTarget(uint32_t w, uint32_t h) {
+    // Out of memory is not fatal here: this size goes without object motion for 120 frames.
+    // Remember distinct failed sizes so alternating draws cannot retry each
+    // other on every miss. Cached hits above always work, even under pressure.
+    AllocationFailure* retry{};
+    for (auto& f : failures) {
+        if (!f.width || frame < f.frame || frame - f.frame >= 120)
+            retry = &f;
+        else if (w == f.width && h == f.height)
+            return nullptr;
+    }
+    if (!retry)
+        return nullptr;
     Target* slot{};
     for (auto& t : targets) {
         if (!t.image) {
@@ -228,10 +244,17 @@ VrObjectMotion::Target* VrObjectMotion::GetTarget(uint32_t w, uint32_t h) {
     }
     if (!slot)
         return nullptr;
-    Retire(*slot);
+    // Keep a full cache usable if allocation or either eye view fails. Retiring
+    // the old target earlier would not free its memory until the GPU tick passes.
+    Target next;
     const auto device = instance.GetDevice();
-    slot->image = VideoCore::UniqueImage(device, instance.GetAllocator());
-    slot->image.Create(
+    next.image = VideoCore::UniqueImage(device, instance.GetAllocator());
+    const auto unavailable = [&]() -> Target* {
+        *retry = {frame, w, h};
+        Retire(next);
+        return nullptr;
+    };
+    if (!next.image.TryCreate(
         {.imageType = vk::ImageType::e2D,
          .format = vk::Format::eR32G32B32A32Sfloat,
          .extent = {w, h, 1},
@@ -240,30 +263,29 @@ VrObjectMotion::Target* VrObjectMotion::GetTarget(uint32_t w, uint32_t h) {
          .samples = vk::SampleCountFlagBits::e1,
          .tiling = vk::ImageTiling::eOptimal,
          .usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled,
-         .initialLayout = vk::ImageLayout::eUndefined});
+         .initialLayout = vk::ImageLayout::eUndefined}))
+        return unavailable();
     if (views == 2) {
-        auto view = device.createImageViewUnique({.image = slot->image,
+        auto view = device.createImageViewUnique({.image = next.image,
                                                   .viewType = vk::ImageViewType::e2DArray,
                                                   .format = vk::Format::eR32G32B32A32Sfloat,
                                                   .subresourceRange = Range()});
-        if (view.result != vk::Result::eSuccess) {
-            Retire(*slot);
-            return nullptr;
-        }
-        slot->array_view = std::move(view.value);
+        if (view.result != vk::Result::eSuccess)
+            return unavailable();
+        next.array_view = std::move(view.value);
     }
     for (uint32_t eye = 0; eye < views; ++eye) {
         auto v = device.createImageViewUnique(
-            {.image = slot->image,
+            {.image = next.image,
              .viewType = vk::ImageViewType::e2D,
              .format = vk::Format::eR32G32B32A32Sfloat,
              .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, eye, 1}});
-        if (v.result != vk::Result::eSuccess) {
-            Retire(*slot);
-            return nullptr;
-        }
-        slot->eye_views[eye] = std::move(v.value);
+        if (v.result != vk::Result::eSuccess)
+            return unavailable();
+        next.eye_views[eye] = std::move(v.value);
     }
+    Retire(*slot);
+    *slot = std::move(next);
     slot->width = w;
     slot->height = h;
     slot->used_frame = frame;

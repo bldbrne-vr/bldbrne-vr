@@ -49,10 +49,10 @@ public:
         uint32_t index{};
         std::array<Shader::VrMotion::Params, 2> eyes{};
     };
-    Prepared Prepare(const Motion::Draw& draw, uint64_t ticket) {
+    Prepared Prepare(const Motion::Draw& draw, uint64_t ticket, Motion::Origin origin = {}) {
         if (!active || used >= DrawsPerFrame || ticket <= completed_tick)
             return {};
-        const auto a = history.Prepare(draw);
+        const auto a = history.Prepare(draw, origin);
         if (!a.store && !a.load)
             return {};
         Prepared result;

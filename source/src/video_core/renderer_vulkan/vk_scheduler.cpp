@@ -41,9 +41,8 @@
 #include "video_core/renderer_vulkan/vk_gpu_pass_profiler.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vr_foveation.h"
+#include "video_core/renderer_vulkan/vk_foveation_probe.h"
 #include "video_core/renderer_vulkan/vr_eye_axes.h"
-#include "core/vr/eye_cant.h"
-#include "core/vr/eye_fov_cache.h"
 #include "core/vr/graphics_settings.h"
 #include "core/vr/vr_session.h"
 #include <vk_mem_alloc.h>
@@ -76,11 +75,21 @@ struct FoveationMap {
     bool mono{};
     Foveation::Settings zones{};
     u32 drop{};
-    bool from_fov{};
+    u32 axes_revision{};
     std::unique_ptr<FoveationResources> resources;
 };
 constexpr size_t MaxFoveationMaps = 64;
 struct FoveationCache {
+    EyeAxisCache axes;
+    bool sampled{};
+    struct MapNote {
+        EyeAxes centres;
+        u32 layers;
+        bool mono;
+    };
+    std::optional<MapNote> startup_note;
+    std::shared_ptr<std::atomic<Foveation::LayerCheck>> pending_check;
+    std::optional<Foveation::LayerCheck> layer_check;
     boost::container::static_vector<FoveationMap, MaxFoveationMaps> maps;
     size_t next_victim{};
     std::chrono::steady_clock::time_point retry_after{}, last_prebuild{};
@@ -1392,6 +1401,33 @@ Scheduler::Scheduler(const Instance& instance, bool allow_recorder)
         blob = blob_recorder.get();
     }
     AllocateWorkerCommandBuffers(master_semaphore.CurrentTick());
+    // Before any guest state and before the first submit. Only the native draw scheduler
+    // tests layered shading, and only when enabled at launch. Never compile on a live toggle.
+    if (allow_recorder && NativeStereo::Enabled() && VR::HasHeadset() &&
+        instance.IsFoveationLayered() && instance.GetFoveationSettings().on) {
+        try {
+            foveation_cache = std::make_unique<FoveationCache>();
+            foveation_cache->layer_check = Foveation::LayerCheck::Unknown;
+            auto probe = Foveation::LayerProbe::Create(instance, NativeStereo::LayerDraws());
+            if (probe) {
+                auto result = std::make_shared<std::atomic<Foveation::LayerCheck>>(
+                    Foveation::LayerCheck::Pending);
+                // Register retirement before recording anything. This tick is still private.
+                // The completion may run on another thread, so only publish the verdict.
+                const auto cmd = recorder.Raw("foveation_test", std::source_location::current());
+                SCOPE_EXIT { recorder.ReleaseRaw(); };
+                auto* test = probe.get();
+                DeferOperation([probe = std::move(probe), result] {
+                    result->store(probe->Read(), std::memory_order_release);
+                });
+                foveation_cache->pending_check = std::move(result);
+                foveation_cache->layer_check = Foveation::LayerCheck::Pending;
+                test->Record(cmd);
+            }
+        } catch (const std::bad_alloc&) {
+            // An optional startup check must not prevent normal stereo rendering.
+        }
+    }
     ResetProducerState();
     priority_pending_ops_thread =
         std::jthread(std::bind_front(&Scheduler::PriorityPendingOpsThread, this));
@@ -1654,15 +1690,13 @@ FoveationMap* FindFoveationMap(FoveationCache& cache, u32 width, u32 height, boo
 }
 vk::ImageView FoveationView(FoveationCache& cache, Scheduler& scheduler, const Instance& instance,
                             CommandRecorder& recorder, u32 width,
-                            u32 height, bool mono, const Foveation::Settings& zones, u32 drop) {
+                            u32 height, bool mono, const Foveation::Settings& zones, u32 drop,
+                            bool prebuild = false) {
     auto& maps = cache.maps;
     FoveationMap* existing = FindFoveationMap(cache, width, height, mono, zones, drop);
-    // The usual case, every eye-sized pass: the map is final. No head read (GetHead locks the
-    // head state the OpenXR thread writes; read per pass, it cost the recording thread ~1 ms a
-    // frame).
-    if (existing && existing->from_fov) {
+    const u32 revision = mono ? 0 : cache.axes.Revision();
+    if (existing && existing->axes_revision == revision)
         return existing->resources->view;
-    }
     using Clock = std::chrono::steady_clock;
     auto& retry_after = cache.retry_after;
     if (retry_after != Clock::time_point{}) {
@@ -1671,22 +1705,17 @@ vk::ImageView FoveationView(FoveationCache& cache, Scheduler& scheduler, const I
         }
         retry_after = {};
     }
-    const auto head = VR::GetHead();
-    const bool fov =
-        mono || (VR::EyeFov::Valid(head.eye_fov[0]) && VR::EyeFov::Valid(head.eye_fov[1]));
-    if (existing && !fov) {
-        return existing->resources->view;
-    }
     const auto texel = instance.GetFoveationTexel();
-    const u32 layers = !mono && instance.IsFoveationLayered() ? 2 : 1;
+    const bool merge = !mono && cache.layer_check && Foveation::NeedsUnion(*cache.layer_check);
+    const u32 layers = !mono && instance.IsFoveationLayered() && !merge ? 2 : 1;
     const u32 nx = (width + texel.width - 1) / texel.width;
     const u32 ny = (height + texel.height - 1) / texel.height;
-    std::array<float, 2> cx{0.5f, 0.5f}, cy{0.5f, 0.5f};
-    if (fov && !mono)
-        EyeAxes(head, cx, cy); // the lens centres (vr_eye_axes.h)
-    if (layers == 1 && !mono) { // one map for both eyes: between the two axes
-        cx[0] = 0.5f * (cx[0] + cx[1]);
-        cy[0] = 0.5f * (cy[0] + cy[1]);
+    auto axes = mono ? EyeAxes{} : cache.axes.Current();
+    auto& cx = axes.x;
+    auto& cy = axes.y;
+    if (layers == 1 && !mono && !merge) { // hardware with one shared map
+        cx[0] = cx[1] = 0.5f * (cx[0] + cx[1]);
+        cy[0] = cy[1] = 0.5f * (cy[0] + cy[1]);
     }
     const size_t layer_bytes = size_t(nx) * ny;
     const VmaAllocator allocator = instance.GetAllocator();
@@ -1716,9 +1745,10 @@ vk::ImageView FoveationView(FoveationCache& cache, Scheduler& scheduler, const I
     const VkBufferCreateInfo buffer_ci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
                                        .size = layer_bytes * layers,
                                        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
+    const VmaAllocationCreateFlags access = merge ? VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT
+                                                  : VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
     const VmaAllocationCreateInfo buffer_alloc{
-        .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
-                 VMA_ALLOCATION_CREATE_MAPPED_BIT,
+        .flags = access | VMA_ALLOCATION_CREATE_MAPPED_BIT,
         .usage = VMA_MEMORY_USAGE_AUTO};
     VkBuffer buffer{};
     VmaAllocation buffer_allocation{};
@@ -1740,6 +1770,11 @@ vk::ImageView FoveationView(FoveationCache& cache, Scheduler& scheduler, const I
                                  instance.HasFoveation4x4(), float(100 - drop) / 100.0f))
             return failed();
     }
+    // A proven layer routing error: bind one layer and preserve both eyes' fine regions.
+    if (merge && !Foveation::WriteMap<true>({mapped, layer_bytes}, width, height,
+                                            texel.width, texel.height, cx[1], cy[1], zones,
+                                            instance.HasFoveation4x4(), float(100 - drop) / 100.0f))
+        return failed();
     if (vmaFlushAllocation(allocator, buffer_allocation, 0, VK_WHOLE_SIZE) != VK_SUCCESS) {
         return failed();
     }
@@ -1777,16 +1812,7 @@ vk::ImageView FoveationView(FoveationCache& cache, Scheduler& scheduler, const I
     };
     cmd.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1,
                                             .pImageMemoryBarriers = &barrier});
-    std::array<vk::BufferImageCopy, 2> regions{};
-    for (u32 layer = 0; layer < layers; ++layer) {
-        regions[layer] = vk::BufferImageCopy{
-            .bufferOffset = vk::DeviceSize(layer) * nx * ny,
-            .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, layer, 1},
-            .imageExtent = {nx, ny, 1},
-        };
-    }
-    cmd.copyBufferToImage(buffer, image, vk::ImageLayout::eTransferDstOptimal, layers,
-                          regions.data());
+    Foveation::UploadRateMap(cmd, buffer, image, nx, ny, layers == 2);
     barrier.srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
     barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
     barrier.dstStageMask = vk::PipelineStageFlagBits2::eFragmentShadingRateAttachmentKHR;
@@ -1800,12 +1826,15 @@ vk::ImageView FoveationView(FoveationCache& cache, Scheduler& scheduler, const I
              "{:.2f}, axes L ({:.3f}, {:.3f}) R ({:.3f}, {:.3f}), view at {}%{}",
              nx, ny, layers, width, height, mono ? "DIBR (mono) " : "", zones.inner, zones.outer,
              cx[0], cy[0], cx[1], cy[1], 100 - drop,
-             fov ? "" : " (image centre until the headset's angles are known)");
+             mono || revision ? "" : " (image centre until the headset's angles are known)");
+    // Capture only a successfully built, requested map. Normal cache hits do no work.
+    if (!prebuild)
+        cache.startup_note = FoveationCache::MapNote{axes, layers, mono};
     if (!existing && maps.size() == MaxFoveationMaps) {
         existing = &maps[cache.next_victim];
         cache.next_victim = (cache.next_victim + 1) % MaxFoveationMaps;
     }
-    FoveationMap entry{width, height, mono, zones, drop, fov, std::move(resources)};
+    FoveationMap entry{width, height, mono, zones, drop, revision, std::move(resources)};
     if (existing) {
         scheduler.DeferOperation([old = std::move(existing->resources)] {});
         *existing = std::move(entry);
@@ -1854,8 +1883,10 @@ void PrebuildFoveationSteps(FoveationCache& cache, Scheduler& scheduler, const I
     u32 missing = 0; // the first step without its map
     for (u32 level = 1; level <= 3 && missing == 0; ++level) {
         const u32 drop = 100 - std::max(100 - 10 * level, floor);
-        if (drop != 0 && !FindFoveationMap(cache, width, height, false, zones, drop)) {
-            missing = drop;
+        if (drop != 0) {
+            const auto* map = FindFoveationMap(cache, width, height, false, zones, drop);
+            if (!map || map->axes_revision != cache.axes.Revision())
+                missing = drop;
         }
     }
     if (missing != 0 && cache.maps.size() + PrebuildRoom < MaxFoveationMaps) {
@@ -1866,7 +1897,9 @@ void PrebuildFoveationSteps(FoveationCache& cache, Scheduler& scheduler, const I
             return;
         }
         last_build = now;
-        if (FoveationView(cache, scheduler, instance, recorder, width, height, false, zones, missing)) {
+        if (FoveationView(cache, scheduler, instance, recorder, width, height, false, zones, missing,
+                          true) &&
+            cache.retry_after == std::chrono::steady_clock::time_point{}) {
             return; // (the next step's at a later frame)
         }
         // (Out of memory: no retries from here.)
@@ -1876,6 +1909,71 @@ void PrebuildFoveationSteps(FoveationCache& cache, Scheduler& scheduler, const I
     }
 }
 } // namespace
+
+std::string Scheduler::TakeFoveationStartupNote() {
+    if (!foveation_cache || !foveation_cache->startup_note)
+        return {};
+    const auto note = *foveation_cache->startup_note;
+    const auto& axes = note.centres;
+    const auto check = foveation_cache->layer_check;
+    // Keep a pending report available for the next bounded startup sample. A correct
+    // result need not rebuild the map, so there may be no other opportunity to report it.
+    if (check != Foveation::LayerCheck::Pending)
+        foveation_cache->startup_note.reset();
+    const char* mode = note.mono ? "mono" :
+                       check && Foveation::NeedsUnion(*check) ? "union" :
+                       !axes.tracked ? "fallback" : note.layers == 1 ? "shared" : "per-eye";
+    return fmt::format(
+        " ffr_map={} ffr_layers={} ffr_view_axes=L({:.3f},{:.3f}) R({:.3f},{:.3f}) ffr_probe={}",
+        mode, note.layers, axes.x[0], axes.y[0], axes.x[1], axes.y[1],
+        check ? Foveation::CheckName(*check) : "skipped");
+}
+
+const EyeAxes& Scheduler::FoveationAxes() {
+    if (!foveation_cache)
+        foveation_cache = std::make_unique<FoveationCache>();
+    auto& cache = *foveation_cache;
+    if (!cache.sampled) {
+        cache.sampled = true;
+        if (cache.pending_check) [[unlikely]] {
+            const auto result = cache.pending_check->load(std::memory_order_acquire);
+            if (result != Foveation::LayerCheck::Pending) {
+                cache.pending_check.reset();
+                cache.layer_check = result;
+                if (Foveation::NeedsUnion(result)) {
+                    // Only the recording owner replaces maps. A late result must also
+                    // retire prebuilt DRS levels, even if the axes have never changed.
+                    if (!cache.maps.empty()) {
+                        DeferOperation([old = std::move(cache.maps)] {});
+                        cache.maps.clear();
+                    }
+                    cache.prebuilt.clear();
+                    cache.next_victim = 0;
+                    cache.retry_after = {};
+                    cache.startup_note.reset();
+                }
+            }
+        }
+        const u32 before = cache.axes.Revision();
+        // The draw packet already owns the camera used for this frame. Use its original
+        // angles: dynamic resolution has already expanded eye_fov and is applied by WriteMap.
+        if (const auto* camera = VR::DrawCameraOverride(); camera && camera->driven) {
+            cache.axes.Observe(camera->eye_located_fov, camera->eye_cant[0], camera->eye_cant[1],
+                               camera->reused_eye_geometry);
+        } else {
+            // No driven packet. Take the head lock once per frame, never per pass.
+            const auto head = VR::GetHead();
+            if (head.valid)
+                cache.axes.Observe(head.eye_fov, head.eye_pose[0].orientation,
+                                   head.eye_pose[1].orientation, head.reused_eye_geometry);
+            else
+                cache.axes.ClearCandidate();
+        }
+        if (before != cache.axes.Revision())
+            cache.prebuilt.clear();
+    }
+    return cache.axes.Current();
+}
 
 u32 Scheduler::FoveationDrop() const {
     return g_foveation_follows_drs ? foveation_drop : 0u;
@@ -1887,7 +1985,32 @@ void Scheduler::SetMonoFoveation(vk::Extent2D extent) {
     }
 }
 
-void Scheduler::BeginRendering(const RenderState& new_state) {
+namespace {
+// Dynamic rendering has no implicit dependency between instances. Keep color and depth
+// separate even when recording them together: color output needn't block early tests.
+void OrderUiStores(RecorderProxy cmd, PassMerge::UiDependency need) {
+    using Stage = vk::PipelineStageFlagBits2;
+    using Access = vk::AccessFlagBits2;
+    static constexpr vk::MemoryBarrier2 barriers[] = {
+        {.srcStageMask = Stage::eColorAttachmentOutput,
+         .srcAccessMask = Access::eColorAttachmentWrite,
+         .dstStageMask = Stage::eColorAttachmentOutput,
+         .dstAccessMask = Access::eColorAttachmentRead | Access::eColorAttachmentWrite},
+        // Also order early/late test reads before a later write (execution dependency).
+        {.srcStageMask = Stage::eEarlyFragmentTests | Stage::eLateFragmentTests,
+         .srcAccessMask = Access::eDepthStencilAttachmentWrite,
+         .dstStageMask = Stage::eEarlyFragmentTests | Stage::eLateFragmentTests,
+         .dstAccessMask = Access::eDepthStencilAttachmentRead | Access::eDepthStencilAttachmentWrite},
+    };
+    cmd.pipelineBarrier2(vk::DependencyInfo{
+        .dependencyFlags = vk::DependencyFlagBits::eByRegion,
+        .memoryBarrierCount = u32(need.color) + u32(need.depth),
+        .pMemoryBarriers = need.color ? &barriers[0] : &barriers[1],
+    });
+}
+} // namespace
+
+void Scheduler::BeginRendering(const RenderState& new_state, PassMerge::UiPass pass) {
     FastRender::BProfile::Scope b_profile{FastRender::BProfile::BeginRendering};
     if (is_rendering && render_state == new_state) {
         return;
@@ -1917,6 +2040,26 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
         probe_break_noted = true;
     }
     EndRenderingNow();
+    auto depth_store = vk::AttachmentStoreOp::eStore;
+    if (ui_stores.Active()) {
+        const auto& ds = new_state.depth_stencil_attachment;
+        const bool color =
+            new_state.num_color_attachments && new_state.color_attachments[0].image_view;
+        const bool depth = ds.image_view && (ds.has_depth || ds.has_stencil);
+        // Decide only at a real pass begin. Every continuation must keep the same layout
+        // and aspects, even when the draw changes stencil ops or uses fewer color targets.
+        const bool read_only =
+            depth && !ds.depth_clear && !ds.stencil_clear &&
+            (ds.image_layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
+             (ds.image_layout == vk::ImageLayout::eDepthReadOnlyOptimal && !ds.has_stencil));
+        const auto need = ui_stores.Begin(pass, color, depth, read_only);
+        if (need.skip_depth_store) {
+            depth_store = vk::AttachmentStoreOp::eNone;
+        }
+        if (need.color || need.depth) {
+            OrderUiStores(Commands(), need);
+        }
+    }
     if (pass_stats) [[unlikely]] {
         pass_stats->NoteBegin(new_state);
     }
@@ -1945,7 +2088,7 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
         .imageView = db.image_view,
         .imageLayout = db.image_layout,
         .loadOp = db.depth_clear ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad,
-        .storeOp = vk::AttachmentStoreOp::eStore,
+        .storeOp = depth_store,
         .clearValue =
             vk::ClearValue{.depthStencil = vk::ClearDepthStencilValue{.depth = std::bit_cast<float>(
                                                                           db.clear_value[0])}},
@@ -1954,7 +2097,7 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
         .imageView = db.image_view,
         .imageLayout = db.image_layout,
         .loadOp = db.stencil_clear ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad,
-        .storeOp = vk::AttachmentStoreOp::eStore,
+        .storeOp = depth_store,
         .clearValue = vk::ClearValue{.depthStencil =
                                          vk::ClearDepthStencilValue{.stencil = db.clear_value[1]}},
     };
@@ -2009,6 +2152,8 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
                                   render_state.height == foveation_eye.height;
         if (zones.on && !foveation_cache)
             foveation_cache = std::make_unique<FoveationCache>();
+        if (zones.on && stereo_pass && !foveation_cache->sampled)
+            (void)FoveationAxes();
         // (The pass about to begin asked for a wider full-rate zone: the lamp shadows' mask,
         // light_shadow.h MaskFoveaInner. Its own map, kept like the others.)
         if (zones.on && foveation_inner_floor > zones.inner) {
@@ -2079,6 +2224,8 @@ void Scheduler::NoteBarrierBreak(bool read_after_read) {
 
 void Scheduler::BlockFoveation(bool blocked) {
     foveation_blocked = blocked;
+    if (!blocked && foveation_cache) // VrEndFrame
+        foveation_cache->sampled = false;
     if (blocked && is_rendering && pass_foveated) {
         EndRendering();
     }
@@ -2281,23 +2428,37 @@ static const s64 g_pending_ops_budget_ns = [] {
 
 void Scheduler::PopPendingOperations(bool force_poll, bool all) {
     const bool limit = FastRender::On(FastRender::PendingPollLimit);
-    if (limit && !has_pending_ops.load(std::memory_order_acquire)) {
-        return;
-    }
-    std::unique_lock lk(pending_ops_mutex);
-    // Called on every draw: query the GPU's semaphore only when an operation waits on a tick not
-    // yet known to be done (the query is a driver call; the profile showed it on every draw).
-    if (pending_ops.empty()) {
-        return;
-    }
-    if (!master_semaphore.IsFree(pending_ops.front().gpu_tick)) {
-        // bbport amortizes this driver query across 32 draws/dispatches. Submissions
-        // still poll immediately, so sparse workloads do not defer cleanup indefinitely.
-        if (limit && !force_poll && (++pending_polls & 31) != 0) {
+    // The usual draw has nothing ready. Keep the 32-draw driver poll, but
+    // skip the mutex between polls. Submits still force a check. "all" lifts
+    // the callback budget after a wait, without polling unrelated later work.
+    if (limit) {
+        const u64 first = pending_tick.load(std::memory_order_acquire);
+        if (!first)
             return;
+        if (!force_poll) {
+            const u64 done = master_semaphore.KnownGpuTick();
+            if (first > done) {
+                // All submitted ticks are complete and the front belongs to
+                // the open command buffer. No driver query can advance it.
+                if (first == done + 1 && first == CurrentTick())
+                    return;
+                if ((pending_polls.fetch_add(1, std::memory_order_relaxed) & 31) != 31)
+                    return;
+            }
         }
-        pending_polls = 0;
+    }
+
+    // Only the locked queue decides what can run. Another consumer may have
+    // advanced it since the check above, or a callback may enqueue more work.
+    std::unique_lock lk(pending_ops_mutex);
+    if (pending_ops.empty())
+        return;
+    if (!master_semaphore.IsFree(pending_ops.front().gpu_tick)) {
+        if (force_poll || !limit)
+            pending_polls.store(0, std::memory_order_relaxed);
         master_semaphore.Refresh();
+        if (!master_semaphore.IsFree(pending_ops.front().gpu_tick))
+            return;
     }
     LockTrace::Phase phase{"deferred operations"}; // VR_LOCK_TRACE (in a submit's hold)
     const bool budgeted = !all && g_pending_ops_budget_ns > 0;
@@ -2312,8 +2473,8 @@ void Scheduler::PopPendingOperations(bool force_poll, bool all) {
             break;
         }
     }
-    // DeferOperation uses this same mutex: an enqueue cannot lose its publication.
-    has_pending_ops.store(!pending_ops.empty(), std::memory_order_release);
+    pending_tick.store(pending_ops.empty() ? 0 : pending_ops.front().gpu_tick,
+                       std::memory_order_release);
 }
 
 void Scheduler::AllocateWorkerCommandBuffers(u64 tick) {

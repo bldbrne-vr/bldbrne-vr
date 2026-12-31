@@ -240,7 +240,13 @@ bool VrDlssRuntime::Load() {
         return false;
     }
     if (S1Drs::enabled) {
-        S1Drs::dlss_region.store(reinterpret_cast<S1Drs::SetRegion>(ProviderModule::Symbol(module, "VrDlssSetInputReductionPercent")), std::memory_order_release);
+        // A bridge without it reads the view from the middle of its input, which smears turns
+        // (vr_dlss_focus.h DrsSpan): full resolution then.
+        const auto region = reinterpret_cast<S1Drs::SetRegion>(
+            ProviderModule::Symbol(module, "VrDlssSetCornerReductionPercent"));
+        if (!region)
+            LOG_WARNING(Render_Vulkan, "VR DLSS: this bridge is older than the game; no dynamic resolution");
+        S1Drs::dlss_region.store(region, std::memory_order_release);
     }
     api = candidate;
     session = std::make_unique<VrDlssSession>(api);

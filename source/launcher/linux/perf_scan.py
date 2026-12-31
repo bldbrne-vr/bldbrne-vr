@@ -5,6 +5,7 @@
 # LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR, offer your
 # changes under the same licence, and release any model trained on this file as it requires.
 """Measure native Linux rendering with an isolated save and the project's benchmark XR runtime."""
+from contextlib import contextmanager
 import hashlib
 import json
 import math
@@ -16,6 +17,8 @@ import stat
 import subprocess
 import tempfile
 import time
+
+CRASH_RECORDS = ("crash.txt", "gpu-crash.txt")
 
 
 def digest(path):
@@ -41,6 +44,38 @@ def copy_fixture(package, home, title):
         dest = home / "1000/savedata" / title / Path(*path.parts[3:])
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, dest)
+
+
+def preserve_scan_crashes(user, measured):
+    # The Linux report keeps one file per attempt in a shared directory.
+    logs = user / "log"
+    if user.is_symlink() or logs.is_symlink():
+        return
+    for name in CRASH_RECORDS:
+        source = logs / name
+        try:
+            if not stat.S_ISREG(source.lstat().st_mode):
+                continue
+        except FileNotFoundError:
+            continue
+        destination = measured.with_name(f"{measured.stem}-{name}")
+        with source.open("rb") as src, destination.open("xb") as dst:
+            shutil.copyfileobj(src, dst)
+
+
+@contextmanager
+def scan_workspace(report, measured, progress):
+    work = Path(tempfile.mkdtemp(dir=report))
+    try:
+        yield work
+    finally:
+        try:
+            preserve_scan_crashes(work / "user", measured)
+        except OSError as exc:
+            # Keep the originals. Report pruning skips folders with subdirectories.
+            progress(f"Could not copy Perf Scan crash records ({exc}). Kept files in {work}")
+        else:
+            shutil.rmtree(work)
 
 
 def check_headset(h):
@@ -79,7 +114,7 @@ def cpu(pid, size):
         return None
 
 
-def run(package, data, options, headset, prepare, cancelled, progress, thorough):
+def run(package, data, options, headset, prepare, cancelled, progress, thorough, *, reduced_effects=False):
     bench = package / "benchmark"
     if not (bench / "home").is_dir() or not (bench / "libbenchmark_xr.so").is_file():
         raise ValueError("The verified Linux benchmark runtime and save fixture are missing from this package.")
@@ -115,13 +150,17 @@ def run(package, data, options, headset, prepare, cancelled, progress, thorough)
     runs = []
     gpu_name = hardware["gpu"] or None
     query = dict(action="scan-result", runs=runs, headset=headset, hz=hz, hardware=hardware,
-                 thorough=thorough, ini=ini)
+                 thorough=thorough, ini=ini, reduced_effects=reduced_effects)
+    if reduced_effects:
+        progress("Testing with the game's original shadows, fog and lighting.")
     result = prepare(query)
     began=time.monotonic()
     limited=False
-    timeout = began + (1800 if thorough else 360)
+    timeout = began + result.get("budget_seconds", 1800 if thorough else 385)
     estimates = []
     while (c := result.get("next")) and not cancelled() and time.monotonic() < timeout:
+        if c.get("reduced_effects", False) is not reduced_effects:
+            raise ValueError("The benchmark helper did not confirm the requested graphics settings.")
         candidates[c["id"]] = c
         repeat = sum(run["id"] == c["id"] for run in runs)
         remaining = timeout - time.monotonic()
@@ -139,8 +178,8 @@ def run(package, data, options, headset, prepare, cancelled, progress, thorough)
         if shutil.disk_usage(report_root).free < 1<<30:
             raise ValueError("Perf Scan needs at least 1 GiB of free disk space.")
         progress(f"Measuring {c['label']} (attempt {repeat+1})")
-        with tempfile.TemporaryDirectory(dir=report) as work:
-            work = Path(work)
+        measured = report / f"{c['id']}-{repeat+1}.log"
+        with scan_workspace(report, measured, progress) as work:
             user = work / "user"
             user.mkdir()
             (user / "cache").symlink_to(cache.resolve(), target_is_directory=True)
@@ -150,7 +189,8 @@ def run(package, data, options, headset, prepare, cancelled, progress, thorough)
                                 dlc=signature["dlc"] or options.get("dlc", "")))
             scan = prepare(dict(action="scan-config", game=str(game), ini=ini, patch=plan["patch"],
                                 graphics=c["graphics"], native=c["native"], focus=c.get("focus",0),
-                                light_foveation=c["light_foveation"], hz=hz))
+                                light_foveation=c["light_foveation"],
+                                reduced_effects=reduced_effects, hz=hz))
             copy_fixture(bench, user / "home", scan["save_folder"])
             conf = json.loads(plan["config"])
             config_file=data/"user/config.json"
@@ -179,6 +219,8 @@ def run(package, data, options, headset, prepare, cancelled, progress, thorough)
                 MOCKXR_MAX_SWAPCHAIN=f"{headset['max_width']}x{headset['max_height']}",
                 VR_INI=str(user / "vr.ini"), VR_S1_DRS="0", VR_GPU_TIMING="1", VR_FRAME_TIMES="1",
                 VR_GPU_TIMING_WINDOW_S="5", VR_MELEE_LOG="1", VR_ANIM_LOG="1", VR_LATENCY_GPU="1")
+            if hardware.get("base_vr_lighting"):
+                env["VR_BASE_LIGHTING"] = "1"
             if hardware["vram"] > 0:
                 env["VR_CARD_GB"] = str(hardware["vram"] / (1 << 30))
             if os.environ.get("BBVR_RENDER_L3") == "1":
@@ -219,7 +261,6 @@ def run(package, data, options, headset, prepare, cancelled, progress, thorough)
                         break
                     time.sleep(1)
                 completed = bool(gameplay and proc.poll() is None and time.monotonic() >= gameplay+43)
-                measured = report / f"{c['id']}-{repeat+1}.log"
                 if not log.exists():
                     log = user / "log/shadps4.log"  # Preserve diagnostics for early exits.
                 if log.exists():
@@ -249,12 +290,11 @@ def run(package, data, options, headset, prepare, cancelled, progress, thorough)
             if not mock.exists() or b"ERROR" in mock.read_bytes():
                 completed = False
             runs.append(dict(id=c["id"], candidate=c, log=str(measured), cpu=samples, completed=completed))
-            if thorough:
-                # The shared selector budgets pairs using all attempts, including retries.
-                query["elapsed_seconds"] = time.monotonic() - began
-            else:
+            # Both searches reserve time for confirmation, including prior retries.
+            query["elapsed_seconds"] = time.monotonic() - began
+            if not thorough:
                 estimates.append(time.monotonic() - started)
-                query["screen"]=time.monotonic()-began+2.2*max(estimates[-2:])<175
+                query["estimated_run"] = max(estimates[-2:])
             result = prepare(query)
             # The long search expects the runner to confirm each result before
             # asking it to choose the next scale. Quick search schedules its own confirmation.
@@ -333,7 +373,11 @@ def prune_reports(root):
         try:
             _, _, rows = report_data(folder)
             names = {"hardware.json", "results.json", "summary.json"}
-            names.update(f"{r['id']}-{i}.log" for r in rows for i in range(1,5))
+            for row in rows:
+                for i in range(1, 5):
+                    attempt = f"{row['id']}-{i}"
+                    names.add(f"{attempt}.log")
+                    names.update(f"{attempt}-{name}" for name in CRASH_RECORDS)
             files = list(folder.iterdir())
             if all(f.name in names and f.is_file() and not f.is_symlink() for f in files):
                 for f in files: f.unlink()
@@ -378,6 +422,8 @@ def validated_choice(summary,hardware,results,kind):
                 and row.get("dlss_model") == choice.get("model") and row.get("upscale_focus") == choice.get("focus")
                 and type(choice.get("light_foveation", False)) is bool
                 and row.get("light_foveation", False) is choice.get("light_foveation", False)
+                and type(choice.get("reduced_effects", False)) is bool
+                and row.get("reduced_effects", False) is choice.get("reduced_effects", False)
                 and type(choice.get("native")) == bool and row.get("label") == choice.get("label")
                 and row.get("stereo") == ("native" if choice["native"] else "dibr")):
             return choice
@@ -385,7 +431,7 @@ def validated_choice(summary,hardware,results,kind):
 
 
 
-def same_setup(current, saved, prepare=None, light_foveation=False):
+def same_setup(current, saved, prepare=None, light_foveation=False, reduced_effects=False):
     if not isinstance(saved.get("headset"), dict):
         return False
     # XR runtimes can round the same nominal refresh rate differently.
@@ -404,4 +450,4 @@ def same_setup(current, saved, prepare=None, light_foveation=False):
     if prepare is None or not isinstance(measured, list) or not isinstance(picture, list):
         return False
     return prepare(dict(action="same-scan-picture", measured=measured, current=picture,
-                        light_foveation=light_foveation)) is True
+                        light_foveation=light_foveation, reduced_effects=reduced_effects)) is True

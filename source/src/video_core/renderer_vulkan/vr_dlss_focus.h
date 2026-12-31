@@ -109,24 +109,32 @@ inline Rect Plan(std::uint32_t in_w, std::uint32_t in_h, std::uint32_t out_w, st
 
 // Dynamic resolution (core/vr/s1_dynamic_resolution.h; the tester, 2026-11-22: "make dynamic
 // resolution work with upscaler's foveation"): under load the view is drawn into the middle
-// (100 - drop)% of each side of the render, about its centre, and DLSS reads only a sub-rectangle
-// of its input, which its bridge centres in the input it was made for, `size * drop / 200` pixels
-// in from each side (bbport_dlss_bridge.cpp Upscale). The rectangle's cut-out keeps its size and
-// its images: it is copied from `src` on instead of from the rectangle's start, so that the
-// bridge's sub-rectangle (`base`, `count` pixels) holds the rectangle's part of the view as it was
-// drawn (to within half a render pixel), and the pixels around it are the render's own
-// neighbours. One axis; drop 0 (or a span that does not fit): the rectangle itself, unchanged.
+// (100 - drop)% of each side of the render, about its centre, and the upscaler reads fewer pixels
+// than its input holds: `count` of them, from render pixel First() on, the rectangle's part of the
+// view as it was drawn (to within half a render pixel). They are copied into the corner of the
+// cut-out, which keeps its size and its images. The corner, never the middle: told to read a
+// rectangle that starts inside its input, DLSS (310, model K) lays its history down in the wrong
+// place whenever the head turns, and the picture smears (2026-12-28, detail in the middle of the
+// eye at 60 degrees a second, Quality at 90%: 0.087 from the middle, 0.165 from the corner, 0.169
+// at full scale). FSR reads from the corner only. The whole eye without focus: the same, with the
+// eye as its rectangle. One axis; drop 0 (or a span that does not fit): the rectangle itself.
 struct DrsSpan {
-    std::uint32_t src{};   // the cut-out's first render pixel (the crop's source origin)
-    std::uint32_t base{};  // the upscaler's sub-rectangle in the cut-out: its first pixel
-    std::uint32_t count{}; // and its pixels
+    std::uint32_t src{};   // where the rectangle's whole size would start, were the view its middle
+    std::uint32_t base{};  // that middle's first pixel in it
+    std::uint32_t count{}; // the view's pixels
+    std::uint32_t First() const { return src + base; }
+    // The fused whole-eye motion shader stores just the leading inset and
+    // reconstructs the count by removing that many pixels on both sides.
+    bool CenteredIn(std::uint32_t extent) const {
+        return src == 0 && count != 0 && 2ull * base + count == extent;
+    }
     bool operator==(const DrsSpan&) const = default;
 };
 inline DrsSpan Span(std::uint32_t render, std::uint32_t start, std::uint32_t size,
                     std::uint32_t drop) {
     if (drop == 0 || drop >= 100 || size == 0 || size > render || start > render - size)
         return {start, 0, size};
-    const std::uint32_t base = size * drop / 200; // the bridge's own integer inset
+    const std::uint32_t base = size * drop / 200; // the DLSS bridge takes the same off each side
     const std::uint32_t count = size - 2 * base;
     const double p = double(100 - drop) / 100.0;
     // Where the rectangle's first pixel was drawn, with the inset's rounding (its sub-rectangle is
@@ -151,6 +159,20 @@ struct DrsWindow {
 inline DrsWindow Window(std::uint32_t render_w, std::uint32_t render_h, const Rect& r,
                         std::uint32_t drop) {
     return {Span(render_w, r.in_x, r.in_w, drop), Span(render_h, r.in_y, r.in_h, drop)};
+}
+
+// A step of dynamic resolution on one axis, between the spans of two frames: the render pixel now that
+// lands where render pixel `then` landed in the output: now = scale * then + shift. The spans are
+// rounded to whole pixels on their own, so this, not the ratio of the two scales, is what the
+// upscaler and the TAA around it apply (up to 2.7 output pixels apart at 2880x3120, 2026-12-28).
+struct Step {
+    float scale{1.0f}, shift{};
+};
+inline Step Between(const DrsSpan& then, const DrsSpan& now) {
+    if (then.count == 0 || now.count == 0)
+        return {};
+    const double scale = double(now.count) / double(then.count);
+    return {float(scale), float(double(now.First()) - scale * double(then.First()))};
 }
 
 } // namespace Vulkan::DlssFocus

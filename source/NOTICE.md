@@ -18,8 +18,8 @@ from upstream commit `7fb1a530` ("Http2 fixes (#4908)").
   `SPDX-FileCopyrightText: 2026 BB-VR contributors`) are offered under the **General Purpose
   Training License 1.0** (GPTL 1.0, <https://gptl.ai>; `LICENSES/LicenseRef-GPTL-1.0.txt`), from
   the source published with version 0.9.82 on:
-  - the fork's own programs and their assets (the launcher with its theme, its scripts, the voice
-    tools and the weapon voice recordings: `launcher/`, `scripts/`, `assets/voice/`) are licensed
+  - the fork's own programs and their assets (the launcher with its theme, its scripts and the
+    weapon voice recordings: `launcher/`, `scripts/`, `assets/voice/`) are licensed
     under GPTL 1.0 alone;
   - the fork's own files and assets that are compiled into the emulator (`src/`, with
     `src/resources/vr/`) are licensed, at your option, under
@@ -43,7 +43,8 @@ from upstream commit `7fb1a530` ("Http2 fixes (#4908)").
   `lever_models.h`, `melee_moves.h`, `pouch_armor_fits.h`, `ragdoll_deaths.h`, `transform_clips.h`,
   `vr_page_art.h`, `weapon_mass_geometry.h`, `weapon_shape_moments.h`, `whip_moves.h`, and
   `src/video_core/renderer_vulkan/vr_body_table.h`, `vr_cape_table.h`, `vr_hands_table.h`,
-  `vr_pouch_table.h`). These
+  `vr_pouch_table.h`; `src/resources/vr/watch_sleeves.bin`: how wide each sleeve is round the
+  wrist). These
   tables are being replaced, one by one, with data read at runtime from the user's own copy of the
   game.
 
@@ -113,7 +114,7 @@ links. Of note:
 - **abseil-cpp** (`externals/abseil-cpp`, through protobuf, inherited from upstream): Copyright The
   Abseil Authors, Apache-2.0.
 
-Upstream's own third-party material (`scripts/ps4_names.txt`, `src/resources`, the fonts in
+Upstream's own third-party material (`src/resources`, the fonts in
 `src/imgui/renderer/fonts`) is described in
 `REUSE.toml` as upstream ships it.
 

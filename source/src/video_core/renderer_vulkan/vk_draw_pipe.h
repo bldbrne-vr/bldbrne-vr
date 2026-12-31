@@ -161,8 +161,12 @@ public:
     }
     // Consumer only, from a handler: run once before releasing the final queued packet.
     // Keep the callback inside that packet's ownership interval so Drain/Wait covers it too.
-    void BeforeIdle(void (*hook)(void*)) {
+    // `hold` (may be null): asked while the final packet is kept and nothing follows it yet;
+    // true: wait on for more work, which takes the hook along to the next final packet. Not
+    // waited on: a thread that waits for this worker, or its end. `first`: a new wait begins.
+    void BeforeIdle(void (*hook)(void*), bool (*hold)(void*, bool first) = nullptr) {
         before_idle = hook;
+        before_idle_hold = hold;
     }
 
 private:
@@ -274,7 +278,7 @@ private:
                 total.store(total.load(std::memory_order_relaxed) + handler_ticks,
                             std::memory_order_relaxed);
             }
-            if (before_idle && ring.IsLastPacket()) {
+            if (before_idle && ring.IsLastPacket() && !MoreCame(stop)) {
                 // Before publishing completion: a Drain transfers scheduler ownership to A.
                 const auto hook = std::exchange(before_idle, nullptr);
                 hook(default_context);
@@ -288,6 +292,20 @@ private:
         }
         if (!idle)
             CloseWindow(busy, check, clock_verify);
+    }
+    // Before the idle hook, the final packet still kept: whether more work came while `hold` said
+    // to wait for it.
+    bool MoreCame(const std::stop_token& stop) const {
+        for (bool first = true; before_idle_hold != nullptr && !ring.HasWaiter() &&
+                                !stop.stop_requested() && before_idle_hold(default_context, first);
+             first = false) {
+            for (u32 pauses = 0; pauses < 64; ++pauses) {
+                _mm_pause();
+                if (!ring.IsLastPacket())
+                    return true;
+            }
+        }
+        return !ring.IsLastPacket();
     }
     // FAST_CPU_IDLE_CLOCK_VERIFY's totals (stage B only).
     struct ClockCheck {
@@ -368,7 +386,8 @@ private:
     Handler default_handler;
     void* default_context;
     void (*const task_hook)(void*);
-    void (*before_idle)(void*){}; // consumer only
+    void (*before_idle)(void*){};            // consumer only
+    bool (*before_idle_hold)(void*, bool){}; // consumer only
     FastRender::ByteRing<> ring;
     std::atomic<u64> ready{0};
     std::atomic<bool> sleeping{false};

@@ -37,7 +37,7 @@ const char* BusyName(Busy b) {
 } // Anonymous namespace
 
 GunSettings& GetGunSettings() {
-    static GunSettings settings;
+    static constinit GunSettings settings;
     return settings;
 }
 
@@ -93,6 +93,14 @@ bool ParseGunSetting(const std::string& key, const std::string& value) {
         s.recoil_gain = std::clamp(f(), 0.0f, 1.5f);
     } else if (key == "gun_regen_pause") {
         s.regen_pause = Flag(value);
+    } else if (key == "gun_controller_aligned") {
+        s.controller_aligned = Flag(value);
+    } else if (key == "gun_angle_deg") {
+        const float deg = f();
+        if (!std::isfinite(deg)) {
+            throw std::invalid_argument{"gun angle must be a number of degrees"};
+        }
+        s.angle_deg.Store(std::clamp<float>(deg, -GunAngleMaxDeg, GunAngleMaxDeg));
     } else {
         return false;
     }
@@ -131,7 +139,12 @@ void WriteGunDefaults(std::ostream& out) {
         << "gun_haptics=" << (d.haptics ? 1 : 0) << "\n"
         << "gun_recoil_gain=" << d.recoil_gain << "\n"
         << "# no stamina regen just after a shot, as the game's own shot\n"
-        << "gun_regen_pause=" << (d.regen_pause ? 1 : 0) << "\n";
+        << "gun_regen_pause=" << (d.regen_pause ? 1 : 0) << "\n"
+        << "# Align each gun to the OpenXR pointing direction before applying Gun angle.\n"
+        << "gun_controller_aligned=" << (d.controller_aligned ? 1 : 0) << "\n"
+        << "# Gun angle in degrees (-45 to 45). Negative lowers the barrel, positive raises it.\n"
+        << "# 0 keeps your selected gun alignment. Adjust live under VR Settings > Controls.\n"
+        << "gun_angle_deg=" << d.angle_deg.Load() << "\n";
 }
 
 std::string GunSettingsText() {
@@ -139,11 +152,13 @@ std::string GunSettingsText() {
     return fmt::format("gun_aim={} gun_fire={} gun_assist={:.2f} gun_assist_deg={:.1f} "
                        "gun_assist_unlocked={} gun_origin={} gun_busy={} gun_buffer_ms={:.0f} "
                        "gun_rate_scale={:.2f} gun_recoil_visual={:.2f} gun_haptics={} "
-                       "gun_recoil_gain={:.2f} gun_regen_pause={} gun_wrist_reload={}",
+                       "gun_recoil_gain={:.2f} gun_regen_pause={} gun_wrist_reload={} "
+                       "gun_controller_aligned={} gun_angle_deg={:g}",
                        s.aim ? 1 : 0, s.fire_direct ? "direct" : "vanilla", s.assist, s.assist_deg,
                        s.assist_unlocked ? 1 : 0, s.origin_barrel ? "barrel" : "palm",
                        BusyName(s.busy), s.buffer_ms, s.rate_scale, s.recoil_visual,
-                       s.haptics ? 1 : 0, s.recoil_gain, s.regen_pause ? 1 : 0, s.wrist_reload ? 1 : 0);
+                       s.haptics ? 1 : 0, s.recoil_gain, s.regen_pause ? 1 : 0, s.wrist_reload ? 1 : 0,
+                       s.controller_aligned ? 1 : 0, s.angle_deg.Load());
 }
 
 } // namespace VR::Gun

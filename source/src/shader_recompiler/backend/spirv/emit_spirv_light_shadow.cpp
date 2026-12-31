@@ -839,7 +839,9 @@ Id EdgesPtr(EmitContext& ctx, u32 handle, Id index) {
 }
 
 // The old march (below), its step rule and the other eye (light_shadow.h SceneMaps::MarchMode).
-Id March(EmitContext& ctx, Id l, Id dist, Id end, Id count, Id delta, bool adaptive);
+enum class MarchSource { Scene, Carried };
+Id March(EmitContext& ctx, Id l, Id dist, Id end, Id count, Id delta = Id{}, bool adaptive = false,
+         MarchSource source = MarchSource::Scene);
 Id MarchSteps(EmitContext& ctx, Id l, Id w, Id here, float share, Id coarse = Id{}, Id boost = Id{});
 void SetupOtherEye(EmitContext& ctx);
 
@@ -1296,6 +1298,12 @@ void SceneMaskWrite(EmitContext& ctx) {
                                               ctx.ConstF32(Tune::FacingCull)));
                     tr_go = ctx.OpLogicalAnd(b1, ctx.OpLogicalAnd(b1, trace_ok, facing),
                                              ctx.OpFOrdGreaterThan(b1, m_end, ctx.ConstF32(Tune::StartM)));
+                    // The mask takes the minimum of the march and body/caster visibility.
+                    // Only exact zero is final. Soft edges still need the full march.
+                    if (Body::Enabled() || casters != ~0u) {
+                        const Id unblocked = ctx.OpFUnordNotEqual(b1, others, ctx.ConstF32(0.0f));
+                        tr_go = ctx.OpLogicalAnd(b1, tr_go, unblocked);
+                    }
                 }
                 if (Scene::EarlyOut() && !confirm && !march) {
                     // (Tests: not where it is already dark below the mask's half step.)
@@ -2638,7 +2646,10 @@ void GridSetup(EmitContext& ctx, bool upkeep) {
 // The march from P towards light (view space) `l`, `dist` away, over [StartM, end]. `delta`:
 // this eye's view to the other eye's (light_shadow.h CrossEye; invalid: this eye only).
 // `adaptive` (the mask, light_shadow.h SceneMaps::MarchSmart): the smart steps.
-Id March(EmitContext& ctx, Id l, Id dist, Id end, Id count, Id delta = Id{}, bool adaptive = false) {
+// Only carried lights taper blocker thickness near the source. This is a shader generation
+// parameter, so scene lights emit no extra instructions.
+Id March(EmitContext& ctx, Id l, Id dist, Id end, Id count, Id delta, bool adaptive,
+         MarchSource source) {
     const auto& s = ctx.vr_light_shadow;
     const auto& info = ctx.info.vr_light_shadow;
     const auto mul = [&](Id a, Id b) { return ctx.OpFMul(ctx.F32[1], a, b); };
@@ -2727,6 +2738,18 @@ Id March(EmitContext& ctx, Id l, Id dist, Id end, Id count, Id delta = Id{}, boo
         const char* const env = std::getenv("VR_LIGHT_THICK_PER");
         return env != nullptr ? std::clamp(float(std::atof(env)), 0.0f, 1.0f) : Tune::ThickPerM;
     }();
+    Id thickness_limit{}, thickness_slope{};
+    if (source == MarchSource::Carried) {
+        namespace Fog = Shader::Optimization::FogLight;
+        // A ray to the tip of a long blade can travel far but change very little in depth.
+        // Use the ray's depth component, bounded so side-on rays still see nearby blockers.
+        const Id slope = ctx.OpFClamp(ctx.F32[1], ctx.OpFAbs(ctx.F32[1], dz),
+                                      ctx.ConstF32(Fog::CarriedTaperMin), ctx.ConstF32(Fog::CarriedTaperMax));
+        // Even a surface touching the light samples at StartM. Keep its fade band positive.
+        const Id distance = ctx.OpFMax(ctx.F32[1], dist, ctx.ConstF32(Tune::StartM + Tune::ClearM));
+        thickness_limit = mul(distance, slope);
+        thickness_slope = ctx.OpFNegate(ctx.F32[1], slope);
+    }
     const bool grid_look = Sirit::ValidId(s.grid_on) && Tune::Grid::LookOn();
     Id voxel{}, rise_per_m{}, grid_w0{}, grid_wd{};
     if (grid_look) {
@@ -2943,9 +2966,13 @@ Id March(EmitContext& ctx, Id l, Id dist, Id end, Id count, Id delta = Id{}, boo
                                           qz_safe);
         const Id gap_p = mul(q_p, ctx.OpFSub(ctx.F32[1], ctx.ConstF32(1.0f), ratio));
         // (`thin`: the pyramid's dense reads, light_shadow.h SceneMaps::PyramidThick.)
-        const Id thick = thin ? add(ctx.ConstF32(Tune::SceneMaps::PyramidThickM()),
-                                    mul(t_at, ctx.ConstF32(Tune::SceneMaps::PyramidThickPerM)))
-                              : add(thick_base, mul(t_at, ctx.ConstF32(thick_per)));
+        Id thick = thin ? add(ctx.ConstF32(Tune::SceneMaps::PyramidThickM()),
+                              mul(t_at, ctx.ConstF32(Tune::SceneMaps::PyramidThickPerM)))
+                        : add(thick_base, mul(t_at, ctx.ConstF32(thick_per)));
+        if (source == MarchSource::Carried) {
+            const Id limit = ctx.OpFma(ctx.F32[1], t_at, thickness_slope, thickness_limit);
+            thick = ctx.OpFMin(ctx.F32[1], thick, limit);
+        }
         // A hit from the bias (BiasM, growing BiasPerM a metre along the ray and BiasPerEyeM a
         // metre of the pixel's distance) to twice it.
         const Id bias_p = bias_at(t_at);
@@ -4628,23 +4655,76 @@ Id PositionAt(EmitContext& ctx, Id uv) {
 // edge on half the edge pixels).
 Id SurfaceNormal(EmitContext& ctx, Id ndc, Id dir, Id pixel, Id* footprint) {
     const auto& s = ctx.vr_light_shadow;
-    const Id here = ctx.OpFAdd(ctx.F32[2], ctx.OpFMul(ctx.F32[2], s.a, ndc), s.b);
+    Id here = ctx.OpFAdd(ctx.F32[2], ctx.OpFMul(ctx.F32[2], s.a, ndc), s.b);
     const Id far_p = ctx.OpLength(ctx.F32[1], s.p);
-    const auto step = [&](Id offset) {
-        const Id ahead = PositionAt(ctx, ctx.OpFAdd(ctx.F32[2], here, offset));
-        const Id behind = PositionAt(ctx, ctx.OpFSub(ctx.F32[2], here, offset));
-        const Id gap_ahead = ctx.OpFAbs(ctx.F32[1], ctx.OpFSub(ctx.F32[1], ctx.OpLength(ctx.F32[1], ahead), far_p));
-        const Id gap_behind = ctx.OpFAbs(ctx.F32[1], ctx.OpFSub(ctx.F32[1], ctx.OpLength(ctx.F32[1], behind), far_p));
-        return ctx.OpSelect(ctx.F32[3], ctx.OpFOrdLessThan(ctx.U1[1], gap_ahead, gap_behind),
-                            ctx.OpFSub(ctx.F32[3], ahead, s.p), ctx.OpFSub(ctx.F32[3], s.p, behind));
-    };
+    // Shaded in blocks (the foveation's outer zones) the pixel's centre lies where texels meet: its
+    // own depth and each neighbour's may be the texel's before or behind, by rounding, and level
+    // ground tilts in the rows where that changes: a dark line. There the four neighbours are read
+    // a quarter of a texel before, all of them as the pixel's own mostly falls, and where they lie
+    // in one plane (both pairs have the same middle) the steps are half of theirs, which needs no
+    // depth of the pixel's own.
+    Id blocks{};
     if (!Sirit::ValidId(pixel)) {
         pixel = s.pixel;
+        const auto window = [&](u32 axis) {
+            return ctx.OpLoad(ctx.F32[1],
+                              ctx.OpAccessChain(ctx.input_f32, ctx.frag_coord, ctx.ConstU32(axis)));
+        };
+        const Id size = ctx.OpFMax(
+            ctx.F32[2], ctx.ConstF32(1.0f, 1.0f),
+            ctx.OpFAbs(ctx.F32[2], ctx.OpCompositeConstruct(
+                                       ctx.F32[2], std::array{ctx.OpDPdx(ctx.F32[1], window(0)),
+                                                              ctx.OpDPdy(ctx.F32[1], window(1))})));
+        const Id wide = ctx.OpFOrdGreaterThan(ctx.U1[2], size, ctx.ConstF32(1.5f, 1.5f));
+        blocks = ctx.OpAny(ctx.U1[1], wide);
+        const Id quarter = ctx.OpFDiv(
+            ctx.F32[2], ctx.OpVectorTimesScalar(ctx.F32[2], pixel, ctx.ConstF32(0.25f)), size);
+        here = ctx.OpFSub(ctx.F32[2], here,
+                          ctx.OpSelect(ctx.F32[2], wide, quarter, ctx.ConstF32(0.0f, 0.0f)));
     }
+    struct Pair {
+        Id ahead, behind, far_ahead, far_behind;
+    };
+    const auto pair = [&](Id offset) {
+        Pair p{PositionAt(ctx, ctx.OpFAdd(ctx.F32[2], here, offset)),
+               PositionAt(ctx, ctx.OpFSub(ctx.F32[2], here, offset))};
+        p.far_ahead = ctx.OpLength(ctx.F32[1], p.ahead);
+        p.far_behind = ctx.OpLength(ctx.F32[1], p.behind);
+        return p;
+    };
+    const auto step = [&](const Pair& p) {
+        const Id gap_ahead = ctx.OpFAbs(ctx.F32[1], ctx.OpFSub(ctx.F32[1], p.far_ahead, far_p));
+        const Id gap_behind = ctx.OpFAbs(ctx.F32[1], ctx.OpFSub(ctx.F32[1], p.far_behind, far_p));
+        return ctx.OpSelect(ctx.F32[3], ctx.OpFOrdLessThan(ctx.U1[1], gap_ahead, gap_behind),
+                            ctx.OpFSub(ctx.F32[3], p.ahead, s.p), ctx.OpFSub(ctx.F32[3], s.p, p.behind));
+    };
     const Id px = ctx.OpCompositeExtract(ctx.F32[1], pixel, 0u);
     const Id py = ctx.OpCompositeExtract(ctx.F32[1], pixel, 1u);
-    const Id ex = step(ctx.OpCompositeConstruct(ctx.F32[2], std::array{px, ctx.ConstF32(0.0f)}));
-    const Id ey = step(ctx.OpCompositeConstruct(ctx.F32[2], std::array{ctx.ConstF32(0.0f), py}));
+    const Pair across = pair(ctx.OpCompositeConstruct(ctx.F32[2], std::array{px, ctx.ConstF32(0.0f)}));
+    const Pair down = pair(ctx.OpCompositeConstruct(ctx.F32[2], std::array{ctx.ConstF32(0.0f), py}));
+    Id ex = step(across), ey = step(down);
+    if (Sirit::ValidId(blocks)) {
+        const auto apart = [&](const Pair& p) {
+            return ctx.OpFAbs(ctx.F32[1], ctx.OpFSub(ctx.F32[1], p.far_ahead, p.far_behind));
+        };
+        const auto both = [&](const Pair& p) {
+            return ctx.OpFAdd(ctx.F32[1], p.far_ahead, p.far_behind);
+        };
+        const Id bent = ctx.OpFAbs(ctx.F32[1], ctx.OpFSub(ctx.F32[1], both(across), both(down)));
+        const Id slope = ctx.OpFAdd(ctx.F32[1], ctx.OpFAdd(ctx.F32[1], apart(across), apart(down)),
+                                    ctx.OpFMul(ctx.F32[1], far_p, ctx.ConstF32(1e-3f)));
+        const Id level = ctx.OpLogicalAnd(
+            ctx.U1[1], blocks,
+            ctx.OpFOrdLessThan(ctx.U1[1], bent, ctx.OpFMul(ctx.F32[1], slope, ctx.ConstF32(0.25f))));
+        const auto halves = [&](const Pair& p, Id otherwise) {
+            return ctx.OpSelect(ctx.F32[3], level,
+                                ctx.OpVectorTimesScalar(ctx.F32[3], ctx.OpFSub(ctx.F32[3], p.ahead, p.behind),
+                                                        ctx.ConstF32(0.5f)),
+                                otherwise);
+        };
+        ex = halves(across, ex);
+        ey = halves(down, ey);
+    }
     if (footprint) {
         *footprint = ctx.OpFMax(ctx.F32[1], ctx.ConstF32(1e-5f),
             ctx.OpFMax(ctx.F32[1], ctx.OpLength(ctx.F32[1], ex), ctx.OpLength(ctx.F32[1], ey)));
@@ -5037,64 +5117,150 @@ Id VrFogLightParts(EmitContext& ctx, Id ndc, Id uv, Id depth, bool air_part, boo
         fill = ctx.OpVectorTimesScalar(
             ctx.F32[3], ctx.OpFMul(ctx.F32[3], surface, ctx.OpLoad(ctx.F32[3], fill_sum)), fill_strength);
     }
-    // The shared surface light uses its colour, falloff and surface normal. Gun and torch also
-    // use the shadow march; the atmospheric Tonitrus light uses full visibility.
+    // The carried lights (fog_light.h CarriedLights): a gun's flash, the raised torch, the Holy
+    // Moonlight Sword and the flamethrowers' streams light this surface, one after the other until
+    // the first empty place. A negative core selects unshadowed lighting (e.g. Tonitrus). Of those
+    // that cast shadows, a pixel looks up one: with several, each as often as its share of their
+    // light here, which the upscaler averages (one march a pixel however many there are, and none
+    // of its registers in the loop: that alone cost 0.016 ms with nobody carrying a light).
     Id muzzle = ctx.ConstF32(0.0f, 0.0f, 0.0f);
     if (surface_part) {
+        const Id zero = ctx.ConstF32(0.0f), zero3 = ctx.ConstF32(0.0f, 0.0f, 0.0f);
+        const Id mz_plain = Private(ctx, ctx.F32[3]), mz_cast = Private(ctx, ctx.F32[3]);
+        const Id mz_at = Private(ctx, ctx.F32[3]), mz_core = Private(ctx, ctx.F32[1]);
+        const Id mz_sum = Private(ctx, ctx.F32[1]), mz_turn = Private(ctx, ctx.F32[1]);
+        const Id mz_index = Private(ctx, ctx.U32[1]), mz_all = Private(ctx, ctx.F32[3]);
+        ctx.OpStore(mz_all, zero3);
+        // (Mostly nobody carries one: the first place is empty.)
+        const Id some = ctx.OpLabel(), none = ctx.OpLabel();
+        const Id any = ctx.OpFUnordNotEqual(
+            ctx.U1[1],
+            ctx.OpBitcast(ctx.F32[1], FogRead(ctx, fog, ctx.ConstU32(FogTune::MuzzleDword + 7))), zero);
+        ctx.OpSelectionMerge(none, spv::SelectionControlMask::MaskNone);
+        ctx.OpBranchConditional(any, some, none);
+        ctx.AddLabel(some);
+        ctx.OpStore(mz_plain, zero3);
+        ctx.OpStore(mz_cast, zero3);
+        ctx.OpStore(mz_at, zero3);
+        ctx.OpStore(mz_core, zero);
+        ctx.OpStore(mz_sum, zero);
+        ctx.OpStore(mz_turn, ctx.OpFract(ctx.F32[1], mul(s.seed, ctx.ConstF32(17.0f))));
+        ctx.OpStore(mz_index, ctx.u32_zero_value);
+        const Id mz_header = ctx.OpLabel(), mz_body = ctx.OpLabel(), mz_cont = ctx.OpLabel(),
+                 mz_merge = ctx.OpLabel();
+        ctx.OpBranch(mz_header);
+        ctx.AddLabel(mz_header);
+        const Id which = ctx.OpLoad(ctx.U32[1], mz_index);
+        const Id mz_base = ctx.OpIAdd(
+            ctx.U32[1], ctx.ConstU32(FogTune::MuzzleDword),
+            ctx.OpIMul(ctx.U32[1],
+                       ctx.OpUMin(ctx.U32[1], which, ctx.ConstU32(FogTune::CarriedLights - 1u)),
+                       ctx.ConstU32(FogTune::CarriedDwords)));
         const auto mzf = [&](u32 k) {
-            return ctx.OpBitcast(ctx.F32[1], FogRead(ctx, fog, ctx.ConstU32(FogTune::MuzzleDword + k)));
+            return ctx.OpBitcast(ctx.F32[1],
+                                 FogRead(ctx, fog, ctx.OpIAdd(ctx.U32[1], mz_base, ctx.ConstU32(k))));
         };
-        const Id mz_var = Private(ctx, ctx.F32[3]);
-        ctx.OpStore(mz_var, ctx.ConstF32(0.0f, 0.0f, 0.0f));
         const Id signed_core = mzf(7);
         const Id core = ctx.OpFAbs(ctx.F32[1], signed_core);
-        // With shadowed air disabled, only the unshadowed Tonitrus owns a visible slot.
-        const Id shines = air_shadows ? ctx.OpFOrdGreaterThan(ctx.U1[1], core, ctx.ConstF32(0.5f))
-                                      : ctx.OpFOrdLessThan(ctx.U1[1], signed_core, ctx.ConstF32(-0.5f));
-        const Id lit_label = ctx.OpLabel(), lit_done = ctx.OpLabel();
-        ctx.OpSelectionMerge(lit_done, spv::SelectionControlMask::MaskNone);
-        ctx.OpBranchConditional(shines, lit_label, lit_done);
-        ctx.AddLabel(lit_label);
+        const Id there =
+            ctx.OpLogicalAnd(ctx.U1[1],
+                             ctx.OpULessThan(ctx.U1[1], which, ctx.ConstU32(FogTune::CarriedLights)),
+                             ctx.OpFOrdGreaterThan(ctx.U1[1], core, ctx.ConstF32(0.5f)));
+        ctx.OpLoopMerge(mz_merge, mz_cont, spv::LoopControlMask::MaskNone);
+        ctx.OpBranchConditional(there, mz_body, mz_merge);
+        ctx.AddLabel(mz_body);
         {
             const Id l = ctx.OpCompositeConstruct(ctx.F32[3], std::array{sub(mzf(0), shift), mzf(1), mzf(2)});
             const Id to_light = ctx.OpFSub(ctx.F32[3], l, s.p);
             const Id d2 = ctx.OpFMax(ctx.F32[1], ctx.OpDot(ctx.F32[1], to_light, to_light), ctx.ConstF32(1e-6f));
-            const Id dist = ctx.OpSqrt(ctx.F32[1], d2);
-            const Id ndl = ctx.OpFMax(ctx.F32[1],
-                                      ctx.OpFDiv(ctx.F32[1], ctx.OpDot(ctx.F32[1], normal, to_light), dist),
-                                      ctx.ConstF32(0.0f));
+            // (A negative reach: a light close to a body, whose polygons a plain cosine shows one by
+            // one, as the depth has no smooth normals; it wraps round them instead.)
+            const Id reach = mzf(3);
+            const Id facing = mul(ctx.OpDot(ctx.F32[1], normal, to_light), ctx.OpInverseSqrt(ctx.F32[1], d2));
+            const Id wraps = ctx.OpFOrdLessThan(ctx.U1[1], reach, zero);
+            const Id ndl = ctx.OpFMax(
+                ctx.F32[1],
+                ctx.OpSelect(ctx.F32[1], wraps,
+                             mul(add(facing, ctx.ConstF32(FogTune::WrapShare)),
+                                 ctx.ConstF32(1.0f / (1.0f + FogTune::WrapShare))),
+                             facing),
+                zero);
             const Id falloff = ctx.OpFMax(
                 ctx.F32[1],
                 sub(ctx.OpFDiv(ctx.F32[1], ctx.ConstF32(1.0f), add(d2, FiniteClamp(ctx, core, 0.5f, 50.0f))),
-                    FiniteClamp(ctx, mzf(3), 0.0f, 100.0f)),
-                ctx.ConstF32(0.0f));
-            Id vis = ctx.ConstF32(1.0f);
-            if (air_shadows) {
-                // The slot is uniform across the draw. Only a gun flash or raised torch traces.
-                const Id visibility = Private(ctx, ctx.F32[1]);
-                ctx.OpStore(visibility, vis);
-                const Id trace = ctx.OpLabel(), done = ctx.OpLabel();
-                const Id casts = ctx.OpFOrdGreaterThan(ctx.U1[1], signed_core, ctx.ConstF32(0.0f));
-                ctx.OpSelectionMerge(done, spv::SelectionControlMask::MaskNone);
-                ctx.OpBranchConditional(casts, trace, done);
-                ctx.AddLabel(trace);
-                const Id end = ctx.OpFClamp(ctx.F32[1], sub(dist, ctx.ConstF32(Tune::ClearM)),
-                                            ctx.ConstF32(Tune::StartM), ctx.ConstF32(Tune::MaxM));
-                ctx.OpStore(visibility, March(ctx, l, dist, end, ctx.ConstU32(FogTune::MuzzleSteps)));
-                ctx.OpBranch(done);
-                ctx.AddLabel(done);
-                vis = ctx.OpLoad(ctx.F32[1], visibility);
-            }
+                    FiniteClamp(ctx, ctx.OpFAbs(ctx.F32[1], reach), 0.0f, 100.0f)),
+                zero);
             const Id colour = FiniteClamp(
                 ctx, ctx.OpCompositeConstruct(ctx.F32[3], std::array{mzf(4), mzf(5), mzf(6)}), 0.0f,
                 64.0f, 3);
-            const Id light = ctx.OpVectorTimesScalar(ctx.F32[3], ctx.OpFMul(ctx.F32[3], surface, colour),
-                                                     mul(mul(ndl, falloff), vis));
-            ctx.OpStore(mz_var, FiniteClamp(ctx, light, 0.0f, FogTune::MaxAir, 3));
-            ctx.OpBranch(lit_done);
+            const Id casts = ctx.OpFOrdGreaterThan(ctx.U1[1], signed_core, zero);
+            // With shadowed air disabled, only unshadowed lights use this slot.
+            const Id shines = air_shadows ? ctx.OpFMul(ctx.F32[1], ndl, falloff)
+                                          : ctx.OpSelect(ctx.F32[1], casts, zero, mul(ndl, falloff));
+            const Id light = FiniteClamp(ctx, ctx.OpVectorTimesScalar(ctx.F32[3], colour, shines), 0.0f,
+                                         1024.0f, 3);
+            ctx.OpStore(mz_plain, ctx.OpFAdd(ctx.F32[3], ctx.OpLoad(ctx.F32[3], mz_plain),
+                                             ctx.OpSelect(ctx.F32[3], casts, zero3, light)));
+            if (air_shadows) {
+                ctx.OpStore(mz_cast, ctx.OpFAdd(ctx.F32[3], ctx.OpLoad(ctx.F32[3], mz_cast),
+                                                ctx.OpSelect(ctx.F32[3], casts, light, zero3)));
+                // (One number a pixel, spread again after each choice.)
+                const Id share = ctx.OpSelect(
+                    ctx.F32[1], casts, ctx.OpDot(ctx.F32[1], light, ctx.ConstF32(1.0f, 1.0f, 1.0f)), zero);
+                const Id total = add(ctx.OpLoad(ctx.F32[1], mz_sum), share);
+                const Id odds = ctx.OpFDiv(ctx.F32[1], share,
+                                           ctx.OpFMax(ctx.F32[1], total, ctx.ConstF32(1e-9f)));
+                const Id turn = ctx.OpLoad(ctx.F32[1], mz_turn);
+                const Id takes = ctx.OpFOrdLessThan(ctx.U1[1], turn, odds);
+                ctx.OpStore(mz_sum, total);
+                ctx.OpStore(mz_turn,
+                            ctx.OpSelect(ctx.F32[1], takes, ctx.OpFDiv(ctx.F32[1], turn, ctx.OpFMax(ctx.F32[1], odds, ctx.ConstF32(1e-9f))),
+                                         ctx.OpFDiv(ctx.F32[1], sub(turn, odds),
+                                                    ctx.OpFMax(ctx.F32[1], sub(ctx.ConstF32(1.0f), odds),
+                                                               ctx.ConstF32(1e-6f)))));
+                ctx.OpStore(mz_at, ctx.OpSelect(ctx.F32[3], takes, l, ctx.OpLoad(ctx.F32[3], mz_at)));
+                ctx.OpStore(mz_core, ctx.OpSelect(ctx.F32[1], takes, core, ctx.OpLoad(ctx.F32[1], mz_core)));
+            }
         }
-        ctx.AddLabel(lit_done);
-        muzzle = ctx.OpLoad(ctx.F32[3], mz_var);
+        ctx.OpStore(mz_index, ctx.OpIAdd(ctx.U32[1], which, ctx.ConstU32(1u)));
+        ctx.OpBranch(mz_cont);
+        ctx.AddLabel(mz_cont);
+        ctx.OpBranch(mz_header);
+        ctx.AddLabel(mz_merge);
+        Id lit = ctx.OpLoad(ctx.F32[3], mz_plain);
+        if (air_shadows) {
+            // (No shadow can change a zero contribution, even inside the radius.)
+            const Id visibility = Private(ctx, ctx.F32[1]);
+            ctx.OpStore(visibility, ctx.ConstF32(1.0f));
+            const Id trace = ctx.OpLabel(), done = ctx.OpLabel();
+            const Id needs_shadow =
+                ctx.OpFOrdGreaterThan(ctx.U1[1], ctx.OpLoad(ctx.F32[1], mz_sum), zero);
+            ctx.OpSelectionMerge(done, spv::SelectionControlMask::MaskNone);
+            ctx.OpBranchConditional(needs_shadow, trace, done);
+            ctx.AddLabel(trace);
+            const Id l = ctx.OpLoad(ctx.F32[3], mz_at);
+            const Id dist = ctx.OpFMax(ctx.F32[1],
+                                       ctx.OpLength(ctx.F32[1], ctx.OpFSub(ctx.F32[3], l, s.p)),
+                                       ctx.ConstF32(1e-3f));
+            const Id clear = ctx.OpSelect(
+                ctx.F32[1],
+                ctx.OpFOrdLessThan(ctx.U1[1], ctx.OpLoad(ctx.F32[1], mz_core), ctx.ConstF32(FogTune::BladeCoreM2)),
+                ctx.ConstF32(FogTune::BladeClearM), ctx.ConstF32(Tune::ClearM));
+            const Id end = ctx.OpFClamp(ctx.F32[1], sub(dist, clear),
+                                        ctx.ConstF32(Tune::StartM), ctx.ConstF32(Tune::MaxM));
+            ctx.OpStore(visibility, March(ctx, l, dist, end, ctx.ConstU32(FogTune::MuzzleSteps), Id{},
+                                          false, MarchSource::Carried));
+            ctx.OpBranch(done);
+            ctx.AddLabel(done);
+            lit = ctx.OpFAdd(ctx.F32[3], lit,
+                             ctx.OpVectorTimesScalar(ctx.F32[3], ctx.OpLoad(ctx.F32[3], mz_cast),
+                                                     ctx.OpLoad(ctx.F32[1], visibility)));
+        }
+        ctx.OpStore(mz_all, FiniteClamp(ctx, ctx.OpFMul(ctx.F32[3], surface, lit), 0.0f,
+                                        FogTune::MaxAir, 3));
+        ctx.OpBranch(none);
+        ctx.AddLabel(none);
+        muzzle = ctx.OpLoad(ctx.F32[3], mz_all);
     }
     const Id air = FiniteClamp(
         ctx,

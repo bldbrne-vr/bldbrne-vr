@@ -17,6 +17,7 @@
 #include <optional>
 #include <mutex>
 #include <source_location>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <queue>
@@ -25,6 +26,7 @@
 #include "video_core/amdgpu/regs_color.h"
 #include "video_core/amdgpu/regs_primitive.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
+#include "video_core/renderer_vulkan/vk_pass_merge.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 #include "video_core/renderer_vulkan/vk_recorder.h"
 #include "video_core/renderer_vulkan/vk_signal_policy.h"
@@ -37,6 +39,7 @@ namespace Vulkan {
 
 class Instance;
 struct FoveationCache;
+struct EyeAxes;
 struct PassBreakStats; // FAST_PASS_BREAK_STATS (vk_scheduler.cpp)
 
 struct RenderAttachment {
@@ -499,7 +502,15 @@ public:
     void PopPendingOperations(bool force_poll = false, bool all = false);
 
     /// Starts a new rendering scope with provided state.
-    void BeginRendering(const RenderState& new_state);
+    void BeginRendering(const RenderState& new_state,
+                        PassMerge::UiPass pass = PassMerge::UiPass::Game);
+
+    void StartUiReplay(bool scaled, u8 unresolved) {
+        ui_stores.Start(scaled, unresolved);
+    }
+    void StopUiReplay() {
+        ui_stores.Stop();
+    }
 
     /// Ends current rendering scope. `site` names the caller in FAST_PASS_BREAK_STATS.
     void EndRendering(std::source_location site = std::source_location::current());
@@ -561,6 +572,10 @@ public:
     /// merged into the game's pass came out coarse outside the middle, 2026-10-24). Setting it
     /// ends an open foveated pass, so the UI draws begin a pass of their own.
     void BlockFoveation(bool blocked);
+    // Recording thread only. Share one projection sample across both eyes and all passes.
+    [[nodiscard]] const EyeAxes& FoveationAxes();
+    // Called only during the existing first-immersive-frame diagnostics.
+    [[nodiscard]] std::string TakeFoveationStartupNote();
 
     /// The pass a draw is about to begin is shaded at full rate at least out to `inner` of the
     /// way from the eye's axis (0: the foveation's own zones). The lamp shadows' mask pass
@@ -850,7 +865,8 @@ public:
     void DeferOperation(Common::UniqueFunction<void>&& func) {
         std::unique_lock lk(pending_ops_mutex);
         pending_ops.emplace(std::move(func), CurrentTick());
-        has_pending_ops.store(true, std::memory_order_release);
+        if (pending_ops.size() == 1)
+            pending_tick.store(pending_ops.front().gpu_tick, std::memory_order_release);
     }
 
     /// Defers an operation until the gpu has reached the current cpu tick.
@@ -1007,9 +1023,9 @@ private:
     };
     std::queue<PendingOp> pending_ops;
     std::recursive_mutex pending_ops_mutex;
-    // Published under pending_ops_mutex, including when the optimization is disabled.
-    std::atomic<bool> has_pending_ops{};
-    u32 pending_polls{}; // guarded by pending_ops_mutex
+    // FIFO front, published under pending_ops_mutex. Zero means empty (ticks start at 1).
+    std::atomic<u64> pending_tick{};
+    std::atomic<u32> pending_polls{}; // poll cadence only, never authorizes retirement
     std::queue<PendingOp> priority_pending_ops;
     std::mutex priority_pending_ops_mutex;
     std::condition_variable_any priority_pending_ops_cv;
@@ -1023,6 +1039,7 @@ private:
     void (*pass_end_hook)(Scheduler&) = nullptr; // SetPassEndHook
     std::unique_ptr<FoveationCache> foveation_cache;
     bool foveation_blocked = false; // BlockFoveation
+    PassMerge::UiStores ui_stores;
     float foveation_inner_floor = 0.0f; // SetFoveationInnerFloor
     u32 foveation_drop = 0;             // SetFoveationDrop
     bool pass_foveated = false;     // the open pass has the foveation rate map

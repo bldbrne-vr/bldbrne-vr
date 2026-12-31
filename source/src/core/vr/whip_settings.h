@@ -223,6 +223,7 @@ struct SwingInput {
     ArmTrigger arm_trigger{}; // routed physical right trigger; unavailable cancels without a throw
     float arm_speed{0.0f}; // raw controller motion relative to the head, with a 0.5 m lever
     std::array<float, 3> arm_direction{}, arm_velocity{}; // tracking axes, metres/s
+    bool folded_arm_open{}; // observe the free trigger without claiming form A’s charge
 };
 inline SwingInput FreshSwingInput(SwingInput input, std::int64_t now_ns,
                                  std::int64_t max_age_ns) {

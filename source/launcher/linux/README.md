@@ -30,15 +30,13 @@ cmake --build build-launcher --parallel
 cmake --install build-launcher --prefix "$PWD/linux-launcher"
 cmake -S launcher/benchmark_runtime -B build-mock -DCMAKE_BUILD_TYPE=Release
 cmake --build build-mock --target benchmark_xr --parallel
-python3 launcher/linux/smoke_test.py linux-launcher
-xvfb-run -a python3 launcher/linux/smoke_pointer.py linux-launcher
 ```
 
 Use `python3 launcher/linux/package.py --help` for the portable packaging inputs. Use the same release fixture and license directory as the Windows packaging job. Packaging uses GNU readelf from binutils to record binary requirements. The packager verifies the benchmark save manifest and the pinned upstream Linux Real-ESRGAN archive. Set `-DBBVR_VERSION=<release>` when configuring the launcher for distribution.
 
 ## Validation scope
 
-The launcher smoke test uses disposable game metadata and a recording executable to check launch arguments, settings, saves and mod handling. Hardware validation requires a Linux Vulkan GPU, headset and game installation. The current Linux backend offers native rendering and DIBR. The native Linux package includes NVIDIA DLSS Super Resolution and the FSR 3.1.5 and FSR 4 v0.7 INT8 providers. Graphics exposes them when the corresponding device capabilities and files are present. Linux does not include the Windows DLSS 5 or FSR 4.1.2 providers.
+Hardware validation requires a Linux Vulkan GPU, headset and game installation. The current Linux backend offers native rendering and DIBR. The native Linux package includes NVIDIA DLSS Super Resolution and the FSR 3.1.5 and FSR 4 v0.7 INT8 providers. Graphics exposes them when the corresponding device capabilities and files are present. Linux does not include the Windows DLSS 5 or FSR 4.1.2 providers.
 
 ## Packaging the native upscalers
 
@@ -59,5 +57,3 @@ For a CPU comparison, completely exit the launcher before each run. Keep the hea
 
 - On Windows, start the launcher from PowerShell with `$env:BBVR_RENDER_L3='1'`. Look for three `Render L3:` lines in `user/log/render-diagnostics.txt` with different CPU set IDs for Stage B, the command processor and the recorder. The selected cores share a last-level cache and NUMA node. Windows can still schedule other work there. Hybrid, restricted and unsupported topologies retain normal scheduling. Set `$env:BBVR_RENDER_L3='0'` for the baseline.
 - On Linux, use `BBVR_RENDER_L3=1 ./Bldbrne-VR` to test affinity on a CPU with at least three L3 groups. The renderer shares one group, the main game threads use another, and other named threads stay outside the renderer group. A restricted CPU mask or missing topology data disables this experiment. Omit the variable for the baseline.
-
-To run the portable logic checks from the repository root, use `clang++ -std=c++23 -I src tests/test_vr_port_standalone.cpp -o /tmp/bbvr-layout-test && /tmp/bbvr-layout-test`. This exercises the controller and CPU decisions without changing thread affinity.

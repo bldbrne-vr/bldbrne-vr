@@ -73,6 +73,43 @@ UploadStagingPool::Block& UploadStagingPool::AddBlock(u64 size) {
     return *blocks.back();
 }
 
+std::optional<UploadStagingPool::Allocation> UploadStagingPool::TryAppendTransfer(u64 size) {
+    // TickFrame can trim every block after a burst of oversized uploads.
+    if (blocks.empty()) {
+        return {};
+    }
+    const u64 tick = scheduler.CurrentTick();
+    const auto try_block = [&](Block& block) -> std::optional<Allocation> {
+        if (block.state.capacity != BlockSize) {
+            return {};
+        }
+        const u64 alignment = block.buffer->is_coherent
+                                  ? 4
+                                  : std::max<u64>(4, instance.NonCoherentAtomSize());
+        const auto offset = block.state.Append(size, alignment, tick, frame);
+        if (!offset) {
+            return {};
+        }
+        ++requests;
+        upload_bytes += size;
+        return Allocation{block.buffer.get(), block.buffer->mapped_data.data() + *offset, *offset,
+                          size, &block.state};
+    };
+    if (auto slice = try_block(*blocks[current])) {
+        return slice;
+    }
+    // A large upload can leave current pointing at an oversized block. Check at
+    // most the prewarm count without moving the regular allocator's cursor.
+    const auto limit = std::min<size_t>(blocks.size(), PrewarmBytes / BlockSize);
+    for (size_t i = 0; i < limit; ++i) {
+        if (i == current) continue;
+        if (auto slice = try_block(*blocks[i])) {
+            return slice;
+        }
+    }
+    return {};
+}
+
 UploadStagingPool::Allocation UploadStagingPool::Request(u64 size, u64 alignment) {
     ASSERT(size > 0 && size <= std::numeric_limits<u64>::max() - (64_KB - 1));
     alignment = std::max(alignment, u64{4});

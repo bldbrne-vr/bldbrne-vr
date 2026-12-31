@@ -20,11 +20,17 @@ namespace Libraries::Np::NpMatching2 {
 
 NpMatching2State g_state;
 
+static s64 AuthorityNowNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 namespace {
 
 std::mutex authority_mutex;
 std::array<RoomAuthorityState, ContextManager::kMaxContexts + 1> authorities{};
 std::atomic<bool> has_partner{false};
+std::atomic<u64> membership_revision{0};
 
 // Under authority_mutex, only when membership can change. Readers need just the
 // boolean, never the underlying maps or a lock on the game thread.
@@ -32,12 +38,22 @@ void PublishPresenceLocked() {
     has_partner.store(std::any_of(authorities.begin(), authorities.end(),
                                   [](const auto& room) { return room.HasPartner(); }),
                       std::memory_order_relaxed);
+    membership_revision.fetch_add(1, std::memory_order_release);
+}
+
+// An empty room (for example a cancelled bell) never started co-op.
+void ReplaceAuthorityLocked(RoomAuthorityState& state, RoomAuthorityState next) {
+    if (state.HasPartner() && state.members.contains(state.self) &&
+        (state.current.room != next.current.room || state.self != next.self)) {
+        last_local_exit_ns.store(AuthorityNowNs(), std::memory_order_relaxed);
+    }
+    state.Replace(std::move(next));
 }
 
 void PublishAuthority(u16 ctx, RoomAuthorityState value) {
     std::lock_guard lock(authority_mutex);
     if (ctx < authorities.size()) {
-        authorities[ctx].Replace(std::move(value));
+        ReplaceAuthorityLocked(authorities[ctx], std::move(value));
         PublishPresenceLocked();
     }
 }
@@ -84,11 +100,6 @@ void ReserveExternalRoomPayloadStorage(CallbackPayload& p, const Reply& resp) {
 
 } // namespace
 
-static s64 AuthorityNowNs() {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-
 bool OwnerLookupCurrent(u16 ctx, u64 room, u64 revision) {
     std::lock_guard lock(authority_mutex);
     if (ctx >= authorities.size()) {
@@ -100,6 +111,10 @@ bool OwnerLookupCurrent(u16 ctx, u64 room, u64 revision) {
 
 bool AnyRoomHasPartner() {
     return has_partner.load(std::memory_order_relaxed);
+}
+
+u64 RoomMembershipRevision() {
+    return membership_revision.load(std::memory_order_acquire);
 }
 
 RoomRoster CurrentRoomAuthority() {
@@ -123,7 +138,7 @@ RoomRoster CurrentRoomAuthority(std::array<u16, 8>* member_ids) {
 void InvalidateRoomAuthority(u16 ctx, u64 room) {
     std::lock_guard lock(authority_mutex);
     if (ctx < authorities.size() && authorities[ctx].current.room == room) {
-        authorities[ctx].Replace({});
+        ReplaceAuthorityLocked(authorities[ctx], {});
         PublishPresenceLocked();
     }
 }
@@ -133,9 +148,15 @@ u64 BeginOwnerRefresh(u16 ctx, u64 room, u16 departed) {
     if (ctx >= authorities.size()) {
         return 0;
     }
-    const auto revision = authorities[ctx].OwnerMayHaveChanged(room, departed);
+    auto& state = authorities[ctx];
+    if (departed && departed == state.self && room == state.current.room && state.HasPartner() &&
+        state.members.contains(departed)) {
+        last_local_exit_ns.store(AuthorityNowNs(), std::memory_order_relaxed);
+    }
+    const auto previous = state.members.size();
+    const auto revision = state.OwnerMayHaveChanged(room, departed);
     // Ordinary departures also remove a member, even when the owner stays.
-    if (departed) {
+    if (state.members.size() != previous) {
         PublishPresenceLocked();
     }
     return revision;
@@ -151,8 +172,12 @@ void ConfirmRoomOwner(u16 ctx, u64 revision, u16 owner) {
 void AddAuthorityMember(u16 ctx, u64 room, u16 member, u32 addr, u16 port) {
     std::lock_guard lock(authority_mutex);
     if (room && member && ctx < authorities.size() && authorities[ctx].current.room == room) {
-        authorities[ctx].AddMember(member, addr, port, AuthorityNowNs());
-        PublishPresenceLocked();
+        auto& state = authorities[ctx];
+        const auto previous = state.members.size();
+        state.AddMember(member, addr, port, AuthorityNowNs());
+        if (state.members.size() != previous) {
+            PublishPresenceLocked();
+        }
     }
 }
 
@@ -161,7 +186,11 @@ void UpdateOwnerEndpoint(u16 ctx, u64 room, u16 member, u32 addr, u16 port) {
     if (ctx < authorities.size()) {
         auto& state = authorities[ctx];
         if (state.current.room == room) {
+            const auto before = state.current.revision;
             state.ConfirmEndpoint(member, addr, port, AuthorityNowNs());
+            if (state.current.revision != before) {
+                membership_revision.fetch_add(1, std::memory_order_release);
+            }
         }
     }
 }
@@ -1386,7 +1415,7 @@ void ContextManager::Reset() {
     {
         std::lock_guard authority_lock(authority_mutex);
         for (auto& state : authorities) {
-            state.Replace({});
+            ReplaceAuthorityLocked(state, {});
         }
         PublishPresenceLocked();
     }

@@ -43,6 +43,16 @@ public:
     /// Refresh the known GPU tick
     void Refresh();
 
+    // Nonblocking progress checks only. NextTick advances before submission,
+    // so the open command buffer cannot have signalled its tick yet.
+    [[nodiscard]] u64 PollSubmittedTick() {
+        const u64 done = KnownGpuTick();
+        if (done + 1 == CurrentTick())
+            return done;
+        Refresh();
+        return KnownGpuTick();
+    }
+
     /// Waits for a tick to be hit on the GPU
     void Wait(u64 tick);
 

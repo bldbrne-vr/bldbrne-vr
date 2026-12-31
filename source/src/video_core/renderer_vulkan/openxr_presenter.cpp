@@ -46,6 +46,7 @@
 #include <thread>
 #include <utility>
 
+#include <fmt/format.h>
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_stdinc.h>
 #include <vk_mem_alloc.h>
@@ -91,6 +92,8 @@
 #include "core/vr/furnace_audio.h"
 #include "core/vr/grip_adjust.h"
 #include "core/vr/gun_aim.h"
+#include "core/vr/gun_alignment.h"
+#include "core/vr/gun_haptics.h"
 #include "core/vr/lock_follow.h"
 #include "core/vr/gun_settings.h"
 #include "core/vr/gun_reload.h"
@@ -100,7 +103,6 @@
 #include "core/vr/bloodborne_wheelchair.h"
 #include "core/vr/haptic_output.h"
 #include "core/vr/object_break_haptics.h"
-#include "core/vr/sprayer_haptics.h"
 #include "core/vr/held_item.h"
 #include "core/vr/hit_direction.h"
 #include "core/vr/hit_stun.h"
@@ -110,6 +112,7 @@
 #include "core/vr/lean_dodge.h"
 #include "core/vr/beast_claw_movement.h"
 #include "core/vr/burial_dash.h"
+#include "core/vr/moonlight.h"
 #include "core/vr/left_locomotion.h"
 #include "core/vr/live_tune.h"
 #include "core/vr/grip_preview.h"
@@ -190,6 +193,7 @@
 #include "core/vr/vital_color.h"
 #include "core/vr/vitals.h"
 #include "core/vr/vitals_channel.h"
+#include "core/vr/watch_audio.h"
 #include "core/vr/vr_page_art.h"
 #include "core/vr/vr_page_geom.h"
 #include "core/vr/vr_page_runtime.h"
@@ -197,6 +201,7 @@
 #include "core/vr/motion_record.h"
 #include "core/vr/keyboard_channel.h"
 #include "core/vr/lamp_channel.h"
+#include "core/vr/s1_dynamic_resolution.h"
 #include "core/vr/soft_save_channel.h"
 #include "core/vr/whip_moves.h"
 #include "core/vr/windup_weapon.h"
@@ -248,6 +253,65 @@
 #endif
 
 namespace Vulkan {
+
+OpenXRPresenter::HeadsetMessage OpenXRPresenter::DescribeHeadset(HeadsetStatus status) {
+    if (status.state == BootHeadset::SettleMeta)
+        return {"Headset found", "Waiting for Meta Quest Link to finish starting.", {}};
+    if (status.state == BootHeadset::Ready)
+        return {"Headset ready", "Starting the game.", {}};
+    const char* step = "";
+    switch (status.step) {
+    case HeadsetStep::Idle:
+        return {"Waiting for a headset", "Enter PC VR in your headset.", {}};
+    case HeadsetStep::Unsupported:
+        return {"OpenXR is missing from this build", "Use a build with OpenXR support.", {}};
+    case HeadsetStep::InvalidViews:
+        return {"Headset display is not ready", "Check your PC VR connection and restart the VR app.",
+                "OpenXR did not report two usable eye resolutions."};
+    case HeadsetStep::Create: step = "xrCreateInstance"; break;
+    case HeadsetStep::System: step = "xrGetSystem"; break;
+    case HeadsetStep::Properties: step = "xrGetSystemProperties"; break;
+    case HeadsetStep::Views: step = "xrEnumerateViewConfigurationViews"; break;
+    case HeadsetStep::RuntimeSetup: step = "OpenXR runtime setup"; break;
+    case HeadsetStep::VulkanSetup: step = "OpenXR Vulkan setup"; break;
+    }
+    const char* title = "OpenXR startup failed";
+    const char* hint = "Restart your VR app and check the active OpenXR runtime.";
+    const char* code = "result";
+#ifdef ENABLE_OPENXR
+    // There may be no live instance for xrResultToString, especially after xrCreateInstance.
+    switch (status.result) {
+    case XR_ERROR_RUNTIME_UNAVAILABLE:
+        code = "XR_ERROR_RUNTIME_UNAVAILABLE";
+        title = "OpenXR runtime unavailable";
+        hint = "Open your PC VR app and set it as the active OpenXR runtime.";
+        break;
+    case XR_ERROR_FORM_FACTOR_UNAVAILABLE:
+        code = "XR_ERROR_FORM_FACTOR_UNAVAILABLE";
+        title = "OpenXR cannot see a headset";
+        hint = "Enter PC VR. Choose the matching OpenXR runtime in your VR app.";
+        break;
+    case XR_ERROR_FORM_FACTOR_UNSUPPORTED:
+        code = "XR_ERROR_FORM_FACTOR_UNSUPPORTED";
+        title = "This OpenXR runtime does not support a VR headset";
+        hint = "Select the OpenXR runtime for your headset in your PC VR app.";
+        break;
+    case XR_ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED:
+        code = "unsupported view configuration";
+        title = "OpenXR stereo views are unavailable";
+        hint = "Check that the active OpenXR runtime supports stereo VR.";
+        break;
+    case XR_ERROR_INITIALIZATION_FAILED: code = "XR_ERROR_INITIALIZATION_FAILED"; break;
+    case XR_ERROR_EXTENSION_NOT_PRESENT: code = "XR_ERROR_EXTENSION_NOT_PRESENT"; break;
+    case XR_ERROR_RUNTIME_FAILURE: code = "XR_ERROR_RUNTIME_FAILURE"; break;
+    case XR_ERROR_INSTANCE_LOST: code = "XR_ERROR_INSTANCE_LOST"; break;
+    case XR_ERROR_SYSTEM_INVALID: code = "XR_ERROR_SYSTEM_INVALID"; break;
+    case XR_ERROR_SIZE_INSUFFICIENT: code = "XR_ERROR_SIZE_INSUFFICIENT"; break;
+    case XR_ERROR_GRAPHICS_DEVICE_INVALID: code = "XR_ERROR_GRAPHICS_DEVICE_INVALID"; break;
+    }
+#endif
+    return {title, hint, fmt::format("{} - {} ({})", step, code, status.result)};
+}
 
 #ifdef ENABLE_OPENXR
 namespace {
@@ -1827,6 +1891,9 @@ struct OpenXRPresenter::Impl {
         }
         // Left-handed play: decided once, before the bindings (SuggestBindings) and the overlay.
         mirror_world = VR::LatchMirrorWorld();
+        const auto& gun = VR::Gun::GetGunSettings();
+        align_guns = gun.controller_aligned && gun.aim;
+        gun_calibration = {};
         actions.ready = CreateActions();
         VR::LoadingTips::actions_ready.store(actions.ready, std::memory_order_relaxed);
         if (!actions.ready) {
@@ -1883,12 +1950,12 @@ struct OpenXRPresenter::Impl {
         }
         native_build.Drain(); // before device/session teardown, without queue locks
         const auto t1 = Clock::now();
-        // never unlocked: the process ends (the runtime's own queue's lock too: no acquire,
-        // release or wait reaches it again)
+        // Held until process exit. Quick exit bypasses the presenter's destructor, so
+        // exclude desktop presents too before waiting for the whole device.
         if (xrq.Own()) {
-            std::lock(Scheduler::submit_mutex, xr_mutex, xrq.Mutex());
+            std::lock(Scheduler::submit_mutex, xr_mutex, xrq.Mutex(), instance.GetPresentQueueMutex());
         } else {
-            std::lock(Scheduler::submit_mutex, xr_mutex);
+            std::lock(Scheduler::submit_mutex, xr_mutex, instance.GetPresentQueueMutex());
         }
         accepting_frames.store(false);
         ready = false;
@@ -3201,6 +3268,7 @@ struct OpenXRPresenter::Impl {
                 // A replacement controller may not have the previous one's touch sensors.
                 // Relearn them while preserving the smoothed pose through the transition.
                 finger_senses = {};
+                gun_calibration = {};
                 LogInteractionProfiles();
 #ifdef __linux__
                 ResetGripHistory();
@@ -4396,12 +4464,14 @@ struct OpenXRPresenter::Impl {
             (view_state.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT) != 0 &&
             (view_state.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT) != 0;
         const VR::Quat to_head = Conjugate(state.head.orientation);
+        const bool keep_fov = VR::KeepEyeFov();
+        state.reused_eye_geometry = !views_valid;
         for (u32 i = 0; i < 2; ++i) {
             const VR::Fov located_fov{views[i].fov.angleLeft, views[i].fov.angleRight,
                                       views[i].fov.angleUp, views[i].fov.angleDown};
-            state.eye_fov[i] = !VR::KeepEyeFov() || VR::EyeFov::Valid(located_fov)
-                                   ? located_fov
-                                   : last_head.eye_fov[i];
+            const bool reuse = keep_fov && !VR::EyeFov::Valid(located_fov);
+            state.reused_eye_geometry |= reuse;
+            state.eye_fov[i] = reuse ? last_head.eye_fov[i] : located_fov;
             if (!views_valid) {
                 state.eye_pose[i] = last_head.eye_pose[i];
                 continue;
@@ -4517,6 +4587,25 @@ struct OpenXRPresenter::Impl {
         // you line the controller up with it.
         grip_right_located = sample.hand[1];
         grip_left_located = sample.hand[0]; // the gun's pull pose (UpdateGun)
+        if (align_guns) {
+            if (gun_calibration.Due(sample.steady_ns) && session_state == XR_SESSION_STATE_FOCUSED &&
+                grip_left_located.orientation_tracked && grip_left_located.orientation_valid &&
+                actions.aim_space_left != XR_NULL_HANDLE && actions.grip_space_left != XR_NULL_HANDLE) {
+                // Both actions already follow the selected physical hand. A relative locate
+                // cancels controller motion, prediction and changes to LOCAL space.
+                XrSpaceLocation aim{XR_TYPE_SPACE_LOCATION};
+                if (xrLocateSpace(actions.aim_space_left, actions.grip_space_left, time, &aim) ==
+                        XR_SUCCESS &&
+                    (aim.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) {
+                    if (mirror_world) VrMirrorXr::Located(aim);
+                    const auto& q = aim.pose.orientation;
+                    gun_calibration.Sample(sample.steady_ns, {q.x, q.y, q.z, q.w});
+                } else {
+                    gun_calibration.Retry(sample.steady_ns);
+                }
+            }
+            sample.gun_aim = gun_calibration.Ray();
+        }
         grip_head_tracked = sample.head_valid &&
             (head.locationFlags & XR_SPACE_LOCATION_POSITION_TRACKED_BIT) != 0;
         grip_head_p = sample.head_p;
@@ -5238,8 +5327,8 @@ struct OpenXRPresenter::Impl {
         two_hand_combat = false;
         two_hand_hum = {};
         two_hand_hum_level = 0.0f;
-        sprayer = {};
-        spray = {};
+        continuous_gun = {};
+        gun_drive = {};
         two_hand_out.weight = 0.0f;
         two_hand_turn_ok = false;
         zone_was = false;
@@ -5472,7 +5561,8 @@ struct OpenXRPresenter::Impl {
             // Swing feel is a background layer, never the owner of another effect's sustain.
             in.hum = h.sustain > 0.0f || h.playing ? h.sustain : two_hand_hum_level;
             if (hand == 0) {
-                sprayer.Mix(in, spray, now, h.playing);
+                continuous_gun.Mix(in, gun_drive, now,
+                                   h.playing || gun_drive.ProtectPulse(h.out, config, now));
             }
             // A failure pattern (priority 3: the deny double tick, the combo budget's dull buzz)
             // owns its hand while it plays: the game's rumble (an enemy's blows, 0.8) would drown
@@ -5880,12 +5970,18 @@ struct OpenXRPresenter::Impl {
 
     void UpdateInput(XrTime time, float dt, float input_dt) {
         two_hand_hum_level = 0.0f; // menus/early exits cannot leave a swing buzz running
-        spray = {};
+        gun_drive = {};
         overlay_in.valid = false;
         // The smooth turn's speed this frame (the free camera or UpdateGameplay sets it), once:
         // a menu, the page or an early exit turns nothing.
         smooth_turn_rate = 0.0f;
+        moon_updated = false;
         SCOPE_EXIT {
+            // Menus and tracking loss can bypass UpdateGun entirely.
+            if (!moon_updated && moon_trigger.last) {
+                moon_trigger = {};
+                VR::Moonlight::trigger.Store({});
+            }
             VR::SetSmoothTurnRate(smooth_turn_rate);
         };
         if (!actions.ready || session_state != XR_SESSION_STATE_FOCUSED) {
@@ -8421,31 +8517,18 @@ struct OpenXRPresenter::Impl {
     // The gun's recoil on the controller (gun_haptics, x gun_recoil_gain; the presenter's
     // haptic_gain on top): a sharp thump that dies away, longer and heavier for the long guns and
     // the cannons.
-    static HapticPattern GunThump(VR::Gun::Family family, float gain) {
-        using F = VR::Gun::Family;
+    static HapticPattern GunThump(VR::Gun::Family family, float gain, int weapon = 0) {
+        const auto shot = VR::Haptics::Gunshot(family, weapon);
         HapticPattern p{};
+        if (shot.attack_ms == 0.0f) return p;
         p.priority = 2;
         p.own = true; // the gunshot owns the gun hand while it plays (no rumble, no hum under it)
         const float k = std::clamp(gain, 0.0f, 1.5f);
-        switch (family) {
-        case F::Blunderbuss:
-        case F::Rifle:
-        case F::Piercing:
-            return p.Pulse(std::min(1.0f * k, 1.0f), 40.0f).Ramp(0.6f * k, 0.0f, 140.0f);
-        case F::Cannon:
-            // A brief impact, then a deeper, weaker tail while the visible gun recovers.
-            // Explicit Hz use the existing controller gate and unspecified-frequency fallback.
-            return p.Hz(160.0f).Pulse(std::min(1.0f * k, 1.0f), 30.0f)
-                .Hz(80.0f).Ramp(0.45f * k, 0.0f, 150.0f);
-        case F::ChurchCannon:
-            return p.Hz(180.0f).Pulse(std::min(0.9f * k, 1.0f), 30.0f)
-                .Hz(100.0f).Ramp(0.4f * k, 0.0f, 120.0f);
-        case F::Gatling:
-            // A separate short pulse for each shot; no tail bridging successive rounds.
-            return p.Pulse(0.7f * k, 18.0f);
-        default:
-            return p.Pulse(std::min(1.0f * k, 1.0f), 25.0f).Ramp(0.55f * k, 0.0f, 90.0f);
+        p.Hz(shot.attack_hz).Pulse(std::min(shot.peak * k, 1.0f), shot.attack_ms);
+        if (shot.decay_ms > 0.0f) {
+            p.Hz(shot.decay_hz).Ramp(shot.tail * k, 0.0f, shot.decay_ms);
         }
+        return p;
     }
 
     // One line per wrist-reload attempt (a flick from a still wrist with the chamber empty) and
@@ -8482,8 +8565,9 @@ struct OpenXRPresenter::Impl {
     // game's L2 as before, with only the break tick at the pull; the thump comes with the game's
     // own (late) shot. Every pull is published either way: the barrel-ray hook aims the game's own
     // shot with the grip of its pull. Exactly one route per pull: never a shot and an L2 press.
-    void UpdateGun(const PhysicalState& in, const VR::Quick::Output& quick, u32& held,
-                   const XrVector2f& move, const VR::Bloodborne::FacingReading& facing) {
+    void UpdateGun(const PhysicalState& in, const VR::Quick::Output& quick, u32& held, bool hands_valid,
+                   bool ladder_active, const XrVector2f& move,
+                   const VR::Bloodborne::FacingReading& facing) {
         namespace Cb = VR::Combat;
         namespace Gn = VR::Gun;
         const auto& gs = Gn::GetGunSettings();
@@ -8541,16 +8625,52 @@ struct OpenXRPresenter::Impl {
         }
         // The transformed claw has no shared handle. Keep explicit native L2 overrides
         // and never use a trigger pull that belongs to an item or an attachment.
-        const bool claw = right_family == VR::BeastClaw::Family && RightFormB() &&
+        const bool claw = VR::BeastClaw::IsFamily(right_family) && RightFormB() &&
                           !canned && !pad_play_style && melee_physical && VR::IsFirstPerson();
         const bool scythe = special && right_family == VR::BurialDash::Family && !canned &&
                             !pad_play_style && melee_physical && VR::IsFirstPerson();
-        const bool no_special = special && !canned && !bow_string && !wheel_rev_on && !claw && !scythe;
+        const bool moon = special && right_family == VR::Moonlight::Family && !canned &&
+                          !pad_play_style && melee_physical && VR::IsFirstPerson();
+        const bool no_special = special && !canned && !bow_string && !wheel_rev_on &&
+                                !claw && !scythe && !moon;
         // A pull of it: a soft no in the hand, never silence (the saw's spin is its own).
         const bool l_press = in[PhysTriggerL] && !l2_trigger_prev;
         l2_trigger_prev = in[PhysTriggerL];
         // Both layouts use a fresh physical left pull. Never inherit a held
         // trigger from a grab, an item, a different weapon or a menu.
+        // Lit, the light is the trigger's alone for as long as the sword is transformed (the user:
+        // "stay up even if we get hit"). Only a pull asks for both hands on the hilt. A stale
+        // status (a stutter) says nothing about the form, so it changes nothing.
+        const bool moon_lit = moon_trigger.last && VR::IsFirstPerson() && !pad_play_style &&
+                              (!two_hand_status_ok ||
+                               (right_family == VR::Moonlight::Family && RightFormB()));
+        if (moon || moon_lit) {
+            const bool ready = moon && hands_valid && two_hand.Engaged() && two_hand_support.Seated() &&
+                               !quick.block_l2 && !bow_string && !vial_armed &&
+                               this->quick.GetPhase() == VR::Quick::Phase::Idle &&
+                               !blocked[PhysTriggerL] && !in[PhysMenu] && !grip_adjust.Frozen() &&
+                               !VR::Bloodborne::LadderActive() && !VR::CinematicActive() &&
+                               VR::IsImmersive() && !VR::IsGameMenuOpen() &&
+                               now >= two_hand_status.ns && now - two_hand_status.ns < 250'000'000;
+            const bool pull = ready && l_press && in_press[PhysTriggerL] && !gun_trigger_wait &&
+                              !two_hand_out.grabbed;
+            // The burst of its hits puts it out (core/vr/moonlight.h Counter). A pull made while
+            // it rests lights it as the rest ends, if it is still held then.
+            VR::Moonlight::Hits hits{};
+            if (VR::Moonlight::hits.Load(hits, 3) && hits.InSession()) NoteMoonHits(hits, now);
+            const bool resting = VR::Moonlight::Resting(hits, now);
+            moon_waits = in[PhysTriggerL] && (moon_waits || (pull && resting));
+            const bool press = !resting && ready && (pull || moon_waits);
+            if (press) moon_waits = false;
+            if (press || moon_lit) {
+                moon_trigger.Step(now, true, in[PhysTriggerL], press);
+                if (!moon_trigger.held && !moon_trigger.units) moon_trigger = {};
+                VR::Moonlight::trigger.Store(moon_trigger.Sample());
+                moon_updated = true;
+            }
+        } else {
+            moon_waits = false;
+        }
         auto& dash = VR::BurialDash::dash;
         const auto start = dash.Start();
         const bool dash_press = scythe && l_press && in_press[PhysTriggerL] &&
@@ -8563,9 +8683,31 @@ struct OpenXRPresenter::Impl {
                 !VR::CinematicActive() && VR::IsImmersive() && pad.CanStartTap(PadButton::Circle) &&
                 now >= two_hand_status.ns && now - two_hand_status.ns < 250'000'000 &&
                 facing.valid && now >= facing.steady_ns && now - facing.steady_ns < 150'000'000) {
-                dash.Input(now, dash_press, move.x, move.y, facing.stick_yaw);
+                const auto feedback = dash.Input(now, dash_press, move.x, move.y, facing.stick_yaw);
+                if (feedback == VR::BurialDash::Feedback::CooldownTap &&
+                    VR::Tricks::GetTrickSettings().haptics) {
+                    haptics[0].Play(Repeat(2, 0.15f, 10.0f, 50.0f, 1));
+                }
             } else {
                 dash.Cancel(start);
+            }
+        }
+        if (howl_available || beast_howl.Active()) {
+            using Action = VR::BeastClaw::Howl::Action;
+            const bool allowed = howl_available && claw && hands_valid && !vial_armed &&
+                                 !quick.block_l2 && !bow_string && !in[PhysTriggerL] &&
+                                 !blocked[PhysGripL] && !roll_active && !loco_seq.Active() &&
+                                 !VR::BeastClaw::leap.Pending() && !ladder_active &&
+                                 pad.CanStartTap(PadButton::L2) &&
+                                 (beast_howl.Pressing() ||
+                                  pad.ReleasedFor(PadButton::L2) >= pad.MinRelease());
+            const auto action = beast_howl.Step(now, body_analog[2], allowed);
+            if (beast_howl.Down(now)) held |= static_cast<u32>(PadButton::L2);
+            if (action != Action::None && VR::Tricks::GetTrickSettings().haptics) {
+                if (action == Action::Deny)
+                    haptics[0].Play(Repeat(2, 0.15f, 10.0f, 50.0f, 1));
+                else
+                    haptics[0].Play(HapticPattern{}.Pulse(0.65f, 32.0f).Ramp(0.5f, 0.0f, 85.0f));
             }
         }
         if (claw && l_press && !quick.block_l2 && !bow_string && !vial_armed &&
@@ -8613,7 +8755,7 @@ struct OpenXRPresenter::Impl {
                                 now - body.steady_ns < 250'000'000;
         const bool unarmed = body_fresh && body.left_weapon_family == 10; // Bare Fists
         // The Wheel's spin owns the trigger: never the game's L2 too (its canned spin, the hunter's).
-        const bool no_gun = unarmed || freed || chikage_hand_held || no_special || claw || scythe ||
+        const bool no_gun = unarmed || freed || chikage_hand_held || no_special || claw || scythe || moon ||
                             wheel_rev_on || (two_hand.Engaged() && !canned) ||
                             (kos_spit_on && !kos_spit.ritual);
         gun_trigger_wait = in[PhysTriggerL] && (gun_trigger_wait || no_gun);
@@ -8630,7 +8772,7 @@ struct OpenXRPresenter::Impl {
         const bool reload_enabled = Gn::WristReloadEnabled(gs.wrist_reload, VR::IsFirstPerson());
         if (fresh && st.player_epoch != reload_player_epoch) {
             wrist_reload.Reset();
-            sprayer = {};
+            continuous_gun = {};
             gun_hit_ticks = {};
             reload_player_epoch = st.player_epoch;
             reload_seen_shot_ns = 0;
@@ -8644,15 +8786,16 @@ struct OpenXRPresenter::Impl {
         if (confirmed_shot_ns > reload_seen_shot_ns && confirmed_shot_ns <= now) {
             reload_seen_shot_ns = confirmed_shot_ns;
             if (reload_enabled && confirmed_shot_ns >= st.player_since_ns) {
-                const auto trim = VR::Body::DefaultWeaponGrip();
+                const auto trim = VR::Body::GunWeaponGrip(fresh ? st.gun_angles : Gn::GunAngles{});
                 const auto barrel = Gn::BarrelInGrip(fresh ? st.attach : 347,
                     VR::GetSettings().blade_pitch_deg, trim.yaw_deg, trim.pitch_deg, trim.roll_deg);
                 wrist_reload.Shot(confirmed_shot_ns, barrel, family);
             }
         }
-        if (fresh && family == Gn::Family::Sprayer && st.in_hand && body_fresh && gs.haptics &&
+        const int left_weapon = body_fresh ? body.left_weapon_family : 0;
+        if (fresh && Gn::MatchesStream(family, left_weapon) && st.in_hand && gs.haptics &&
             !no_gun && !quick.block_l2 && !bow_string && !gun_trigger_wait) {
-            spray = {body.left_weapon_family, gun, st.can_fire, gs.recoil_gain};
+            gun_drive = {left_weapon, gun, st.can_fire, gs.recoil_gain};
         }
         // The game's answers.
         std::array<Cb::GunEvent, 64> events{};
@@ -8672,7 +8815,7 @@ struct OpenXRPresenter::Impl {
                 gun_next_ready_ns = std::max(
                     gun_next_ready_ns, e.ns + static_cast<s64>(st.cadence_s * 1e9f) - 20'000'000);
                 if (!predicted && gs.haptics) {
-                    gun_hand.Play(GunThump(f, gs.recoil_gain)); // a buffered shot: thump now
+                    gun_hand.Play(GunThump(f, gs.recoil_gain, left_weapon)); // buffered shot
                 }
                 if (!predicted) {
                     gun_shot_ns = now;
@@ -8704,12 +8847,14 @@ struct OpenXRPresenter::Impl {
                 }
                 break;
             case Cb::GunEventKind::GameShot:
-                if (f == Gn::Family::Sprayer) {
-                    if (e.ns >= st.player_since_ns) {
-                        spray.shot_ns = std::max(spray.shot_ns, e.ns);
-                    }
-                } else if (gs.haptics) {
-                    gun_hand.Play(GunThump(f, gs.recoil_gain));
+                if (Gn::ContinuousFire(f) &&
+                    (f != family || !continuous_gun.Confirm(gun_drive, e.ns, st.player_since_ns, now))) {
+                    // Nothing to feel (gun_haptics=0 too), but it was fired: no gun punch just after.
+                    gun_shot_ns = std::max(gun_shot_ns, e.ns);
+                    break;
+                }
+                if (f != Gn::Family::Sprayer && gs.haptics) {
+                    gun_hand.Play(GunThump(f, gs.recoil_gain, left_weapon));
                 }
                 gun_shot_ns = now;
                 break;
@@ -8791,6 +8936,13 @@ struct OpenXRPresenter::Impl {
             pull.grip_q = grip_left_located.q;
             pull.grip_p = grip_left_located.p;
             pull.space_serial = grip_located_space;
+            if (fresh) {
+                pull.gun_angles = Gn::PullAngles(st.in_hand, st.hidden_gun, st.gun_angles, gs);
+                if (align_guns) pull.aligned_mount = static_cast<std::int16_t>(st.attach);
+            } else if (body_fresh && body.driven) {
+                pull.gun_angles = body.gun_angles;
+                if (align_guns) pull.aligned_mount = body.gun_mount;
+            }
             Cb::PublishGunPull(pull);
             // Vanilla dry fire does not send a shot/denial event. Do not reserve the
             // chamber for it (or for a vanilla path whose shot observer is unavailable).
@@ -8805,7 +8957,7 @@ struct OpenXRPresenter::Impl {
                     gun_next_ready_ns = now + static_cast<s64>(st.cadence_s * 1e9f);
                     gun_shot_ns = now; // its hit tick (UpdateRangedHits)
                     if (feel) {
-                        gun_hand.Play(GunThump(family, gs.recoil_gain));
+                        gun_hand.Play(GunThump(family, gs.recoil_gain, left_weapon));
                         if (family == Gn::Family::Cannon) {
                             haptics[1].Play(Tick(0.5f * gs.recoil_gain, 60.0f, 2));
                         }
@@ -9162,7 +9314,9 @@ struct OpenXRPresenter::Impl {
                                           settings.dodge_steer_deg_s);
         }
         // Circle: the sprint, the dodge, A's leap and the second click.
-        const auto move_facing = UpdateLocomotion(in, move, scheme2, l3.jump, held, axes, dt);
+        const bool ladder_active = VR::Bloodborne::LadderActive();
+        const auto move_facing = UpdateLocomotion(in, move, scheme2, l3.jump, ladder_active,
+                                                   held, axes, dt);
         hold(PadButton::Triangle, in[PhysX] && !inject && !y_x_combo && !x_fan);
 
         // The quick-item arc (UpdateQuickItems): Y (left_scheme=1) or Y's tap (2), and the left
@@ -9249,11 +9403,11 @@ struct OpenXRPresenter::Impl {
         // The Kos Parasite's form B (2026-11-09): the parasite has taken both hands, so
         // they take no item (form A's left hand is free: its items stay). 101: the Kos Parasite;
         // 3800: the tendril weapon the game swaps in for it with the Milkweed rune.
-        VR::Combat::MeleeStatus kos_status{};
-        const s64 kos_now = VR::Body::SteadyNowNs();
-        const bool kos_hands = VR::Combat::LatestMeleeStatus(kos_status) && kos_status.form_b &&
-                               kos_now >= kos_status.ns && kos_now - kos_status.ns < 250'000'000 &&
-                               (kos_status.variation == 101 || kos_status.variation == 3800);
+        VR::Combat::MeleeStatus hands{};
+        const s64 hand_now = VR::Body::SteadyNowNs();
+        const bool transformed = VR::Combat::LatestMeleeStatus(hands) && hands.form_b &&
+                                 hand_now >= hands.ns && hand_now - hands.ns < 250'000'000;
+        const bool kos_hands = transformed && (hands.variation == 101 || hands.variation == 3800);
         if (kos_hands) {
             if (!scheme2)
                 qin[PhysY] = false;
@@ -9274,21 +9428,31 @@ struct OpenXRPresenter::Impl {
         }
         UpdateHandTransform(in, left, right, gesture, dt);
         UpdateChikageGrip();
+        auto claws = VR::BeastClaw::HandUse(
+            RightFormB() ? RightFamily() : -1, transformed ? hands.variation : -1,
+            hands.physical && hands.ok && hand_now >= two_hand_status.ns &&
+                hand_now - two_hand_status.ns < 250'000'000);
+        if (claws != VR::BeastClaw::Hands::Free &&
+            (!grip_transform || pad_play_style || !VR::IsFirstPerson())) {
+            claws = VR::BeastClaw::Hands::Free;
+        }
+        const bool claw_hands = claws != VR::BeastClaw::Hands::Free;
         // Y cannot open/use quick items while the left hand holds the handle.
         // Own through release so detaching during a held Y cannot replay its tap.
         const bool block_item_y = supported_before || (OptimizedTwoHand() && two_hand.Engaged()) ||
-                                  optimized_item_y_wait || kos_hands;
+                                  optimized_item_y_wait || kos_hands || claw_hands;
         optimized_item_y_wait = in[PhysY] && block_item_y;
         if (block_item_y) {
             qin[PhysY] = false;
             if (scheme2) {
                 arc_tap = false;
-                x_tap = false;
+                // X normally puts a drawn vial back even when assigned to the fan.
+                if (!claw_hands || !vial_armed) x_tap = false;
                 y_click.NoteCombo();
             }
         }
         const VR::Quick::Output& quick =
-            UpdateQuickItems(qin, left, gesture, dt, arc_tap, x_tap, kos_hands);
+            UpdateQuickItems(qin, left, gesture, dt, arc_tap, x_tap, kos_hands, claws);
         for (int hand = 0; hand < 2; ++hand) {
             if (bottle_grip[hand].consumed) {
                 const auto key = hand ? PhysGripR : PhysGripL;
@@ -9490,7 +9654,8 @@ struct OpenXRPresenter::Impl {
         }
         if (spear_chord.owns_left) weapon_in[PhysTriggerL] = false;
         UpdateBloodBlast(weapon_in, quick, right, gesture, dt);
-        UpdateGun(weapon_in, quick, held, move, move_facing);
+        UpdateGun(weapon_in, quick, held, left.valid && left.orientation_valid &&
+                  right.valid && right.orientation_valid, ladder_active, move, move_facing);
         // The attachment trigger never starts the saw in the optimized scheme.
         if (OptimizedTwoHand() && RightFamily() != 320) weapon_in[PhysTriggerL] = false;
         UpdateSawSpin(weapon_in, quick, dt);
@@ -9798,6 +9963,7 @@ struct OpenXRPresenter::Impl {
     }
 
     void CancelBeastLeap() {
+        beast_howl.Cancel();
         VR::BeastClaw::leap.Cancel();
         if (beast_leaping) {
             loco_seq.Cancel();
@@ -9818,7 +9984,7 @@ struct OpenXRPresenter::Impl {
     // around it (a dodge).
     VR::Bloodborne::FacingReading UpdateLocomotion(
         const PhysicalState& in, const XrVector2f& move, bool scheme2, bool l3_jump,
-        u32& held, std::array<s32, 6>& axes, float dt) {
+        bool ladder_active, u32& held, std::array<s32, 6>& axes, float dt) {
         namespace L = VR::Loco;
         using TC = VR::Thumbs::Control;
         // The move stick's hand (swap_sticks: the right one); the controls named as pressed.
@@ -9903,7 +10069,7 @@ struct OpenXRPresenter::Impl {
         // The game's speed: 60 FPS++ runs slow below 60 fps, the frame hooks only below 30.
         lf.game_rate =
             (VR::Bloodborne::FrameHooksActive() ? 1.0f / 30.0f : 1.0f / 60.0f) / game_frame;
-        lf.ladder = VR::Bloodborne::LadderActive();
+        lf.ladder = ladder_active;
         const bool was_latched = loco.Latched();
         const L::Out o = loco.Update(c, lf);
         if (LocoLogEnabled() && (was_latched || o.started) &&
@@ -10015,7 +10181,7 @@ struct OpenXRPresenter::Impl {
             CancelBeastLeap();
             VR::BurialDash::dash.Cancel();
         } else if (VR::BeastClaw::leap.Pending() || beast_leaping) {
-            if (RightFamily() != VR::BeastClaw::Family || !RightFormB() || !melee_physical ||
+            if (!VR::BeastClaw::IsFamily(RightFamily()) || !RightFormB() || !melee_physical ||
                 lf.ladder || roll_active || vial_armed || quick.GetPhase() != VR::Quick::Phase::Idle ||
                 VR::CinematicActive() || pad_play_style || !VR::IsImmersive() ||
                 !pad.CanStartTap(PadButton::Circle) || lean_stick_left > 0.0f) {
@@ -12159,13 +12325,16 @@ struct OpenXRPresenter::Impl {
     // the fan's (left_scheme=2, UpdateGameplay's x_fan).
     const VR::Quick::Output& UpdateQuickItems(const PhysicalState& in, const HandState& left,
                                               const GestureFrame& gesture, float dt,
-                                              bool l3_tap, bool x_tap = false,
-                                              bool hand_occupied = false) {
+                                              bool l3_tap, bool x_tap, bool hand_occupied,
+                                              VR::BeastClaw::Hands claws) {
         namespace Q = VR::Quick;
         const auto& settings = VR::GetSettings();
         const auto& qs = Q::GetQuickSettings();
         const s64 now = Q::NowNs();
         Q::Config c{};
+        const bool vials_only = claws != VR::BeastClaw::Hands::Free;
+        c.vials_only = vials_only;
+        howl_available = false;
         if (VR::GripPreview::Enabled()) {
             quick_out = VR::GripPreview::Display(VR::GripPreview::Goods(), now);
             QuickApply(qs);
@@ -12527,10 +12696,13 @@ struct OpenXRPresenter::Impl {
         }
         const auto pickup_layout =
             VR::Holsters::PickupLayout(mounted.layout, mounted_fresh, hc, shoulder_free);
+        using PickupPolicy = VR::Holsters::PickupPolicy;
+        const auto pickup_policy = !left.valid ? PickupPolicy::Inferred
+                                   : vials_only ? PickupPolicy::VialsOnly : PickupPolicy::Normal;
         const auto holsters = holster_tracker.Follow(
             pickup_layout, {lp.x, lp.y, lp.z},
             holsters_enabled && (left.valid || vial_pose_ok),
-            hc.reach, hc.scale, shoulder_free ? &shoulder_zone : nullptr, !left.valid);
+            hc.reach, hc.scale, shoulder_free ? &shoulder_zone : nullptr, pickup_policy);
         q.holster_assignment = holsters.hover >= 0 ? hc.assignment[holsters.hover] : 0;
         // The touch tick as the left hand reaches a pocket, the right shoulder's vial included
         // (off there from 2026-10-27 until the user, 2026-11-30, after silent misses while
@@ -12546,6 +12718,7 @@ struct OpenXRPresenter::Impl {
                                                  walk.world_scale, now);
         q.carried_vials = VR::Bloodborne::CarriedBloodVials();
         q.holster_entered =
+            (!vials_only || q.holster_assignment == 1) &&
             VR::Holsters::TouchTick(holsters.entered, holsters.hover, moving, q.carried_vials);
         q.holster_near_assignment = q.holster_assignment > 0 ? q.holster_assignment
                                                            : holsters.near_assignment;
@@ -12585,10 +12758,10 @@ struct OpenXRPresenter::Impl {
                 physical_lever_grip_valid[0] && VR::Body::IsTracked(grip_left_located), c.hold_release);
             const bool right_press = bottle_grip[1].Press(body_analog[3],
                 physical_lever_grip_valid[1] && VR::Body::IsTracked(grip_right_located), c.hold_release);
-            const bool left_free = left_press && q.grip >= VR::ColdOne::GrabSqueeze &&
+            const bool left_free = !vials_only && left_press && q.grip >= VR::ColdOne::GrabSqueeze &&
                 quick.GetPhase() == Q::Phase::Idle && !q.vial_busy && !hand_weapon_grab &&
                 !q.corpse_grab && !two_hand_out.engaged;
-            const bool right_free = right_press && !blocked[PhysGripR] &&
+            const bool right_free = !vials_only && right_press && !blocked[PhysGripR] &&
                 !physical_lever_out.owns_grip[1] && !music_box_free && !blood_draw_out.shown &&
                 status.weapon_family == 10;
             // (Tests, by the live tune file: held.cold_one_hand_take = 1: the left hand's next
@@ -12744,6 +12917,22 @@ struct OpenXRPresenter::Impl {
         {
             VR::FeatureCost::Scope cost{VR::FeatureCost::QuickUpdate};
             quick.Update(c, q, quick_out);
+        }
+        if (claws == VR::BeastClaw::Hands::Embrace) {
+            // Reserve even empty pockets and the late pickup window. A refused
+            // vial grab must never turn into a howl as the hand leaves the body.
+            // The left claw swings with a clenched hand too: that squeeze is a blow's, never a roar's
+            // (q.combat knows the right hand's swings alone).
+            const auto& claw_window = melee_window_left.Current();
+            const bool left_swing = claw_window.open && claw_window.committed;
+            howl_available = q.gameplay && q.body && q.items_ok && !status.transform_interrupted &&
+                q.arm_weight >= c.arm_min && q.eye_tracked && physical_lever_grip_valid[0] &&
+                (!q.snapshot_fresh || q.snapshot.alive) && !vial_rearm_pending &&
+                q.grip == body_analog[2] && !q.vial_busy && !quick_out.draw_vial &&
+                !quick.VialGripClaimed() && !q.at_hip && !q.holster_near_assignment &&
+                !(q.holster_late_mask & (1u << 1)) && !q.corpse_grab && !q.weapon_grab &&
+                !q.two_hand && !q.combat && !left_swing && !q.x_edge && !q.trigger_latch && !bell.held &&
+                !in[PhysGripR] && !blood_draw_out.shown && !VR::IsGameMenuOpen();
         }
         // VR_THROW_MARK (tests): a body-log MARK at every grab and another 1.2 s later, so
         // VR_BODY_LOG=2 logs the throwing arm frame by frame through the wind-up, release and
@@ -14428,20 +14617,25 @@ struct OpenXRPresenter::Impl {
         ti.left_bone = T::BoneOrigin(TwoHandPose(left), st.left);
         ti.right_q_ok = ti.right_tracked;
         ti.right_q = TwoHandPose(right).q;
-        // Free the left trigger for the scythe dash. Retain the configured
+        // Free the left trigger for the scythe dash and moonlight. Retain the configured
         // hold/toggle behavior and keep the support hand fixed while gripping.
-        const bool scythe_grip = optimized && st.family == VR::BurialDash::Family &&
-                                 !pad_play_style && VR::IsFirstPerson() && !OptimizedCannedSpecial();
+        // Use the configured binding across both forms. The live melee route
+        // can briefly go away during the transform and must not swap buttons.
+        const bool special_grip = optimized && !pad_play_style && VR::IsFirstPerson() &&
+            ((st.family == VR::BurialDash::Family && !OptimizedCannedSpecial()) ||
+             (st.family == VR::Moonlight::Family && VR::Melee::GetMeleeSettings().physical &&
+              !VR::Tricks::InKeyList(VR::Tricks::GetTrickSettings().l2_canned,
+                                     "holy_moonlight_sword")));
         if (optimized) {
             // Open item interfaces win over attachment; the bow owns both of its triggers.
             ti.busy = ti.busy || phase != Q::Phase::Idle;
             ti.enabled = ti.enabled && T::OptimizedHandle(st.family);
-            const auto attach = scythe_grip ? PhysGripL : PhysTriggerL;
+            const auto attach = special_grip ? PhysGripL : PhysTriggerL;
             if (mode_changed || input_gap) {
                 // Seed the edge detector from the actual attachment button. A
                 // squeeze held across a gap must neither toggle nor open items.
                 optimized_attachment.Reset(in[attach]);
-                if (scythe_grip && in[attach]) optimized_grip_wait = true;
+                if (special_grip && in[attach]) optimized_grip_wait = true;
             }
             ti.blocked = blocked[attach] || physical_lever_out.owns_grip[0];
             ti.hold_near = ti.grab_held = ti.grab_transforms = false;
@@ -14450,12 +14644,12 @@ struct OpenXRPresenter::Impl {
             const auto attachment = optimized_attachment.Step(
                 context, ti.left_tracked && ti.right_tracked,
                 T::ZoneOf(ti.handle, ti.left_bone, ts.zone_m).inside,
-                in[attach] && (scythe_grip || !spear_chord.owns_left || optimized_trigger_owned),
+                in[attach] && (special_grip || !spear_chord.owns_left || optimized_trigger_owned),
                 ti.family, ts.trigger_hold);
-            optimized_trigger_owned = !scythe_grip && attachment.consume;
+            optimized_trigger_owned = !special_grip && attachment.consume;
             // The toggle's second squeeze detaches. It still owns the grip
             // until release, even though the support hand is already free.
-            if (scythe_grip && attachment.consume) optimized_grip_wait = true;
+            if (special_grip && attachment.consume) optimized_grip_wait = true;
             ti.grip = attachment.held ? 1.0f : 0.0f;
             ti.right_grip = 0.0f; // the right grip never retains attachment
         } else {
@@ -14570,14 +14764,19 @@ struct OpenXRPresenter::Impl {
                                   now - seating_transform.ns < 200'000'000 && seating_transform.busy;
         T::SupportGrip::Input support{};
         support.held = two_hand_out.engaged;
-        support.ready = two_hand_status_ok && st.two_handed && st.measured && !seating_busy;
-        support.transforming = seating_busy || (two_hand_status_ok && !st.two_handed);
+        // The greatsword hilts are there as soon as the form is in (their parts change at once, and
+        // the hilt is the model's): the hand goes onto it then. Waiting for the game's animation
+        // to end left it 7 cm beside the hilt for 0.8 s of every grab.
+        support.ready = two_hand_status_ok && st.two_handed && st.measured &&
+                        (!seating_busy || T::GreatswordHilt(st.family));
+        support.transforming =
+            !support.ready && (seating_busy || (two_hand_status_ok && !st.two_handed));
         support.tracked = ti.left_tracked && ti.right_tracked;
         support.reposition = two_hand_reposition_out.active;
         support.grip_locked = false; // old scheme: B holds slide mode, never toggles a lock
         support.push = two_hand_push_out.active;
         support.explicit_slide = optimized;
-        support.slide_left = !scythe_grip && in[PhysGripL] && !blocked[PhysGripL];
+        support.slide_left = !special_grip && in[PhysGripL] && !blocked[PhysGripL];
         support.slide_right = in[PhysGripR] && !blocked[PhysGripR];
         support.family = st.family;
         support.target = st.grip;
@@ -16156,6 +16355,16 @@ struct OpenXRPresenter::Impl {
             swings && two_hand_combat && motion_valid && two_settings.haptics &&
                 VR::Melee::GetMeleeSettings().haptics,
             two_hand_blade.speed, dt, two_settings.swing_hum);
+        // Rise under existing hit/charge feedback, then settle to silence.
+        if (moon_updated && moon_trigger.held && two_settings.haptics &&
+            VR::Tricks::GetTrickSettings().haptics && VR::Melee::GetMeleeSettings().haptics) {
+            // (The hands feel the light's own curve: up with it, gone as it settles.)
+            const float swell =
+                VR::Moonlight::Ease(moon_trigger.progress) *
+                (1.f - VR::Moonlight::Ease(float(moon_trigger.settled) /
+                                           float(VR::Moonlight::Trigger::SettleNs)));
+            two_hand_hum_level = std::max(two_hand_hum_level, .23f * swell);
+        }
         UpdateWeaponHum(physical, RightTipSpeed(physical_right, physical_gesture, config), dt);
         UpdateLeftMelee(left.ForSwing(), gesture, config,
                         physical && left_swings && !chikage_hand_held && !physical_lever_out.owns_grip[0], dt);
@@ -16187,14 +16396,18 @@ struct OpenXRPresenter::Impl {
             arm_trigger = VR::Whip::ArmTriggerFor(
                 arm_owns, physical_right.valid && bow_trigger_active[1] && std::isfinite(body_analog[1]),
                 latch_trigger_r.on, trigger);
+            const bool arm_sample = swings && melee_variation == 2500;
+            auto arm_motion = arm_sample ? ArmSwingInput(right, gesture, config) : VR::Whip::SwingInput{};
+            arm_motion.folded_arm_open = arm_sample && !melee_form_b && !trigger &&
+                !latch_trigger_r.on && physical_right.valid && right.valid && right.orientation_valid &&
+                bow_trigger_active[1] && std::isfinite(body_analog[1]);
             UpdatePhysicalMelee(
                 physical_right.ForSwing(), physical_gesture, out, config,
                 swings &&
                     !(stake_melee && trigger && !discharge &&
                       !(melee_window.Current().open && melee_window.Current().powered)),
                 trigger && !gun_blade && !saw_trigger_r && !arm_owns, dt, scrape_ready, discharge,
-                swings && melee_variation == 2500 && melee_form_b
-                    ? ArmSwingInput(right, gesture, config) : VR::Whip::SwingInput{});
+                arm_motion);
             if (!stake_melee) {
                 UpdateBladeShots(physical_right, physical_gesture, trigger, blade_shot, swings, dt);
             }
@@ -16206,7 +16419,8 @@ struct OpenXRPresenter::Impl {
                     melee_variation, melee_form_b);
                 UpdateVisceralThrust(visceral_intent ? right : physical_right,
                                      visceral_intent ? gesture : physical_gesture, config,
-                                     swings && !arrow_swing, dt);
+                                     swings && !arrow_swing, dt,
+                                     motion_valid && !visceral_intent ? &right : nullptr, left, gesture);
             }
             return;
         }
@@ -16336,6 +16550,32 @@ struct OpenXRPresenter::Impl {
     // and the Boom Hammer's lit furnace hum faintly in the sword hand while you hold them and rev
     // up as you swing (the blade's far end, HumRev; quick to rise, slower to wind down), under any
     // stronger feel the hand has (a charge's build, the arc's buzz take over and hand it back).
+    // The lit Moonlight Sword's hits (core/vr/moonlight.h): each a gentle swell in the left hand
+    // once the hit's own knock has gone, stronger every time; the burst in both.
+    void NoteMoonHits(const VR::Moonlight::Hits& hits, s64 now) {
+        const bool feel = VR::TwoHand::GetTwoHandSettings().haptics &&
+                          VR::Tricks::GetTrickSettings().haptics && VR::Melee::GetMeleeSettings().haptics;
+        if (hits.burst != moon_burst_seen && hits.burst == hits.ns) {
+            moon_burst_seen = hits.burst;
+            moon_trigger.Burst();
+        } else if (hits.ns != moon_hit_seen && hits.ns == hits.burst && now - hits.ns >= 90'000'000) {
+            // (Over that hit's own knock, its guard included: a blow, then a long release.)
+            moon_hit_seen = hits.ns;
+            for (u32 hand = 0; feel && now - hits.ns < 350'000'000 && hand < 2; ++hand) {
+                HapticPattern p{};
+                p.priority = 2;
+                p.own = p.impact = true;
+                haptics[hand].Play(p.Pulse(hand ? .8f : 1.f, 70.f).Ramp(hand ? .5f : .75f, 0.f, 380.f));
+            }
+        } else if (hits.ns != moon_hit_seen && now - hits.ns >= 260'000'000) {
+            moon_hit_seen = hits.ns;
+            if (feel && hits.count > 0 && now - hits.ns < 500'000'000) {
+                const float peak = .16f + .06f * float(hits.count);
+                haptics[0].Play(HapticPattern{}.Ramp(0.f, peak, 70.f).Ramp(peak, 0.f, 240.f));
+            }
+        }
+    }
+
     void UpdateWeaponHum(bool physical, float tip_speed, float dt) {
         namespace Tr = VR::Tricks;
         const auto& ts = Tr::GetTrickSettings();
@@ -16905,7 +17145,8 @@ struct OpenXRPresenter::Impl {
             HapticPattern p{};
             p.priority = 2;
             p.own = true;
-            return p.Pulse(std::min(1.0f * k, 1.0f), 55.0f).Ramp(0.85f * k, 0.0f, 220.0f);
+            return p.Hz(145.0f).Pulse(std::min(k, 1.0f), 55.0f)
+                .Hz(80.0f).Ramp(0.85f * k, 0.0f, 220.0f);
         }
         return GunThump(VR::Gun::Family::Pistol, k);
     }
@@ -17781,6 +18022,13 @@ struct OpenXRPresenter::Impl {
                     weapon_hand.Play(tug.Hz(VR::Haptics::ThumpHz)
                                          .Pulse(0.72f, 32.0f)
                                          .Ramp(0.72f, 0.0f, 38.0f));
+                }
+                break;
+            case Cb::MeleeEventKind::ArmStir:
+                if (feel && VR::Body::SteadyNowNs() - e.ns < 80'000'000) {
+                    HapticPattern stir{};
+                    stir.Hz(VR::Haptics::ThumpHz).Pulse(.08f, 16.f);
+                    weapon_hand.Play(stir);
                 }
                 break;
             case Cb::MeleeEventKind::ArmSlap:
@@ -18836,7 +19084,9 @@ struct OpenXRPresenter::Impl {
     }
 
     void UpdateVisceralThrust(const HandState& right, const GestureFrame& gesture,
-                              const VR::Melee::Config& config, bool swings, float dt) {
+                              const VR::Melee::Config& config, bool swings, float dt,
+                              const HandState* shared_right, const HandState& left,
+                              const GestureFrame& controllers) {
         namespace T = VR::Melee::Thrust;
         namespace M = VR::Melee;
         namespace Cb = VR::Combat;
@@ -18856,8 +19106,6 @@ struct OpenXRPresenter::Impl {
         const T::Config made =
             T::Config::Make(ms.visceral_thrust_speed, ms.visceral_thrust_cm,
                             ms.visceral_thrust_align_deg, 30.0f);
-        // A visceral open: a little easier to start (visceral_thrust.h EasedForOpenVisceral).
-        const T::Config tc = made.ForWeapon(melee_variation, melee_form_b, visceral_open);
         // A visceral opening: the motion under way is judged again from now (Detector::Rejudge).
         if (visceral_open && vo.serial != thrust_rejudged_serial) {
             thrust_rejudged_serial = vo.serial;
@@ -18889,17 +19137,33 @@ struct OpenXRPresenter::Impl {
         in.head_ok = gesture.head_ok;
         in.head_v = {gesture.head_velocity.x, gesture.head_velocity.y, gesture.head_velocity.z};
         in.head_fwd = {gesture.forward.x, gesture.forward.y, gesture.forward.z};
+        const M::V3 relative = in.v - in.head_v;
+        const M::V3 facing = M::Normalize({in.head_fwd.x, 0.0f, in.head_fwd.z});
+        const float ahead = M::Dot(relative, facing);
+        st.forward = in.active && in.valid && in.head_ok && ahead > 0.4f &&
+                     ahead >= made.path_fwd_cos * M::Length(relative);
+        // Shared motion requires a seated grip, matching weapon and current blade sample.
+        // Keep the extra path off during a release, tracking loss or a fast rotating cut.
+        bool shove = false;
+        if (visceral_open && shared_right && st.forward && vo.target && now >= vo.ns &&
+            now - vo.ns < 100'000'000 && two_hand_out.engaged && left.Measured() &&
+            left.orientation_valid && shared_right->Measured() && controllers.head_velocity_ok &&
+            gesture.head_velocity_ok && two_hand_intent_blade.SteadyForShove()) {
+            // Both controllers use the raw sample. The weighted weapon can have a
+            // different prediction time and may still move after the hand stops.
+            const auto& raw = shared_right->velocity;
+            const auto& head = controllers.head_velocity;
+            shove = T::ShoveMotion(facing, {raw.x, raw.y, raw.z},
+                                   {left.velocity.x - head.x, left.velocity.y - head.y,
+                                    left.velocity.z - head.z});
+        }
+        const T::Config tc = made.ForWeapon(melee_variation, melee_form_b, visceral_open, shove);
         const T::Output out = thrust_detector.Update(in, tc);
         st.motion = out.motion;
         st.motion_verdict = static_cast<u8>(out.verdict);
         st.motion_age = out.stats.time;
         st.target = visceral_open ? vo.target : nullptr;
         st.opportunity = visceral_open ? vo.serial : 0;
-        const M::V3 relative = in.v - in.head_v;
-        const M::V3 facing = M::Normalize({in.head_fwd.x, 0.0f, in.head_fwd.z});
-        const float ahead = M::Dot(relative, facing);
-        st.forward = in.active && in.valid && in.head_ok && ahead > 0.4f &&
-                     ahead >= tc.path_fwd_cos * M::Length(relative);
         const M::Window& w = melee_window.Current();
         const u32 open_window = w.open ? w.serial : 0;
         thrust_verdict.Step(open_window, out, dt);
@@ -19058,7 +19322,8 @@ struct OpenXRPresenter::Impl {
         VR::Whip::PublishSwingInput({melee_tip_sample_ns,
                                     swings && right.valid ? ti.tip_speed : 0.0f,
                                     cutter_compact, arm_trigger, arm_intent.arm_speed,
-                                    arm_intent.arm_direction, arm_intent.arm_velocity});
+                                    arm_intent.arm_direction, arm_intent.arm_velocity,
+                                    arm_intent.folded_arm_open});
         melee_tip_history[melee_tip_next++ % melee_tip_history.size()] = {melee_clock,
                                                                           ti.tip_speed};
         M::TrackerConfig tc{};
@@ -19418,7 +19683,7 @@ struct OpenXRPresenter::Impl {
         if (to.charge_full && ti.top == M::MoveKind::Charged) {
             // Fully charged: its ring (core/vr/charge_audio.h), with vibration on or off.
             VR::ChargeAudio::Play(now);
-        } else if (to.charge_heavy && melee_variation == 900 && melee_form_b &&
+        } else if (to.charge_heavy && melee_form_b && VR::BeastClaw::IsVariation(melee_variation) &&
                    ti.top == M::MoveKind::Heavy) {
             VR::ChargeAudio::Play(now, VR::ChargeAudio::Cue::ClawHeavy);
         }
@@ -20522,20 +20787,49 @@ struct OpenXRPresenter::Impl {
         namespace V = VR::Vitals;
         const auto& s = VR::GetSettings();
         const s64 now = VR::Body::SteadyNowNs();
-        V::Status st{};
+        V::WristReading reading{};
         const bool wrist = s.hud_vitals == static_cast<s32>(V::Mode::Wrist) &&
-                           V::WristWorks(now) && V::LatestStatus(st);
+                           V::WristWorks(now, nullptr, &reading);
+        const auto& st = reading.status;
         const bool gameplay = !screen_context && !menu_context && VR::IsCameraActive() &&
                               !VR::CinematicActive() && !VR::MenuPanelActive();
-        V::Status color_status{};
-        if (s.health_color || s.stamina_color) {
-            V::LatestStatus(color_status);
+        const bool in_world = gameplay && !VR::Page::Runtime::Get().IsOpen();
+        // Colour effects also work when the wrist HUD is disabled or unavailable.
+        V::Status fallback{};
+        if (!wrist && (s.health_color || s.stamina_color)) {
+            V::LatestStatus(fallback);
         }
         vital_color = vital_color_state.Update(
-            color_status,
+            wrist ? st : fallback,
             {s.health_color, s.stamina_color, s.health_color_strength, s.stamina_color_strength},
-            gameplay && !VR::Page::Runtime::Get().IsOpen(), now, dt);
+            in_world, now, dt);
         const bool alive = st.ok && st.hp > 0 && st.max_hp > 0;
+        const bool listen = reading.ear_level != 0 && wrist && in_world && alive &&
+                            !pad_play_style && grip_head_tracked && now >= grip_located_ns &&
+                            now - grip_located_ns < 100'000'000 &&
+                            VR::Body::IsTracked(grip_left_located) && VR::IsFirstPerson() &&
+                            VR::IsImmersive();
+        if (listen) {
+            const auto offset = grip_left_located.p - grip_head_p;
+            const int insight = now - st.steady_ns < 100'000'000 ? st.insight : 0;
+            watch_clock.Step(reading.ear_level, now, {offset.x, offset.y, offset.z}, st.glove,
+                             insight, reading.lid_event_ns > 0);
+        } else {
+            watch_clock.Stop();
+        }
+        const auto latch = reading.lid_event_ns;
+        // The catch clicks on impact when closing, and at release when opening.
+        const s64 click_ns = latch > 0 ? latch + 140'000'000 : -latch;
+        if (latch && latch != last_watch_latch && now >= click_ns) {
+            last_watch_latch = latch;
+            if (in_world && alive && !pad_play_style && now - click_ns < 80'000'000) {
+                watch_clock.Latch(now, latch > 0);
+                if (VR::Body::GetBodySettings().body_haptics &&
+                    haptic_test != HapticTest::Playing && !haptics[1].playing) {
+                    haptics[1].Play(Tick(0.16f, 14.0f, 0));
+                }
+            }
+        }
         const u32 changes = vitals_changes.Step(st);
         if (changes & V::ChangeHit) {
             vitals_loss_ns = now;
@@ -20560,10 +20854,7 @@ struct OpenXRPresenter::Impl {
         // only its haptic and the edges wait for gameplay.
         const bool active = wrist && alive && (s.vitals_heartbeat || s.vitals_edge);
         const bool beat = vitals_heart.Step(dt, hp, active, s.vitals_low_hp);
-        V::PublishBeat({vitals_heart.beating ? now - static_cast<s64>(vitals_heart.since_beat_s *
-                                                                       1e9f)
-                                             : 0,
-                        vitals_heart.bpm});
+        V::PublishBeat(V::Beat::FromHeartbeat(vitals_heart, now));
         const bool felt = active && gameplay && s.vitals_heartbeat && vitals_heart.beating &&
                           V::HeartbeatFelt(now, vitals_loss_ns, s.vitals_heartbeat_mute_s);
         static u32 felt_logs = 0;
@@ -20969,7 +21260,7 @@ struct OpenXRPresenter::Impl {
     // pointing within 35 deg of the head's heading and -30..+45 deg of pitch; hidden after 0.2 s
     // outside 20 cm / 50 deg / -40..+55 deg. The left trigger shows it at once.
     // The laser's pose: the left grip turned so its -Z runs along the gun's barrel (the same
-    // BarrelInGrip the bullet's ray uses), starting at the muzzle's end (20 cm along it; 35 cm for
+    // ShotInGrip the bullet's ray uses), starting at the muzzle's end (20 cm along it; 35 cm for
     // the long guns and cannons), when the game reports the barrel-ray hook and a gun with a known
     // barrel; else the runtime's aim pose.
     HandState GunBarrelPose(const OverlayInput& in) const {
@@ -20980,10 +21271,10 @@ struct OpenXRPresenter::Impl {
         if (!fresh || !in.grip_space || !grip.pose_valid) {
             return in.aim[0];
         }
-        const VR::Body::GripTrim trim = VR::Body::DefaultWeaponGrip();
+        const VR::Body::GripTrim trim = VR::Body::GunWeaponGrip(st.gun_angles);
         const VR::Body::Vec3 barrel =
-            VR::Gun::BarrelInGrip(st.attach, VR::GetSettings().blade_pitch_deg, trim.yaw_deg,
-                                  trim.pitch_deg, trim.roll_deg);
+            VR::Gun::ShotInGrip(st.attach, VR::GetSettings().blade_pitch_deg, trim.yaw_deg,
+                                trim.pitch_deg, trim.roll_deg);
         if (VR::Body::LengthSq(barrel) == 0.0f) {
             return in.aim[0];
         }
@@ -21188,8 +21479,8 @@ struct OpenXRPresenter::Impl {
         }
         if (source.gpu != nullptr && source.gpu_tick != 0) {
             ++c.gpu_checked;
-            source.gpu->Refresh();
-            if (!source.gpu->IsFree(source.gpu_tick)) {
+            if (!source.gpu->IsFree(source.gpu_tick) &&
+                source.gpu->PollSubmittedTick() < source.gpu_tick) {
                 ++c.gpu_late;
             }
         }
@@ -23406,6 +23697,7 @@ struct OpenXRPresenter::Impl {
                 panel_frame_width_deg = pending.panel_width_deg;
             }
             if (!panel_shown) {
+                adopt_reserve = {}; // Don't carry latency across a menu.
                 panel_shown = true;
                 panel_pose_valid = false; // placed where the head looks now (Submit)
                 panel_shown_ns = SteadyNs();
@@ -23427,6 +23719,7 @@ struct OpenXRPresenter::Impl {
         if (!pending.immersive) {
             HidePanel();
             if (content_immersive) {
+                adopt_reserve = {};
                 screen_pose_valid = false; // entering the virtual screen: place it ahead
                 NoteLayerSwitch(false);
             }
@@ -24018,6 +24311,13 @@ struct OpenXRPresenter::Impl {
         // eyes go without depth: it is the parallel eyes'). Not while the late warp shows these
         // eyes (it turns its own every refresh; this pair is then only its fallback, parallel).
         const bool correction_requested = TurnEyes(tag.record);
+        // The layered source is only valid for a plain copy in this submission.
+        // Refuse before acquiring a pair if a transformation would read layer zero twice.
+        if (eyes.native_layers &&
+            (!eyes.native || eyes.image[0] != eyes.image[1] || correction_requested ||
+             mirror_world || eyes.native_turn || eyes.late.valid || eyes.depth_buffer)) {
+            return false;
+        }
         const bool correction_delegated = late_enabled.load() && eyes.late.valid;
         // (Left-handed play: eye_cant's MIRROR build writes each turned eye flipped.)
         bool turn = correction_requested && !correction_delegated;
@@ -24233,7 +24533,8 @@ struct OpenXRPresenter::Impl {
                 frame.projections[i] = {fov, {{0, 0}, {w, h}}};
             } else if (!turned[i]) {
                 const vk::ImageCopy region{
-                    .srcSubresource = layers,
+                    .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0,
+                                       eyes.native_layers ? i : 0u, 1},
                     .srcOffset = {0, 0, 0},
                     .dstSubresource = layers,
                     .dstOffset = {0, 0, 0},
@@ -24619,16 +24920,20 @@ struct OpenXRPresenter::Impl {
     void AdoptStereo() {
         // Refreshes since the shown pair went up (NoteDisplaySlot; a missed one counts too).
         dibr_held_frames += std::exchange(held_refreshes, 0u);
-        if (ShownDibrPair() >= 0) {
+        const bool showing = ShownDibrPair() >= 0;
+        if (showing) {
             ++dibr_shown_submits; // submitted in the last XR frame (HeldForHold)
         }
         const u32 held = HeldForHold(dibr_held_frames, dibr_shown_submits);
         // The shown pair has had its game frame's worth of refreshes and the next game frame is not
         // ready: it stays up one refresh longer (a miss of the frame cap's cadence).
-        const bool due = !panel_shown && ShownDibrPair() >= 0 && held >= MinHold();
+        const u32 min_hold = MinHold();
+        const bool immersive = !panel_shown && showing;
+        const bool due = immersive && held >= min_hold;
         // VR adopt (5 s, the SteamVR study 2026-11-21): at each XR frame with a new pair due, was
         // nothing published yet, a pair published but its GPU work unfinished, or one put up.
-        if (const s64 now = SteadyNs(); now - adopt_log_ns > 5'000'000'000) {
+        const s64 now = SteadyNs();
+        if (now - adopt_log_ns > 5'000'000'000) {
             if (adopt_log_ns != 0) {
                 LOG_INFO(Render_Vulkan,
                          "VR adopt: {} XR frames with a pair due: nothing published {}, published "
@@ -24642,25 +24947,42 @@ struct OpenXRPresenter::Impl {
             adopt_due = {};
             adopt_publish_waits = {};
         }
-        if (dibr_queued == 0) {
-            if (due) {
-                ++adopt_due[0];
-                NotePacingMiss();
-            }
+        if (immersive && !due) {
+            cadence.hold_waits += dibr_queued != 0;
             return;
         }
-        if (!panel_shown && ShownDibrPair() >= 0 && held < MinHold()) {
-            ++cadence.hold_waits;
-            return;
-        }
-        // The newest waiting pair the GPU has finished (one waiting pair: it, once done, as
-        // before); older ones are dropped, newer ones keep waiting (stereo_adopt_finished).
+        // VR_ADOPT_RESERVE=0: always the newest finished pair, as before. (SteamVR's own pacing
+        // rules above choose for its runtime.)
+        static const bool reserve_wanted = [] {
+            const char* v = std::getenv("VR_ADOPT_RESERVE");
+            return v == nullptr || v[0] != '0';
+        }();
+        const bool may_reserve = due && reserve_wanted && min_hold == 1 &&
+                                 xr_runtime != VrXrQueuePolicy::Runtime::SteamVr && DibrWaiting() > 1;
         const auto entries = QueueEntries();
-        const s32 pick = VrStereoQueue::ChooseAdopt(std::span{entries.data(), dibr_queued});
+        const std::span queue{entries.data(), dibr_queued};
+        const bool reserve_was_on = may_reserve && adopt_reserve.On();
+        const s32 pick = VrStereoQueue::ChooseAdopt(queue, reserve_was_on);
+        if (may_reserve) {
+            const s64 age = pick < 0 && !queue.empty() ? now - dibr_queue[0].source.publish_ns : 0;
+            const bool gpu_miss = adopt_reserve.NoteRefresh(queue, pick, DibrWaiting(), age,
+                                                           display_period);
+            if (S1Drs::timing_wanted.load(std::memory_order_relaxed)) {
+                auto timing = S1Drs::headset_timing.load(std::memory_order_relaxed);
+                ++timing.due;
+                timing.late += gpu_miss;
+                S1Drs::headset_timing.store(timing, std::memory_order_relaxed);
+            }
+            if (adopt_reserve.On() != reserve_was_on) {
+                LOG_INFO(Render_Vulkan, "VR stereo queue: a finished pair in reserve: {}",
+                         adopt_reserve.On() ? "on (the GPU keeps finishing pairs late)"
+                                            : "off (not needed for a while)");
+            }
+        }
         if (pick < 0) {
-            ++cadence.gpu_waits;
+            cadence.gpu_waits += dibr_queued != 0;
             if (due) {
-                ++adopt_due[1];
+                ++adopt_due[dibr_queued != 0 ? 1 : 0];
                 NotePacingMiss();
             }
             return;
@@ -24829,12 +25151,10 @@ struct OpenXRPresenter::Impl {
         MasterSemaphore* refreshed = nullptr;
         for (u32 i = 0; i < dibr_queued; ++i) {
             const EyeSource& source = dibr_queue[i].source;
-            bool done = true;
-            if (source.gpu != nullptr) {
-                if (source.gpu != refreshed) {
-                    source.gpu->Refresh();
-                    refreshed = source.gpu;
-                }
+            bool done = !source.gpu || source.gpu->IsFree(source.gpu_tick);
+            if (!done && source.gpu != refreshed) {
+                source.gpu->Refresh();
+                refreshed = source.gpu;
                 done = source.gpu->IsFree(source.gpu_tick);
             }
             out[i] = {dibr_queue[i].pair, dibr_queue[i].seq, done};
@@ -24861,6 +25181,7 @@ struct OpenXRPresenter::Impl {
     }
 
     void ClearQueue() {
+        adopt_reserve = {};
         EraseQueued(0, dibr_queued);
     }
 
@@ -27727,7 +28048,10 @@ struct OpenXRPresenter::Impl {
         const bool gun_known = VR::Combat::LatestGunStatus(gun) &&
                                VR::Body::SteadyNowNs() - gun.ns < 500'000'000;
         const s32 attach = gun_known && gun.family != 0 && gun.attach >= 0 ? gun.attach : 347;
-        const VR::Body::GripTrim trim = VR::Body::DefaultWeaponGrip();
+        // (A gun: tilted by the gun angle, as it is drawn; the left fist without one is not.)
+        const VR::Body::GripTrim trim = gun_known && gun.family != 0
+                                            ? VR::Body::GunWeaponGrip(gun.gun_angles)
+                                            : VR::Body::DefaultWeaponGrip();
         const VR::Body::Vec3 barrel_b =
             VR::Gun::BarrelInGrip(attach, VR::GetSettings().blade_pitch_deg, trim.yaw_deg,
                                   trim.pitch_deg, trim.roll_deg);
@@ -28623,7 +28947,9 @@ struct OpenXRPresenter::Impl {
         const auto mode = static_cast<VR::Ui::CountersMode>(s.ui_counters);
         bool down = ui_counters_down;
         float pitch_deg = 0.0f;
-        if (head.valid) {
+        if (!s.ui_look_down_hud) {
+            down = false;
+        } else if (head.valid) {
             float yaw{}, pitch{};
             VR::YawPitchFromQuat(head.head.orientation, yaw, pitch);
             pitch_deg = pitch * RadToDeg;
@@ -28642,10 +28968,9 @@ struct OpenXRPresenter::Impl {
             if (fallback_logs < 20) {
                 ++fallback_logs;
                 if (wrist) {
-                    LOG_INFO(Render_Vulkan, "VR vitals: the wrist gauge works: the game's HP "
-                                            "cluster only when you look down");
+                    LOG_INFO(Render_Vulkan, "VR vitals: the wrist gauge works");
                 } else {
-                    LOG_INFO(Render_Vulkan, "VR vitals: wrist unavailable ({}); retaining look-down HUD",
+                    LOG_INFO(Render_Vulkan, "VR vitals: wrist unavailable ({})",
                              why_not != nullptr ? why_not : "?");
                 }
             }
@@ -29778,6 +30103,7 @@ struct OpenXRPresenter::Impl {
     bool ready_phase_set{false};
     s64 adopt_log_ns{0};       // the `VR adopt:` line (AdoptStereo): its last time, its counts
     std::array<u32, 3> adopt_due{};
+    VrStereoQueue::Reserve adopt_reserve; // AdoptStereo (xr_mutex): a finished pair kept in hand
     std::array<u32, 2> adopt_publish_waits{}; // VR_WAIT_PUBLISH_MS: waits that timed out / got one
     std::array<u32, 4> wall_slot_disagree{};
     bool runtime_y_menu{};
@@ -30162,6 +30488,8 @@ struct OpenXRPresenter::Impl {
     // before the actions are made (VR::LatchMirrorWorld). False all session in right-handed play,
     // where nothing below that tests it runs.
     bool mirror_world{false};
+    VR::Gun::AimCalibration gun_calibration{};
+    bool align_guns{};
     // The frame's layers copied back into your room (Submit, the frame thread only).
     VrMirrorXr::Layers mirror_layers;
     // The gamepad's and the keyboard's sticks mirrored now (gameplay; the frame thread).
@@ -30208,7 +30536,7 @@ struct OpenXRPresenter::Impl {
     float touch_x{0.25f};
     // In a game menu (the menu branch): a stick click held this long is L2 / R2 (a tap: L3 / R3),
     // X held this long the touchpad's right half (a tap: its left half).
-    static constexpr float MenuClickHoldS = 0.5f;
+    static constexpr float MenuClickHoldS = 0.4f;
     static constexpr float MenuTouchHoldS = 0.6f;
     std::array<float, 2> menu_click_s{}; // each stick's click held this long (0: up)
     float menu_x_s{0.0f};                // X held this long
@@ -30245,8 +30573,8 @@ struct OpenXRPresenter::Impl {
     // seconds of one), a gun hit waiting for the shot's recoil to play out.
     VR::Bloodborne::RangedHits ranged_seen{VR::Bloodborne::PlayerRangedHits()};
     s64 gun_shot_ns{0};
-    VR::Haptics::Sprayer sprayer{};
-    VR::Haptics::Sprayer::Drive spray{};
+    VR::Haptics::ContinuousGun continuous_gun{};
+    VR::Haptics::ContinuousGun::Drive gun_drive{};
     s64 throw_ns{0};
     VR::Haptics::GunHitTicks gun_hit_ticks{};
     s64 throw_tick_ns{0};
@@ -30517,6 +30845,8 @@ struct OpenXRPresenter::Impl {
     std::array<s64, 2> dual_honed_at_ns{}; // the ring that honed each (its shine: PublishShine)
     std::array<s64, 2> dual_spent_ns{};    // its honed hit landed
     int split_quarter{0}; // UpdateHandTransform: the split's pull, its detents passed
+    VR::BeastClaw::Howl beast_howl{VR::BeastClaw::howl_receipt};
+    bool howl_available{};
     bool l2_trigger_prev{false}; // UpdateGun: the left trigger last frame (its silent special)
     VR::WheelRev::Rev wheel_rev{}; // Logarius' Wheel's left-trigger spin steps (UpdateGun)
     s64 wheel_rev_ns{0};
@@ -30793,6 +31123,10 @@ struct OpenXRPresenter::Impl {
     VR::Lever::ReachTracker physical_lever_reach; // how high a hand reaches (lever_channel reach_top)
     VR::TwoHand::Output two_hand_out{};
     VR::TwoHand::SupportGrip two_hand_support{};
+    VR::Moonlight::Trigger moon_trigger{};
+    bool moon_updated{};
+    bool moon_waits{}; // a pull made while the light rests after its burst
+    s64 moon_burst_seen{}, moon_hit_seen{};
     VR::TwoHand::TriggerAttachment optimized_attachment{};
     VR::TwoHand::SpecialTrigger optimized_special_trigger{};
     bool optimized_mode_was{}, optimized_trigger_owned{}, optimized_special_wait{}, optimized_grip_wait{};
@@ -31014,6 +31348,8 @@ struct OpenXRPresenter::Impl {
     VR::Vitals::ChangeTracker vitals_changes{};
     s64 vitals_loss_ns{0};
     VR::Vitals::Heartbeat vitals_heart{};
+    VR::WatchAudio::Clock watch_clock{};
+    s64 last_watch_latch{};
     bool vitals_felt{false};
     u64 vitals_beats_felt{0};
     float vitals_hp{1.0f};
@@ -31352,7 +31688,38 @@ bool OpenXRPresenter::IsRuntimeAvailable() {
     return Runtime().Initialize();
 }
 
-bool OpenXRPresenter::ProbeHeadset(HeadsetInfo& info) {
+// The scan also requests system properties. Keep the startup probe extension-free.
+using HeadsetViews = std::array<XrViewConfigurationView, 2>;
+static XrResult ReadHeadsetSystem(XrInstance instance, XrSystemId& system, HeadsetViews& views,
+                                  OpenXRPresenter::HeadsetStep& step,
+                                  XrSystemProperties* properties = nullptr) {
+    using Step = OpenXRPresenter::HeadsetStep;
+    XrSystemGetInfo get{XR_TYPE_SYSTEM_GET_INFO};
+    get.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
+    step = Step::System;
+    XrResult result = xrGetSystem(instance, &get, &system);
+    if (XR_FAILED(result)) return result;
+    if (properties) {
+        step = Step::Properties;
+        result = xrGetSystemProperties(instance, system, properties);
+        if (XR_FAILED(result)) return result;
+    }
+    step = Step::Views;
+    views = {{{XR_TYPE_VIEW_CONFIGURATION_VIEW}, {XR_TYPE_VIEW_CONFIGURATION_VIEW}}};
+    u32 count{};
+    result = xrEnumerateViewConfigurationViews(instance, system,
+        XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2, &count, views.data());
+    if (XR_FAILED(result)) return result;
+    if (count != 2 || !views[0].recommendedImageRectWidth || !views[0].recommendedImageRectHeight ||
+        !views[1].recommendedImageRectWidth || !views[1].recommendedImageRectHeight) {
+        // Preserve the Link dropout grace period without reporting a synthetic driver error.
+        step = Step::InvalidViews;
+        return XR_ERROR_FORM_FACTOR_UNAVAILABLE;
+    }
+    return XR_SUCCESS;
+}
+
+bool OpenXRPresenter::ProbeHeadset(HeadsetInfo& info, HeadsetStatus& failure) {
     info = {};
     XrInstanceCreateInfo create{XR_TYPE_INSTANCE_CREATE_INFO};
     std::strncpy(create.applicationInfo.applicationName, "Bldbrne-VR benchmark scan",
@@ -31385,6 +31752,7 @@ bool OpenXRPresenter::ProbeHeadset(HeadsetInfo& info) {
         }
         XrInstance instance{XR_NULL_HANDLE};
         if (const auto made = xrCreateInstance(&request, &instance); XR_FAILED(made)) {
+            failure = {BootHeadset::Failed, HeadsetStep::Create, made};
             // Another binding can only help if it was this one the runtime refused. With the VR
             // software not running each try can take seconds, before the game even starts.
             return made == XR_ERROR_EXTENSION_NOT_PRESENT ? ProbeResult::Rejected
@@ -31394,25 +31762,21 @@ bool OpenXRPresenter::ProbeHeadset(HeadsetInfo& info) {
             XrInstance instance;
             ~Cleanup() { xrDestroyInstance(instance); }
         } cleanup{instance};
-        XrSystemGetInfo get{XR_TYPE_SYSTEM_GET_INFO};
-        get.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
         XrSystemId system{};
         XrSystemProperties properties{XR_TYPE_SYSTEM_PROPERTIES};
-        std::array<XrViewConfigurationView, 2> views{{{XR_TYPE_VIEW_CONFIGURATION_VIEW},
-                                                    {XR_TYPE_VIEW_CONFIGURATION_VIEW}}};
-        u32 count{};
-        if (XR_FAILED(xrGetSystem(instance, &get, &system)) ||
-            XR_FAILED(xrGetSystemProperties(instance, system, &properties)) ||
-            XR_FAILED(xrEnumerateViewConfigurationViews(instance, system,
-                XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2, &count, views.data())) || count != 2)
+        HeadsetViews views;
+        HeadsetStep step{};
+        const auto result = ReadHeadsetSystem(instance, system, views, step, &properties);
+        if (XR_FAILED(result)) {
+            failure = {BootHeadset::Failed, step, result};
             return ProbeResult::NoHeadset;
+        }
         out.name = properties.systemName;
         out.max_width = properties.graphicsProperties.maxSwapchainImageWidth;
         out.max_height = properties.graphicsProperties.maxSwapchainImageHeight;
         for (unsigned eye = 0; eye < 2; ++eye) {
             out.width[eye] = views[eye].recommendedImageRectWidth;
             out.height[eye] = views[eye].recommendedImageRectHeight;
-            if (!out.width[eye] || !out.height[eye]) return ProbeResult::NoHeadset;
             out.max_width = std::min(out.max_width, views[eye].maxImageRectWidth);
             out.max_height = std::min(out.max_height, views[eye].maxImageRectHeight);
         }
@@ -31457,31 +31821,13 @@ bool OpenXRPresenter::ProbeHeadset(HeadsetInfo& info) {
 #endif
 }
 
-static XrResult ReadBootHeadsetSystem(XrInstance instance, XrSystemId& system) {
-    XrSystemGetInfo get{XR_TYPE_SYSTEM_GET_INFO};
-    get.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
-    XrResult result = xrGetSystem(instance, &get, &system);
-    if (XR_FAILED(result)) {
-        return result;
-    }
-    std::array<XrViewConfigurationView, 2> views{{{XR_TYPE_VIEW_CONFIGURATION_VIEW},
-                                                 {XR_TYPE_VIEW_CONFIGURATION_VIEW}}};
-    u32 count{};
-    result = xrEnumerateViewConfigurationViews(instance, system,
-        XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2, &count, views.data());
-    if (XR_FAILED(result)) {
-        return result;
-    }
-    return count == 2 && views[0].recommendedImageRectWidth && views[0].recommendedImageRectHeight &&
-           views[1].recommendedImageRectWidth && views[1].recommendedImageRectHeight
-               ? XR_SUCCESS : XR_ERROR_FORM_FACTOR_UNAVAILABLE;
-}
-
-OpenXRPresenter::BootHeadset OpenXRPresenter::PollBootHeadset(bool settle_meta) {
+OpenXRPresenter::HeadsetStatus OpenXRPresenter::PollBootHeadset(bool settle_meta) {
     // The startup thread, then the wait window's worker, owns the probe until boot.
     auto& rt = Runtime();
     bool meta = rt.instance != XR_NULL_HANDLE;
     XrSystemId system{XR_NULL_SYSTEM_ID};
+    HeadsetStep step{};
+    HeadsetViews views;
     if (!meta) {
         // Identify the active runtime through the loader. Other runtimes keep their ordinary
         // extension-free probe and initialize Vulkan on the renderer's thread as before.
@@ -31490,21 +31836,21 @@ OpenXRPresenter::BootHeadset OpenXRPresenter::PollBootHeadset(bool settle_meta) 
                      XR_MAX_APPLICATION_NAME_SIZE - 1);
         create.applicationInfo.apiVersion = XR_API_VERSION_1_0;
         XrInstance probe{XR_NULL_HANDLE};
-        if (XR_FAILED(xrCreateInstance(&create, &probe))) {
-            return BootHeadset::Waiting;
+        if (const auto made = xrCreateInstance(&create, &probe); XR_FAILED(made)) {
+            return {BootHeadset::Waiting, HeadsetStep::Create, made};
         }
         static const bool force_other = [] {
             const char* env = std::getenv("VR_TEST_HEADSET_OTHER");
             return env && env[0] == '1';
         }();
-        const bool ready = XR_SUCCEEDED(ReadBootHeadsetSystem(probe, system));
+        const auto result = ReadHeadsetSystem(probe, system, views, step);
         XrInstanceProperties properties{XR_TYPE_INSTANCE_PROPERTIES};
-        meta = ready && settle_meta && !force_other &&
+        meta = XR_SUCCEEDED(result) && settle_meta && !force_other &&
                XR_SUCCEEDED(xrGetInstanceProperties(probe, &properties)) &&
                VrXrQueuePolicy::Classify(properties.runtimeName) == VrXrQueuePolicy::Runtime::Meta;
         xrDestroyInstance(probe);
-        if (!ready) {
-            return BootHeadset::Waiting;
+        if (XR_FAILED(result)) {
+            return {BootHeadset::Waiting, step, result};
         }
     }
     const auto failed = [&](XrResult result) {
@@ -31535,20 +31881,20 @@ OpenXRPresenter::BootHeadset OpenXRPresenter::PollBootHeadset(bool settle_meta) 
     if (meta && rt.instance == XR_NULL_HANDLE) {
         const XrResult result = rt.CreateInstance();
         if (XR_FAILED(result)) {
-            return failed(result);
+            return {failed(result), HeadsetStep::RuntimeSetup, result};
         }
         if (VrXrQueuePolicy::Classify(rt.runtime_name) != VrXrQueuePolicy::Runtime::Meta) {
             // The active runtime changed between the two creates. Rediscover it normally.
             xrDestroyInstance(rt.instance);
             rt.instance = XR_NULL_HANDLE;
             rt.runtime_name.clear();
-            return BootHeadset::Waiting;
+            return {BootHeadset::Waiting};
         }
     }
     if (meta) {
-        const XrResult result = ReadBootHeadsetSystem(rt.instance, system);
+        const XrResult result = ReadHeadsetSystem(rt.instance, system, views, step);
         if (XR_FAILED(result)) {
-            return failed(result);
+            return {failed(result), step, result};
         }
         rt.boot_missing_since = {};
     }
@@ -31560,17 +31906,18 @@ OpenXRPresenter::BootHeadset OpenXRPresenter::PollBootHeadset(bool settle_meta) 
         return env != nullptr ? std::atoi(env) : 0;
     }()};
     if (test_left.load(std::memory_order_relaxed) > 0 && test_left.fetch_sub(1, std::memory_order_relaxed) > 0) {
-        return BootHeadset::Waiting;
+        return {BootHeadset::Waiting};
     }
     if (!meta) {
-        return BootHeadset::Ready;
+        return {BootHeadset::Ready};
     }
     if (settle_meta) {
-        return BootHeadset::SettleMeta;
+        return {BootHeadset::SettleMeta};
     }
     rt.system_id = system;
     const XrResult result = rt.FinishInitialization(true);
-    return XR_SUCCEEDED(result) ? BootHeadset::Ready : failed(result);
+    if (XR_FAILED(result)) return {failed(result), HeadsetStep::VulkanSetup, result};
+    return {BootHeadset::Ready};
 }
 
 const std::vector<std::string>& OpenXRPresenter::RequiredVulkanInstanceExtensions() {
@@ -31741,12 +32088,13 @@ bool OpenXRPresenter::IsRequested() {
 bool OpenXRPresenter::IsRuntimeAvailable() {
     return false;
 }
-bool OpenXRPresenter::ProbeHeadset(HeadsetInfo& info) {
+bool OpenXRPresenter::ProbeHeadset(HeadsetInfo& info, HeadsetStatus& failure) {
     info = {};
+    failure = {BootHeadset::Failed, HeadsetStep::Unsupported};
     return false;
 }
-OpenXRPresenter::BootHeadset OpenXRPresenter::PollBootHeadset(bool) {
-    return BootHeadset::Failed;
+OpenXRPresenter::HeadsetStatus OpenXRPresenter::PollBootHeadset(bool) {
+    return {BootHeadset::Failed, HeadsetStep::Unsupported};
 }
 const std::vector<std::string>& OpenXRPresenter::RequiredVulkanInstanceExtensions() {
     static const std::vector<std::string> empty;

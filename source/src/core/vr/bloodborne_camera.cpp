@@ -36,6 +36,7 @@
 #include "core/vr/riposte_style.h"
 #include "core/vr/root_height_hold.h"
 #include "core/vr/bloodborne_enemy_bars.h"
+#include "core/vr/bloodborne_partner_parts.h"
 #include "core/vr/bloodborne_kos_lights.h"
 #include "core/vr/bloodborne_ebrietas.h"
 #include "core/vr/bloodborne_star_sheet.h"
@@ -75,6 +76,7 @@
 #include "core/vr/bloodborne_tuning.h"
 #include "core/vr/bloodborne_visceral_pull.h"
 #include "core/vr/bloodborne_vitals.h"
+#include "core/vr/render_palm.h"
 #include "core/vr/bloodborne_whip.h"
 #include "core/vr/camera_shake.h"
 #include "core/vr/hook_util.h"
@@ -662,9 +664,10 @@ void PS4_SYSV_ABI CameraPostHook(u8* manager, u8* /*saved_ymm*/) {
 // inframe_hand_sync (core/vr/quick_settings.h): the hunter's pose of this update was placed by
 // the VR body for the previous update's view anchor (BodyRenderTick publishes it for the next
 // pose copy), and the frame shows his arm where your controllers are against the camera it is
-// drawn with. Our hand items (the held item, the wrist gauge, the vial's drain) placed in world
-// from his dummies therefore sat one update of your motion behind the arm while you walk, strafe
-// or turn (the play space moved on between the two updates: a 4.5 m/s strafe at 45 fps, 10 cm).
+// drawn with. Our hand items (the held item, the vial's drain) placed in world from his dummies
+// therefore sat one update of your motion behind the arm while you walk, strafe or turn (the play
+// space moved on between the two updates: a 4.5 m/s strafe at 45 fps, 10 cm). (The wrist watch
+// stands on the arm the frame draws instead: bloodborne_body.h DrawnLeftForearm.)
 // Right after the producers placed them, they are carried with your play space from the previous
 // update's frame to this one's (VR::InFrame::CarryBetween; your head's own motion is in both
 // frames alike and moves nothing; standing still nothing moves).
@@ -1634,8 +1637,10 @@ void PS4_SYSV_ABI RenderCameraHook(u8* field_camera, u8* /*saved_ymm*/, u8* rend
     // inframe_hand_sync: this update's carry, for the producers below (HandSyncBegin).
     HandSyncBegin(result.record_id, reinterpret_cast<const float*>(render + OffsetMatrix), p,
                   result.hand_carry_turn);
+    RenderPalm render_palm;
     // The game's vial in the hunter's hand: its depth proxy in this frame's view (DIBR).
-    HeldRenderTick(result.record_id, reinterpret_cast<const float*>(render + OffsetMatrix), p);
+    HeldRenderTick(result.record_id, reinterpret_cast<const float*>(render + OffsetMatrix),
+                   p, render_palm);
     // The Blood Gauge on the hunter's left wrist (hud_vitals=wrist): its own in-frame list.
     VitalsRenderTick(result.record_id, reinterpret_cast<const float*>(render + OffsetMatrix), p);
     // A Beast Claw's severed pieces: their own in-frame list (asleep, without the claw and with
@@ -1645,7 +1650,7 @@ void PS4_SYSV_ABI RenderCameraHook(u8* field_camera, u8* /*saved_ymm*/, u8* rend
     }
     // Quick items: the arc's placement and hover, and its in-frame draw list for this camera.
     QuickItemsRenderTick(result.record_id, reinterpret_cast<const float*>(render + OffsetMatrix),
-                         p);
+                         p, render_palm);
     // inframe_hand_sync: what sits on his hand moves on with your play space since the update his
     // pose was placed for.
     HandSyncTick(result.record_id);
@@ -1954,6 +1959,7 @@ void OnEbootLoaded(VAddr base, u64 size) {
     RespecEbootLoaded(base, size); // the Doll's respec (doll_respec)
     SoftSave::EbootLoaded(base, size);
     InstallEnemyBars(base, size); // ui_enemy_hp_bars: the enemies' HP bars on / off, live
+    InstallPartnerParts(base, size); // co-op partners in their regular parts, not the _l ones
     InstallPush(base, size); // a live character pushed with no hit reaction (the Wheel's grind)
     InstallLights(base, size); // body_fill_lights: camera-attached fill lights follow the hunter
     InstallShadowCascadeOverlap(base, size); // the moon cascades overlap (moon_shadows)

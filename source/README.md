@@ -242,7 +242,7 @@ Night of the Hunt VR is free software, and it stays free.
 
 - **shadPS4**, the emulator this project is built on, is licensed under the GNU General Public License v2.0 or later. Its files keep that licence.
 - **Everything this project added** (the VR renderer, the VR gameplay, the launcher, the tools and the project's own assets) is offered under the **General Purpose Training License 1.0** (GPTL 1.0, <https://gptl.ai>): share it and build on it, and if you train a model on it and share or serve that model, release the model's weights, its training recipe and its credits as the licence says.
-  - The **launcher, its scripts and the voice tools** are licensed under GPTL 1.0.
+  - The **launcher and its scripts** are licensed under GPTL 1.0.
   - This project's files that are **compiled into the emulator** are licensed, at your option, under their GPL-family licence (GPL-2.0-or-later or AGPL-3.0-or-later, as each file's header says) or under GPTL 1.0. They stay available under the GPL family because the emulator is one program with shadPS4's code.
   - Files that hold work ported or adapted from other projects (named in [Credits](CREDITS.md)) are not offered under GPTL 1.0; they keep their GPL-family licence.
   - Every file states its licence in its header.

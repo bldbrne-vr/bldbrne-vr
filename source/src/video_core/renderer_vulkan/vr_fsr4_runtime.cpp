@@ -89,16 +89,20 @@ bool VrFsr4Runtime::Load() {
     }
     if (probe31) LOG_INFO(Render_Vulkan, "FSR diagnostic override: FSR 3.1.5 provider (no frame generation); FSR4 settings select its input ratio");
     VrFsr41PrepareViewsFn prepare_views{};
-    if (fsr41_provider)
+    if (fsr41_provider) {
         status = reinterpret_cast<const char* (*)()>(
             ProviderModule::Symbol(module, "VrFsr41GetStatus"));
-    if (fsr41_provider) {
         prepare_views = reinterpret_cast<VrFsr41PrepareViewsFn>(
             ProviderModule::Symbol(module, VR_FSR41_PREPARE_EXPORT));
         if (!prepare_views || !status) {
             problem = "FSR 4.1 bridge needs updating (stereo preparation/status exports missing)";
             return false;
         }
+        const auto supports_drs = reinterpret_cast<VrFsr41SupportsDynamicResolutionFn>(
+            ProviderModule::Symbol(module, VR_FSR41_DRS_EXPORT));
+        fsr41_dynamic_resolution = supports_drs && supports_drs() != 0;
+        if (!supports_drs)
+            LOG_INFO(Render_Vulkan, "Older FSR 4.1 bridge: keeping a fixed render size");
     }
     api = candidate;
     // ABI 2 bridges accept the optimized post; newer ones list further flags in an export.

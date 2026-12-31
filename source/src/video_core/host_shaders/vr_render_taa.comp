@@ -109,6 +109,10 @@ vec3 SampleHistory(vec2 pos) {
 }
 
 #ifdef TAA_SHARPEN
+float InverseDepthAt(ivec2 q) {
+    return InverseDepth(texelFetch(depth_tex, q, 0).r);
+}
+
 // taa_sharpen: contrast-adaptive sharpening (the RCAS formula of AMD FSR 1, MIT) of the new
 // history into A, faded out in the near field (the game's depth, binding 1). The history itself
 // stays unsharpened (it is the next frame's input).
@@ -118,11 +122,13 @@ void main() {
         return;
     }
     const ivec2 last = pc.size - 1;
+    const ivec2 prev = max(p - 1, ivec2(0));
+    const ivec2 next = min(p + 1, last);
     const vec3 e = texelFetch(hist_tex, p, 0).rgb;
-    const vec3 b = texelFetch(hist_tex, clamp(p + ivec2(0, -1), ivec2(0), last), 0).rgb;
-    const vec3 d = texelFetch(hist_tex, clamp(p + ivec2(-1, 0), ivec2(0), last), 0).rgb;
-    const vec3 f = texelFetch(hist_tex, clamp(p + ivec2(1, 0), ivec2(0), last), 0).rgb;
-    const vec3 h = texelFetch(hist_tex, clamp(p + ivec2(0, 1), ivec2(0), last), 0).rgb;
+    const vec3 b = texelFetch(hist_tex, ivec2(p.x, prev.y), 0).rgb;
+    const vec3 d = texelFetch(hist_tex, ivec2(prev.x, p.y), 0).rgb;
+    const vec3 f = texelFetch(hist_tex, ivec2(next.x, p.y), 0).rgb;
+    const vec3 h = texelFetch(hist_tex, ivec2(p.x, next.y), 0).rgb;
     const vec3 mn4 = min(min(b, d), min(f, h));
     const vec3 mx4 = max(max(b, d), max(f, h));
     // The near field (taa_near_m, flags bits 24..31): the weapon and hands are at least
@@ -135,14 +141,28 @@ void main() {
     float fade = 1.0;
     const float near_m = float((pc.flags >> 24u) & 255u) * 0.05;
     if (near_m > 0.0) {
+        // The mapping is separable. The 13 taps use only five distinct coordinates
+        // per axis, even when the depth and colour extents differ.
+        const ivec2 lo2 = DepthCoord(max(p - 2, ivec2(0)));
+        const ivec2 lo = DepthCoord(prev);
+        const ivec2 mid = DepthCoord(p);
+        const ivec2 hi = DepthCoord(next);
+        const ivec2 hi2 = DepthCoord(min(p + 2, last));
         float iz = 0.0;
-        for (int k = 0; k < 13; ++k) {
-            const ivec2 o = k < 9 ? ivec2(k % 3 - 1, k / 3 - 1)
-                                  : ivec2(k == 9 ? -2 : (k == 10 ? 2 : 0),
-                                          k == 11 ? -2 : (k == 12 ? 2 : 0));
-            const ivec2 q = clamp(p + o, ivec2(0), last);
-            iz = max(iz, InverseDepth(texelFetch(depth_tex, DepthCoord(q), 0).r));
-        }
+        iz = max(iz, InverseDepthAt(lo));
+        iz = max(iz, InverseDepthAt(ivec2(mid.x, lo.y)));
+        iz = max(iz, InverseDepthAt(ivec2(hi.x, lo.y)));
+        iz = max(iz, InverseDepthAt(ivec2(lo.x, mid.y)));
+        iz = max(iz, InverseDepthAt(mid));
+        iz = max(iz, InverseDepthAt(ivec2(hi.x, mid.y)));
+        iz = max(iz, InverseDepthAt(ivec2(lo.x, hi.y)));
+        iz = max(iz, InverseDepthAt(ivec2(mid.x, hi.y)));
+        iz = max(iz, InverseDepthAt(hi));
+        // The extra cross two pixels out.
+        iz = max(iz, InverseDepthAt(ivec2(lo2.x, mid.y)));
+        iz = max(iz, InverseDepthAt(ivec2(hi2.x, mid.y)));
+        iz = max(iz, InverseDepthAt(ivec2(mid.x, lo2.y)));
+        iz = max(iz, InverseDepthAt(ivec2(mid.x, hi2.y)));
         if (iz > 0.0) {
             fade = smoothstep(near_m, 1.5 * near_m, 1.0 / iz);
         }

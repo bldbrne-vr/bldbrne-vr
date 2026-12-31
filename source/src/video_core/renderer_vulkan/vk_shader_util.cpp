@@ -166,7 +166,7 @@ bool InitializeCompiler() {
 } // Anonymous namespace
 
 std::vector<u32> CompileGlsl(std::string_view code, vk::ShaderStageFlagBits stage,
-                             std::vector<std::string> defines) {
+                             std::vector<std::string> defines, HostSpirv version) {
     if (!InitializeCompiler()) {
         return {};
     }
@@ -182,7 +182,8 @@ std::vector<u32> CompileGlsl(std::string_view code, vk::ShaderStageFlagBits stag
 
     auto shader = std::make_unique<glslang::TShader>(lang);
     shader->setEnvTarget(glslang::EShTargetSpv,
-                         glslang::EShTargetLanguageVersion::EShTargetSpv_1_3);
+                         version == HostSpirv::V1_5 ? glslang::EShTargetSpv_1_5
+                                                    : glslang::EShTargetSpv_1_3);
     shader->setStringsWithLengths(&pass_source_code, &pass_source_code_length, 1);
 
     std::string preambleString;
@@ -274,8 +275,8 @@ static auto CreateShaderModule(std::span<const u32> code, vk::Device device) {
 }
 
 vk::ShaderModule TryCompile(std::string_view code, vk::ShaderStageFlagBits stage, vk::Device device,
-                            std::vector<std::string> defines) {
-    const auto words = CompileGlsl(code, stage, std::move(defines));
+                            std::vector<std::string> defines, HostSpirv version) {
+    const auto words = CompileGlsl(code, stage, std::move(defines), version);
     if (words.empty()) return {};
     const auto [result, module] = CreateShaderModule(words, device);
     if (result != vk::Result::eSuccess) {

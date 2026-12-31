@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 
+#include "core/vr/beast_claw.h"
 #include "core/vr/swing_detector.h"
 
 // Physical viscerals (visceral_thrust=1, physical melee): after a gun parry (or a charged swing's
@@ -51,8 +52,8 @@ namespace VR::Melee::Thrust {
 // Behaviour variations, not model ids. Dual blades qualify only while split. This policy is
 // for visceral intent only: it never changes the ordinary swing/punch classifier or hit range.
 inline constexpr bool ForwardAssistWeapon(std::int32_t variation, bool form_b) {
-    return variation == 900 || variation == 1200 || // Beast Claw, Logarius' Wheel
-           variation == 1000 || variation == 710 || // Rifle Spear, Saw Spear
+    return variation == BeastClaw::Variation || (form_b && variation == BeastClaw::Embrace) ||
+           variation == 1200 || variation == 1000 || variation == 710 || // Wheel, Rifle/Saw Spears
            (form_b && (variation == 400 || variation == 2700)); // Blade of Mercy, Rakuyo
 }
 
@@ -77,8 +78,8 @@ inline const char* VerdictName(Verdict v) {
 }
 
 struct Config {
-    // Selected grips at an open visceral: an additional straight-punch route, independent
-    // of the controller's sword axis. Ordinary thrust recognition stays unchanged.
+    // Selected grips and two-handed shoves at an open visceral can also use the hand's
+    // straight path, independent of the sword axis. Ordinary thrusts keep their timing.
     bool hand_path{false};
     // The hand drawn back, up or aside before the stab is not judged (MotionDetector's CockMaxM).
     bool draw_free{false};
@@ -158,13 +159,26 @@ struct Config {
         return c;
     }
 
-    Config ForWeapon(std::int32_t variation, bool form_b, bool opening) const {
+    Config ForWeapon(std::int32_t variation, bool form_b, bool opening,
+                     bool shared_shove = false) const {
         if (!opening) {
             return *this;
         }
-        return EasedForOpenVisceral(ForwardAssistWeapon(variation, form_b));
+        return EasedForOpenVisceral(ForwardAssistWeapon(variation, form_b) ||
+                                    (form_b && shared_shove));
     }
 };
+
+// The dominant hand already passed the head-relative test. Require real controller
+// movement too, so recoiling from a stationary weapon can't count as a shove.
+// The support hand may move more slowly and steer up to 60 degrees off axis.
+inline bool ShoveMotion(V3 facing, V3 dominant_raw, V3 support_relative) {
+    const float forward = Dot(dominant_raw, facing);
+    const float follow = Dot(support_relative, facing);
+    const float speed_sq = Dot(support_relative, support_relative);
+    return forward > 0.2f && std::isfinite(forward) && follow > 0.2f &&
+           std::isfinite(speed_sq) && follow * follow >= 0.25f * speed_sq;
+}
 
 struct Input {
     double t{};       // seconds (the pose's predicted display time)

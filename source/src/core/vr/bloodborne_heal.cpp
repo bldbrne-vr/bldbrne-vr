@@ -21,6 +21,8 @@
 #include "common/thread.h"
 #include "core/vr/bloodborne_cinematic.h"
 #include "core/vr/bloodborne_enemy_bars.h"
+#include "core/vr/bloodborne_gun.h"
+#include "core/vr/bloodborne_partner_parts.h"
 #include "core/vr/bloodborne_givekit.h"
 #include "core/vr/bloodborne_heal.h"
 #include "core/vr/bloodborne_seamless.h"
@@ -937,12 +939,10 @@ void OnMainPlayerUpdate(u8* player) {
     LampsSiteA(player);       // lamp requests: native game calls on the player update thread
     RespecSiteA(player);      // the Doll's respec: its menu closed, a crash's Blood Echoes back
     EnemyBarsUpdate();        // the enemy HP bars switch's log (ui_enemy_hp_bars)
+    PartnerPartsUpdate();     // the partners' regular parts' log
     PushUpdate(player);       // pushes of live characters: stale ones end (and VR_PUSH_TEST)
     TestHurt(player);         // VR_HEAL_TEST_HURT only
     HealSignalUpdate(player); // the heal vignette's item heals
-    VitalsSiteA(g_base, player); // HP, rally, stamina, bullets for the wrist gauge (hud_vitals)
-    BloodBulletsSiteA(g_base, player); // the empty syringe's stab: the game's blood bullets
-    StatusSiteA(player);         // build-ups drain a little faster (status_drain_pct)
     // The Blood Vials carried (vial_inject_drain: a vial armed with none left is an empty one,
     // bloodborne_held.cpp): one inventory lookup per update, as the game's own HUD count. Read
     // every update so the vial's first frame in the hand already knows.
@@ -953,6 +953,9 @@ void OnMainPlayerUpdate(u8* player) {
                               ? g_vial_count(player)
                               : -1,
                           std::memory_order_relaxed);
+    VitalsSiteA(g_base, player); // HP, rally, stamina, bullets for the wrist gauge (hud_vitals)
+    BloodBulletsSiteA(g_base, player); // the empty syringe's stab: the game's blood bullets
+    StatusSiteA(player);         // build-ups drain a little faster (status_drain_pct)
     HeldSiteATick(player);    // the vial in the hunter's hand, without the body's pose hook
     // The vial's injection first; a quick item's use or throw waits for the next update when it
     // took this one (one UseGoods per update).
@@ -991,6 +994,7 @@ void OnMainPlayerUpdate(u8* player) {
     MeleeSiteA(player); // physical melee: the telegraph's AI notices, a new swing's visceral try
     TransformSiteA(player); // the weapon-only transform's form switch (the game's event 32)
     PoseSiteA(player); // physical gestures: the Brain's and the Doll's markers (pose_gestures)
+    FlameLightsWithoutPose(player); // the flamethrowers' lights in third person
 }
 
 // Runs for every PlayerIns update (first argument: r13 = PlayerIns*).

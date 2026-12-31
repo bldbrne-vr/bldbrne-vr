@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cmrc/cmrc.hpp>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -38,13 +39,18 @@
 #include "core/vr/shield_impact_pcm.h"
 #include "core/vr/cold_one_audio.h"
 #include "core/vr/coop_touch_audio.h"
+#include "core/vr/watch_audio.h"
+#include "core/vr/beast_breath.h"
 #include "core/vr/cold_one_smash_pcm.h"
 #include "core/vr/furnace_audio.h"
 #include "core/vr/bell_audio.h"
 #include "core/vr/charge_audio.h"
 #include "core/vr/thunder_audio.h"
+#include "core/vr/moonlight_audio.h"
 #include "core/vr/vr_session.h"
 #include "core/vr/weapon_voice.h"
+
+CMRC_DECLARE(res);
 
 namespace Libraries::AudioOut {
 
@@ -216,6 +222,21 @@ static void AudioOutputThread(std::shared_ptr<PortOut> port, const std::stop_tok
                                           0.48f, VR::Whip::CutterReelGain);
     bool whip_close = false;
     VR::Coop::Touch::Mixer social_audio;
+    // Reference the embedded PCM directly, once on main-port startup.
+    VR::WatchAudio::Mixer watch_audio([&]() -> std::span<const char> {
+        if (!main_mix) return {};
+        constexpr auto path = "src/resources/vr/watch_audio.pcm";
+        const auto fs = cmrc::res::get_filesystem();
+        if (!fs.is_file(path)) return {};
+        const auto file = fs.open(path);
+        return {file.begin(), file.size()};
+    }());
+    VR::BeastBreath::Mixer beast_breath([&]() -> std::span<const char> {
+        const auto fs = cmrc::res::get_filesystem();
+        if (!main_mix || !fs.is_file(VR::BeastBreath::PcmFile)) return {};
+        const auto file = fs.open(VR::BeastBreath::PcmFile);
+        return {file.begin(), file.size()};
+    }());
     VR::Quick::UseAudioMixer use_audio;
     VR::ToolEmptyAudio::Mixer tool_empty_audio;
     tool_empty_audio.SetPcm(VR::ToolEmptyAudio::Pcm()); // once, before the buffer loop
@@ -254,6 +275,7 @@ static void AudioOutputThread(std::shared_ptr<PortOut> port, const std::stop_tok
     VR::ChargeAudio::Mixer charge_audio;
     VR::DodgeAudio::LeanMixer lean_audio;
     VR::DodgeAudio::Mixer duck_audio(VR::DodgeAudio::CoatAndAir, VR::DodgeAudio::DuckGain);
+    VR::Moonlight::HumMixer moon_hum;
     VR::ThunderAudio::Mixer thunder_audio; // Tonitrus charged (core/vr/tonitrus_charge.h)
     // The Boom Hammer's furnace started by hand: its snap, its whoomph and its growl
     // (core/vr/furnace_audio.h).
@@ -457,6 +479,9 @@ static void AudioOutputThread(std::shared_ptr<PortOut> port, const std::stop_tok
                         social_audio.Mix(port->output_buffer, port->buffer_frames,
                                          port->format_info.num_channels, port->sample_rate,
                                          port->format_info.is_float, now);
+                        watch_audio.Mix(port->output_buffer, port->buffer_frames,
+                                        port->format_info.num_channels, port->sample_rate,
+                                        port->format_info.is_float, now);
                         smash_audio.Mix(port->output_buffer, port->buffer_frames,
                                         port->format_info.num_channels, port->sample_rate,
                                         port->format_info.is_float,
@@ -470,6 +495,14 @@ static void AudioOutputThread(std::shared_ptr<PortOut> port, const std::stop_tok
                                           port->format_info.is_float, VR::ThunderAudio::Latest(),
                                           now);
                     });
+                    // Sustained, outside the one-shot watchdog.
+                    beast_breath.Mix(port->output_buffer, port->buffer_frames,
+                                     port->format_info.num_channels, port->sample_rate,
+                                     port->format_info.is_float,
+                                     VR::BeastBreath::on_ns.load(std::memory_order_relaxed), now);
+                    moon_hum.Mix(port->output_buffer, port->buffer_frames,
+                                 port->format_info.num_channels, port->sample_rate,
+                                 port->format_info.is_float, now);
                     if (!snap_audio.HasPcm()) {
                         snap_audio.SetPcm(VR::GameSounds::FurnaceSnap());
                     }

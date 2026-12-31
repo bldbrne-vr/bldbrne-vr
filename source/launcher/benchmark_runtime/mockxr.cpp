@@ -287,6 +287,7 @@ EXPORT void BbvrBenchmarkStartupV1() {}
 #include <mutex>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 #include <zlib.h>
@@ -3231,12 +3232,22 @@ std::string LayerText(const XrCompositionLayerBaseHeader* base) {
     return text;
 }
 
+// Perf Scan needs the directory for mockxr.log and input.txt, but automatic
+// image readbacks would submit extra GPU work during the measurement.
+bool AutomaticDumpsEnabled() {
+    static const bool enabled = [] {
+        const char* scan = std::getenv("BBVR_BENCHMARK");
+        return !scan || std::string_view(scan) != "1";
+    }();
+    return enabled;
+}
+
 // <dump dir>\dump_now: its first line names the dump; the file is deleted (frame thread).
 bool TakeAutoDump(std::string& name); // MOCKXR_THROW_DUMPS (below)
 bool TakeDumpRequest(const char* dump_dir, std::string& name) {
     static int64_t last_check = 0;
     const int64_t now = NowNs();
-    if (TakeAutoDump(name)) {
+    if (AutomaticDumpsEnabled() && TakeAutoDump(name)) {
         return dump_dir != nullptr;
     }
     if (dump_dir == nullptr || now - last_check < 50'000'000) {
@@ -3458,7 +3469,7 @@ ThrowPlan MakeThrowPlan(const std::string& action, double start, float speed, fl
     for (int i = 0; i < 3; ++i) {
         t.F[i] = t.R[i] + t.d[i] * follow - (i == 1 ? t.drop : 0.0f);
     }
-    static const bool dumps = std::getenv("MOCKXR_THROW_DUMPS") != nullptr;
+    static const bool dumps = AutomaticDumpsEnabled() && std::getenv("MOCKXR_THROW_DUMPS") != nullptr;
     t.t0 = start;
     t.windup0 = start + 0.35;
     t.top = t.windup0 + (t.over ? 0.5 : 0.35);
@@ -4013,7 +4024,7 @@ void PollInputFile() {
                 plan.d[1], plan.d[2], plan.theta_top, plan.theta_rel,
                 std::abs(plan.theta_peak - plan.theta_top) * 3.14159265f / 180.0f * 2.0f / plan.T,
                 plan.Tf);
-            if (std::getenv("MOCKXR_THROW_DUMPS") != nullptr) {
+            if (AutomaticDumpsEnabled() && std::getenv("MOCKXR_THROW_DUMPS") != nullptr) {
                 const std::string name = "throw" + std::to_string(k);
                 g_auto_dumps.push_back({plan.top + 0.05, name + "_windup"});
                 g_auto_dumps.push_back({plan.release + 0.01, name + "_release"});
@@ -4728,7 +4739,8 @@ XrResult EndFrameInWorld(const XrFrameEndInfo* info) {
     if (info->layerCount == 0) {
         ++s.empty_frames;
     }
-    const char* dump_dir = BenchmarkFiles::DumpDirectory();
+    const char* report_dir = BenchmarkFiles::DumpDirectory();
+    const char* dump_dir = AutomaticDumpsEnabled() ? report_dir : nullptr;
     // The overlay layer of this frame (nullptr: none): checked here, never counted as a game frame.
     const XrCompositionLayerProjection* overlay = nullptr;
     {
@@ -4882,8 +4894,8 @@ XrResult EndFrameInWorld(const XrFrameEndInfo* info) {
             }
         }
         std::string dump_name;
-        if (TakeDumpRequest(dump_dir, dump_name)) {
-            DumpLayers(info, dump_dir, dump_name);
+        if (TakeDumpRequest(report_dir, dump_name)) {
+            DumpLayers(info, report_dir, dump_name);
         }
     }
     for (uint32_t i = 0; i < info->layerCount; ++i) {

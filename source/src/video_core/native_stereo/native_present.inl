@@ -6,7 +6,8 @@
 // https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
 // and meet the conditions of the licence you choose.
 // Scratchpad native stereo: crop/format-copy the two rendered layers; no DIBR reconstruction.
-bool Presenter::RecordNativeStereo(vk::CommandBuffer cmd, Frame& frame, VideoCore::Image& source, vk::Extent2D size, vk::Format guest_view_format) {
+bool Presenter::RecordNativeStereo(vk::CommandBuffer cmd, Frame& frame, VideoCore::Image& source,
+                                   vk::Extent2D size, vk::Format guest_view_format, bool mirror_eye) {
     if (!openxr_presenter || !frame.vr_tag.immersive || !source.native_stereo) return false;
     const auto format=openxr_presenter->EyeSwapchainFormat();
     if (format==vk::Format::eUndefined) {
@@ -41,7 +42,7 @@ bool Presenter::RecordNativeStereo(vk::CommandBuffer cmd, Frame& frame, VideoCor
         RENDER_DIAGNOSTIC_ONCE("native scene source={}x{} layers={} guest_format={} eye_format={} upscale={}x{}",
             world_size.width, world_size.height, scene.layers, static_cast<int>(guest_view_format),
             static_cast<int>(format), whole.width, whole.height);
-    } else {
+    } else if (!whole.width && !frame.vr_tag.hold) {
         RENDER_DIAGNOSTIC_ONCE("native guest fallback={}x{} ui_valid={} scene_present={} scene_layers={} scene={}x{}",
             size.width, size.height, frame.vr_ui.valid, bool(scene.image), scene.layers,
             scene.extent.width, scene.extent.height);
@@ -370,7 +371,25 @@ bool Presenter::RecordNativeStereo(vk::CommandBuffer cmd, Frame& frame, VideoCor
     OpenXRPresenter::StereoEyes stereo{};
     stereo.image_format = format;
     stereo.edges_baked = edge_on; // (edge_on makes `process`: the pass below draws them)
-    for (u32 eye=0;eye<2;++eye) {
+    const u64 capture = rasterizer->NativeTurnCapture();
+    const auto& cant = record.eye_cant;
+    // Keep the normal targets warm. A refused XR pair must be presentable in
+    // this same frame without a second acquire or a mid-frame allocation.
+    if (settings.desktop_mirror == 0 && mirror_eye && frame.vr_tag.valid && record.driven &&
+        !record.menu && frame.vr_tag.ui_class == 0 && !VR::Tune::Active()) {
+        const NativeEyeHandoff handoff{
+            .ui_free = ui_free,
+            .process = process,
+            .hold = frame.vr_tag.hold,
+            .spatial_probe = fsr1_probe,
+            .turn_capture = capture != 0,
+            .canted = VR::Cant::Canted(cant[0]) || VR::Cant::Canted(cant[1]),
+            .flipped = VR::MirrorWorld(),
+            .screenshot = VideoCore::PeekWithOverlaysScreenshotRequests() != 0,
+        };
+        stereo.native_layers = handoff.CanUseScene(world_size, eye_limit, crops);
+    }
+    const auto stage_eye = [&](u32 eye) {
         const auto crop=crops[eye].rect;
         ASSERT(crop.offset.x>=0 && crop.offset.y>=0 && u32(crop.offset.x)+crop.extent.width<=world_size.width && u32(crop.offset.y)+crop.extent.height<=world_size.height);
         auto& target=frame.native_eyes[eye];
@@ -421,9 +440,20 @@ bool Presenter::RecordNativeStereo(vk::CommandBuffer cmd, Frame& frame, VideoCor
         barrier.oldLayout=process ? L::eGeneral : L::eTransferDstOptimal;
         barrier.newLayout=vk::ImageLayout::eTransferSrcOptimal;
         cmd.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount=1,.pImageMemoryBarriers=&barrier});
-        frame.vr_eye_image[eye]=target->image;frame.vr_eye_extent[eye]=crop.extent;
-        frame.vr_eye_rect[eye]=crop;frame.vr_eye_fov[eye]=crops[eye].fov;
-        stereo.image[eye]=target->image;stereo.extent[eye]=crop.extent;stereo.crop[eye]=crops[eye];
+        frame.vr_eye_image[eye] = target->image;
+    };
+    for (u32 eye = 0; eye < 2; ++eye) {
+        if (stereo.native_layers) {
+            frame.vr_eye_image[eye] = nullptr; // never retain the transient scene on Frame
+            stereo.image[eye] = world;
+        } else {
+            stage_eye(eye);
+            stereo.image[eye] = frame.vr_eye_image[eye];
+        }
+        frame.vr_eye_extent[eye] = stereo.extent[eye] = crops[eye].rect.extent;
+        frame.vr_eye_rect[eye] = crops[eye].rect;
+        frame.vr_eye_fov[eye] = crops[eye].fov;
+        stereo.crop[eye] = crops[eye];
     }
     if (fsr1_probe && !frame.vr_tag.hold) {
         const std::array<vk::Extent2D,2> in{stereo.extent[0],stereo.extent[1]};
@@ -540,13 +570,12 @@ bool Presenter::RecordNativeStereo(vk::CommandBuffer cmd, Frame& frame, VideoCor
     stereo.eye_offset_m=frame.vr_eye_offset_m;stereo.native=true;
     }
     if (eyes_ok && !frame.vr_tag.hold) {
-        const u64 capture = rasterizer->NativeTurnCapture();
         const bool capture_turn = capture && ui_free && VrNativeTurn::Enabled();
-        const auto& cant = frame.vr_tag.record.eye_cant;
         // The ordinary corrected pair still has to be ready if the warp is
         // busy. Reuse the raw views for that correction even at rest.
-        const bool correct_eyes = turn_views && VR::GetSettings().canted_eyes &&
-                                  (VR::Cant::Canted(cant[0]) || VR::Cant::Canted(cant[1]));
+        const bool correct_eyes =
+            !stereo.native_layers && turn_views && settings.canted_eyes &&
+            (VR::Cant::Canted(cant[0]) || VR::Cant::Canted(cant[1]));
         if (turn_views && (capture_turn || correct_eyes)) {
             for (u32 e = 0; e < 2; ++e) {
                 const auto& target = frame.native_eyes[e];
@@ -581,11 +610,23 @@ bool Presenter::RecordNativeStereo(vk::CommandBuffer cmd, Frame& frame, VideoCor
             if (stereo.native_turn && stereo.native_turn->borrowed[0])
                 frame.native_turn_lease = stereo.native_turn;
         }
-        GpuPassProfiler::MarkAt(draw_scheduler, 0xF11F'0000'0012ull,
+        GpuPassProfiler::MarkAt(draw_scheduler,
+                                stereo.native_layers ? 0xF11F'0000'0014ull : 0xF11F'0000'0012ull,
                                 GpuPassProfiler::Group::VrHost,
-                                "VR eye copy into the XR swapchains");
+                                stereo.native_layers ? "VR direct scene layers to XR (attempt)"
+                                                     : "VR eye copy into the XR swapchains");
         frame.vr_published = openxr_presenter->RecordStereoCopy(
             cmd, stereo, frame.vr_tag, *draw_scheduler.GetMasterSemaphore());
+        if (stereo.native_layers) {
+            if (frame.vr_published) {
+                frame.vr_xr_only = true;
+            } else {
+                // Present's CopyStereoFrame needs durable, single-layer images.
+                // The scene is still transfer-readable until the restore below.
+                stage_eye(0);
+                stage_eye(1);
+            }
+        }
     }
     if (frame.vr_published) {
         RENDER_DIAGNOSTIC_ONCE("native eye copy recorded (not pixel validation): L={}x{} R={}x{} process={} ui_free={}",

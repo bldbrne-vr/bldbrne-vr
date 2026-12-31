@@ -101,7 +101,10 @@
 #include "core/vr/feature_cost.h"
 #include "core/vr/grip_adjust.h"
 #include "core/vr/gun_aim.h"
+#include "core/vr/gun_alignment.h"
+#include "core/vr/gun_settings.h"
 #include "core/vr/finger_touch.h"
+#include "core/vr/vitals_channel.h"
 #include "core/vr/hand_grip.h"
 #include "core/vr/hunter_relics.h"
 #include "core/vr/hand_rig.h"
@@ -210,7 +213,7 @@ constexpr u32 OffsetChrEquip = 0x4B8;
 constexpr u32 OffsetEquipLeftSlot = 0x0C;
 constexpr u32 OffsetEquipRightSlot = 0x10;
 constexpr u32 OffsetEquipIds = 0x64;
-// Log only [U]: the ChrAsm model set [chr+0x4D0] holds the weapon part objects at +0x28 + slot * 8
+// The ChrAsm model set [chr+0x4D0] holds the weapon part objects at +0x28 + slot * 8
 // (model slots 11-14: the right weapon's parts 0-3, vtable 0x539D100); a part attached to a body
 // dummy has +0x138 = 2 and the dummy id at +0x13C (WeaponPart::AttachToDmy 0x1CA5760).
 constexpr u32 OffsetChrAsm = 0x4D0;
@@ -582,6 +585,8 @@ struct BladeSide {
 
 struct PoseSide {
     int arm_style{-1}; // An empty left slot can still be holding a transformed weapon.
+    B::Vec3 two_hand_handle{}; // the held weapon's round handle in R_Weapon's frame (0: none known)
+    s64 watch_tip_since{};
     int lever_held{-1}; // The lever owns this palm, including on the outgoing pose.
     VR::GrabCamera::ThrowPlacementController throw_controller{};
     VR::GrabCamera::ThrowPlacement throw_placement{};
@@ -691,6 +696,11 @@ struct PoseSide {
     s32 weapon_family{-1};
     s32 left_weapon_id{-2};
     s32 left_weapon_slot{-1};
+    std::int16_t gun_mount{-1}; // off-hand gun attachment, or -1 for any other item
+    VR::Gun::AlignmentCache gun_calibration{};
+    VR::Gun::GunAngles gun_alignment{};
+    VR::Gun::GunPose gun_angle{};
+    VR::Gun::LeftGripCache left_grip{};
     u32 grip_generation{0};
     bool grip_fetched{false};
     B::GripTrim grip{};
@@ -1014,6 +1024,16 @@ void UpdateWeapon(PoseSide& s, const u8* chr) {
     }
     s.weapon_id = id;
     s.left_weapon_id = left;
+    const auto* left_family = B::Weapons::FindFamily(B::Weapons::FamilyOf(left));
+    const std::int16_t mount = left_family && left_family->hold == B::Weapons::Hold::Gun
+                                   ? left_family->dmy_left : -1;
+    if (s.gun_mount != mount) {
+        s.gun_mount = mount;
+        s.gun_alignment = {}; // no stale hidden-gun correction if tracking is lost during a swap
+    }
+    if (mount < 0) {
+        s.gun_angle = {}; // even if tracking is lost and no new hand target is computed
+    }
     s.weapon_family = B::Weapons::FamilyOf(id);
     s.grip_custom = false;
     s.grip = s.weapon_family >= 0 ? B::WeaponGrip(s.weapon_family, &s.grip_custom)
@@ -1847,11 +1867,10 @@ struct TwoHandSide {
 
 // Capture native animation before VR edits; retain each weapon's own position AND rotation.
 // Context-owned arms and transform blends must not contaminate a calibrated handle.
-void ObserveTwoHand(PoseSide& s, const u8* chr, float dt, s64 now) {
+void ObserveTwoHand(PoseSide& s, float dt, s64 now) {
     namespace T = VR::TwoHand;
     static TwoHandSide th;
-    const s32 style = ReadArmStyle(chr);
-    s.arm_style = style;
+    const s32 style = s.arm_style;
     const s32 family = s.weapon_family;
     const bool two = T::TwoHandedForm(family, style);
     if (family != th.family || style != th.style) {
@@ -1886,7 +1905,14 @@ void ObserveTwoHand(PoseSide& s, const u8* chr, float dt, s64 now) {
     // Logarius' Wheel's second handle is its model's (WheelOtherHandle), known before the game
     // ever shows its two-handed pose: its grab in form A transforms it (GrabFamily).
     if (family == 120) st.measured = true;
-    if (st.measured) st.grip = T::OnHandle(family, st.grip, &C::Ref().right_two_hand_big);
+    // The greatsword hilts' too: whatever the game's animation does, the hand goes on the hilt.
+    if (T::GreatswordHilt(family)) {
+        st.measured = true;
+        st.grip = T::DefaultGrip;
+        st.grip.t = st.grip.t * scale;
+    }
+    if (st.measured)
+        st.grip = T::OnHandle(family, st.grip, two ? &C::Ref().right_two_hand_big : nullptr);
     // Keep the learned transformed grip in form A too: it defines the cue/rail's axis and
     // estimated extent, not a forced hand position. Unknown grips only request a transform;
     // SupportGrip leaves the hand tracked until the native rail is available and reached.
@@ -1895,8 +1921,9 @@ void ObserveTwoHand(PoseSide& s, const u8* chr, float dt, s64 now) {
         th.logged = true;
         const auto t = st.grip.t * (100.0f / scale);
         LOG_INFO(Core, "VR two-hand: the game's two-handed grip for {}: ({:.1f}, {:.1f}, {:.1f}) "
-                       "cm, rotation {:.1f} deg (cached native pose)",
-                 B::WeaponName(family), t.x, t.y, t.z, B::AngleOf(st.grip.q) / B::Deg);
+                       "cm, rotation {:.1f} deg ({})",
+                 B::WeaponName(family), t.x, t.y, t.z, B::AngleOf(st.grip.q) / B::Deg,
+                 T::GreatswordHilt(family) ? "its model's hilt" : "cached native pose");
     }
     const float pitch = VR::GetSettings().blade_pitch_deg;
     const B::GripTrim& tr = s.grip;
@@ -1906,6 +1933,8 @@ void ObserveTwoHand(PoseSide& s, const u8* chr, float dt, s64 now) {
     st.left = {B::DefaultGrip(C::Left, pitch, tl.yaw_deg, tl.pitch_deg, tl.roll_deg),
                B::TrimOffset(tl)};
     st.scale = scale;
+    // A handle known from the model is round, all along its line (not the Wheel's second one).
+    s.two_hand_handle = st.grip.fixed_support ? B::Vec3{} : st.grip.rail_axis;
     T::PublishGameStatus(st);
 }
 
@@ -2075,14 +2104,95 @@ void CorpseGripPresent(PoseSide& s, B::BodyInput& in, s64 now) {
     }
 }
 
+u8* LeftWeaponPart(const u8* chr) {
+    const auto* parts = Read<const u8*>(chr + OffsetChrAsm);
+    auto* part = Plausible(parts) ? Read<u8*>(parts + OffsetAsmParts + 8 * LeftPartSlot) : nullptr;
+    if (!Plausible(part) || Read<const u8*>(part) != g_base + WeaponPartVtableRva ||
+        Read<s32>(part + OffsetPartMode) != 2) return nullptr;
+    return part;
+}
+
+bool LeftWeaponOut(s32 style) {
+    return style >= 0 && style != 2 && style != 3;
+}
+
+bool LeftHandVisible(const u8* chr) {
+    return LeftWeaponOut(ReadArmStyle(chr)) && !HeldLeftHidden();
+}
+
+// The Church Cannon's 350 rides the elbow. In the reference pose its barrel matches 348 on L_Weapon
+// (Gun::AttachOf), so while the arm is ours the gun belongs there: a bent wrist turns it as you hold
+// it, and the shot leaves along the barrel. The game attaches the part again every frame and its model
+// follows the dummy named in that call; the id kept in the part (+0x13C) only says what it was last
+// given, and another value there made the game rebuild the attachment every frame. So the call itself
+// gets 348 (InstallChurchAttach), for this one part: never the rig or the weapon parameters. Without
+// the part named, the game's next call puts its own 350 back.
+constexpr u64 AttachToDmyRva = 0x1CA5760; // (part, body, &dummy), only ever called through the slot
+constexpr u64 AttachToDmySlotRva = WeaponPartVtableRva + 0x38;
+const s32 g_church_dummy = C::DmyIdLeftGun3;
+std::atomic<u64> g_church_part{0}; // the part to hold on 348 (0: none)
+std::atomic<bool> g_church_ready{false};
+
+void UpdateChurchCannonMount(const u8* chr, const PoseSide& s, bool body) {
+    if (!g_church_ready.load(std::memory_order_relaxed)) return;
+    u64 held = 0;
+    if (body && B::Weapons::FamilyOf(s.left_weapon_id) == 350) {
+        const auto* sk = C::Active();
+        const auto* parts = Read<const u8*>(chr + OffsetChrAsm);
+        const auto* part = Plausible(parts) ? Read<const u8*>(parts + OffsetAsmParts + 8 * LeftPartSlot) : nullptr;
+        // From the first bit of the arm's blend to the last: at full weight only, the gun would
+        // jump by the wrist's bend as each dodge, heal or hit took the arm and gave it back.
+        if (Plausible(part) && Read<const u8*>(part) == g_base + WeaponPartVtableRva && sk &&
+            sk->left_gun4.id == C::DmyIdLeftGun4 && sk->left_gun4.bone == C::L_Forearm &&
+            sk->left_gun3.id == C::DmyIdLeftGun3 && sk->left_gun3.bone == C::L_Weapon &&
+            s.edits_in_pose && s.edits_chr == chr && s.solved && s.out.ok &&
+            s.arm_weight[C::Left] > 0.0f && s.out.arm[C::Left].status == B::ArmStatus::Solved &&
+            !DryRun() && !VR::FlatScreen() &&
+            VR::CurrentPlayStyle() == VR::PlayStyle::Style::Motion && FirstPersonNow()) {
+            held = reinterpret_cast<u64>(part);
+        }
+    }
+    g_church_part.store(held, std::memory_order_relaxed);
+}
+
+void InstallChurchAttach(u8* module, u64 size) {
+    if (size < AttachToDmySlotRva + sizeof(u64)) return;
+    try {
+        using namespace Xbyak::util;
+        static Xbyak::CodeGenerator c(128); // never freed: the game runs it
+        Xbyak::Label own;
+        const u64 stub = reinterpret_cast<u64>(c.getCurr());
+        const u64 original = reinterpret_cast<u64>(module + AttachToDmyRva);
+        c.mov(r11, reinterpret_cast<u64>(&g_church_part));
+        c.cmp(rdi, ptr[r11]);
+        c.jne(own);
+        c.cmp(dword[rdx], static_cast<u32>(C::DmyIdLeftGun4));
+        c.jne(own);
+        c.mov(rdx, reinterpret_cast<u64>(&g_church_dummy));
+        c.L(own);
+        c.mov(r11, original);
+        c.jmp(r11);
+        u64 found = 0;
+        if (!Hook::SwapVtableSlot(module + AttachToDmySlotRva, original, stub, found)) {
+            LOG_WARNING(Core, "VR body: the weapon attach slot holds {}; the Church Cannon stays on the forearm",
+                        Rva(reinterpret_cast<const u8*>(found)));
+            return;
+        }
+        g_church_ready.store(true, std::memory_order_release);
+    } catch (const Xbyak::Error& e) {
+        LOG_ERROR(Core, "VR body: failed to generate the Church Cannon's attach ({})", e.what());
+    }
+}
+
 // A stowed, hidden or transforming off-hand part must not acquire a clash shape.
-bool LeftPartVisible(const u8* chr, int attach) {
-    const int style = ReadArmStyle(chr);
-    if (style < 0 || style == 2 || style == 3 || HeldLeftHidden()) return false;
-    const u8* parts = Read<const u8*>(chr + OffsetChrAsm);
-    const u8* part = Plausible(parts) ? Read<const u8*>(parts + OffsetAsmParts + 8 * LeftPartSlot) : nullptr;
-    return Plausible(part) && Read<const u8*>(part) == g_base + WeaponPartVtableRva &&
-           Read<s32>(part + OffsetPartMode) == 2 && Read<s32>(part + OffsetPartDummy) == attach;
+int VisibleLeftMount(const u8* chr, int expected) {
+    if (!LeftHandVisible(chr)) return -1;
+    const auto* part = LeftWeaponPart(chr);
+    if (!part) return -1;
+    const int id = Read<s32>(part + OffsetPartDummy);
+    if (expected == C::DmyIdLeftGun4 && id == C::DmyIdLeftGun3 &&
+        reinterpret_cast<u64>(part) == g_church_part.load(std::memory_order_relaxed)) return id;
+    return id == expected ? id : -1;
 }
 
 bool LeftClashShape(const PoseSide& s, const C::Skeleton& sk, int attach,
@@ -2158,15 +2268,16 @@ bool HandShape(const PoseSide& s, const u8* chr, int i, float scale,
             const auto caps = VR::LeftClash::Find(family);
             if (!caps.empty()) {
                 const auto* info = B::Weapons::FindFamily(family);
-                if (!info || !LeftPartVisible(chr, info->dmy_left)) return false;
-                if (const auto* sk = C::Active(); sk && LeftClashShape(s, *sk, info->dmy_left, caps, scale, sh))
+                const int mount = info ? VisibleLeftMount(chr, info->dmy_left) : -1;
+                if (mount < 0) return false;
+                if (const auto* sk = C::Active(); sk && LeftClashShape(s, *sk, mount, caps, scale, sh))
                     return true;
             }
         }
         if (family == 200 || family == 201) {
             // Check the current part, not the flame effect (torch_lift can be off).
             // A stowed torch or a vial hiding it must never leave a solid shaft behind.
-            if (const auto* sk = C::Active(); sk && LeftPartVisible(chr, 340)) {
+            if (const auto* sk = C::Active(); sk && VisibleLeftMount(chr, 340) == 340) {
                 const auto& d = sk->left_weapon_base;
                 VR::Torch::CollisionShape(family, true, scale,
                     {d.position[0], d.position[1], d.position[2]},
@@ -2393,7 +2504,7 @@ void SolidWeapons(PoseSide& s, const u8* chr, B::BodyInput& in, bool driven, int
         // The transformed left beast hand is articulated: read its current
         // fingers once, then share those capsules between walls and clashes.
         // No pose work for other weapons, unavailable hands or the setting off.
-        if (i == C::Left && s.weapon_family == 90 &&
+        if (i == C::Left && VR::BeastClaw::IsFamily(s.weapon_family) &&
             VR::Tricks::GetTrickSettings().weapon_wall_shape) {
             const auto* sk = C::Active();
             S::Shape fingers{};
@@ -2419,7 +2530,7 @@ void SolidWeapons(PoseSide& s, const u8* chr, B::BodyInput& in, bool driven, int
         // Beast Claw's two rigid prongs (both forms): use the same checked, cached
         // pair against walls as against the other weapon. Until ready, or with
         // weapon_wall_shape off, keep the old line.
-        if (i == C::Right && s.weapon_family == 90 && fitted[i] &&
+        if (i == C::Right && VR::BeastClaw::IsFamily(s.weapon_family) && fitted[i] &&
             clash_shape[i].extra == 1) {
             sh = clash_shape[i];
             sh.more[0].sweep_tip = true;
@@ -3554,6 +3665,38 @@ void ApplyScabbard(PoseSide& s, const u8* chr, s64 now, bool left_available) {
     s.out.written.set(C::B_Weapon_Case_spine);
 }
 
+bool FreePalm(const PoseSide& s, size_t side, s64 now);
+bool Punching(size_t side, s64 now);
+
+// Sample the finger actually drawn, including curl and wall contact. No extra
+// controller locates and no changes to the hand, weapon or combat state.
+bool SampleWatchTip(PoseSide& s, s64 now) {
+    if (!s.frame.valid || s.weapon_id < 0 || s.weapon_family != VR::Tricks::FistFamily ||
+        s.use[C::Left] != B::HandUse::Tracked || s.arm_weight[C::Left] < 0.9f ||
+        s.detach[C::Right].detached || s.detach[C::Left].detached || s.used.suppress_self_clash ||
+        B::LengthSq(s.used.hand[C::Right].p - s.used.hand[C::Left].p) > 0.4f * 0.4f ||
+        !VR::Vitals::WatchTipRequested(now) || s.used.steady_ns <= 0 ||
+        now - s.used.steady_ns >= VR::Vitals::WatchTipMaxAgeNs ||
+        !B::IsTracked(s.used.hand[C::Left]) || !FreePalm(s, C::Right, now) ||
+        Punching(C::Right, now)) {
+        return false;
+    }
+    const auto tip = B::ModelOf(s.locals.data(), C::Parents.data(), C::BoneCount, C::R_Finger12);
+    if (!tip) return false;
+    const auto pad = tip->t + B::Rotate(tip->q, s.locals[C::R_Finger12].t * B::FingerTouch::TipShare);
+    const auto world = B::ToWorld(s.frame, pad);
+    if (!B::IsFinite(world)) return false;
+    if (!s.watch_tip_since) s.watch_tip_since = s.used.steady_ns;
+    VR::Vitals::PublishWatchTip(
+        {s.used.steady_ns, s.watch_tip_since, s.used.space_serial, world.x, world.y, world.z});
+    return true;
+}
+
+void ClearWatchTip(PoseSide& s) {
+    s.watch_tip_since = 0;
+    VR::Vitals::PublishWatchTip({});
+}
+
 void SolveBody(PoseSide& s, const u8* chr, const u8* pose, B::HkQsTransform* local, s64 now) {
     const auto& settings = B::GetBodySettings();
     s.solved = false;
@@ -3580,6 +3723,7 @@ void SolveBody(PoseSide& s, const u8* chr, const u8* pose, B::HkQsTransform* loc
         s.body_w.Set(false);
         s.body_weight = 0.0f;
         s.last_solve_ns = 0;
+        s.gun_angle = {};
         s.have_inputs = false;
         return;
     }
@@ -3616,6 +3760,8 @@ void SolveBody(PoseSide& s, const u8* chr, const u8* pose, B::HkQsTransform* loc
         }
         s.hold_space = s.used.space_serial;
     }
+    // Recoil, grip alignment and the two-hand observer must see the same stance on a swap.
+    s.arm_style = ReadArmStyle(chr);
     VR::Lever::HandPresentation lever_hand{};
     const bool lever_present = VR::Lever::Channel().PresentedHand(lever_hand) &&
         VR::Lever::Fresh(lever_hand.ns, now) && lever_hand.space == s.used.space_serial &&
@@ -3633,6 +3779,9 @@ void SolveBody(PoseSide& s, const u8* chr, const u8* pose, B::HkQsTransform* loc
                 // The right hand's weapon has its own grip (weapon_grip_<weapon>, the live
                 // adjust); the left hand keeps the global trims.
                 if (lever_present && lever_hand.hand == side) {
+                    if (side == C::Left) {
+                        s.gun_angle = {};
+                    }
                     // Cache the closed-fist contact points once the runtime skeleton exists.
                     static const std::array<B::Vec3, 2> centres{
                         VR::Lever::GripCentre(C::Ref(), C::Left),
@@ -3644,13 +3793,28 @@ void SolveBody(PoseSide& s, const u8* chr, const u8* pose, B::HkQsTransform* loc
                                                           : B::FromHavok(local[effector]);
                     s.target[i] = VR::Lever::ContactTarget(handle, attachment, centres[i]);
                 } else {
-                    const B::GripTrim trim = side == C::Right ? s.grip : B::DefaultWeaponGrip();
-                    const B::Quat grip = B::DefaultGrip(side, blade_pitch, trim.yaw_deg,
-                                                        trim.pitch_deg, trim.roll_deg);
+                    B::GripTrim trim = s.grip;
+                    if (side == C::Left) {
+                        // Only advance the angle when actually updating this hand's target.
+                        // A stowed gun, a held item or a different weapon gets the plain grip.
+                        if (s.gun_mount > 0 && VR::HasHeadset()) {
+                            s.gun_alignment = s.gun_calibration.Resolve(s.gun_mount, s.used.gun_aim);
+                            auto target = s.gun_alignment;
+                            target.pitch += VR::Gun::GetGunSettings().angle_deg.Load();
+                            if (target != VR::Gun::GunAngles{} || s.gun_angle.Active()) {
+                                s.gun_angle.Update(LeftWeaponOut(s.arm_style) && !HeldLeftHidden(),
+                                                   target, dt);
+                            }
+                        }
+                        trim = B::GunWeaponGrip(s.gun_angle.Degrees());
+                    }
+                    const B::Quat grip = side == C::Left
+                        ? s.left_grip.Resolve(blade_pitch, trim.yaw_deg, trim.pitch_deg, trim.roll_deg)
+                        : B::DefaultGrip(side, blade_pitch, trim.yaw_deg, trim.pitch_deg, trim.roll_deg);
                     s.target[i] = B::HandToModel(s.anchor, s.frame,
                                                  B::OffsetGrip(hand, B::TrimOffset(trim)), grip);
                     if (side == C::Left) {
-                        GunKick(s.target[i], now);
+                        GunKick(s.target[i], now, LeftWeaponOut(s.arm_style) ? s.left_weapon_id : -1);
                     } else {
                         MeleeBite(s.target[i], now);
                         const B::ModelTarget unkicked = s.target[i];
@@ -3837,7 +4001,7 @@ void SolveBody(PoseSide& s, const u8* chr, const u8* pose, B::HkQsTransform* loc
     }
     {
         VR::FeatureCost::Scope cost{VR::FeatureCost::TwoHandObserve};
-        ObserveTwoHand(s, chr, dt, now); // the game's two-handed grip, before our edits
+        ObserveTwoHand(s, dt, now); // the game's two-handed grip, before our edits
     }
     const bool posture_log =
         PostureLogEvery() > 0 && (s.posture_frames++ % static_cast<u64>(PostureLogEvery())) == 0;
@@ -3881,6 +4045,9 @@ void SolveBody(PoseSide& s, const u8* chr, const u8* pose, B::HkQsTransform* loc
     CorpseHandsUpdate(s, chr, in, driven && !dead, lever_held, now); // corpse_hands: bare hands
     CorpseGripPresent(s, in, now); // ... and a holding one drawn on its corpse
     in.two_hand = s.have_used ? s.used.two_hand : 0.0f;
+    if (in.two_hand > 0.0f && B::LengthSq(s.two_hand_handle) > 0.5f) {
+        in.handle = s.two_hand_handle;
+    }
     if (s.weapon_family == 50 && ReadArmStyle(chr) == 3 && !s.levelup_pose) {
         in.right_weapon_local = VR::TwoHand::RightHandWeaponLocal(
             s.weapon_family, 3, s.locals[C::R_Weapon], in.arm_weight[C::Right]);
@@ -3979,6 +4146,11 @@ void SolveBody(PoseSide& s, const u8* chr, const u8* pose, B::HkQsTransform* loc
     ApplyGrip(s, local, dt, chr, held_grip, left_gripping);
     ApplyLeverGrip(s, local, now);
     ApplyMusicBoxGrip(s, local, now);
+    if (!s.reused && (s.weapon_family == VR::Tricks::FistFamily || s.watch_tip_since)) {
+        const bool live = driven && !dead && hands_fresh && g.items_ok && !left_gripping &&
+                          lever_held < 0 && SampleWatchTip(s, now);
+        if (!live && s.watch_tip_since) ClearWatchTip(s);
+    }
     std::memcpy(s.written_locals.data(), local, sizeof(s.written_locals));
     s.edits_in_pose = s.edited.any();
     s.edits_chr = chr;
@@ -4257,6 +4429,8 @@ void PublishStatus(PoseSide& s, s64 now, bool driven) {
     if (driven && !DryRun()) status.throw_placement = s.throw_placement;
     status.seq = ++s.status_seq;
     status.steady_ns = now;
+    status.gun_mount = s.gun_mount;
+    status.gun_angles = s.gun_angle.Degrees();
     status.driven = driven && !DryRun();
     status.kos_ritual_start_ns = s.kos_ritual_start_ns;
     status.kos_ritual_sample_ns = s.kos_ritual_sample_ns;
@@ -4818,6 +4992,7 @@ void MainPoseWritten(u8* chr) {
         RecordInput(s, local);
     }
     SolveBody(s, chr, pose, local, now);
+    if (s.watch_tip_since && !s.edits_in_pose) ClearWatchTip(s);
     PublishStatus(s, now, s.solved && s.out.ok);
     CheckBudget(s, B::SteadyNowNs() - now, now);
     if (!RecordPath().empty()) {
@@ -4911,6 +5086,10 @@ void UndoLateFix(const u8* main) {
 // place matches it, through an arm solver of its own (the same IK, no torso, nothing hidden).
 // coop_arms=0 / VR_COOP_ARMS=0: neither sends nor shows.
 // One slot per other player (the address his frames come from): up to four.
+struct CoopSession {
+    s64 since{};
+    u64 revision{};
+};
 struct CoopPeer {
     u32 addr{0};
     u16 port{0};
@@ -4918,6 +5097,7 @@ struct CoopPeer {
     VR::Coop::HandTrack track{}; // his hands frame by frame, drawn between buffered samples
     VR::Coop::SessionHello hello{};
     s64 hello_ns{}, peer_since{};
+    CoopSession session{};
     VR::Coop::StaggerHello stagger{};
     s64 stagger_ns{};
     VR::Coop::DifficultyHello difficulty{};
@@ -5288,6 +5468,21 @@ bool CoopArmsOn() {
     return on;
 }
 
+// The transport retains an endpoint for three seconds. A new room member can
+// already be using it. Refresh the snapshot on the receiver, outside all pose
+// and sword locks, and only when membership or endpoints may have changed.
+CoopSession SessionForPeer(u32 addr, u16 port, s64 peer_since) {
+    using namespace Libraries::Np::NpMatching2;
+    static thread_local RoomRoster room{};
+    static thread_local u64 seen{};
+    const u64 revision = RoomMembershipRevision();
+    if (revision != seen) {
+        room = CurrentRoomAuthority();
+        seen = revision;
+    }
+    return {room.SessionSince(addr, port, peer_since), revision};
+}
+
 bool CoopEnemyPacket(u32 addr, u16 port, s64 peer_since, const u8* data, size_t size);
 void CoopSideHandler(u32 addr, u16 port, s64 peer_since, const u8* data, size_t size) {
     if (size >= 2 && data[0] == 'B' && data[1] == 'H') {
@@ -5375,10 +5570,15 @@ void CoopSideHandler(u32 addr, u16 port, s64 peer_since, const u8* data, size_t 
     if (TransformCoopPacket(addr, port, data, size)) {
         return; // the weapon parts' clip (bloodborne_transform.cpp)
     }
+    if (size >= 2 && data[0] == 'B' && data[1] == 'M') {
+        MoonCoopPacket(addr, port, SessionForPeer(addr, port, peer_since).since, data, size);
+        return; // his lit Moonlight Sword (bloodborne_transform.cpp)
+    }
     VR::Coop::Frame f{};
     if (!VR::Coop::Decode(data, size, f)) {
         return;
     }
+    const auto session = SessionForPeer(addr, port, peer_since);
     const s64 now = B::SteadyNowNs();
     std::lock_guard lock(g_coop_remote.mutex);
     // His own slot, else a free or the stalest one.
@@ -5399,7 +5599,7 @@ void CoopSideHandler(u32 addr, u16 port, s64 peer_since, const u8* data, size_t 
         *slot = {};
         slot->addr = addr;
         slot->port = port;
-    } else if (slot->at_ns < peer_since) {
+    } else if (slot->at_ns < session.since) {
         *slot = {};
         slot->addr = addr;
         slot->port = port;
@@ -5433,6 +5633,7 @@ void CoopSideHandler(u32 addr, u16 port, s64 peer_since, const u8* data, size_t 
         }
     }
     slot->peer_since = peer_since;
+    slot->session = session;
     slot->frame = f;
     slot->track.Push(f.clock, now, f.left, (f.flags & VR::Coop::LeftValid) != 0, f.right,
                      (f.flags & VR::Coop::RightValid) != 0);
@@ -5740,6 +5941,7 @@ void CoopEnemyEventsApply() {
             k.spear_shot = (e.kill_flags & VR::Coop::KillSpear) != 0;
             k.charged = (e.kill_flags & VR::Coop::KillCharged) != 0;
             k.swing = (e.kill_flags & VR::Coop::KillSwing) != 0;
+            k.extra_impact = (e.kill_flags & VR::Coop::KillExtraImpact) != 0;
             k.push = e.push;
             const VR::Coop::Vec3 from[3] = {e.offset, e.killer, e.velocity};
             float* const to[3] = {k.hit, k.killer, k.blade_vel};
@@ -5751,6 +5953,16 @@ void CoopEnemyEventsApply() {
             const bool ok = CoopRemoteKill(chr, k);
             LOG_INFO(Core, "VR coop: {:x} killed and thrown limp on another player's game: {}", e.handle,
                      ok ? "armed here too (limp once it has died here)" : "not armed here (no ragdoll of its own, or four pending)");
+            continue;
+        }
+        if (e.kind == VR::Coop::EnemyBurst) {
+            // (Never a boss, whatever the packet says; never further than our own burst throws.)
+            const bool ok = MoonBurstTarget(chr);
+            const bool thrown = ok && PushChr(chr, std::sin(e.yaw), std::cos(e.yaw), std::min(e.metres, 1.5f), .28f);
+            const bool staggered = ok && BlastStagger(chr);
+            LOG_INFO(Core, "VR coop: {:x} in another player's burst: {}, {:.2f} m{}", e.handle,
+                     !ok ? "a boss, left alone" : thrown ? "thrown back here too" : "not thrown", e.metres,
+                     staggered ? ", staggered" : "");
             continue;
         }
         if (e.kind == VR::Coop::EnemyTether) {
@@ -6115,6 +6327,7 @@ void CoopSendPose(const u8* chr, const PoseSide& s, bool driven, s64 now) {
     static s64 sent_ns = 0;
     WhipCoopSend(now); // the whip's chain beside it, while it is driven
     TransformCoopSend(now); // ... and the weapon parts' clip while a transform or a spin plays
+    MoonCoopSend(now); // ... and the Moonlight Sword's light while it is lit
     if (driven && s.out.written.test(C::B_Weapon_Case_spine)) {
         // The Chikage's scabbard as our pose carries it (in the hand, along the blade): its bone's
         // local, 20 bytes, when it moved or every 150 ms.
@@ -6186,6 +6399,7 @@ void CoopRemotePoseWritten(u8* chr) {
     VR::Coop::Frame f{};
     int who = -1;
     s64 pose_ns{}, peer_since{};
+    CoopSession session{};
     int vial_layers = 0;
     u32 whip_addr = 0;
     B::QsTransform scabbard{};
@@ -6314,6 +6528,7 @@ void CoopRemotePoseWritten(u8* chr) {
             CoopPeer& sp = g_coop_remote.peer[static_cast<size_t>(who)];
             pose_ns = sp.at_ns;
             peer_since = sp.peer_since;
+            session = sp.session;
             if (sp.scabbard_ns != 0 && B::SteadyNowNs() - sp.scabbard_ns < 500'000'000) {
                 // Eased toward the newest (his packets come 30 a second at most).
                 if (!sp.scabbard_have_shown) {
@@ -6345,6 +6560,22 @@ void CoopRemotePoseWritten(u8* chr) {
         WhipCoopRemoteTick(chr, whip_addr, whip_port); // his whip's chain, when he sends one
         TransformCoopRemoteTick(chr, whip_addr, whip_port); // his weapon parts' clip
     }
+    // His lit Moonlight Sword, whichever way this ends: once his arms (and so his blade) are where
+    // they are drawn.
+    struct MoonLast {
+        u8* chr;
+        int who;
+        u32 addr;
+        u16 port;
+        CoopSession session;
+        ~MoonLast() {
+            // A departed hunter's last pose can still be drawable. Wait for a
+            // current pose before consuming effects, without resetting teammates.
+            if (who >= 0 && session.revision == Libraries::Np::NpMatching2::RoomMembershipRevision()) {
+                MoonCoopRemoteTick(chr, static_cast<size_t>(who), addr, port, session.since);
+            }
+        }
+    } const moon_last{chr, who, whip_addr, whip_port, session};
     static std::array<std::array<u8, 2>, 4> hide_was{}; // (the game thread only)
     if (who >= 0 && ((f.hide[0] | f.hide[1]) != 0 || hide_was[static_cast<size_t>(who)] != f.hide)) {
         // His weapon parts as his own game hides them: the same form override bytes, asked every
@@ -6604,6 +6835,7 @@ void PS4_SYSV_ABI OnPoseWritten(u8* chr) {
     }
     const PoseSide& s = Pose();
     const B::GateOut& g = s.gate_out;
+    UpdateChurchCannonMount(chr, s, body);
     const bool tonitrus = body && s.weapon_family == 130 && s.weapon_id >= 0;
     // Only a hit or its get-up can refund a lift that already sent L1.
     const bool hit = tonitrus && g.reason == B::GateReason::Anim &&
@@ -6621,7 +6853,9 @@ void PS4_SYSV_ABI OnPoseWritten(u8* chr) {
                       g.ik[C::Left] && (g.attack_ok[C::Left] || g.dodge_attack || g.hit_shoot),
                       body ? s.arm_weight[C::Left] : 0.0f, g.reason,
                       body && g.dodge_attack && g.ik[C::Left],
-                      body && g.hit_shoot && !g.attack_ok[C::Left]});
+                      body && g.hit_shoot && !g.attack_ok[C::Left],
+                      body ? s.gun_angle.Degrees() : VR::Gun::GunAngles{}, s.gun_alignment,
+                      s.gun_mount});
     // Physical melee: the swing's attack on the IK blade (core/vr/bloodborne_melee.h).
     const bool chair_grip = GehrmanChairGrabAvailable(0, s.last_pose_call_ns) || GehrmanChairGrabAvailable(1, s.last_pose_call_ns);
     MeleePoseTick(chr, {body, body && s.inactive == nullptr && !DryRun() && !chair_grip,
@@ -7290,6 +7524,7 @@ void InstallSlots(u8* module, u64 size, const char* how) {
     g_installed.store(true);
     InstallNpcSlots(module, size, original);
     InstallNpcUpdateSlots(module, size);
+    InstallChurchAttach(module, size);
     LogInstalled(how);
 }
 
@@ -7346,6 +7581,7 @@ void InstallTailPatch(u8* module, u64 size) {
         return;
     }
     g_installed.store(true);
+    InstallChurchAttach(module, size);
     LogInstalled("from OnEbootLoaded");
 }
 
@@ -7501,6 +7737,7 @@ void PS4_SYSV_ABI OnPoseWrittenFlat(u8* chr) {
             FogLampReachTick(at.t.x, at.t.y, at.t.z);
             FlatPoseTick(chr, at); // the fog's wake and swing stir (vk_rasterizer_fog_grid.cpp)
         }
+        FlameLightsWithoutPose(chr);
         FogStateFrame();
     }
     CoopExperimentTick(B::SteadyNowNs()); // (tests: VR_COOP_WATCH)
@@ -7614,7 +7851,8 @@ void CoopEnemyKilled(u32 handle, const CoopKill& k) {
     e.handle = handle;
     e.kill_flags = static_cast<u8>((k.blade ? VR::Coop::KillBlade : 0) | (k.stake_blast ? VR::Coop::KillStake : 0) |
                                    (k.spear_shot ? VR::Coop::KillSpear : 0) | (k.charged ? VR::Coop::KillCharged : 0) |
-                                   (k.swing ? VR::Coop::KillSwing : 0));
+                                   (k.swing ? VR::Coop::KillSwing : 0) |
+                                   (k.extra_impact ? VR::Coop::KillExtraImpact : 0));
     e.push = static_cast<u8>(std::clamp(k.push, 0, 4));
     e.offset = {k.hit[0], k.hit[1], k.hit[2]};
     e.killer = {k.killer[0], k.killer[1], k.killer[2]};
@@ -7628,6 +7866,24 @@ void CoopEnemyKilled(u32 handle, const CoopKill& k) {
         if (reached > 0) {
             LOG_INFO(Core, "VR coop: {:x} killed and thrown limp here: sent to the other player(s)", handle);
         }
+    }
+}
+
+void CoopEnemyBurst(u32 handle, float dx, float dz, float metres) {
+    if (handle == 0 || !g_coop_in_session.load(std::memory_order_relaxed)) {
+        return;
+    }
+    static u8 seq = 0; // (Game:Main)
+    VR::Coop::EnemyEvent e{};
+    e.seq = ++seq;
+    e.kind = VR::Coop::EnemyBurst;
+    e.handle = handle;
+    e.yaw = std::atan2(dx, dz);
+    e.metres = metres;
+    std::array<u8, VR::Coop::EnemyEventWire> wire{};
+    if (const size_t size = VR::Coop::EncodeEnemyEvent(e, wire.data(), wire.size()); size != 0) {
+        Libraries::Net::P2PSideSend(wire.data(), static_cast<u32>(size));
+        Libraries::Net::P2PSideSend(wire.data(), static_cast<u32>(size)); // (again: a lost one)
     }
 }
 
@@ -7956,6 +8212,23 @@ void BodyLateRootFix(const VR::CameraOverride& result, const float* position) {
     }
 }
 
+bool DrawnLeftForearm(const u8* chr, B::Vec3 near_elbow, B::Vec3 side, B::Forearm& out) {
+    const char* why = "";
+    const u8* const pose = PoseNode(chr, why);
+    const auto* const sk = C::Active();
+    std::array<float, 12> rows{};
+    B::ChrFrame w{};
+    if (pose == nullptr || sk == nullptr || !ReadWorld(chr, rows) ||
+        !B::ChrFrameFromRows(rows, w)) {
+        return false;
+    }
+    const auto* const local = Read<const B::HkQsTransform*>(pose + OffsetPoseLocal);
+    const B::Forearm arm = B::LeftForearmOf(
+        [&](int bone) { return B::FromHavok(local[bone]); }, *sk, near_elbow, side);
+    out = {B::ToWorld(w, arm.wrist), B::ToWorld(w, arm.elbow), B::RotateToWorld(w, arm.side)};
+    return true;
+}
+
 void BodyRenderTick(const VR::CameraOverride* result, const float* position, bool fp_follow) {
     static VR::GrabCamera::ThrowBodyRig throw_rig;
     if (g_base == nullptr) {
@@ -7975,6 +8248,11 @@ void BodyRenderTick(const VR::CameraOverride* result, const float* position, boo
         // (game_area.h: the fog's banks and every look of one area go by it; without it the
         // taken-over fog was nowhere in third person, the tester, 2026-11-17) and the walls round
         // the lamps that light the fog near him (map_lights.h Reach).)
+        if (!g_installed.load(std::memory_order_relaxed)) {
+            // No pose hook runs this in third person: on the virtual screen, where the quick items'
+            // tick rests too, the Flamesprayer's flames left from nowhere else.
+            CoopLaunchTick();
+        }
         if (u8* const hunter = MainPlayer(); hunter != nullptr) {
             VR::GameArea::Publish(Read<u32>(hunter + VR::GameArea::PlayerMapOffset));
             StrangeMoonTick(); // (... and whether the blood moon is up: bloodborne_frame_rate.h)
@@ -8117,6 +8395,7 @@ void BodyRenderTick(const VR::CameraOverride* result, const float* position, boo
         }
         anchor.head_k = {result->head_position.x, result->head_position.y, result->head_position.z};
         anchor.base_yaw = result->base_yaw;
+        anchor.facing_turn_yaw = result->facing_turn_yaw;
         anchor.view_yaw = result->view_yaw;
         anchor.view_pitch = result->view_pitch;
         anchor.world_scale = result->world_scale;

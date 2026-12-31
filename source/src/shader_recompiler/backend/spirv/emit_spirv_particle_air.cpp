@@ -7,7 +7,8 @@
 // count, uniform: the condition before OpLoopMerge) the game's point-light falloff at it,
 // 1 / (d^2 + CoreM^2) - reach (at least 0), times a mild forward phase, times the light's air
 // colour; the sum times the smoke's albedo (its own hue and brightness) and the strength; 0 for
-// smoke past MaxEyeM; finite and within 0..MaxAir. The buffer is read from its first descriptor
+// smoke past MaxEyeM. Clamp the lamp contribution to 0..MaxAir before filtering the base
+// colour by up to MaxTint. The buffer is read from its first descriptor
 // (both eyes' are the same upload): no NonUniform; no noise, so both eyes see the same light.
 
 #include <algorithm>
@@ -50,7 +51,7 @@ Id AirF(EmitContext& ctx, u32 handle, Id index) {
 
 } // namespace
 
-Id EmitVrParticleAir(EmitContext& ctx, Id e, Id rgb) {
+Id EmitVrParticleAir(EmitContext& ctx, Id e, Id rgb, Id alpha) {
     const auto& buffers = ctx.info.buffers;
     const auto found =
         std::ranges::find(buffers, BufferType::VrParticleLights, &BufferResource::buffer_type);
@@ -64,6 +65,32 @@ Id EmitVrParticleAir(EmitContext& ctx, Id e, Id rgb) {
     const auto f = [&](u32 dword) { return AirF(ctx, buf, ctx.ConstU32(dword)); };
     const Id count =
         ctx.OpUMin(ctx.U32[1], AirRead(ctx, buf, ctx.u32_zero_value), ctx.ConstU32(Air::MaxLights));
+    const bool corrected = Air::FromViewTranslation(ctx.info.pgm_hash);
+    if (corrected) {
+        const Id to_camera = ctx.OpCompositeConstruct(
+            ctx.F32[3],
+            std::array{f(Air::RowsDword + 3), f(Air::RowsDword + 7), f(Air::RowsDword + 11)});
+        e = ctx.OpFAdd(ctx.F32[3], e, to_camera);
+    }
+    // Keep the loop bound uniform. Skip the entire lighting calculation where the
+    // old result was zero, without discarding the fragment or touching depth/blend.
+    const Id e_safe = Finite(ctx, e, ctx.ConstF32(1e4f, 1e4f, 1e4f), 3);
+    const Id e2 = ctx.OpDot(ctx.F32[1], e_safe, e_safe);
+    const Id in_range = ctx.OpFOrdLessThan(ctx.U1[1], e2, ctx.ConstF32(Air::MaxEyeM * Air::MaxEyeM));
+    const Id has_lights = ctx.OpINotEqual(ctx.U1[1], count, ctx.u32_zero_value);
+    Id contributes = ctx.OpLogicalAnd(ctx.U1[1], in_range, has_lights);
+    const bool premul = (ctx.runtime_info.vr_composite_light & RuntimeInfo::VrParticleAirPremul) != 0;
+    if (premul) {
+        // Only this variant explicitly multiplies our light by saturated alpha.
+        const Id nonzero = ctx.OpFOrdGreaterThan(ctx.U1[1], alpha, ctx.ConstF32(0.0f));
+        contributes = ctx.OpLogicalAnd(ctx.U1[1], contributes, nonzero);
+    }
+    const Id shade = ctx.OpLabel(), skip = ctx.OpLabel(), done = ctx.OpLabel();
+    ctx.OpSelectionMerge(done, spv::SelectionControlMask::MaskNone);
+    ctx.OpBranchConditional(contributes, shade, skip);
+    ctx.AddLabel(skip);
+    ctx.OpBranch(done);
+    ctx.AddLabel(shade);
     const Id strength = f(1);
     // The fragment from the camera in the flat camera's view axes: -R e.
     std::array<Id, 3> rows;
@@ -71,13 +98,10 @@ Id EmitVrParticleAir(EmitContext& ctx, Id e, Id rgb) {
         const u32 at = Air::RowsDword + 4 * r;
         rows[r] = ctx.OpCompositeConstruct(ctx.F32[3], std::array{f(at), f(at + 1), f(at + 2)});
     }
-    // Finite, else far away (no light).
-    const Id e_safe = Finite(ctx, e, ctx.ConstF32(1e4f, 1e4f, 1e4f), 3);
     const Id er = ctx.OpCompositeConstruct(
         ctx.F32[3], std::array{ctx.OpDot(ctx.F32[1], rows[0], e_safe),
                                ctx.OpDot(ctx.F32[1], rows[1], e_safe),
                                ctx.OpDot(ctx.F32[1], rows[2], e_safe)});
-    const Id e2 = ctx.OpDot(ctx.F32[1], e_safe, e_safe);
     const Id inv_e = ctx.OpInverseSqrt(ctx.F32[1], ctx.OpFMax(ctx.F32[1], e2, ctx.ConstF32(1e-8f)));
     const float g = Air::PhaseG;
     const Id sum = PrivateAir(ctx, ctx.F32[3]);
@@ -146,20 +170,42 @@ Id EmitVrParticleAir(EmitContext& ctx, Id e, Id rgb) {
     const Id luma = ctx.OpDot(ctx.F32[1], c, ctx.ConstF32(0.2126f, 0.7152f, 0.0722f));
     const Id bright = ctx.OpFClamp(ctx.F32[1], mul(luma, ctx.ConstF32(Air::Gain)),
                                    ctx.ConstF32(Air::Floor), ctx.ConstF32(1.0f));
-    // Near enough to the eye, and the strength a number within 0..4.
-    const Id near = ctx.OpFOrdLessThan(ctx.U1[1], e2, ctx.ConstF32(Air::MaxEyeM * Air::MaxEyeM));
-    const Id scale = ctx.OpSelect(
-        ctx.F32[1], near,
-        mul(mul(FiniteClamp(ctx, strength, 0.0f, 4.0f), ctx.ConstF32(Air::Albedo)), bright),
-        ctx.ConstF32(0.0f));
+    const Id scale =
+        mul(mul(FiniteClamp(ctx, strength, 0.0f, 4.0f), ctx.ConstF32(Air::Albedo)), bright);
     const Id lit = ctx.OpFMul(ctx.F32[3], hue, ctx.OpLoad(ctx.F32[3], sum));
-    const Id air = FiniteClamp(ctx, ctx.OpVectorTimesScalar(ctx.F32[3], lit, scale), 0.0f,
-                               Air::MaxAir, 3);
-    return ctx.OpCompositeConstruct(ctx.F32[4],
-                                    std::array{ctx.OpCompositeExtract(ctx.F32[1], air, 0u),
-                                               ctx.OpCompositeExtract(ctx.F32[1], air, 1u),
-                                               ctx.OpCompositeExtract(ctx.F32[1], air, 2u),
-                                               ctx.ConstF32(0.0f)});
+    Id air = FiniteClamp(ctx, ctx.OpVectorTimesScalar(ctx.F32[3], lit, scale), 0.0f,
+                         Air::MaxAir, 3);
+    if (premul) {
+        // Only the added lamp light needs opacity. The smoke RGB used below
+        // already includes it, even at the thin edges of a puff.
+        const Id opacity = ctx.OpFClamp(ctx.F32[1], alpha, ctx.ConstF32(0.f), ctx.ConstF32(1.f));
+        air = ctx.OpVectorTimesScalar(ctx.F32[3], air, opacity);
+    }
+    if (corrected) {
+        // Only the verified smoke vectors. Filter the puff's base colour, leaving
+        // the lamps warm. er points to the eye, opposite the fog grid's ray.
+        // Fade to zero at the existing distance cutoff. No extra light iteration.
+        const auto xyz = [&](Id v) { return ctx.OpVectorShuffle(ctx.F32[3], v, v, 0u, 1u, 2u); };
+        const Id direction = xyz(ctx.OpUnpackSnorm4x8(
+            ctx.F32[4], AirRead(ctx, buf, ctx.ConstU32(Air::DirectionWord))));
+        const Id tint = xyz(ctx.OpUnpackUnorm4x8(
+            ctx.F32[4], AirRead(ctx, buf, ctx.ConstU32(Air::TintWord))));
+        const Id cosine = mul(ctx.OpDot(ctx.F32[1], er, direction), inv_e);
+        const Id amount = ctx.OpFma(ctx.F32[1], cosine, ctx.ConstF32(-.5f), ctx.ConstF32(.5f));
+        const Id phase = ctx.OpFClamp(ctx.F32[1], amount, ctx.ConstF32(0.f), ctx.ConstF32(1.f));
+        constexpr float slope = -Air::MaxTint / (Air::MaxEyeM * Air::MaxEyeM);
+        const Id fade = ctx.OpFma(ctx.F32[1], e2, ctx.ConstF32(slope), ctx.ConstF32(Air::MaxTint));
+        const Id absorbed = ctx.OpVectorTimesScalar(ctx.F32[3], ctx.OpFMul(ctx.F32[3], c, tint),
+                                                    mul(phase, fade));
+        air = ctx.OpFSub(ctx.F32[3], air, absorbed);
+    }
+    const Id result = ctx.OpCompositeConstruct(
+        ctx.F32[4], std::array{ctx.OpCompositeExtract(ctx.F32[1], air, 0u),
+                               ctx.OpCompositeExtract(ctx.F32[1], air, 1u),
+                               ctx.OpCompositeExtract(ctx.F32[1], air, 2u), ctx.ConstF32(0.0f)});
+    ctx.OpBranch(done);
+    ctx.AddLabel(done);
+    return ctx.OpPhi(ctx.F32[4], ctx.ConstF32(0.0f, 0.0f, 0.0f, 0.0f), skip, result, merge);
 }
 
 } // namespace Shader::Backend::SPIRV

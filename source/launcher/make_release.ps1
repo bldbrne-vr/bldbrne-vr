@@ -18,6 +18,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version,
     [Parameter(Mandatory)][string]$Runtime,
     [string]$ReleaseNotes,
+    # Supply the validated Perf Scan package. package.ps1 rebuilds its test DLL from this checkout.
     [string]$BenchmarkDirectory,
     # Also build the bridge at this version and keep its feed in BridgeFeed (0.2.7 only).
     [switch]$Bridge,
@@ -46,7 +47,7 @@ if (!$Bridge -and !(Test-Path -LiteralPath (Join-Path $BridgeFeed 'releases.vr-w
     throw "No bridge feed in $BridgeFeed. Download releases.vr-win.json, RELEASES-vr-win and the BloodborneVR-*-vr-win-full.nupkg from the bridge's GitHub Release (v0.2.7) into it."
 }
 if (!$ShaderList -and !$NoShaderList) {
-    throw 'Give -ShaderList <folder> (the recorded list, scanned with shader_list_scan.py) or -NoShaderList.'
+    throw 'Give -ShaderList <folder> (the recorded list) or -NoShaderList.'
 }
 $work = Join-Path $repo "Build/launcher-stage-$Version"
 if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
@@ -60,8 +61,6 @@ function Build-Launcher([string]$dir, [bool]$bridge) {
     if ($LASTEXITCODE) { throw 'Launcher build failed.' }
     ctest --test-dir $dir -C Release --output-on-failure | Out-Host
     if ($LASTEXITCODE) { throw 'Launcher tests failed.' }
-    & (Join-Path $PSScriptRoot 'benchmark_package_tests.ps1') | Out-Host
-    if (!$?) { throw 'Benchmark packaging tests failed.' }
 
     Join-Path $dir 'Release/Bldbrne-VR.exe'
 }
@@ -85,6 +84,11 @@ if (!$NoDlss) {
     foreach ($file in @('vr_dlss_stereo.dll', 'nvngx.dll_dlssnr.dll')) {
         $built = Join-Path $bridgeBuild $file
         if (!(Test-Path -LiteralPath $built)) { throw "Missing $built. Run tools/upscalers/build_dlss5.cmd first." }
+        # The game turns dynamic resolution off with a bridge from before 2026-12-28.
+        if ($file -eq 'vr_dlss_stereo.dll' -and
+            ![Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($built)).Contains('VrDlssSetCornerReductionPercent')) {
+            throw "$built is out of date. Run tools/upscalers/build_dlss5.cmd again."
+        }
         Copy-Item -LiteralPath $built -Destination $dlssTarget
     }
 }

@@ -32,10 +32,17 @@ bool Valid(const Fov& f) {
            f.angle_right != 0 && f.angle_up != 0 && f.angle_down != 0 &&
            f.angle_left < f.angle_right && f.angle_down < f.angle_up;
 }
+
+// Camera recovery is per eye. Foveation needs to know whether both eyes were refreshed.
 template <class Fov>
-void Update(std::array<Fov, 2>& cached, const std::array<Fov, 2>& sample) {
-    for (unsigned eye = 0; eye < 2; ++eye)
+bool Update(std::array<Fov, 2>& cached, const std::array<Fov, 2>& sample) {
+    bool complete = true;
+    for (unsigned eye = 0; eye < 2; ++eye) {
         if (Valid(sample[eye]))
             cached[eye] = sample[eye];
+        else
+            complete = false;
+    }
+    return complete;
 }
 } // namespace VR::EyeFov

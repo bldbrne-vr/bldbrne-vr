@@ -563,7 +563,7 @@ struct App {
         try {
             if (!ini.empty() || RuntimeRunning())
                 return;
-            Write(paths.Ini(), VR::Ini::ApplyEdits(ini, {NewPlayerDodge()}), ini);
+            Write(paths.Ini(), VR::Ini::ApplyEdits(ini, NewPlayerAssists()), ini);
             Reload();
         } catch (const std::exception &) {
             // Leave the game's fallback in place if the file can't be updated.
@@ -963,6 +963,7 @@ struct App {
     void LaunchOptions() {
         bool changed = WideMirrorOption(profile.stream_mirror);
         changed |= MirrorStabilizationOption(profile.mirror_stabilization, profile.stream_mirror);
+        changed |= NoMirrorOption(profile.stream_mirror);
         if (changed)
             SaveChange();
     }
@@ -1183,7 +1184,7 @@ struct App {
         DetailRows(weapons, "Sharper weapons",
                    "Every weapon's textures, both hands, upscaled 2x by AI on this PC, once "
                    "(a few minutes).",
-                   "Makes textures twice as wide and tall for weapons in both hands. "
+                   "Doubles the colour texture resolution for weapons in both hands, even with sky detail off. "
                    "The one-time job runs on your GPU for a few minutes and stores about 500 MB on your PC. "
                    "The game uses the copies on its next launch. Remove restores the original textures.",
                    "Sharper weapons removed: the game uses its own weapon textures.");
@@ -1250,7 +1251,7 @@ struct App {
         SaveProfile();
         if (!edits.empty())
             SaveIni();
-        if (Benchmark::NeedsLaunchProbe(profile, system.multiple_gpus)) {
+        if (Benchmark::NeedsLaunchProbe(profile, system)) {
             PendingGameLaunch pending{profile,Read(paths.Ini()),Read(paths.Profile()),bypass_mods};
             DetectBenchmarkHeadset();
             if(!headset_task.valid()) throw std::runtime_error("Headset detection could not start.");
@@ -1263,9 +1264,9 @@ struct App {
     void LaunchGame(const Profile& launch_profile, bool bypass_mods) {
         dlc_checked = false; // Refresh the picker/status even if a removed DLC folder aborts launch.
         const auto* gpu = Benchmark::HeadsetGpu(launch_profile, benchmark_headset);
-        const auto preset = gpu ? launch_profile.SelectedStereo(*gpu)
-                                : launch_profile.SelectedStereo(ReadSystem());
-        auto plan = Prepare(launch_profile, paths, preset, bypass_mods);
+        const auto adapter = gpu ? *gpu : ReadSystem();
+        const auto preset = launch_profile.SelectedStereo(adapter);
+        auto plan = Prepare(launch_profile, paths, preset, bypass_mods, &adapter);
         Reload();
         shaders_ready = ShaderCacheReady(paths, ShaderCacheKind(launch_profile, preset));
         game_process = Launch(plan);
@@ -1316,7 +1317,9 @@ struct App {
         out += "OpenXR runtime " + (xr_runtime.empty() ? std::string("none") : xr_runtime) + "\n";
         out += std::string("Stereo preset ") + StereoLabel(profile.SelectedStereo(GraphicsSystem())) + "\n";
         out += std::string("Desktop mirror ") +
-               (profile.stream_mirror ? "fullscreen, full FPS wide (streaming)" : "windowed") +
+               (profile.stream_mirror                    ? "fullscreen, full FPS wide (streaming)"
+                : MirrorOff(VR::Ini::ValueOf(ini, "desktop_mirror").value_or("")) ? "off"
+                                                                                  : "windowed") +
                "\n";
         out += "graphics_config " +
                GraphicsText(ParseGraphics(VR::Ini::ValueOf(ini, "graphics_config"))) +
@@ -1332,7 +1335,10 @@ struct App {
     }
     // Always visible on Play, below the editable launch options.
 #include "ui_system_cards.inl"
-    void StatusCards() { DrawStatusCards("Set SteamVR or Meta Quest Link as the active OpenXR runtime."); }
+    void StatusCards() {
+        DrawStatusCards("Set your active OpenXR runtime in Meta Quest Link, Virtual Desktop "
+                        "(VDXR) or SteamVR.");
+    }
     void BackupsWindow() {
         if (show_backups) {
             Try([&] { backups = SaveBackups(paths); });
@@ -1530,7 +1536,23 @@ struct App {
         headset_error.clear();
         const auto runtime=RuntimePath();
         benchmark_cancel=false;
-        headset_task=std::async(std::launch::async,[this,runtime] { return Benchmark::ScanHeadset(runtime,&benchmark_cancel); });
+        headset_task = std::async(std::launch::async, [this, runtime] {
+            try {
+                return Benchmark::ScanHeadset(runtime, &benchmark_cancel);
+            } catch (const std::exception& e) {
+                if (benchmark_cancel.load()) throw;
+                // The player can switch runtimes between retries. Read the Windows setting
+                // off the UI thread, and never let a missing manifest hide the probe error.
+                std::string configured;
+                try {
+                    configured = OpenXrRuntime();
+                } catch (const std::exception&) {
+                    throw std::runtime_error(e.what());
+                }
+                if (configured.empty()) throw;
+                throw std::runtime_error(std::string(e.what()) + "\nWindows OpenXR setting: " + configured);
+            }
+        });
     }
 #include "ui_scan.inl"
     void ScanBody() {
@@ -1566,10 +1588,12 @@ struct App {
                                             : "Headset refresh rate unknown. Using the selected target FPS.");
             }
             ImGui::Text("Headset-requested resolution per eye: left %u x %u, right %u x %u",h.width[0],h.height[0],h.width[1],h.height[1]);
+        } else if (!headset_error.empty()) {
+            ImGui::TextUnformatted("Headset check incomplete");
+            Hint(headset_error.c_str());
         } else {
-            ImGui::TextUnformatted("No headset detected");
-            Hint("Connect your headset and set its OpenXR runtime, then retry.");
-            if(!headset_error.empty()) Hint(headset_error.c_str());
+            ImGui::TextUnformatted("Headset not checked");
+            Hint("Start a PC VR session in your headset, then run detection.");
         }
         if(!benchmark_task.valid()) {
             ImGui::BeginDisabled(Working() || running);
@@ -1594,11 +1618,11 @@ struct App {
                 const auto scan_seconds=started ? std::chrono::duration_cast<std::chrono::seconds>(
                     std::chrono::steady_clock::now()-*started).count() : 0;
                 const int percent=int(std::clamp<long long>(scan_seconds*100/Benchmark::QuickScanHardSeconds,0,99));
-                const auto label=std::to_string(percent)+"% of 6-minute limit";
+                const auto label=std::to_string(percent)+"% of time budget";
                 ImGui::ProgressBar(float(percent)/100,{ -1,S(20)},label.c_str());
                 ImGui::Text("Elapsed: %lld:%02lld",static_cast<long long>(elapsed/60),static_cast<long long>(elapsed%60));
                 if(benchmark_cancel) Hint("Cancelling and stopping the test game...");
-                else if(!started) Hint("Preparing scan (6 minutes at most).");
+                else if(!started) Hint("Preparing scan...");
                 else {
                     const auto remaining=std::max<long long>(0,Benchmark::QuickScanHardSeconds-scan_seconds);
                     ImGui::Text("Testing budget remaining: %lld:%02lld (may finish sooner)",
@@ -1631,17 +1655,18 @@ struct App {
         if(running) return "Close the game to scan again.";
         if(Working()) return "Wait for the current launcher task to finish.";
         if(!edits.empty()) return "Save or discard your setting changes to scan again.";
-        if(!benchmark_headset) return "No headset detected. Open Headset and scan setup to detect it.";
+        if(!benchmark_headset) return "Open Headset and scan setup to check the headset before scanning.";
         if (const auto* error = Benchmark::ScanGpuError(*benchmark_headset, system)) return error;
         if(!ScanFilesPresent()) return "This build has no scan files.";
         return nullptr;
     }
-    void StartScan() {
+    void StartScan(bool reduced_effects=false) {
         if(preview || ScanBlocked()) return;
         Try([&] {
             RequireStopped();
             Benchmark::Request request{profile,paths,ScanPackage(),*benchmark_headset,FullSystem(),benchmark_auto_hz?0:benchmark_hz,150};
             request.quick=!benchmark_thorough;
+            request.reduced_effects=reduced_effects;
             benchmark_cancel=false; benchmark_report.reset();
             {std::lock_guard lock(benchmark_mutex);benchmark_log.clear();benchmark_run_start.reset();benchmark_log_start=std::chrono::steady_clock::now();}
             LogBenchmark("Checking headset settings...");
@@ -1801,9 +1826,7 @@ struct App {
 #include "ui_online.inl"
     // Sharper skies and sharper weapons (sky_upscale.h): the game's sky, moon and cloud
     // textures, and its weapons' (2x), upscaled by the bundled Real-ESRGAN, once, from the
-    // player's own game folder; the game uses them while sky_detail is on (its default), else and
-    // without them its own textures (never a filtered copy). One job at a time. Launcher only: the
-    // in-game VR page has no row for them.
+    // player's own game folder. Only skies depend on sky_detail. One job at a time.
     void DetailRows(DetailJob &job, const char *label, const char *idle, const char *help,
                     const char *removed) {
         const bool busy = job.task.valid();
@@ -1811,8 +1834,7 @@ struct App {
         const bool tool = Skies::ToolIncluded(Skies::ToolFolder());
         const bool made = job.state.images > 0;
         const bool old = made && job.state.recipe != Skies::RecipeFor(job.kind);
-        const auto value = Value("sky_detail");
-        const bool off = value && *value == "0";
+        const bool off = job.kind == Skies::Kind::Skies && Value("sky_detail") == "0";
         std::string state =
             busy   ? job.progress.Text()
             : old  ? "Made with an older version: make them again for the newest look."
@@ -2226,9 +2248,9 @@ struct App {
         ImGui::PopFont();
         ImGui::Dummy({0, S(6)});
         ImGui::SetCursorPosX(utility_inset);
-        Hint("NATIVE / WINDOWS");
-        ImGui::SameLine();
-        Hint(BBVR_VERSION);
+        if (HunterTheme::TextButton("NATIVE / WINDOWS   " BBVR_VERSION, muted, {.93f,.89f,.79f,1}))
+            Try([&] { OpenPath(L"https://github.com/bldbrne-vr/bldbrne-vr"); });
+        Details("Bldbrne-VR on GitHub");
         ImGui::PopStyleVar(2);
         ImGui::EndChild();
         ImGui::PopStyleColor();
@@ -2481,12 +2503,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                 const auto paths = Paths::Default();
                 auto launch_profile=Profile::Load(paths);
                 std::optional<Benchmark::Headset> detected;
-                // Only Auto with a manual frame cap needs the adapter count up front.
+                // Manual FPS can still need OpenXR for stereo or lighting defaults.
                 std::optional<SystemInfo> desktop;
-                if (!launch_profile.follow_headset && !launch_profile.flat_screen &&
-                    launch_profile.stereo == StereoChoice::Auto)
+                if (!launch_profile.follow_headset && !launch_profile.flat_screen)
                     desktop = ReadSystem();
-                if (Benchmark::NeedsLaunchProbe(launch_profile, desktop && desktop->multiple_gpus)) {
+                if (Benchmark::NeedsLaunchProbe(launch_profile, desktop ? *desktop : SystemInfo{})) {
                     try { detected = Benchmark::ScanHeadset(Path(launch_profile.runtime)); }
                     catch (const std::exception&) { /* Same fallback as the launcher UI. */ }
                     launch_profile.refresh_hz = GameRefreshRate(launch_profile.follow_headset,
@@ -2495,8 +2516,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                 }
                 const auto* gpu = Benchmark::HeadsetGpu(launch_profile, detected);
                 if (!gpu && !desktop) desktop = ReadSystem();
-                const auto preset = launch_profile.SelectedStereo(gpu ? *gpu : *desktop);
-                CloseHandle(Launch(Prepare(launch_profile, paths, preset)));
+                const auto& adapter = gpu ? *gpu : *desktop;
+                const auto preset = launch_profile.SelectedStereo(adapter);
+                CloseHandle(Launch(Prepare(launch_profile, paths, preset, false, &adapter)));
             } catch (const std::exception &ex) {
                 MessageBoxW(nullptr,
                             (Wide(ex.what()) + L"\n\nOpen Bldbrne-VR from the Start menu to fix this.")
@@ -2860,6 +2882,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                             result.candidate.graphics=ParseGraphics(item.at("graphics").get<std::string>());
                             result.candidate.upscale_focus=item.value("upscale_focus",0);
                             result.candidate.light_foveation=item.value("light_foveation",false);
+                            result.candidate.reduced_effects=item.value("reduced_effects",false);
                             result.candidate.stereo=item.at("stereo")=="native"?StereoPreset::Native:StereoPreset::Dibr;
                             result.gpu_ms=item.at("gpu_ms");
                             result.suggested_hz=item.value("suggested_hz",0);

@@ -58,6 +58,9 @@ VrTemporalRuntime::Result VrTemporalRuntime::BeginPair(const VR::Graphics::Confi
                     session && fsr->FencedSpdInstalled()};
         });
 }
+bool VrTemporalRuntime::FsrDynamicResolution() const {
+    return !initialization.valid() && fsr && fsr->SupportsDynamicResolution();
+}
 std::string VrTemporalRuntime::FsrBridgeStatus() const {
     return !initialization.valid() && fsr ? fsr->BridgeStatus() : std::string{};
 }
@@ -142,8 +145,7 @@ VrTemporalPair::Result VrTemporalRuntime::Begin(const VR::Graphics::Config& acce
         if (!touched) return Result::Disabled;
     }
     touched = true;
-    scheduler.GetMasterSemaphore()->Refresh();
-    const auto completed = scheduler.GetMasterSemaphore()->KnownGpuTick();
+    const auto completed = scheduler.GetMasterSemaphore()->PollSubmittedTick();
     if (initialization_failed && VR::Graphics::Pack(accepted) == VR::Graphics::Pack(initialization_config) &&
         plan == initialization_plan) return Result::Failed;
     if (accepted.upscaler != VR::Graphics::Upscaler::Off && pair.NeedsConfiguration(accepted, plan)) {
@@ -186,12 +188,11 @@ VrTemporalPair::Result VrTemporalRuntime::Resolve(uint64_t frame_id,
     // Completion at Begin can be stale by this point. Retire actual finished
     // dispatches, then apply backpressure only if all three FSR slots are busy.
     auto* timeline = scheduler.GetMasterSemaphore();
-    timeline->Refresh();
-    pair.RefreshCompletion(timeline->KnownGpuTick());
+    pair.RefreshCompletion(timeline->PollSubmittedTick());
     if (const auto ticket = pair.ReuseTicket()) {
         ScratchProfile::Cpu wait_profile(TemporalProfile::SlotWait, "Temporal FSR slot wait");
         scheduler.Wait(ticket);
-        timeline->Refresh();
+        // Wait already publishes completion, including its already-free path.
         pair.RefreshCompletion(timeline->KnownGpuTick());
     }
     // The providers record into a raw command buffer (bbport keeps FSR 4/DLSS direct too).

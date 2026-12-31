@@ -210,6 +210,10 @@ inline float PouchPatchDistance(P3 p, P3 left, P3 back) {
     return best;
 }
 
+// An inferred pose must respect the usual pocket priority. With transformed claws
+// a tracked hand can deliberately take a shoulder vial through a disabled pocket.
+enum class PickupPolicy { Normal, Inferred, VialsOnly };
+
 class Tracker {
 public:
     void Reset() {
@@ -218,7 +222,8 @@ public:
     // `shoulder`: the right shoulder's zone (ShoulderSwitch::ZoneAt, right side), or none (no head
     // pose, or the left hand belongs to a weapon grab). Inferred poses may target vials only.
     Layout Follow(Layout layout, P3 hand, bool enabled, float reach, float scale,
-                  const ShoulderSwitch::Zone* shoulder = nullptr, bool vials_only = false) {
+                  const ShoulderSwitch::Zone* shoulder = nullptr,
+                  PickupPolicy policy = PickupPolicy::Normal) {
         if (!enabled || !layout.valid || !Finite(hand)) {
             Reset();
             return {};
@@ -333,12 +338,14 @@ public:
                 }
             }
         }
-        // The shoulder's zone is broad (the shoulder switch's): only where no pocket holds the hand.
-        if (next < 0 && live(ShoulderSlot) &&
+        // Keep disabled pockets in the proximity results so a squeeze there cannot howl.
+        // Only a real shoulder hit can take priority, never an early reach or an inferred pose.
+        if ((next < 0 || (policy == PickupPolicy::VialsOnly && layout.assignment[next] != 1)) &&
+            live(ShoulderSlot) &&
             (distances[ShoulderSlot] < radius(ShoulderSlot) || keeps(ShoulderSlot)))
             next = ShoulderSlot;
         const int geometric_hover = next;
-        if (vials_only) {
+        if (policy == PickupPolicy::Inferred) {
             // Resolve normal pocket priority first. Losing tracking must not turn a quick-item
             // pocket into a vial target merely because the vial zone overlaps it.
             if (next >= 0 && layout.assignment[next] != 1) {

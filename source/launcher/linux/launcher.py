@@ -63,8 +63,20 @@ def prepare(request):
 def headset():
     with tempfile.TemporaryDirectory() as folder:
         report = Path(folder) / "headset.json"
-        subprocess.run([binary("shadps4"), f"--benchmark-headset={report}"],
-                       cwd=DATA, stdout=sys.stderr, timeout=25, check=True)
+        try:
+            subprocess.run([binary("shadps4"), f"--benchmark-headset={report}"],
+                           cwd=DATA, stdout=sys.stderr, timeout=25, check=True)
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode != 2:
+                raise
+            try:
+                failure = json.loads(report.read_text())
+            except (OSError, ValueError):
+                failure = {}
+            message = failure.get("error") if isinstance(failure, dict) else None
+            if not isinstance(message, str) or not message:
+                message = "OpenXR could not confirm a headset. Check the active OpenXR runtime."
+            raise ValueError(message) from exc
         return json.loads(report.read_text())
 
 
@@ -179,6 +191,8 @@ def play(options, style=None, fullscreen=None, bypass_mods=False):
         if detected is None and stereo_auto and gpu.get("multiple_gpus"):
             uuid = startup_headset_gpu()  # cached by hardware()
         identified = not gpu.get("multiple_gpus") or (uuid and uuid == gpu.get("gpu_uuid"))
+        if identified and gpu.get("base_vr_lighting"):
+            env["VR_BASE_LIGHTING"] = "1"
         if identified and gpu.get("vram", 0) > 0:
             env["VR_CARD_GB"] = str(gpu["vram"] / (1 << 30))
         if (PACKAGE / "voice").is_dir():
@@ -450,6 +464,7 @@ def gui(options, first_graphics=None, fullscreen=None):
             raise ValueError("Settings changed. Reopen the report before applying.")
         changed = prepare(dict(action="apply-scan", ini=original, graphics=choice["graphics"],
                                light_foveation=choice.get("light_foveation", False),
+                               reduced_effects=choice.get("reduced_effects", False),
                                native=choice["native"], focus=choice["focus"], hz=hz))
         selected = dict(values, stereo="Native stereo" if choice["native"] else "DIBR", hz=str(hz))
         save(ini, changed)

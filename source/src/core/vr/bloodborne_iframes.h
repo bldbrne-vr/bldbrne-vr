@@ -10,7 +10,7 @@
 
 #include "common/types.h"
 
-// Bloodborne (v1.09 eboot) longer dodge invulnerability (vr.ini dodge_iframes_extra, default 2)
+// Bloodborne (v1.09 eboot) longer dodge invulnerability (vr.ini dodge_iframes_extra, default 0)
 // and its end by an attack during the dodge (dodge_attack, dodge_attack_iframes=0; the hook is
 // installed for either):
 // after a quickstep's or roll's own i-frames (TAE event 8, 0-0.367 s; Old Hunter Bone 0-0.267 s)

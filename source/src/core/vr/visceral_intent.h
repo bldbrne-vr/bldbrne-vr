@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 
 #include "core/vr/visceral_channel.h"
@@ -65,10 +66,80 @@ struct RetryHold {
     // out as ever (every new stroke was held for a few hours of 2026-12-21, and a slash at another
     // enemy in those 0.4 s hit nothing).
     bool stabs{false};
+    std::uint32_t opening{}; // only a pull reserves the other hand after the stab stops
+    bool HoldsOffhand(const Combat::VisceralOpen& target, std::int64_t now,
+                      std::int64_t stroke_ns) const {
+        return stabs && opening != 0 && target.open && target.serial == opening && target.target &&
+               target.ns > 0 && now >= target.ns && now - target.ns < 100'000'000 &&
+               now < until && stroke_ns <= now && stroke_ns >= until - PullHoldNs;
+    }
     bool Holds(std::uint32_t serial, std::int64_t now, bool stab = false) const {
         return serial != 0 && ((stabs && stab) || (window != 0 && window == serial)) &&
                now < until && until - now <= PullHoldNs;
     }
+};
+
+// Site A may run on a job worker. A checked stroke has been released to the pose tick,
+// but may still be waiting there. Only reclaim it BEFORE the pose tick creates an attack.
+// One writer per side, no waiting. The serial follows the presenter's increasing windows.
+class ReachClaim {
+  public:
+    // Called just before pushing the target. Leave any already committed stroke alone.
+    bool TryPull(std::uint32_t serial, std::int64_t now, SeqLock<RetryHold>& holds) {
+        auto last = claim.load(std::memory_order_relaxed);
+        const auto previous = static_cast<std::uint32_t>(last);
+        if (!serial || (previous && !Newer(serial, previous)))
+            return false;
+        // A pose tick that sees the reservation must also see its deadline.
+        holds.Store({serial, now + PullHoldNs});
+        if (claim.compare_exchange_strong(last, Pull | serial, std::memory_order_release,
+                                          std::memory_order_relaxed))
+            return true;
+        holds.Store({});
+        return false;
+    }
+
+    // A pull can win after the pose tick sampled RetryHold. Recheck only in that case.
+    LatchStep Step(LatchState& latch, const LatchInput& in, std::uint32_t& held,
+                   std::int64_t now, const SeqLock<RetryHold>& holds) {
+        const auto step = StepLatch(latch, in);
+        if (step != LatchStep::Create)
+            return step;
+        const auto last = claim.exchange(in.serial, std::memory_order_acquire);
+        if (!(last & Pull))
+            return step;
+        const auto reserved = static_cast<std::uint32_t>(last);
+        if (reserved != in.serial) {
+            // An older pose update must not erase the next stroke's reservation.
+            if (Newer(reserved, in.serial))
+                Restore(in.serial, last);
+            return step;
+        }
+        // The pose clock sample can predate the reservation. Only its end matters.
+        RetryHold latest{};
+        if (holds.Load(latest) && (latest.window != in.serial || now >= latest.until))
+            return step;
+        Restore(in.serial, last);
+        // StepLatch chose Create, but nothing has been invoked or charged yet.
+        latch.active = false;
+        latch.frames = 0;
+        held = latch.serial;
+        return LatchStep::Wait;
+    }
+
+  private:
+    static bool Newer(std::uint32_t serial, std::uint32_t previous) {
+        return serial != previous && serial - previous < 0x80000000u;
+    }
+
+    // Keep an outstanding reservation without overwriting a newer one.
+    void Restore(std::uint64_t expected, std::uint64_t reservation) {
+        claim.compare_exchange_strong(expected, reservation, std::memory_order_relaxed);
+    }
+
+    static constexpr std::uint64_t Pull = std::uint64_t{1} << 32;
+    static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+    std::atomic<std::uint64_t> claim{};
 };
 
 // The presenter's verdict on the stroke `serial` (Pending: none for it yet). A stab right after
@@ -110,18 +181,79 @@ inline bool ForwardIntent(const Combat::ThrustState &hand, const Combat::Viscera
            hand.motion_age < 0.25f && (verdict == Verdict::Pending || verdict == Verdict::Thrust);
 }
 
+// A rejected thrust can beat the stagger by a frame. Remember it on the game thread only,
+// without holding either attack or rearming the detector. Ask once on the opening edge,
+// never after another hit (including the ordinary attack scoring its own stagger).
+class EarlyThrust {
+  public:
+    static constexpr std::int64_t GraceNs = 100'000'000;
+    static constexpr std::int64_t RecentHitNs = 250'000'000;
+
+    // A stab may arrive before its window. Only ignore a prior stroke that was already
+    // over at detection. A window that opened and closed between updates ends the retry.
+    static bool AwaitingWindow(const Combat::ThrustState& hand, bool have_window,
+                               std::int64_t close_ns) {
+        return hand.thrust_window == 0 &&
+               (!have_window || (close_ns > 0 && close_ns < hand.thrust_ns));
+    }
+
+    void Remember(const void* player, const void* target, std::int64_t hit_ns,
+                  const Combat::ThrustState& hand, std::uint32_t stroke, std::int64_t now) {
+        Reset();
+        if (!target || hit_ns <= 0 || hit_ns > hand.thrust_ns ||
+            hand.thrust_ns - hit_ns > RecentHitNs || hand.target || hand.opportunity != 0 ||
+            !Forward(hand, now))
+            return;
+        owner = player;
+        victim = target;
+        hit = hit_ns;
+        motion = hand.motion;
+        thrust = hand.thrust_serial;
+        window = stroke;
+    }
+
+    bool Active() const { return owner != nullptr; }
+    void Reset() { owner = nullptr; }
+
+    bool Take(const void* player, const void* target, std::int64_t hit_ns,
+              const Combat::ThrustState& hand, std::uint32_t stroke, bool open, std::int64_t now) {
+        if (!Active() || player != owner || target != victim || hit_ns != hit ||
+            hand.motion != motion || hand.thrust_serial != thrust || !Forward(hand, now) ||
+            (window && window != stroke)) {
+            Reset();
+            return false;
+        }
+        window = stroke; // a thrust may precede its own attack window
+        if (!open)
+            return false;
+        Reset();
+        return true;
+    }
+
+  private:
+    static bool Forward(const Combat::ThrustState& hand, std::int64_t now) {
+        return hand.enabled && hand.forward && hand.motion && hand.thrust_serial &&
+               static_cast<Verdict>(hand.motion_verdict) == Verdict::Thrust &&
+               hand.motion_age >= 0.0f && hand.motion_age < 0.25f && hand.thrust_ns > 0 &&
+               hand.ns >= hand.thrust_ns && now >= hand.ns && now - hand.thrust_ns < GraceNs;
+    }
+    const void* owner{};
+    const void* victim{};
+    std::int64_t hit{};
+    std::uint32_t motion{}, thrust{}, window{};
+};
+
 // Only defer a new off-hand attack. A held stroke that closes must not become a late hit;
 // untouched strokes retain the normal short-window grace, and live attacks keep their identity.
 inline LatchStep StepOffhand(LatchState &latch, LatchInput in, std::uint32_t &held, bool intent) {
-    const bool reserve =
-        intent && in.have && in.open && (!latch.active || latch.serial != in.serial);
+    const bool reserve = intent && in.have && (!latch.active || latch.serial != in.serial);
     if (reserve)
         held = in.serial;
     if (in.have && in.serial == held && held != 0) {
         in.min_frames = 0;
         in.gates = in.gates && in.open;
     }
-    return reserve ? LatchStep::Wait : StepLatch(latch, in);
+    return reserve && in.open ? LatchStep::Wait : StepLatch(latch, in);
 }
 
 // Only a rejected native check starts this. At most three extra checks over 120 ms,
@@ -147,7 +279,7 @@ class ReachRetry {
     // `newest`: the newest stroke's serial now (strokes after it are NewSince).
     void BeginPull(const void *player, const Combat::VisceralOpen &target, std::uint32_t window,
                    std::int64_t now, std::uint32_t newest) {
-        hold = {window, now + PullHoldNs, true};
+        hold = {window, now + PullHoldNs, true, target.serial};
         seen = newest;
         owner = player;
         victim = target.target;

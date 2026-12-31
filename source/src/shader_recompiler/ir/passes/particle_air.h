@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 
 #include "common/types.h"
 
@@ -47,15 +48,74 @@ inline constexpr std::array<u32, 12> Programs{
 };
 static_assert(std::ranges::is_sorted(Programs));
 
-inline bool IsParticleProgram(u64 hash) {
+inline constexpr bool IsParticleProgram(u64 hash) {
     return hash <= 0xffffffffull && std::ranges::binary_search(Programs, static_cast<u32>(hash));
 }
 
+// The tessellated GXFfx programs do not hand on the camera minus the fragment: their first term is
+// the translation of the world-to-view matrix (-R C, dwords 19, 23 and 27 of the block), not the
+// camera C (dwords 88..90). All ten in the shader cache do. Away from the world's origin that put
+// every puff tens of metres off and none took any light (found 2026-12-28 in Old Yharnam, beside
+// a pyre). ToCamera is what they lack, one vector a frame. The PS_VFX programs come from other
+// vertex stages, which were not checked: they keep the vector they have.
+inline constexpr bool FromViewTranslation(u64 hash) {
+    return IsParticleProgram(hash) && hash != 0x20cee1b5u && hash != 0x35b8197fu &&
+           hash != 0x528b383cu && hash != 0xbf18ff46u;
+}
+
+// C - (-R C), from the camera's view to world (rows of four, its place in the fourth column).
+inline constexpr std::array<float, 3> ToCamera(const float* view) {
+    std::array<float, 3> out{};
+    for (u32 r = 0; r < 3; ++r) {
+        out[r] = view[4 * r + 3] +
+                 (view[r] * view[3] + view[4 + r] * view[7] + view[8 + r] * view[11]);
+    }
+    return out;
+}
+
+// The sky probe sees the view, not each puff. A window is not proof that the
+// smoke is outside. Only filter existing colour, never add light through a roof.
+// Ease over short gaps between branches, forget the old sky on a load or pause.
+inline float SkyShare(float previous, float dt, bool same_map, bool sky) {
+    if (!same_map || !(dt >= 0.f && dt < .25f)) return 0.f;
+    return std::clamp(previous + dt * (sky ? 2.f : -4.f), 0.f, 1.f);
+}
+
+inline constexpr float MaxTint = .10f;
+inline constexpr u32 DirectionWord = 2, TintWord = 3;
+
+// Two spare header words. The moon's direction in the same view as the lamps
+// (SNORM8), and the fraction of MaxTint to remove from each channel (UNORM8).
+inline std::array<u32, 2> MoonFilter(const std::array<float, 3>& direction,
+                                     const std::array<float, 3>& colour, float share) {
+    if (!(share > 0.f) || !std::isfinite(share)) return {};
+    for (float channel : colour) {
+        if (!(channel >= 0.f) || !std::isfinite(channel)) return {};
+    }
+    const auto [low, top] = std::minmax({colour[0], colour[1], colour[2]});
+    if (low == top) return {};
+    // Keep the cast legible after the fog's desaturation, but never amplify
+    // tiny differences between channels in neutral or very dark areas.
+    const float gain = std::min(share, 1.f) * 255.f / std::max(top - low, .10f);
+    u32 axis = 0, tint = 0;
+    float norm = 0.f;
+    for (u32 i = 0; i < 3; ++i) {
+        const float d = direction[i];
+        if (!(std::abs(d) <= 1.001f)) return {};
+        norm += d * d;
+        const auto component = static_cast<s32>(127.f * d + (d < 0.f ? -.5f : .5f));
+        axis |= (static_cast<u32>(component) & 255u) << (8 * i);
+        tint |= static_cast<u32>((top - colour[i]) * gain + .5f) << (8 * i);
+    }
+    if (norm < .99f || norm > 1.01f || !tint) return {};
+    return {axis, tint};
+}
+
 // The buffer (Shader::BufferType::VrParticleLights, Rasterizer::VrParticleUpload): a header of
-// HeaderDwords (the light count as a u32, the strength, 0, 0, then the flat camera's world-to-view
-// rotation as three rows of four), then up to MaxLights lights of LightDwords each, as the lights
-// in the air's (the flat camera's view position xyz, the reach, the air colour rgb times its
-// share, 0): the frame's strongest, the first of that buffer.
+// HeaderDwords (the light count, the strength, DirectionWord, TintWord, then the flat camera's world-to-view
+// rotation as three rows of four, ToCamera in their fourth column), then up to MaxLights lights of
+// LightDwords each, as the lights in the air's (the flat camera's view position xyz, the reach,
+// the air colour rgb times its share, its core): the frame's strongest, the first of that buffer.
 inline constexpr u32 MaxLights = 8;
 inline constexpr u32 HeaderDwords = 16;
 inline constexpr u32 RowsDword = 4;
@@ -70,7 +130,10 @@ inline constexpr u32 BufferDwords = HeaderDwords + MaxLights * LightDwords;
 // below still keeps a pyre's smoke from going white.)
 // (1.0 since the morning of 2026-11-14, the user in the headset: lamps should light the fog more,
 // "the smoke too".)
-inline constexpr float Strength = 1.0f;
+// (0.42 since 2026-12-29: the values above were judged while most smoke took no light at all,
+// see FromViewTranslation. With it lit, 1.0 washed out the foot of a pyre and the user found half
+// of that still a touch strong.)
+inline constexpr float Strength = 0.42f;
 // The light's core: no infinite brightness at a flame (0.5 m: smoke right at a fire takes at most
 // four times its light at a metre, not forty).
 inline constexpr float CoreM = 0.5f;

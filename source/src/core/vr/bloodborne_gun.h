@@ -11,6 +11,7 @@
 #include "common/types.h"
 #include "core/vr/anim_classes.h"
 #include "core/vr/body_frame.h"
+#include "core/vr/gun_settings.h"
 
 // Bloodborne (v1.09 eboot): the left-hand gun as a VR gun (core/vr/gun_aim.h has the math).
 //
@@ -18,7 +19,8 @@
 // which asks 0x18C7800 for the emitter matrix (the hunter's facing, or the lock-on point). A
 // 21-byte detour right after that call (0x19F263A) rewrites the matrix of the hunter's own gun
 // shots (BehaviorParam category 2 of a known gun) to a look-at of the gun's visible barrel: the
-// left grip of the trigger pull (the presenter's pull, core/vr/combat_channel.h) times the
+// left grip at launch for both cannons and the Piercing Rifle when freshly tracked, otherwise
+// the trigger pull (the presenter's pull, core/vr/combat_channel.h), times the
 // barrel's angle in the hand, mapped to the world with the camera's base yaw. Locked on, the ray
 // turns at most about 1 degree toward the target; the start moves sideways onto the barrel's line.
 // No barrel (third person, the virtual screen, the game owning the arm, an unknown gun): the
@@ -57,11 +59,17 @@ struct GunBody {
     // is true only because of it): a shot fired now is a shot out of a stagger (logged as one).
     // Unlike dodge_attack, false once the window is open.
     bool hit_shoot{false};
+    Gun::GunAngles gun_angles{}; // applied by the pose solver
+    Gun::GunAngles alignment{};  // calibration for pulls while a held item hides the gun
+    int gun_mount{-1};
 };
 
 // The body's pose-copy wrapper, main player only (loop thread), every update, after the held
 // item's tick: the gun status, a pending pull's shot, the muzzle flash and the regen pause.
 void GunPoseTick(u8* chr, const GunBody& body);
+// The player's update (site A; the flat screen's pose hook): the flamethrowers' lights where the
+// pose has no tick of ours (third person); one compare while nobody sprays.
+void FlameLightsWithoutPose(u8* chr);
 
 // What the body knows about the right arm this update (core/vr/bloodborne_body.cpp).
 struct BladeBody {
@@ -84,9 +92,9 @@ void BladeShotTick(u8* chr, const BladeBody& body);
 
 // bow_direct (core/vr/bow.h): the fire hook is ready and arrow rows were not missing.
 [[nodiscard]] bool GunBowDirectOk();
-// The next arrow launched is the over-drawn one (it goes through): asked at its launch, before
-// the launch tail takes it (co-op: the other games' copies are told).
-[[nodiscard]] bool GunBowPierceArmed();
+// Read at launch, before the launch tail consumes the pending overdraw or volley.
+enum class BowLaunchKind : u8 { Ordinary, Pierce, Volley };
+[[nodiscard]] BowLaunchKind GunBowLaunchKind(s64 now);
 // The damage hook, any thread: the scale of a hit on `target` by the hunter's Bowblade arrow while
 // an over-drawn arrow flies (each enemy after its first takes less) or its volley falls
 // (core/vr/bow_volley.h). 1 at any other time: two loads.
@@ -100,14 +108,15 @@ void FireChikageWave(u8* player, u32 serial, s64 coat, s64 now, const float* str
 // The projectile launch tail (core/vr/bloodborne_quickitems.cpp, 0x19F7835, same thread as the
 // emitter): VR_GUN_LOG's readback of our ray against the launched velocity, and the child
 // bullets along it.
-void GunLaunchTail(u8* projectile, u8* saved_ymm);
+void GunLaunchTail(u8* projectile);
 // Shared by both launch paths: crescent orientation and weapon projectile lifetimes.
 // The launch site is about to store the lifetime from xmm0.
-void PS4_SYSV_ABI WeaponLaunch(u8* projectile, u8* saved_ymm);
+// True only when this launch got the physical bow's extra flight time.
+bool PS4_SYSV_ABI WeaponLaunch(u8* projectile, u8* saved_ymm);
 
 // SolveBody (loop thread): the recoil kick on the left arm's target, model space
 // (gun_recoil_visual; none without a recent shot).
-void GunKick(VR::Body::ModelTarget& left_target, s64 now_ns);
+void GunKick(VR::Body::ModelTarget& left_target, s64 now_ns, s32 left_weapon_id);
 
 // SolveBody (loop thread): the sword hand's kick at a blade's shot (the Reiterpallasch, the Rifle
 // Spear's and the Stake Driver's blasts: gun_aim.h BladeKickOf), on the right arm's target, model

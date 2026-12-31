@@ -41,11 +41,8 @@ struct InitInfo {
     // around vkDeviceWaitIdle: it needs every queue's lock.
     std::mutex* present_queue_mutex{};
 
-    // (Optional) The device has a queue whose lock UploadTextureData::Destroy may not take: the
-    // OpenXR runtime's own (Vulkan::Instance::HasOwnXrQueue; its lock is held by the VR frame
-    // thread while it waits for the graphics queue's, which Destroy's caller holds). Destroy then
-    // waits for `queue` alone (vkQueueWaitIdle), the only queue the textures are used on, instead
-    // of vkDeviceWaitIdle. False: vkDeviceWaitIdle, as before.
+    // Wait only for the graphics queue when freeing uploaded textures. This avoids
+    // blocking game submissions on an unrelated desktop present or OpenXR queue.
     bool wait_queue_only{};
 };
 

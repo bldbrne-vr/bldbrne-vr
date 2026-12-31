@@ -10,7 +10,19 @@ namespace B = Body;
 using Ns = std::int64_t;
 constexpr Ns Ms = 1'000'000;
 constexpr Ns Strike = 230 * Ms, Return = 300 * Ms, End = 560 * Ms;
-constexpr float Reach = 2.4f, RestSpeed = .85f;
+constexpr float Reach = 2.4f, RestSpeed = .85f, ReachSpeed = 1.15f;
+constexpr float Range(bool folded) { return folded ? 1.55f : Reach; }
+// Published by the part hook only when the folded tentacle is actually animating.
+struct FoldedRig {
+    Ns ns{};
+    std::uint64_t player{};
+    B::Vec3 grip{};
+    bool FreshFor(Ns now, std::uint64_t hunter) const {
+        return ns > 0 && now >= ns && now - ns <= AmygdalanHook::MaxAgeNs &&
+               player == hunter && B::IsFinite(grip);
+    }
+};
+inline SeqLock<FoldedRig> folded_rig;
 
 // Either a landed hit or a nearby hostile attack can draw attention. Identity
 // values are compared with freshly resolved actors, never dereferenced.
@@ -33,7 +45,7 @@ struct ReachPose {
     Ns start{};
     std::uint64_t player{};
     B::Vec3 point{};
-    bool curious{};
+    bool curious{}, folded{};
 };
 struct Contact {
     Ns start{}, ns{};
@@ -78,15 +90,33 @@ struct ReflexGate {
     Ns next{};
     bool Try(Ns now, std::uint64_t bits) {
         if (now < next) return false;
-        const bool attempt = bits % 100 < 7;
+        const bool attempt = bits % 100 < 12;
         // One chance per burst, never one per frame or pellet.
         next = now + (attempt ? 12000 : 600) * Ms;
         return attempt;
     }
 };
 
+// Which part of its prey it goes for: a near one, but rather the chest or an arm than a shin.
+// The nearest alone was a leg at the edge of your view whenever the enemy stood close.
+inline float PreyScore(B::Vec3 grip, B::Vec3 part, float scale) {
+    return B::Length(part - grip) + 1.5f * std::max(0.f, grip.y + .10f * scale - part.y);
+}
+
 inline int SlapLoss(int hp, int damage) {
     return hp > 1 ? std::clamp(damage, 0, hp - 1) : 0;
+}
+
+// What a slap does besides its damage. Half of them nothing; the other half make the enemy recoil a
+// little (its small flinch) and take a small bite out of its own stagger gauge (a big villager's is
+// 40, most small enemies have none). Only one that was nearly staggered anyway is staggered by it.
+enum class Stagger : std::uint8_t { None, Recoil, Break };
+constexpr float StaggerBite = 5.f;
+inline Stagger SlapStagger(float& gauge, std::uint64_t bits) {
+    if (!std::isfinite(gauge) || bits % 100 >= 50) return Stagger::None;
+    if (gauge <= 0.f) return Stagger::Recoil;
+    gauge = std::max(0.f, gauge - StaggerBite);
+    return gauge > 0.f ? Stagger::Recoil : Stagger::Break;
 }
 
 inline int Chip(float damage) {
@@ -94,29 +124,72 @@ inline int Chip(float damage) {
                ? static_cast<int>(std::min(damage, 1000.f) * .18f + .5f) : 0;
 }
 
+// Game thread. A successful slap may reserve one more try on the same actor.
+// The long cooldown is already running even if that second try is cancelled.
 struct Opportunity {
-    Ns seen{}, ready{}, cooldown{};
-    bool pending{}, curious{};
-    void Observe(Ns hit, std::uint64_t bits) {
-        if (hit <= seen) return;
-        seen = hit;
-        // Consecutive cast samples must not postpone a ready slap.
-        if (pending) return;
-        pending = hit >= cooldown;
-        ready = hit + (1500 + static_cast<Ns>(bits % 501)) * Ms;
-        curious = (bits >> 16) % 100 < 35;
+    Ns seen{}, ready{}, cooldown{}, last_start{}, quiet_since{};
+    bool pending{}, curious{}, second{};
+
+    void Cancel() {
+        pending = second = false;
+        quiet_since = 0;
     }
-    bool Due(Ns now, bool idle) {
+
+    // The club's short reach: a hit throws the enemy out of it. Look again shortly, for as long
+    // as the hit is recent (Due), and strike as it comes back.
+    void Wait(Ns now) {
+        if (second) return;
+        pending = true;
+        ready = now + 120 * Ms;
+    }
+
+    void HookReleased(Ns now) {
+        Cancel();
+        cooldown = std::clamp(cooldown + 3000 * Ms, now + 12000 * Ms, now + 21000 * Ms);
+    }
+
+    void Observe(Ns hit, std::uint64_t bits, bool folded = false, bool threat = false) {
+        if (hit <= seen || second) return;
+        seen = hit;
+        if (pending || hit < cooldown) return;
+        // The club mostly responds to threats. Don't roll again on each pose tick.
+        if (folded && !threat && (bits >> 32) % 100 >= 35) return;
+        pending = true;
+        quiet_since = 0;
+        ready = hit + (600 + static_cast<Ns>(bits % 601)) * Ms;
+        curious = (bits >> 16) % 100 < 20;
+    }
+
+    bool Due(Ns now, bool free) {
         if (!pending) return false;
-        if (now < seen || now - seen > 5000 * Ms) pending = false;
-        if (!idle) ready = std::max(ready, now + 1500 * Ms);
-        if (!pending || now < ready) return false;
+        if (now < seen || now - seen > 5000 * Ms ||
+            (second && now > last_start + 1500 * Ms)) {
+            Cancel();
+            return false;
+        }
+        // Let the player finish the stroke. Don't restart the reaction timer.
+        if (!free) {
+            quiet_since = 0;
+            return false;
+        }
+        if (!quiet_since) quiet_since = now;
+        if (now < ready || now - quiet_since < 140 * Ms) return false;
         pending = false;
         return true;
     }
-    void Started(Ns now, std::uint64_t bits) {
+
+    void Started(Ns now, std::uint64_t bits, bool folded) {
         pending = false;
-        cooldown = now + (8000 + static_cast<Ns>(bits % 7001)) * Ms;
+        last_start = now;
+        // The folded arm has fewer eligible targets, so let it try again a little sooner.
+        cooldown = now + (6000 + static_cast<Ns>(folded ? bits % 6001 : bits % 7001)) * Ms;
+    }
+
+    void Landed(bool folded, std::uint64_t bits) {
+        if (folded || second || curious || bits % 100 >= 9) return;
+        second = pending = true;
+        quiet_since = 0;
+        ready = last_start + (700 + static_cast<Ns>((bits >> 16) % 751)) * Ms;
     }
 };
 
@@ -167,4 +240,28 @@ inline bool Animate(AmygdalanArm::Pose& out, B::Vec3 local, Ns elapsed, bool cur
         out[i] = B::Blend(out[i], aimed[i], weight * (curious ? .38f : 1.f));
     return true;
 }
+
+// A reach broken off midway (your swing, a hit taken, a wall) folds back in from where it was
+// drawn last: at once, but never in a single frame. Part-animation thread only.
+struct FoldBack {
+    static constexpr Ns Time = 90 * Ms;
+    std::array<B::QsTransform, 3> bones{};
+    Ns last{};
+    // The pose as drawn; true while any of it is the reach's.
+    bool Step(AmygdalanArm::Pose& pose, bool reaching, Ns now) {
+        if (reaching) {
+            bones = {pose[1], pose[2], pose[3]};
+            last = now;
+            return true;
+        }
+        if (!last || now < last || now - last >= Time) {
+            last = 0;
+            return false;
+        }
+        const float t = static_cast<float>(now - last) / static_cast<float>(Time);
+        const float left = 1.f - t * t * (3.f - 2.f * t);
+        for (int i = 1; i <= 3; ++i) pose[i] = B::Blend(pose[i], bones[i - 1], left);
+        return true;
+    }
+};
 } // namespace VR::ArmHunger

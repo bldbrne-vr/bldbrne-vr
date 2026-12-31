@@ -62,8 +62,7 @@ struct Twin {
     std::vector<std::unique_ptr<ImageView>> views;
 };
 
-// Starts reading the dump's texture lists (vr.ini sky_detail=0, or no images: nothing). Once per
-// process; the builder starts it at the first upload.
+// At first upload, index generated weapons and, if sky_detail is on, skies. Once per process.
 void StartCatalog();
 
 // Makes the copies (owned by the texture cache; the recording thread only).
@@ -71,8 +70,8 @@ class Builder {
 public:
     Builder(const Vulkan::Instance& instance, Vulkan::Scheduler& scheduler);
     ~Builder();
-    // After the game's bytes were uploaded into `image` (outside a render pass): a copy for a sky
-    // or moon texture with your image (once read), none for anything else (an image whose bytes
+    // After an upload outside a render pass, use the matching sky or weapon replacement
+    // once it has loaded. Otherwise keep the original (an image whose bytes
     // changed loses its copy).
     // True when the image's copy changed (made or dropped): bound views must be looked up again.
     bool AfterUpload(Image& image);
@@ -91,7 +90,7 @@ private:
 
     const Vulkan::Instance& instance;
     Vulkan::Scheduler& scheduler;
-    bool tried{}, failed{};
+    bool catalog_started{}, tried{}, failed{};
     vk::UniqueSampler sampler;
     vk::UniqueDescriptorSetLayout encode_set;
     vk::UniquePipelineLayout encode_layout;

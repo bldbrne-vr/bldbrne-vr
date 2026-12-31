@@ -123,10 +123,11 @@ inline float AxisV(float angle_up, float angle_down) {
 // follow the view, each covering the part of the view it covers at full scale (the axis (cx, cy)
 // is the view's): the full-rate pixels shrink with the resolution as every other zone's do,
 // instead of the cut falling only on the cheapest pixels at the edges (2026-11-22). 1: as before.
+template <bool Merge = false>
 inline bool WriteMap(std::span<std::uint8_t> map, std::uint32_t width, std::uint32_t height,
-                                     std::uint32_t texel_w, std::uint32_t texel_h, float cx,
-                                     float cy, const Settings& s, bool four_by_four,
-                                     float scale = 1.0f) {
+                     std::uint32_t texel_w, std::uint32_t texel_h, float cx,
+                     float cy, const Settings& s, bool four_by_four,
+                     float scale = 1.0f) {
     if (!width || !height || !texel_w || !texel_h) return false;
     const auto nx = 1u + (width - 1) / texel_w;
     const auto ny = 1u + (height - 1) / texel_h;
@@ -152,10 +153,17 @@ inline bool WriteMap(std::span<std::uint8_t> map, std::uint32_t width, std::uint
                 const float ex = dx * lateral_x, ey = dy * lateral_y;
                 ring_distance = std::min(d, std::sqrt(ex * ex + ey * ey));
             }
-            map[std::size_t(y) * nx + x] = d < s.inner ? Rate(1, 1)
-                                           : ring_distance < s.inner + s.ring ? Rate(2, 1)
-                                           : ring_distance < s.outer || !four_by_four ? Rate(2, 2)
-                                                                          : Rate(4, 4);
+            const auto rate = d < s.inner ? Rate(1, 1)
+                              : ring_distance < s.inner + s.ring ? Rate(2, 1)
+                              : ring_distance < s.outer || !four_by_four ? Rate(2, 2)
+                                                                         : Rate(4, 4);
+            auto& out = map[std::size_t(y) * nx + x];
+            // Only our four nested rates are used here. The smaller encoding
+            // always keeps at least as much detail in both dimensions.
+            if constexpr (Merge)
+                out = std::min(out, rate);
+            else
+                out = rate;
         }
     }
     return true;

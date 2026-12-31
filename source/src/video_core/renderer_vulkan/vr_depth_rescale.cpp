@@ -33,6 +33,7 @@ struct Push {
 struct DrawPush {
     uint32_t src_size[2];
     float scale[2];
+    uint32_t first[2];
     uint32_t layer;
 };
 // Bytes per texel of one aspect in a buffer copy (0: not a depth/stencil aspect of the format).
@@ -277,7 +278,8 @@ const VrDepthRescale::DrawPipelines* VrDepthRescale::DrawPipelinesFor(vk::Format
 bool VrDepthRescale::Draw(const RecorderProxy& cmd, VideoCore::Image& src, vk::Extent2D src_size,
                           vk::Image dst, vk::Extent2D dst_size, uint32_t layers,
                           vk::Format format, vk::ImageAspectFlags aspects,
-                          std::span<vk::UniqueImageView> targets, vk::ImageAspectFlags keep) {
+                          std::span<vk::UniqueImageView> targets, vk::ImageAspectFlags keep,
+                          vk::Offset2D first) {
     if (!layers || targets.size() < layers || !src_size.width || !src_size.height ||
         !dst_size.width || !dst_size.height)
         return false;
@@ -370,6 +372,8 @@ bool VrDepthRescale::Draw(const RecorderProxy& cmd, VideoCore::Image& src, vk::E
         const DrawPush push{.src_size = {src_size.width, src_size.height},
                             .scale = {static_cast<float>(src_size.width) / dst_size.width,
                                       static_cast<float>(src_size.height) / dst_size.height},
+                            .first = {static_cast<uint32_t>(first.x),
+                                      static_cast<uint32_t>(first.y)},
                             .layer = layer};
         if (depth)
             pass(*pipes->depth, depth_view, push);

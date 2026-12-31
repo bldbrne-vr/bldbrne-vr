@@ -298,6 +298,7 @@ bool ValidImage(const BbDlssImage& image, uint32_t width, uint32_t height) {
 
 // One eye's Super Resolution from `input` (the host's colour, or the neural chain's).
 static thread_local unsigned region_drop{};
+static thread_local bool region_corner{};
 bool Upscale(uint32_t view, VkCommandBuffer command, const BbDlssEvaluate& evaluate,
              const BbDlssImage& input) {
     auto& eye = state.views[view];
@@ -321,7 +322,9 @@ bool Upscale(uint32_t view, VkCommandBuffer command, const BbDlssEvaluate& evalu
     if (region_drop) {
         auto& dims = parameters.InRenderSubrectDimensions;
         const unsigned x=dims.Width*region_drop/200, y=dims.Height*region_drop/200;
-        parameters.InColorSubrectBase = parameters.InDepthSubrectBase = parameters.InMVSubrectBase = {x,y};
+        // A base other than 0 smears the history while the view turns (VrDlssSetCornerReductionPercent).
+        if (!region_corner)
+            parameters.InColorSubrectBase = parameters.InDepthSubrectBase = parameters.InMVSubrectBase = {x,y};
         dims.Width -= 2*x; dims.Height -= 2*y;
     }
     parameters.InJitterOffsetX = evaluate.jitter_x;
@@ -427,9 +430,19 @@ extern "C" BBPORT_DLSS_EXPORT int32_t VrDlssSetSrPreset(uint32_t selection) {
     return 0; // the host's BbDlssFeature.preset, 0 from this project's hosts
 }
 
+// Dynamic resolution: this thread's next evaluations read `drop`% fewer pixels of each side of their
+// inputs, the picture then in the middle of them (hosts until 2026-12-28). Returns the least percent
+// NGX takes for both eyes.
 extern "C" BBPORT_DLSS_EXPORT unsigned VrDlssSetInputReductionPercent(unsigned drop) {
     const unsigned floor = std::max(region_floor[0].load(std::memory_order_relaxed),
                                     region_floor[1].load(std::memory_order_relaxed));
     region_drop = std::min(drop, 100u - floor);
+    region_corner = false;
+    return floor;
+}
+// The same, with the picture in the top left corner of the inputs.
+extern "C" BBPORT_DLSS_EXPORT unsigned VrDlssSetCornerReductionPercent(unsigned drop) {
+    const unsigned floor = VrDlssSetInputReductionPercent(drop);
+    region_corner = true;
     return floor;
 }

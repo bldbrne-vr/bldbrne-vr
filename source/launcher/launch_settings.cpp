@@ -14,7 +14,9 @@
 #include <array>
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 
@@ -188,6 +190,11 @@ std::string LaunchIni(const std::string &text, StereoPreset preset, int refresh_
             edits.push_back({"desktop_mirror", std::nullopt});
     }
     return VR::Ini::ApplyEdits(text, edits);
+}
+bool MirrorOff(const std::string &value) {
+    char *end{};
+    const float every = std::strtof(value.c_str(), &end);
+    return end != value.c_str() && std::lround(every) <= 0;
 }
 std::optional<std::string> AppVersion(const fs::path &param_sfo) {
     return Common::Addons::SfoText(param_sfo, "APP_VER");

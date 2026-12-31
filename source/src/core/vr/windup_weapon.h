@@ -5,6 +5,7 @@
 
 #include <cstdint>
 
+#include "core/vr/beast_claw.h"
 #include "core/vr/whip_moves.h"
 #include "core/vr/whip_spin.h"
 
@@ -119,9 +120,12 @@ inline constexpr HeavySpeedRow HeavySpeeds[] = {
     {400, 8.36f, 8.36f},  // Blade of Mercy
     {2700, 8.36f, 8.36f}, // Rakuyo
     {1100, 8.05f, 8.05f}, // Stake Driver
-    {900, 8.36f, 8.36f},  // Beast Claw
+    {BeastClaw::Variation, 8.36f, 8.36f},
 };
 constexpr float TableHeavySpeed(std::int32_t variation, bool form_b) {
+    // Share only the motion threshold. Embrace keeps its own attack and recovery rows.
+    if (form_b && variation == BeastClaw::Embrace)
+        variation = BeastClaw::Variation;
     for (const HeavySpeedRow& row : HeavySpeeds) {
         if (row.variation == variation) {
             return form_b ? row.form_b : row.form_a;

@@ -35,8 +35,9 @@ std::vector<int> ScanUpscalers(const SystemInfo &system, bool dlss, bool fsr4, b
         out.push_back(2);
     return out;
 }
-// A configuration the scans try: an upscaler at ScanPreset (0: none), at an output size.
-static Candidate ScanCandidate(StereoPreset stereo, int output, int provider, bool light = false) {
+// One measured configuration. The ID includes the preset so repeats never mix.
+static Candidate ScanCandidate(StereoPreset stereo, int output, int provider, bool light = false,
+                               int preset = ScanPreset) {
     const bool native = stereo == StereoPreset::Native;
     const std::string size = std::to_string(output);
     const std::string name = provider == 1 ? "DLSS" : provider == 3 ? "FSR 3.1.5" : "FSR 4";
@@ -44,17 +45,17 @@ static Candidate ScanCandidate(StereoPreset stereo, int output, int provider, bo
     c.stereo = stereo;
     c.graphics[1] = output - 100;
     c.graphics[2] = provider;
-    c.graphics[3] = c.graphics[4] = ScanPreset;
-    c.model = provider == 1 ? PresetDlssModel(ScanPreset) : "builtin";
+    c.graphics[3] = c.graphics[4] = preset;
+    c.model = provider == 1 ? PresetDlssModel(preset) : "builtin";
     c.id = (provider ? (native ? "upscale-" : "dibr-") + std::to_string(provider) + "-" +
-                           std::to_string(ScanPreset) + "-"
+                           std::to_string(preset) + "-"
                      : std::string(native ? "base-native-" : "base-dibr-")) +
            size + (light ? "-light" : "");
-    c.label = (provider ? (native ? "" : StereoLabel(stereo) + std::string(", ")) + name + " Quality"
+    c.label = (provider ? (native ? "" : StereoLabel(stereo) + std::string(", ")) + name + " " + PresetName(preset)
                         : std::string(StereoLabel(stereo))) +
               ", " + size + "% output" + (light ? ", Light foveation" : "");
     c.light_foveation = light;
-    c.quality = Rank(stereo, output, provider, ScanPreset, light); // preference, not measured quality
+    c.quality = Rank(stereo, output, provider, preset, light); // preference, not measured quality
     return c;
 }
 // The slowest valid run speaks for a configuration.
@@ -69,6 +70,39 @@ static const Sample *SlowestRun(const Result &r) {
 // graphics card does not set (it idles part of each frame) says nothing about its room: more
 // pixels are free there until its own time runs out. (An RTX 5080 at its limit is busy for 95%.)
 static bool GpuSetsRate(double fps, double gpu_ms) { return gpu_ms >= 1000.0 / std::max(1.0, fps) * .75; }
+static int ActivePreset(const Candidate& c) {
+    const auto& g = c.graphics;
+    return g[2] ? g[g[2] == 1 ? 3 : 4] : ScanPreset;
+}
+
+// A smaller input can save a near miss without shrinking the output. Try once per
+// stereo mode, only if GPU time itself exceeded the budget and VRAM is comfortable.
+static std::optional<Candidate> BalancedTrial(const Result& r, int target,
+                                              const std::vector<Result>& results) {
+    const auto& c = r.candidate;
+    // Stay within 5% of the target while a cheaper Quality step is available.
+    // At minimum output, allow the full 8% tolerance before changing stereo.
+    const double minimum = target * (c.graphics[1] == -50 ? .92 : .95);
+    if (!(r.reliable || r.provisional) || r.meets_target || !c.graphics[2] ||
+        c.graphics[1] > 0 || c.light_foveation || ActivePreset(c) != ScanPreset ||
+        r.fps < minimum || r.gpu_ms > 1000.0 / minimum || !GpuSetsRate(r.fps, r.gpu_ms) ||
+        r.gpu_ms <= 1000.0 / (target * RequiredReserve))
+        return std::nullopt;
+    for (const auto& sample : r.repeats)
+        if (sample.valid && sample.memory_pressure >= .85) return std::nullopt;
+    for (const auto& other : results) {
+        const auto& prior = other.candidate;
+        if (prior.stereo != c.stereo) continue;
+        if (ActivePreset(prior) == BalancedPreset) return std::nullopt;
+        // A previous larger output was just as fast. Fewer input pixels
+        // are unlikely to help, even when GPU utilisation looks high.
+        if (prior.graphics[2] == c.graphics[2] && prior.graphics[1] > c.graphics[1] &&
+            other.fps >= r.fps * .95)
+            return std::nullopt;
+    }
+    return ScanCandidate(c.stereo, 100 + c.graphics[1], c.graphics[2], false, BalancedPreset);
+}
+
 static double PixelRoom(double fps, double gpu_ms, int target) {
     const double gpu = 1000.0 / (target * PredictedReserve * std::max(.1, gpu_ms));
     return GpuSetsRate(fps, gpu_ms) ? std::min(fps / (target * PredictedReserve), gpu) : gpu;
@@ -224,6 +258,9 @@ static std::optional<Candidate> NextLongCandidate(const SystemInfo& system, bool
         const auto it=std::find_if(results.begin(),results.end(),[&](const auto& r){return r.candidate.id==id;});
         return it==results.end()?nullptr:&*it;
     };
+    const bool has_pass = std::any_of(results.begin(), results.end(), [](const auto& r) {
+        return r.reliable && r.meets_target;
+    });
     const auto climb=[&](StereoPreset stereo, int provider, int from)->std::optional<Candidate> {
         // Walks the sizes measured so far to the next one. Until 2026-12-27 it stopped at the
         // second: a PC that needed a third got no answer.
@@ -244,6 +281,15 @@ static std::optional<Candidate> NextLongCandidate(const SystemInfo& system, bool
                 if(next<=output || next>=failed) break; // No supported increase preserves the predicted reserve.
             }
             else {
+                // Keep time for the Simplified fallback on slow PCs. A confirmed
+                // Balanced result at this size ends this provider's descent.
+                if (provider && !passed) {
+                    const auto* balanced = find(ScanCandidate(stereo, output, provider, false, BalancedPreset).id);
+                    if (balanced && balanced->reliable && balanced->meets_target) break;
+                    if (!has_pass && priority == LongScanPriority::Normal) {
+                        if (auto trial = BalancedTrial(*it, target, results)) return trial;
+                    }
+                }
                 failed=output;
                 if(output<=50 || passed) break; // at the floor or a smaller size already holds
                 // Another upscaler can start at a refined 55%. Its only lower step is 50%.
@@ -261,8 +307,7 @@ static std::optional<Candidate> NextLongCandidate(const SystemInfo& system, bool
         return r.candidate.stereo==start && r.reliable && r.meets_target;});
     // Once Native misses at its floor, try a known working upscaler in Simplified
     // while we can still test several sizes. The normal search reuses every result.
-    if (priority != LongScanPriority::Normal && start == StereoPreset::Native &&
-        std::none_of(results.begin(), results.end(), [](const auto& r) { return r.reliable && r.meets_target; })) {
+    if (priority != LongScanPriority::Normal && start == StereoPreset::Native && !has_pass) {
         for (const int provider : upscalers) {
             const auto* floor = find(ScanCandidate(start, 50, provider).id);
             if (!floor || !floor->reliable) continue;
@@ -305,10 +350,10 @@ static std::optional<Candidate> NextLongCandidate(const SystemInfo& system, bool
         const auto& best=results[*chosen];
         const auto& c=best.candidate;
         if(light && RoomForLight(best,target)) {
-            const auto next=ScanCandidate(c.stereo,100+c.graphics[1],c.graphics[2],true);
+            const auto next=ScanCandidate(c.stereo,100+c.graphics[1],c.graphics[2],true,ActivePreset(c));
             if(!find(next.id)) return next;
         }
-        if(RoomAboveHeadset(best,target,&headset)) {
+        if(ActivePreset(c) == ScanPreset && RoomAboveHeadset(best,target,&headset)) {
             const auto next=ScanCandidate(c.stereo,ScanMaxOutput,c.graphics[2],c.light_foveation);
             if(!find(next.id)) return next;
         }
@@ -393,14 +438,12 @@ std::optional<Candidate> NextCandidate(const SystemInfo &system, bool dlss, bool
             continue;
         if (provider == 3 && !fsr31)
             continue;
-        for (int preset : {2, 1, 0}) {
-            const double ratio = preset == 2 ? 2.0 / 3.0 : preset == 1 ? .58 : .5;
+        for (int preset : {ScanPreset, BalancedPreset}) {
+            const double ratio = preset == ScanPreset ? 2.0 / 3.0 : .58;
             const int top = std::min(100, int(std::floor(native_base / ratio / 10)) * 10);
             for (int percent = top; percent >= std::max(50, native_base); percent -= 10) {
                 const std::string name = provider == 1 ? "DLSS" : provider == 3 ? "FSR 3.1.5" : "FSR 4";
-                const std::string mode = preset == 2   ? "Quality"
-                                         : preset == 1 ? "Balanced"
-                                                       : "Performance";
+                const std::string mode = PresetName(preset);
                 const auto c = make("upscale-" + std::to_string(provider) + "-" +
                                         std::to_string(preset) + "-" + std::to_string(percent),
                                     name + " " + mode + ", " + std::to_string(percent) + "% output",
@@ -417,13 +460,12 @@ std::optional<Candidate> NextCandidate(const SystemInfo &system, bool dlss, bool
     return std::nullopt;
 }
 std::optional<Candidate> NextQuickCandidate(const SystemInfo &system, bool dlss, bool fsr4,
-                                           const std::vector<Result> &results, int target, bool allow_screening, bool fsr31, const Headset *headset,
+                                           const std::vector<Result> &results, int target, bool allow_balanced, bool fsr31, const Headset *headset,
                                            bool light_foveation) {
     if (target < 30 || target > 240) return std::nullopt;
     size_t attempts = 0;
     for (const auto& r : results) attempts += r.repeats.size();
     if (attempts >= QuickScanMaxRuns) return std::nullopt;
-    (void)allow_screening; // Adaptive steps are bounded by the runner's hard time limit.
     const auto upscalers=ScanUpscalers(system,dlss,fsr4,fsr31);
     const int preferred=upscalers.empty() ? 0 : upscalers.front();
     // DIBR from the start when native stereo's multiview is missing or the card starts in DIBR
@@ -497,7 +539,19 @@ std::optional<Candidate> NextQuickCandidate(const SystemInfo &system, bool dlss,
     // A confirmed choice finishes the scan. Only the final choice is confirmed (its second run):
     // the climb below uses one run per step.
     if(const auto chosen=Recommend(results);chosen && results[*chosen].meets_target) return std::nullopt;
-    const auto& last=results.back();
+    // Balanced is a side trial. Confirm a winner directly. On a miss or an
+    // invalid run resume the original Quality descent from the measured parent.
+    auto step = results.rbegin();
+    if (ActivePreset(step->candidate) == BalancedPreset) {
+        if (step->meets_target) return confirm();
+        const auto& probe = step->candidate;
+        const auto parent = ScanCandidate(probe.stereo, 100 + probe.graphics[1], probe.graphics[2]);
+        step = std::find_if(step, results.rend(), [&](const Result& r) {
+            return r.candidate.id == parent.id;
+        });
+        if (step == results.rend()) return confirm();
+    }
+    const auto& last = *step;
     const auto* x=usable(last);
     // Climb while the last step passes with headroom, one run per step; the screening budget
     // does not stop a climb (the runner gives it the time up to its hard limit).
@@ -544,12 +598,19 @@ std::optional<Candidate> NextQuickCandidate(const SystemInfo &system, bool dlss,
     for(const auto& previous:results) {
         const auto* p=usable(previous);
         const auto& pc=previous.candidate;
+        // (Quality at a smaller output after a Balanced trial: about the same pixels go in. Only
+        // graphics time that fell as well says that the card was not the limit.)
         if(p && pc.stereo==c.stereo && pc.graphics[2]==provider &&
            std::pow(double(output)/(100+pc.graphics[1]),2)<=.8 &&
+           (ActivePreset(pc)==ActivePreset(c) || x->gpu_ms<=p->gpu_ms*.95) &&
            x->fps>=p->fps*.95 && x->fps<=p->fps*1.05 && x->memory_pressure<.85) ineffective=true;
     }
     const double frame_ms=1000.0/std::max(1.0,x->fps);
     const bool cpu_limited=x->gpu_ms<frame_ms*.65 || ineffective;
+    if (allow_balanced && !cpu_limited && !best_headroom &&
+        attempts + BalancedRunsNeeded(c) <= QuickScanMaxRuns) {
+        if (auto trial = BalancedTrial(last, target, results)) return trial;
+    }
     if(passes(*x) && !cpu_limited) {
             // Keep reducing cost until the reserve is measured, retaining the limited fallback.
             if(const auto next=one_step();next && untested(*next)) return next;
@@ -650,7 +711,7 @@ Sample Analyze(const std::string &log, const Headset &headset, const Candidate &
     const unsigned output_h =
         std::min(unsigned(std::lround(height * (1 + c.graphics[1] / 100.0) / 8) * 8),
                  headset.max_height / 8 * 8);
-    const int preset = c.graphics[c.graphics[2] == 1 ? 3 : 4];
+    const int preset = ActivePreset(c);
     const float ratio = c.graphics[2] ? (preset == 0   ? .5f
                                          : preset == 1 ? .58f
                                                               : 2.f / 3.f)
@@ -1034,6 +1095,7 @@ Json ToJson(const Result &r) {
             {"graphics", GraphicsText(r.candidate.graphics)},
             {"upscale_focus", r.candidate.upscale_focus},
             {"light_foveation", r.candidate.light_foveation},
+            {"reduced_effects", r.candidate.reduced_effects},
             {"dlss_model", r.candidate.model},
             {"quality_rank", r.candidate.quality},
             {"fps", r.fps},
@@ -1047,11 +1109,44 @@ Json ToJson(const Result &r) {
             {"suggested_hz", r.suggested_hz},
             {"target_tolerance_percent", 8},
             {"required_reserve_percent", RequiredReservePercent},
-            {"scan_policy", 3},
+            {"scan_policy", ScanPolicy},
             {"target_hz", r.target_hz},
             {"reason", r.reason},
             {"repeats", samples}};
 }
+// Match the three "Game's" choices in vr_page.h. Shadow detail is paired with
+// the switch, and AO and bounce lighting share one control.
+static constexpr std::pair<const char *, const char *> ReducedEffects[]{
+    {"light_shadows", "0"}, {"light_shadow_detail", "medium"}, {"fog_banks", "0"},
+    {"ambient_occlusion", "0"}, {"bounce_light", "0"}};
+
+bool OfferReducedEffects(const Report &report) {
+    if (report.cancelled || !report.error.empty() || report.recommended || report.provisional ||
+        !ValidGameRefreshHz(report.target_hz))
+        return false;
+    bool measured = false, upscaled = false;
+    for (const auto &r : report.results) {
+        if (r.candidate.reduced_effects) return false;
+        if (!(r.reliable || r.provisional) || !std::isfinite(r.fps) || r.fps <= 0) continue;
+        if (r.fps >= report.target_hz * .92) return false;
+        measured = true;
+        upscaled = upscaled || r.candidate.graphics[2] != 0;
+    }
+    if (!measured) return false;
+    for (const auto &[key, value] : ReducedEffects) {
+        if (std::string_view(value) != "0") continue;
+        const auto line = std::find_if(report.picture.begin(), report.picture.end(),
+                                       [&](const auto &p) { return p.first == key; });
+        if (line != report.picture.end()) {
+            if (line->second == "1" || line->second == "true") return true;
+        } else if (upscaled && CardDefault(key, report.lighting_vram) == "1") {
+            // Without upscaling the game enables these only by explicit request.
+            return true;
+        }
+    }
+    return false;
+}
+
 std::vector<VR::Ini::Edit> SettingEdits(const Candidate &candidate, int target_hz) {
     // The model is the preset's (candidate.model only names it): never pin one in vr.ini. The
     // anti-aliasing and DIBR's eye TAA are the player's (PictureSettings: the scan measured theirs).
@@ -1062,6 +1157,9 @@ std::vector<VR::Ini::Edit> SettingEdits(const Candidate &candidate, int target_h
         edits.push_back({"upscale_focus", std::to_string(candidate.upscale_focus)});
     if (candidate.light_foveation)
         edits.push_back({"foveation", std::to_string(LightFoveation)});
+    if (candidate.reduced_effects)
+        for (const auto &[key, value] : ReducedEffects)
+            edits.push_back({key, value});
     return edits;
 }
 
@@ -1110,6 +1208,12 @@ PictureLines PictureSettings(const std::string &ini) {
 }
 
 PictureLines CandidatePicture(PictureLines picture, const Candidate &candidate) {
+    if (candidate.reduced_effects) {
+        for (const auto &[key, value] : ReducedEffects) {
+            std::erase_if(picture, [&](const auto &line) { return line.first == key; });
+            picture.emplace_back(key, value);
+        }
+    }
     if (candidate.light_foveation) {
         std::erase_if(picture, [](const auto &line) { return line.first == "foveation"; });
         picture.emplace_back("foveation", std::to_string(LightFoveation));
@@ -1134,7 +1238,22 @@ static PictureLines Costly(PictureLines lines) {
     return lines;
 }
 
-bool SameScanPicture(PictureLines measured, PictureLines current, bool suggested_light) {
+bool SameScanPicture(PictureLines measured, PictureLines current, bool suggested_light,
+                     bool reduced_effects) {
+    // Accept the original picture or the complete set written by Apply. A
+    // partial change to one of the three rows must still invalidate the scan.
+    if (reduced_effects && std::all_of(std::begin(ReducedEffects), std::end(ReducedEffects),
+            [&](const auto &edit) {
+                return std::any_of(current.begin(), current.end(), [&](const auto &line) {
+                    return line.first == edit.first && line.second == edit.second;
+                });
+            })) {
+        for (const auto &[key, value] : ReducedEffects) {
+            const auto matches = [&](const auto &line) { return line.first == key; };
+            std::erase_if(measured, matches);
+            std::erase_if(current, matches);
+        }
+    }
     // Applying a measured Light recommendation changes this one setting itself.
     const auto foveation = [](const auto &line) { return line.first == "foveation"; };
     if (suggested_light) {
@@ -1156,7 +1275,8 @@ const char *ScanMismatch(const Report &report, const Profile &profile, const std
         return "Frame timing changed.";
     const auto suggestion = report.recommended ? report.recommended : report.provisional;
     const bool light = suggestion && report.results[*suggestion].candidate.light_foveation;
-    if (!SameScanPicture(report.picture, PictureSettings(ini), light))
+    const bool reduced = suggestion && report.results[*suggestion].candidate.reduced_effects;
+    if (!SameScanPicture(report.picture, PictureSettings(ini), light, reduced))
         return "Picture settings changed.";
     return nullptr;
 }

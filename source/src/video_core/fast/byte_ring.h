@@ -94,6 +94,9 @@ template <std::size_t Capacity = 16u << 20> class ByteRing {
   alignas(64) std::atomic<std::uint64_t> consumed{0};
   std::uint64_t tail{}; // consumer only, same line as consumed
   mutable std::atomic<std::uint32_t> drain_waiters{0};
+  // Threads inside WaitConsumed, spinning or asleep (HasWaiter): announced before the spin, so a
+  // consumer that holds back the final packet's release sees them at once.
+  mutable std::atomic<std::uint32_t> waiting{0};
   // FAST_CPU_LAZY_WAKE: the lowest target a sleeper registered (kNone: none)
   // and the generation sleepers wait on. Sleepers write them only on their way
   // to sleep, so the consumer's per-packet load stays on its own line.
@@ -109,6 +112,15 @@ template <std::size_t Capacity = 16u << 20> class ByteRing {
   mutable std::atomic<std::uint64_t> lost_target{0}, lost_decided{0};
   bool drop_target_wakes{}; // tests only: Verify's check must find these
   bool WaitConsumed(std::uint64_t target) const {
+    if (Reached(target))
+      return false;
+    struct Waiting {
+      std::atomic<std::uint32_t> &count;
+      explicit Waiting(std::atomic<std::uint32_t> &c) : count(c) {
+        count.fetch_add(1, std::memory_order_seq_cst);
+      }
+      ~Waiting() { count.fetch_sub(1, std::memory_order_relaxed); }
+    } announced{waiting};
     for (unsigned spin = 0; spin < 4096; ++spin) {
       if (Reached(target))
         return false;
@@ -328,6 +340,10 @@ public:
     Header header;
     std::memcpy(&header, storage->bytes + tail % Capacity, sizeof(header));
     return tail + header.size == published.load(std::memory_order_acquire);
+  }
+  // Someone waits for the consumer (Drain, Wait or a full ring). Any thread; a hint.
+  bool HasWaiter() const {
+    return waiting.load(std::memory_order_seq_cst) != 0;
   }
   void Release() {
     Header header;

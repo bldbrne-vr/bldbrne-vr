@@ -8,11 +8,24 @@
 #include <cstdint>
 
 #include "core/vr/anim_classes.h"
+#include "core/vr/beast_claw.h"
+#include "core/vr/beast_howl.h"
 
 namespace VR::BeastClaw {
 
-constexpr int Family = 90;
+constexpr float StrideScale = 1.05f;
+constexpr float EmbraceStrideScale = 1.07f;
 constexpr int JumpWindow = 390; // the game's 0.2 s window for Arm_Rolling -> W_Jump
+
+// An equipped weapon and its active moveset can update a frame apart.
+// Reserve the hand for healing through the transition. Require both for a howl.
+enum class Hands { Free, VialsOnly, Embrace };
+constexpr Hands HandUse(int transformed_family, int transformed_variation, bool ready) {
+    if (IsFamily(transformed_family)) {
+        return ready && transformed_variation == Embrace ? Hands::Embrace : Hands::VialsOnly;
+    }
+    return IsVariation(transformed_variation) ? Hands::VialsOnly : Hands::Free;
+}
 
 constexpr bool WalkingOrRunning(int anim) {
     return Body::ClassifyAnim(anim) == Body::AnimClass::Locomotion;
@@ -25,12 +38,78 @@ constexpr bool CanLeap(int anim, int hp, int stamina) {
 
 // The controller's own planar step before collision. Never scale gravity, external pushes,
 // animation time or a discontinuity on loading.
-inline bool BoostStride(int anim, float& x, float& z) {
+inline bool BoostStride(int anim, float& x, float& z, float scale = StrideScale) {
     if (!WalkingOrRunning(anim) || !(x * x + z * z <= 1.0f)) return false;
-    x *= 1.05f;
-    z *= 1.05f;
+    x *= scale;
+    z *= scale;
     return true;
 }
+
+// A fresh squeeze outside the healing zones makes one native L2 tap. Lost
+// tracking, a late vial pickup or a menu consumes the squeeze until release.
+// Never queue a howl at the end of cooldown, even if the player keeps holding.
+class Howl {
+public:
+    using Time = std::int64_t;
+    static constexpr Time Hold = 240'000'000;
+    static constexpr Time Pulse = 100'000'000;
+    static constexpr Time Cooldown = 3'400'000'000;
+    static constexpr Time MaxGap = 100'000'000;
+    enum class Action { None, Press, Deny };
+
+    explicit Howl(HowlReceipt& receipt) : receipt_(receipt) {}
+    ~Howl() { Finish(); }
+    Howl(const Howl&) = delete;
+    Howl& operator=(const Howl&) = delete;
+
+    bool Active() const { return last_ != 0; }
+    bool Pressing() const { return sent_ != 0; }
+    bool Down(Time now) const { return Pressing() && now >= sent_ && now - sent_ < Pulse; }
+
+    void Cancel() {
+        Finish();
+        ready_ = false;
+        start_ = last_ = 0;
+    }
+
+    Action Step(Time now, float grip, bool allowed) {
+        if (now <= 0 || !(grip >= 0.0f && grip <= 1.0f) || !allowed) {
+            Cancel();
+            return Action::None;
+        }
+        if (last_ && (now < last_ || now - last_ > MaxGap)) Cancel();
+        if (sent_ && !Down(now)) Finish();
+        last_ = now;
+        if (grip <= 0.35f) {
+            start_ = 0;
+            ready_ = true;
+        } else if (ready_ && grip >= 0.75f) {
+            ready_ = false;
+            start_ = now;
+        } else if (start_ && now - start_ >= Hold) {
+            start_ = 0;
+            if (now < next_) return Action::Deny;
+            // Hold across several game polls, never queue a pad pulse across a weapon swap.
+            sent_ = now;
+            receipt_.Begin(sent_);
+            return Action::Press;
+        }
+        return Action::None;
+    }
+
+private:
+    // Spend cooldown only if a pad poll saw L2, even if a menu or
+    // tracking loss cut the press short. Time it from the original L2 press.
+    void Finish() {
+        if (!sent_) return;
+        if (receipt_.Close(sent_)) next_ = sent_ + Cooldown;
+        sent_ = 0;
+    }
+
+    HowlReceipt& receipt_;
+    Time start_{}, last_{}, next_{}, sent_{};
+    bool ready_{};
+};
 
 // The presenter owns the pending press. Game:Main alone can open the native jump window.
 // A match is required before sending Circle: a rejected or late press must never become a roll.

@@ -24,7 +24,7 @@ public:
     bool Begin(const VR::Graphics::Config& accepted, bool provider_ready, uint64_t frame,
                uint64_t epoch, bool camera_cut = false);
     Shader::VrMotion Specialization() const;
-    uint32_t Prepare(const Motion::Draw& draw);
+    uint32_t Prepare(const Motion::Draw& draw, Motion::Origin origin);
     // Select the pipeline's motion variant only when Attach succeeds. It requires a native
     // multiview pass with attachment 7 free, and does not modify the guest attachments.
     bool Attach(RenderState& state);
@@ -54,6 +54,7 @@ private:
     bool Init();
     void Release();
     Target* GetTarget(uint32_t width, uint32_t height);
+    Target* CreateTarget(uint32_t width, uint32_t height);
     void Retire(Target& target);
     vk::ImageSubresourceRange Range() const {
         return {vk::ImageAspectFlagBits::eColor, 0, 1, 0, views};
@@ -66,6 +67,11 @@ private:
     Shader::VrMotion::Params* mapped{};
     Shader::VrMotion specialization{};
     std::array<Target, MaxTargets> targets;
+    struct AllocationFailure {
+        uint64_t frame{};
+        uint32_t width{}, height{};
+    };
+    std::array<AllocationFailure, MaxTargets> failures{};
     uint64_t frame{};
     uint32_t views{2};
     bool active{}, failed{};

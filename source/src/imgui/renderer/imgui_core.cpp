@@ -131,9 +131,9 @@ void Initialize(const ::Vulkan::Instance& instance, const Frontend::WindowSDL& w
         .allocator = allocator,
         .check_vk_result_fn = &CheckVkResult,
         .present_queue_mutex = &instance.GetPresentQueueMutex(),
-        // The OpenXR runtime's own queue (VR_XR_OWN_QUEUE): the texture uploads' teardown waits
-        // for the graphics queue alone (UploadTextureData::Destroy). Else as before.
-        .wait_queue_only = instance.HasOwnXrQueue(),
+        // These textures are only uploaded and drawn on graphics. Neither a separate
+        // desktop present nor an OpenXR queue needs to finish to release them.
+        .wait_queue_only = instance.HasOwnXrQueue() || instance.HasOwnPresentQueue(),
     };
     Vulkan::Init(vk_info);
 

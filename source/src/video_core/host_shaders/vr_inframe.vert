@@ -384,7 +384,8 @@ void main() {
     // VialDrain (8), Syringe (10), NativeLiquid (14): chamber data replaces texture bounds.
     // Goods carries material/cavity in aux, not texture coordinates. Its draw uv holds
     // per-item selectors; remapping aux with those selectors corrupts material IDs.
-    out_uv = (shade == 8 || shade == 10 || shade == 13 || shade == 14 || (shade==4 && dd.uv.z<0.0)) ? in_aux : mix(dd.uv.xy, dd.uv.zw, in_aux);
+    // (The gauge as the wrist watch, part 3: the material and the place on it.)
+    out_uv = ((shade == 6 && dd.uv.z > 2.5) || shade == 8 || shade == 10 || shade == 13 || shade == 14 || (shade==4 && dd.uv.z<0.0)) ? in_aux : mix(dd.uv.xy, dd.uv.zw, in_aux);
     out_local = shade==13 && dd.uv.x>1.5 ? in_position : position;
     vec3 view = view0;
     vec3 normal = inverse(r) * mesh_normal;
@@ -424,6 +425,18 @@ void main() {
         pv = view * (z / view.z);
     }
     gl_Position = vec4(dd.proj.x * pv.x, -dd.proj.y * pv.y, depth_a * pv.z + depth_b, pv.z);
+    // The moonlight on the sword's own steel (vr_inframe.frag, uv.x -2095): the scene's depth has
+    // fewer pixels than this picture and shifts by a part of one every frame. On steel seen at a
+    // slant that is a centimetre and more of depth, and the light lost to the blade it lies on in
+    // a pattern that changed every frame: a flicker. As much nearer as such a pixel is worth there,
+    // the depth alone: with x, y and w untouched the steel's edges stay without a seam.
+    if (shade == 1 && dd.uv.x == -2095.0 && view.z > 1e-4) {
+        const float nv = abs(dot(normalize(normal), normalize(view)));
+        const float slant = min(sqrt(max(1.0 - nv * nv, 0.0)) / max(nv, 0.1), 8.0);
+        const float near_z = -depth_b / max(depth_a, 1e-6);
+        const float z = max(view.z - pull - 0.0035 * view.z * slant, min(view.z, near_z * 1.02));
+        gl_Position = vec4(dd.proj.x * view.x, -dd.proj.y * view.y, (depth_a + depth_b / z) * view.z, view.z);
+    }
     gl_Position.xy += gl_Position.w * dd.proj.zw;
     out_anchor = vec2(-1.0);
     // Held models, including liquid bottles: light sampled at the holding hand.

@@ -9,6 +9,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <numbers>
 #include <unordered_map>
 #include "common/types.h"
@@ -111,8 +112,8 @@ inline constexpr float FarthestStep = 1.0f;
 // The four rays and old view planes depend only on the two cameras.
 struct ViewTest {
     struct Side {
-        Vec normal;
-        float shift, most;
+        Vec normal, current;
+        float safe_distance_sq, corner_distance_sq;
     };
     Vec now_at{}, then_at{};
     std::array<Side, 4> sides{};
@@ -134,15 +135,33 @@ struct ViewTest {
                 return;
             corners[i] = ray * (1.0f / length);
         }
-        const auto side = [&](Vec out, float tangent) {
-            const Vec n = (out - then.ahead * tangent) * (1.0f / std::sqrt(1.0f + tangent * tangent));
-            float most = -1.0f;
-            for (const Vec& ray : corners)
-                most = std::max(most, Dot(n, ray));
-            return Side{n, std::max(Dot(n, moved), 0.0f), most};
+        const auto side = [&](Vec out, float tangent, Vec current) {
+            const float scale = 1.0f / std::sqrt(1.0f + tangent * tangent);
+            const Vec n = (out - then.ahead * tangent) * scale;
+            // Tilt the old plane out by atan(EdgeSlack). A positive distance at
+            // normalized corners can underestimate the middle of an edge. Against
+            // the tilted plane we require a nonpositive bound, which holds for
+            // every direction between the corners too.
+            const Vec limit = n - (then.ahead + out * tangent) * (EdgeSlack * scale);
+            // Solve most + shift / distance <= slack once per pair of views.
+            // The walk then only needs the squared distance it already has.
+            const auto distance_sq = [&](Vec plane, float slack) {
+                float most = -1.0f;
+                for (const Vec& ray : corners)
+                    most = std::max(most, Dot(plane, ray));
+                const float shift = std::max(Dot(plane, moved), 0.0f);
+                if (most >= slack)
+                    return std::numeric_limits<float>::infinity();
+                const float distance = shift / (slack - most);
+                return distance * distance;
+            };
+            const float corners_only = distance_sq(n, EdgeSlack);
+            return Side{n, current, std::max(corners_only, distance_sq(limit, 0.0f)), corners_only};
         };
-        sides = {side(then.right, then.reach.right), side(then.right * -1.0f, then.reach.left),
-                 side(then.up, then.reach.up), side(then.up * -1.0f, then.reach.down)};
+        sides = {side(then.right, then.reach.right, now.right - now.ahead * now.reach.right),
+                 side(then.right * -1.0f, then.reach.left, now.right * -1.0f - now.ahead * now.reach.left),
+                 side(then.up, then.reach.up, now.up - now.ahead * now.reach.up),
+                 side(then.up * -1.0f, then.reach.down, now.up * -1.0f - now.ahead * now.reach.down)};
         valid = true;
     }
 
@@ -153,18 +172,23 @@ struct ViewTest {
                         box.low.z <= box.high.z) ||
             !(DistanceSquared(box, then_at) > NearestBox * NearestBox))
             return false;
-        const float nearest = std::sqrt(DistanceSquared(box, now_at));
+        const float nearest_sq = DistanceSquared(box, now_at);
         const Vec middle = (box.low + box.high) * 0.5f, half = (box.high - box.low) * 0.5f;
         const Vec all = middle + half;
-        if (!std::isfinite(all.x + all.y + all.z) || !(nearest > NearestBox))
+        if (!std::isfinite(all.x + all.y + all.z) || !std::isfinite(nearest_sq) ||
+            !(nearest_sq > NearestBox * NearestBox))
             return false;
-        for (const auto& [n, shift, most] : sides) {
-            // Nothing seen now as far away as this box is outside the old plane,
-            // or the whole box itself is inside that plane.
-            if (most + shift / nearest <= EdgeSlack)
+        const auto radius = [&](Vec n) {
+            return std::abs(n.x) * half.x + std::abs(n.y) * half.y + std::abs(n.z) * half.z;
+        };
+        for (const auto& [n, current, safe_sq, corners_sq] : sides) {
+            if (nearest_sq >= safe_sq || Dot(n, middle - then_at) + radius(n) <= 0.0f)
                 continue;
-            if (!(Dot(n, middle - then_at) + std::abs(n.x) * half.x + std::abs(n.y) * half.y +
-                      std::abs(n.z) * half.z <= 0.0f))
+            // Keep every rejection of the old corner test. In the newly uncertain
+            // strip, avoid waking boxes wholly beyond the current edge. Leave
+            // extra clearance for both eyes even with a wide field of view.
+            if (nearest_sq < corners_sq ||
+                !(Dot(current, middle - now_at) - radius(current) > 0.15f))
                 return false;
         }
         return true;

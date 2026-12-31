@@ -258,7 +258,11 @@ inline Dir Direction(float away_x, float away_z, bool drive_ok, float drive_x, f
     }
     // Past the limit: "away" turned by the limit to the blow's side.
     const float px = -a.z, pz = a.x; // "away" turned a quarter
-    const float side = dx * px + dz * pz >= 0.0f ? 1.0f : -1.0f;
+    const float lateral = dx * px + dz * pz;
+    // A straight pull toward the hunter has no side. Match the kill ragdoll
+    // instead of arbitrarily launching a living enemy to one side.
+    if (std::abs(lateral) < 1e-4f) return a;
+    const float side = lateral > 0.0f ? 1.0f : -1.0f;
     const float c = std::cos(max_off), s = std::sin(max_off) * side;
     return {a.x * c + px * s, a.z * c + pz * s};
 }

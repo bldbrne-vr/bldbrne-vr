@@ -22,11 +22,15 @@
 #include "core/vr/bb_weapons.h"
 #include "core/vr/bloodborne_heal.h"
 #include "core/vr/bloodborne_layout.h"
+#include "core/vr/bloodborne_melee.h"
 #include "core/vr/bloodborne_transform.h"
 #include "core/vr/chikage.h"
 #include "core/vr/body_channel.h"
 #include "core/vr/combat_channel.h"
+#include "core/vr/coop_moon.h"
 #include "core/vr/coop_pose.h"
+#include "core/vr/fog_impulse.h"
+#include "core/vr/game_area.h"
 #include "core/libraries/network/sockets.h"
 #include "core/vr/hook_util.h"
 #include "core/vr/seqlock.h"
@@ -908,6 +912,27 @@ void EndRun(u8* chr, TickState& t, const char* why, bool done, s64 now) {
              g_hook_frames.exchange(0, std::memory_order_relaxed));
 }
 
+// The game's own sound, effect and dummy calls (each by its signature; null: not used).
+void FindEffects(u8* module) {
+    g_sound = std::memcmp(module + PlaySoundRva, PlaySoundSig.data(), PlaySoundSig.size()) == 0 &&
+              std::memcmp(module + SoundTypeRva, SoundTypeSig.data(), SoundTypeSig.size()) == 0;
+    if (g_sound) {
+        g_play_sound = reinterpret_cast<PlaySoundFn>(module + PlaySoundRva);
+        s32 disp{};
+        std::memcpy(&disp, module + SoundTypeRva + 3, sizeof(disp));
+        g_sound_table = module + SoundTypeRva + 7 + disp;
+    }
+    g_ffx = std::memcmp(module + SfxSlotRequestRva, SfxSlotRequestSig.data(),
+                        SfxSlotRequestSig.size()) == 0 &&
+            std::memcmp(module + CtlCtorRva, CtlCtorSig.data(), CtlCtorSig.size()) == 0;
+    if (g_ffx) {
+        g_sfx_slot = reinterpret_cast<SfxSlotRequestFn>(module + SfxSlotRequestRva);
+    }
+    if (std::memcmp(module + DmyPolyRva, DmyPolySig.data(), DmyPolySig.size()) == 0) {
+        g_dmy_poly = reinterpret_cast<DmyPolyFn>(module + DmyPolyRva);
+    }
+}
+
 } // namespace
 
 bool AddPlayerEffect(u8* chr, s32 id) {
@@ -926,7 +951,7 @@ bool SpawnWeaponFfx(u8* chr, s32 slot, s32 ffx, s32 dummy) {
     return true;
 }
 
-bool PlayWeaponSound(u8* chr, s32 id) {
+bool PlayWeaponSound(u8* chr, s32 id, bool effect) {
     std::array<float, 12> grip{};
     if (chr == nullptr || !g_sound || !T::GetTransformSettings().cues || g_dry_run ||
         !DummyMtx(chr, RightWeaponDummy, grip)) {
@@ -935,7 +960,7 @@ bool PlayWeaponSound(u8* chr, s32 id) {
     alignas(16) std::array<float, 4> p{grip[3], grip[7], grip[11], 1.0f};
     const bool flip = g_sound_table != nullptr && Read<u8>(g_sound_table + 3) != 0;
     u64 handle = 0;
-    g_play_sound(&handle, p.data(), flip ? 0xA : 1, id);
+    g_play_sound(&handle, p.data(), effect ? T::SoundS : flip ? 0xA : 1, id);
     return true;
 }
 
@@ -1429,23 +1454,7 @@ void InstallTransform(VAddr base, u64 size) {
     if (std::memcmp(module + AddSpEffectRva, AddSpEffectSig.data(), AddSpEffectSig.size()) == 0) {
         g_add_speffect = reinterpret_cast<AddSpEffectFn>(module + AddSpEffectRva);
     }
-    g_sound = std::memcmp(module + PlaySoundRva, PlaySoundSig.data(), PlaySoundSig.size()) == 0 &&
-              std::memcmp(module + SoundTypeRva, SoundTypeSig.data(), SoundTypeSig.size()) == 0;
-    if (g_sound) {
-        g_play_sound = reinterpret_cast<PlaySoundFn>(module + PlaySoundRva);
-        s32 disp{};
-        std::memcpy(&disp, module + SoundTypeRva + 3, sizeof(disp));
-        g_sound_table = module + SoundTypeRva + 7 + disp;
-    }
-    g_ffx = std::memcmp(module + SfxSlotRequestRva, SfxSlotRequestSig.data(),
-                        SfxSlotRequestSig.size()) == 0 &&
-            std::memcmp(module + CtlCtorRva, CtlCtorSig.data(), CtlCtorSig.size()) == 0;
-    if (g_ffx) {
-        g_sfx_slot = reinterpret_cast<SfxSlotRequestFn>(module + SfxSlotRequestRva);
-    }
-    if (std::memcmp(module + DmyPolyRva, DmyPolySig.data(), DmyPolySig.size()) == 0) {
-        g_dmy_poly = reinterpret_cast<DmyPolyFn>(module + DmyPolyRva);
-    }
+    FindEffects(module);
     try {
         g_code = std::make_unique<Xbyak::CodeGenerator>(1024);
         g_hooked = InstallHook(module);
@@ -2014,6 +2023,183 @@ void TransformCoopRemoteTick(u8* chr, u32 addr, u16 port) {
     }
 }
 
+// ---- Co-op: the lit Holy Moonlight Sword (core/vr/coop_moon.h) -----------------------------------
+namespace {
+using VR::Moonlight::MoonPeer;
+std::mutex g_moon_mutex;
+std::array<MoonPeer, 4> g_moon_peers{};
+std::atomic<s64> g_moon_newest_ns{0};
+} // namespace
+
+// Our own sword, about 15 times a second while it is lit, at once on a hit, and twice when it goes
+// out. Nothing else: one load when it is not.
+void MoonCoopSend(s64) {
+    namespace Ml = VR::Moonlight;
+    static Ml::GlowSender sender{};
+    if (!Ml::lit.load(std::memory_order_acquire) && !sender.remaining) {
+        return;
+    }
+    static s64 hit_ns = 0;
+    static u8 seq = 0, serial = 0;
+    const s64 now = NowNs();
+    Ml::Light light{};
+    Ml::Charge charge{};
+    Ml::Hits hits{};
+    const bool lit = Ml::Latest(now, light) && Ml::ReadCharge(now, charge);
+    Ml::hits.Load(hits, 3);
+    const bool struck = hits.ns != hit_ns;
+    if (!sender.Send(now, lit, struck)) {
+        return;
+    }
+    if (struck) {
+        hit_ns = hits.ns;
+        ++serial;
+    }
+    Ml::Glow g = Ml::GlowOf(now, lit, charge, hits, Ml::last_kill.load(std::memory_order_relaxed));
+    g.seq = ++seq;
+    g.serial = serial;
+    const auto wire = Ml::EncodeGlow(g);
+    const int reached = Libraries::Net::P2PSideSend(wire.data(), static_cast<u32>(wire.size()));
+    static bool told = false;
+    if (reached > 0 && !told) {
+        told = true;
+        LOG_INFO(Core, "VR coop: sending our Moonlight Sword's light to the other player(s)");
+    }
+}
+
+void MoonCoopPacket(u32 addr, u16 port, s64 since, const u8* data, size_t size) {
+    VR::Moonlight::Glow g{};
+    if (!VR::Moonlight::DecodeGlow(data, size, g)) {
+        return;
+    }
+    const s64 now = NowNs();
+    std::lock_guard lock(g_moon_mutex);
+    MoonPeer* peer = nullptr;
+    for (auto& p : g_moon_peers) {
+        if (p.at_ns != 0 && p.addr == addr && p.port == port) {
+            peer = &p;
+            break;
+        }
+    }
+    if (peer == nullptr) {
+        peer = &*std::min_element(g_moon_peers.begin(), g_moon_peers.end(),
+                                  [](const MoonPeer& a, const MoonPeer& b) { return a.at_ns < b.at_ns; });
+        *peer = {};
+        peer->addr = addr;
+        peer->port = port;
+        LOG_INFO(Core, "VR coop: the first light of another player's Moonlight Sword");
+    }
+    if (peer->Receive(now, since, g)) {
+        g_moon_newest_ns.store(now, std::memory_order_release);
+    }
+}
+
+void MoonCoopRemoteTick(u8* chr, size_t slot, u32 addr, u16 port, s64 since) {
+    namespace Ml = VR::Moonlight;
+    if (g_base == nullptr || slot >= Ml::partners.size()) {
+        return;
+    }
+    // His runes' model is made while he holds the sword unlit: the first glow then has it.
+    struct Track {
+        const u8* chr{nullptr};
+        std::array<float, 3> axis{};
+        s64 ns{0};
+        float speed{0.0f};
+        s64 burst_from{0};
+        s64 since{};
+        u32 addr{};
+        u16 port{};
+        bool held{false};
+    };
+    static std::array<Track, 4> tracks{}; // (the game thread only)
+    Track& t = tracks[slot];
+    if (RightWeapon(chr) / 100000 != Ml::Family || !VR::Tricks::PhysicalMeleeFormB(Ml::Variation, WeaponStyle(chr))) {
+        if (t.held) {
+            t = {};
+            Ml::partners[slot].Store({});
+            PartnerMoonSteel(nullptr, slot, 0);
+        }
+        return;
+    }
+    if (t.chr != chr || t.addr != addr || t.port != port || t.since != since) {
+        if (t.held) Ml::partners[slot].Store({});
+        t = {};
+        t.chr = chr;
+        t.addr = addr;
+        t.port = port;
+        t.since = since;
+    }
+    t.held = true;
+    const s64 now = NowNs();
+    const VR::DualBlades::Lines lines = PartnerMoonSteel(chr, slot, now);
+    if (now - g_moon_newest_ns.load(std::memory_order_acquire) > 1'500 * Ms) {
+        return;
+    }
+    std::array<float, 12> low{}, tip{};
+    if (!DummyMtx(chr, 12100, low) || !DummyMtx(chr, 12120, tip)) {
+        return;
+    }
+    const std::array<float, 3> axis{tip[3] - low[3], tip[7] - low[7], tip[11] - low[11]};
+    if (t.ns != 0 && now - t.ns < 100 * Ms) {
+        if (now > t.ns) {
+            // (Eased: his hands come 30 times a second.)
+            const float seen = std::hypot(axis[0] - t.axis[0], axis[1] - t.axis[1], axis[2] - t.axis[2]) *
+                               (1e9f / static_cast<float>(now - t.ns));
+            t.speed += (seen - t.speed) * 0.3f;
+        }
+    } else {
+        t.speed = 0.0f;
+    }
+    t.axis = axis;
+    t.ns = now;
+    u8* const me = MainPlayer();
+    const u32 map = me != nullptr ? Read<u32>(me + VR::GameArea::PlayerMapOffset) : 0;
+    Ml::PartnerGlow glow{};
+    bool burst = false;
+    {
+        std::lock_guard lock(g_moon_mutex);
+        for (auto& p : g_moon_peers) {
+            if (p.Matches(addr, port, since)) {
+                burst = VR::GameArea::AreaOf(map) != 0 && p.glow.ConsumeBurst(now);
+                glow = p.glow;
+                break;
+            }
+        }
+    }
+    if (burst) {
+        t.burst_from = now;
+        const bool sound = PlayWeaponSound(chr, Ml::BurstSound, true);
+        VR::FogImpulse::bursts.Publish(now, map, VR::FogImpulse::Burst({tip[3], tip[7], tip[11]}, 1.4f));
+        LOG_INFO(Core, "VR coop: another player's Moonlight Sword bursts at {:.2f} {:.2f} {:.2f} (its sound {})",
+                 tip[3], tip[7], tip[11], sound ? "played" : "not played");
+    }
+    if (t.burst_from != 0) {
+        const s64 age_ms = (now - t.burst_from) / Ms;
+        if (age_ms >= Ml::BurstPartsMs) {
+            t.burst_from = 0;
+        }
+        for (const auto& p : Ml::BurstParts) {
+            if (t.burst_from != 0 && age_ms < p.to_ms) {
+                SpawnWeaponFfx(chr, p.slot, p.ffx, p.dummy);
+            }
+        }
+    }
+    const Ml::Light light = glow.At(now, {low[3] + axis[0] * .58f, low[7] + axis[1] * .58f, low[11] + axis[2] * .58f}, t.speed);
+    if (!(light.strength > 0.0f)) {
+        return; // (what was published goes stale: FreshNs)
+    }
+    // Only the pose tick owns this hunter. A missing grip hides the runes, not the light.
+    Ml::Partner partner{light, glow.Struck().ns, glow.Struck().burst};
+    if (lines.moon_ready_ns && lines.model[1] && DummyMtx(chr, RightWeaponDummy, partner.grip)) {
+        partner.ready_ns = lines.moon_ready_ns;
+        partner.model = lines.model[1];
+        partner.base = lines.base[1];
+        partner.tip = lines.tip[1];
+    }
+    Ml::partners[slot].Store(partner);
+    Ml::partners_ns.store(now, std::memory_order_release);
+}
+
 // A flat copy (InstallTransform is the VR build's): the weapon-animation detour alone, for the
 // other players' clips.
 void InstallTransformForFlatCoop(VAddr base, u64 size) {
@@ -2036,6 +2222,7 @@ void InstallTransformForFlatCoop(VAddr base, u64 size) {
         return;
     }
     g_base = module;
+    FindEffects(module); // (another player's Moonlight burst: its effects and sound)
     try {
         g_code = std::make_unique<Xbyak::CodeGenerator>(1024);
         g_hooked = InstallHook(module);

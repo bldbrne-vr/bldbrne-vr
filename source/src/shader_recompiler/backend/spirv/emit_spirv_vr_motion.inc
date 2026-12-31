@@ -112,8 +112,11 @@ static void EmitVertexMotion(EmitContext& ctx) {
     ctx.OpBranch(load_merge);
     ctx.AddLabel(load_merge);
     Id previous = ctx.OpPhi(ctx.F32[4], position, store_merge, loaded, load_label);
-    const Id valid = ctx.OpSelect(ctx.F32[1], do_load, ctx.Constant(ctx.F32[1], 1.0f),
-                                  ctx.Constant(ctx.F32[1], 0.0f));
+    // Keep validity in the same varying. A negative sign tells the resolve that the
+    // previous copy was matched by instance ordinal, so a reordered batch may jump.
+    const Id kind = ctx.OpSelect(ctx.F32[1], ctx.OpUGreaterThan(bool_type, instances, ctx.ConstU32(1u)),
+                                 ctx.Constant(ctx.F32[1], -1.0f), ctx.Constant(ctx.F32[1], 1.0f));
+    const Id valid = ctx.OpSelect(ctx.F32[1], do_load, kind, ctx.Constant(ctx.F32[1], 0.0f));
     previous = ctx.OpCompositeInsert(ctx.F32[4], valid, previous, 2u);
     ctx.OpStore(ctx.motion_out_cur, position);
     ctx.OpStore(ctx.motion_out_prev, previous);

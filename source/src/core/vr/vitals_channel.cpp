@@ -19,6 +19,8 @@ namespace {
 SeqLock<Status> g_status;
 std::atomic<std::int64_t> g_bullets_short_ns{0};
 SeqLock<GaugeState> g_gauge;
+std::atomic<std::int64_t> g_tip_requested_ns{0};
+SeqLock<WatchTip> g_tip;
 SeqLock<Beat> g_beat;
 
 constexpr std::int64_t StaleNs = 1'000'000'000;
@@ -41,6 +43,23 @@ std::int64_t BulletsShortNs() {
     return g_bullets_short_ns.load(std::memory_order_relaxed);
 }
 
+void RequestWatchTip(std::int64_t now) {
+    g_tip_requested_ns.store(now, std::memory_order_relaxed);
+}
+
+bool WatchTipRequested(std::int64_t now) {
+    const auto request = g_tip_requested_ns.load(std::memory_order_relaxed);
+    return request > 0 && now - request < WatchTipMaxAgeNs;
+}
+
+void PublishWatchTip(const WatchTip& tip) {
+    g_tip.Store(tip);
+}
+
+bool LatestWatchTip(WatchTip& tip) {
+    return g_tip.Load(tip, 2);
+}
+
 void PublishGauge(const GaugeState& state) {
     g_gauge.Store(state);
 }
@@ -57,7 +76,7 @@ bool LatestBeat(Beat& out) {
     return g_beat.Load(out);
 }
 
-bool WristWorks(std::int64_t now_ns, const char** why) {
+bool WristWorks(std::int64_t now_ns, const char** why, WristReading* reading) {
     const auto fail = [&](const char* reason) {
         if (why != nullptr) {
             *why = reason;
@@ -77,9 +96,24 @@ bool WristWorks(std::int64_t now_ns, const char** why) {
     if (!VR::InFrame::Available()) {
         return fail("the in-frame renderer cannot draw into the game's frame");
     }
+    float ear_level = 0;
+    std::int64_t lid_event_ns = 0;
     GaugeState g{};
-    if (LatestGauge(g) && now_ns - g.tick_ns <= StaleNs && g.tick_ns - g.anchor_ns > StaleNs) {
-        return fail("the hunter's left forearm (dummies 3, 153, 344) is not found");
+    if (LatestGauge(g)) {
+        const auto age = now_ns - g.tick_ns;
+        if (age <= StaleNs && g.tick_ns - g.anchor_ns > StaleNs) {
+            return fail("the hunter's left forearm (dummies 3, 153, 344) is not found");
+        }
+        // The camera hook can publish just after the presenter sampled its clock.
+        if (reading && age >= -1'000'000 && age < 100'000'000 && g.tick_ns == g.anchor_ns) {
+            ear_level = g.ear_level;
+            lid_event_ns = g.lid_event_ns;
+        }
+    }
+    if (reading) {
+        reading->status = s;
+        reading->ear_level = ear_level;
+        reading->lid_event_ns = lid_event_ns;
     }
     if (why != nullptr) {
         *why = nullptr;

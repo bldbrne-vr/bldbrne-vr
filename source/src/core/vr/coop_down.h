@@ -31,6 +31,7 @@ struct ReviveTimer {
     // Snapshot both values together. A party change or late script must not
     // change the price of a vial halfway through a countdown.
     s64 vial_cut{10 * Second};
+    bool bell_used{};
     void Start(s64 down_at, Coop::DifficultyPolicy policy = Coop::CurrentDifficulty()) {
         if (until)
             return;
@@ -48,13 +49,78 @@ struct ReviveTimer {
         return now >= until && now >= blocked_until;
     }
     [[nodiscard]] s64 Cut(s64 now) {
+        return Shorten(now, vial_cut);
+    }
+    // One benefit per fallen hunter, shared by every caster. Ordinary vials
+    // keep their own value and can still be given before or after a bell.
+    [[nodiscard]] s64 CutForBell(s64 now) {
+        if (bell_used || !until)
+            return 0;
+        const s64 removed = Shorten(now, 10 * Second);
+        bell_used = removed > 0;
+        return removed;
+    }
+
+private:
+    s64 Shorten(s64 now, s64 amount) {
         const s64 available = until - std::max(now, blocked_until);
         if (available <= 0)
             return 0;
-        const s64 removed = std::min(available, vial_cut);
+        const s64 removed = std::min(available, amount);
         until -= removed;
         return removed;
     }
+};
+
+// The game's healing pulse (Choir Bell, goods 2050). Measure at launch,
+// even if the hunter's death script hasn't started the countdown yet.
+struct ChoirBell {
+    static constexpr s32 Bullet = 360;
+    std::array<float, 3> center{};
+    float radius{};
+
+    [[nodiscard]] bool Reaches(const std::array<float, 4>& body) const {
+        // Reject corrupt rows rather than turning a local pulse into an area-wide revive.
+        if (!(radius > 0 && radius <= 30.f))
+            return false;
+        const float dx = center[0] - body[0], dy = center[1] - body[1], dz = center[2] - body[2];
+        return dx * dx + dy * dy + dz * dz <= radius * radius;
+    }
+};
+
+// Game thread. A death step may take several seconds. Keep each caster's
+// identity until then so a departing teammate can't cancel another's cast.
+class PendingBells {
+public:
+    void Add(const CoopVial::Heal& hit) {
+        for (size_t i = 0; i < count; ++i) {
+            if (hits[i].from.member == hit.from.member) {
+                hits[i] = hit;
+                return;
+            }
+        }
+        if (count < hits.size())
+            hits[count++] = hit;
+    }
+
+    [[nodiscard]] bool Pending() const { return count != 0; }
+    void Clear() { count = 0; }
+
+    template <typename Lookup>
+    [[nodiscard]] bool Take(const u8* player, u32 handle, Lookup lookup) {
+        const auto n = count;
+        Clear();
+        for (size_t i = 0; i < n; ++i) {
+            const auto& hit = hits[i];
+            if (hit.BelongsTo(lookup(hit.from.endpoint, hit.at), player, handle))
+                return true;
+        }
+        return false;
+    }
+
+private:
+    std::array<CoopVial::Heal, Coop::MaxGuests> hits{};
+    size_t count{};
 };
 
 enum class Kind : int {

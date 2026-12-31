@@ -6,6 +6,9 @@
 // changes under the same licence, and release any model trained on this file as it requires.
 #include "benchmark.h"
 #include "benchmark_gpu.h"
+#include "benchmark_process.h"
+#define VK_NO_PROTOTYPES
+#include "benchmark_fsr4.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -18,74 +21,43 @@
 
 namespace Launcher::Benchmark {
 namespace {
-struct Handle {
-    HANDLE h{};
-    ~Handle() {
-        if (h && h != INVALID_HANDLE_VALUE)
-            CloseHandle(h);
-    }
-    Handle() = default;
-    explicit Handle(HANDLE x) : h(x) {}
-    Handle(const Handle &) = delete;
-};
-struct Child {
-    Handle process, job;
-    explicit Child(const LaunchPlan &p, bool isolate_tree = true) {
-        if (isolate_tree) {
-            job.h = CreateJobObjectW(nullptr, nullptr);
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            if (!job.h || !SetInformationJobObject(job.h, JobObjectExtendedLimitInformation, &limits,
-                                                   sizeof(limits)))
-                throw std::runtime_error("Cannot create isolated benchmark process group.");
-        }
-        STARTUPINFOW startup{sizeof(startup)};
-        PROCESS_INFORMATION info{};
-        auto command = p.command;
-        if (!CreateProcessW(p.executable.c_str(), command.data(), nullptr, nullptr, FALSE,
-                            CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
-                            p.environment.empty() ? nullptr : (void *)p.environment.data(),
-                            p.directory.c_str(), &startup, &info))
-            throw std::runtime_error("Cannot launch benchmark runtime.");
-        process.h = info.hProcess;
-        Handle thread(info.hThread);
-        if (job.h && !AssignProcessToJobObject(job.h, process.h)) {
-            TerminateProcess(process.h, 1);
-            throw std::runtime_error("Cannot isolate benchmark process; it was stopped.");
-        }
-        if (ResumeThread(thread.h) == DWORD(-1)) {
-            TerminateProcess(process.h, 1);
-            throw std::runtime_error("Cannot resume benchmark runtime; it was stopped.");
-        }
-    }
-    ~Child() {
-        // Real OpenXR can start SteamVR services; own only the probe itself.
-        if (!job.h && process.h && !Finished()) {
-            TerminateProcess(process.h, 1);
-            WaitForSingleObject(process.h, 1000);
-        }
-    }
-    bool Finished() const { return WaitForSingleObject(process.h, 0) == WAIT_OBJECT_0; }
-    void Stop() {
-        if (Finished())
-            return;
-        const DWORD pid = GetProcessId(process.h);
-        EnumWindows(
-            [](HWND w, LPARAM p) -> BOOL {
-                DWORD owner{};
-                GetWindowThreadProcessId(w, &owner);
-                if (owner == DWORD(p))
-                    PostMessageW(w, WM_CLOSE, 0, 0);
-                return TRUE;
-            },
-            LPARAM(pid));
-        if (WaitForSingleObject(process.h, 5000) != WAIT_OBJECT_0) {
-            if (job.h) TerminateJobObject(job.h, 1);
-            else TerminateProcess(process.h, 1);
-            WaitForSingleObject(process.h, 5000);
-        }
-    }
-};
+using ScanProcess::Child;
+using ScanProcess::Handle;
+
+// Once per scan, before timing any candidates. Use the same Vulkan version as
+// the game, without creating a logical device or changing the OpenXR session.
+std::optional<bool> ProbeScanFsr4(const SystemInfo& gpu) {
+    if (gpu.gpu_uuid.empty()) return std::nullopt;
+    // Keep the system loader resident as in ProbeMultiview (overlay threads).
+    static const HMODULE lib = LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!lib) return std::nullopt;
+    const auto proc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+        reinterpret_cast<void*>(GetProcAddress(lib, "vkGetInstanceProcAddr")));
+    if (!proc) return std::nullopt;
+    const auto create = reinterpret_cast<PFN_vkCreateInstance>(proc(nullptr, "vkCreateInstance"));
+    const auto destroy = reinterpret_cast<PFN_vkDestroyInstance>(
+        reinterpret_cast<void*>(GetProcAddress(lib, "vkDestroyInstance")));
+    if (!create || !destroy) return std::nullopt;
+    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    app.pApplicationName = "Bldbrne-VR launcher";
+    app.apiVersion = VK_API_VERSION_1_3;
+    VkInstanceCreateInfo info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    info.pApplicationInfo = &app;
+    VkInstance instance{};
+    if (create(&info, nullptr, &instance) != VK_SUCCESS || !instance) return std::nullopt;
+    struct Close {
+        VkInstance instance;
+        PFN_vkDestroyInstance destroy;
+        ~Close() { destroy(instance, nullptr); }
+    } close{instance, destroy};
+    return ScanFsr4Support(proc, instance, gpu.gpu_uuid, gpu.driver);
+}
+
+bool ReadyToRun(const std::atomic_bool& cancel) {
+    return ScanProcess::Ready(cancel, RunningRuntimePid,
+        [](auto delay) { std::this_thread::sleep_for(delay); });
+}
+
 void Environment(LaunchPlan &p, const std::map<std::wstring, std::wstring> &extra) {
     std::map<std::wstring, std::wstring> entries;
     for (const wchar_t *at = p.environment.data(); at && *at; at += wcslen(at) + 1) {
@@ -186,12 +158,41 @@ bool UsePresentationStartup(const Json &manifest, const fs::path &runtime) {
         }
     return presentation_startup;
 }
+static fs::path CreateHeadsetFolder() {
+    const auto name = L"bbvr-headset-" + std::to_wstring(GetCurrentProcessId()) +
+                      L"-" + std::to_wstring(GetTickCount64());
+    std::error_code ec;
+    const auto create = [&](const fs::path& base) -> fs::path {
+        // Only hand cleanup a directory we created. Never reuse an earlier probe's report.
+        for (unsigned attempt = 0; attempt < 8; ++attempt) {
+            const auto folder = base / (attempt ? name + L"-" + std::to_wstring(attempt) : name);
+            if (fs::create_directory(folder, ec)) return folder;
+            if (ec && ec != std::errc::file_exists) break;
+        }
+        return {};
+    };
+
+    const auto temp = fs::temp_directory_path(ec);
+    if (!ec && temp.is_absolute()) {
+        auto folder = create(temp);
+        if (!folder.empty()) return folder;
+    }
+
+    // Some Windows installations deny access to TEMP. Keep the same isolated working
+    // directory and relative report path under the launcher's data root instead.
+    const auto root = Paths::Default().root;
+    fs::create_directories(root, ec);
+    if (!ec) {
+        auto folder = create(root);
+        if (!folder.empty()) return folder;
+    }
+    throw std::runtime_error("Cannot create a temporary folder for headset detection. "
+                             "Check write access to TEMP or " + PathText(root) + ".");
+}
+
 Headset ScanHeadset(const fs::path &runtime, const std::atomic_bool* cancel) {
     if (cancel && cancel->load()) throw std::runtime_error("Headset detection cancelled.");
-    const auto folder =
-        fs::temp_directory_path() / (L"bbvr-headset-" + std::to_wstring(GetCurrentProcessId()) +
-                                     L"-" + std::to_wstring(GetTickCount64()));
-    fs::create_directory(folder);
+    const auto folder = CreateHeadsetFolder();
     const auto output = folder / L"headset.json";
     struct ScanFiles {
         fs::path output, folder;
@@ -209,17 +210,31 @@ Headset ScanHeadset(const fs::path &runtime, const std::atomic_bool* cancel) {
     for (;;) {
         // Unwinding stops only the probe root, never services started by OpenXR.
         if (cancel && cancel->load()) throw std::runtime_error("Headset detection cancelled.");
-        const auto wait = WaitForSingleObject(child.process.h, 100);
+        const auto wait = WaitForSingleObject(child.Process(), 100);
         if (wait == WAIT_OBJECT_0) break;
         if (wait != WAIT_TIMEOUT) throw std::runtime_error("Cannot wait for headset detection.");
         if (std::chrono::steady_clock::now() >= deadline)
             throw std::runtime_error("Headset scan timed out. Check the active OpenXR runtime.");
     }
     DWORD exit{};
-    GetExitCodeProcess(child.process.h, &exit);
-    if (exit || !fs::exists(output))
-        throw std::runtime_error("Connect the headset and use a runtime build with "
-                                 "benchmark scanning support.");
+    if (!GetExitCodeProcess(child.Process(), &exit))
+        throw std::runtime_error("Could not read the headset check result.");
+    if (exit == 2) {
+        if (fs::exists(output)) {
+            const auto report = Json::parse(Read(output), nullptr, false);
+            if (report.contains("error") && report["error"].is_string()) {
+                const auto message = report["error"].get<std::string>();
+                if (!message.empty()) throw std::runtime_error(message);
+            }
+        }
+        throw std::runtime_error("OpenXR could not confirm a headset. Enter PC VR and check "
+                                 "the active OpenXR runtime.");
+    }
+    if (exit)
+        throw std::runtime_error("The headset check stopped with exit code " + std::to_string(exit) +
+                                 ". Check the bundled runtime and try again.");
+    if (!fs::exists(output))
+        throw std::runtime_error("The headset check produced no report. Check the bundled runtime.");
     auto j = Json::parse(Read(output));
     if (j.value("benchmark_telemetry", 0) != 1)
         throw std::runtime_error("This runtime lacks release benchmark telemetry. "
@@ -278,6 +293,27 @@ void CopyFixture(const fs::path &package, const fs::path &destination,
         fs::copy_file(package / "home" / rel, destination / target);
     }
 }
+void PreserveScanCrashes(const fs::path& run) {
+    // An early exit may have no result.json. The isolated profile starts clean,
+    // so the files themselves are the evidence, including a crash on shutdown.
+    const auto logs = fs::path("user") / "log";
+    NoLinks(run, logs);
+    std::vector<fs::path> names{"crash.txt", "gpu-crash.txt"};
+    // The memory dump crash.txt names (builds with logs on; the game keeps at most six).
+    if (fs::is_directory(run / logs))
+        for (const auto& entry : fs::directory_iterator(run / logs))
+            if (entry.path().extension() == ".dmp") names.push_back(entry.path().filename());
+    for (const auto& name : names) {
+        const auto source = logs / name;
+        NoLinks(run, source);
+        if (!fs::is_regular_file(run / source)) continue;
+        NoLinks(run, name);
+        // Never overwrite evidence. A failed copy leaves the original profile
+        // intact and the scan unmarked for pruning via the cleanup handler.
+        fs::copy_file(run / source, run / name);
+    }
+}
+
 // Remove only owned paths beneath the scan root, never junction targets or player data.
 static void RemoveScanTree(const fs::path& root, const fs::path& relative) {
     const auto base = fs::absolute(root).lexically_normal();
@@ -316,6 +352,7 @@ Report Run(const Request &request, std::atomic_bool &cancel, const Progress &pro
     const auto scan_start = std::chrono::steady_clock::now();
     Request q = request;
     std::vector<fs::path> run_folders;
+    DWORD unconfirmed_pid = 0;
     const bool adaptive = q.adaptive && q.candidate_ids.empty();
     const bool quick = q.quick && adaptive;
     // Both launcher scans collect the same evidence per run. Thorough spends
@@ -336,8 +373,10 @@ Report Run(const Request &request, std::atomic_bool &cancel, const Progress &pro
         Handle mutex(CreateMutexW(nullptr, TRUE, L"Local\\BldbrneVRBenchmark"));
         if (!mutex.h || GetLastError() == ERROR_ALREADY_EXISTS)
             throw std::runtime_error("Another benchmark is already running.");
-        if (RuntimeRunning())
-            throw std::runtime_error("Close the game before starting the benchmark.");
+        if (!ReadyToRun(cancel)) {
+            report.cancelled = true;
+            return report;
+        }
         if (!ValidGameRefreshHz(q.target_hz) || q.seconds < (adaptive ? 30u : 90u) || q.seconds > 300 ||
             q.display_hz < 30 || q.display_hz > 360)
             throw std::runtime_error("Invalid benchmark duration or target refresh rate.");
@@ -361,14 +400,20 @@ Report Run(const Request &request, std::atomic_bool &cancel, const Progress &pro
                       Json(version)) == manifest.at("game_versions").end())
             throw std::runtime_error("Benchmark save is not validated for this game version.");
         q.system = ScanSystem(q.headset, q.system);
+        report.lighting_vram = BaseVrLighting(q.system) ? 0 : q.system.vram;
         report.folder =
             q.paths.root / "benchmarks" /
             (std::to_string(GetTickCount64()) + "-" + std::to_string(GetCurrentProcessId()));
         fs::create_directories(report.folder);
         Write(report.folder / "scan-owner.json", Json{{"kind", "bbvr-perf-scan"}, {"complete", false}}.dump());
-        const bool dlss = q.system.IsRtx() && DlssIncluded(Path(q.profile.runtime));
-        auto candidates = Candidates(q.system, dlss,
-                                     Fsr4Included(Path(q.profile.runtime)), Fsr31Included(Path(q.profile.runtime)));
+        const auto runtime = Path(q.profile.runtime);
+        const bool dlss = q.system.IsRtx() && DlssIncluded(runtime);
+        const bool fsr4_installed = Fsr4Included(runtime);
+        const auto fsr4_support = fsr4_installed ? ProbeScanFsr4(q.system) : std::nullopt;
+        const bool fsr4 = fsr4_installed && fsr4_support.value_or(true);
+        if (fsr4_installed && !fsr4)
+            progress("Skipping FSR 4. The headset GPU lacks required Vulkan features.");
+        auto candidates = Candidates(q.system, dlss, fsr4, Fsr31Included(runtime));
         if (!q.candidate_ids.empty()) {
             std::erase_if(candidates, [&](auto &c) {
                 return std::find(q.candidate_ids.begin(), q.candidate_ids.end(), c.id) ==
@@ -380,7 +425,7 @@ Report Run(const Request &request, std::atomic_bool &cancel, const Progress &pro
         if (adaptive)
             candidates.clear();
         Json metadata{{"schema", 1},
-                      {"scan_policy", 3},
+                      {"scan_policy", ScanPolicy},
                       {"required_reserve_percent", RequiredReservePercent},
                       {"workload", "repeated-movement-melee-head-turns-v1"},
                       {"gpu", q.system.gpu},
@@ -409,6 +454,8 @@ Report Run(const Request &request, std::atomic_bool &cancel, const Progress &pro
                       {"game", support},
                       {"scope", "Controlled movement/attack rendering estimate; fixed test FOV, "
                                 "not headset/compositor or motion-quality certification"}};
+        metadata["fsr4_support"] = !fsr4_installed ? "not installed" :
+            !fsr4_support ? "unknown" : fsr4 ? "supported" : "unsupported";
         metadata["upscaler_files"] = Json::object();
         for (const auto *file : {"dlss/nvngx_dlss.dll", "dlss/vr_dlss_stereo.dll",
                                  "fsr4/vr_fsr4_stereo.dll", "fsr4/package.json",
@@ -435,8 +482,7 @@ Report Run(const Request &request, std::atomic_bool &cancel, const Progress &pro
         if (cache_module) FreeLibrary(cache_module);
         const auto normal_text = Read(q.paths.Config());
         // The player's frame timing (vr.ini frame_hooks: the hooks by default, 0 = 60 FPS++) and
-        // picture settings (PictureSettings: shadows, fog, ambient occlusion...) are measured as
-        // played: its runs use the same.
+        // picture settings are the baseline. A reduced-effects retry overrides only the private runs.
         const auto player_ini = Read(q.paths.Ini());
         report.frame_hooks = ScanFrameHooks(player_ini);
         report.native_views = q.profile.native_views;
@@ -445,6 +491,9 @@ Report Run(const Request &request, std::atomic_bool &cancel, const Progress &pro
         metadata["native_views"] = report.native_views == NativeViews::Auto ? "auto" :
                                    report.native_views == NativeViews::Layers ? "layers" : "multiview";
         report.picture = PictureSettings(player_ini);
+        metadata["reduced_effects"] = q.reduced_effects;
+        if (q.reduced_effects)
+            progress("Testing with the game's original shadows, fog and lighting.");
         const bool lighter = LighterFoveationPossible(player_ini);
         metadata["picture_settings"] = Json::object();
         for (const auto &[key, value] : report.picture)
@@ -466,10 +515,8 @@ Report Run(const Request &request, std::atomic_bool &cancel, const Progress &pro
         double run_limit = work_limit;
         // The quick scan's next step (benchmark.cpp NextQuickCandidate), from the results so far.
         const auto next_quick = [&](bool screen = false) {
-            return NextQuickCandidate(q.system, dlss,
-                                      Fsr4Included(Path(q.profile.runtime)), report.results,
-                                      q.target_hz, screen, Fsr31Included(Path(q.profile.runtime)),
-                                      &q.headset, lighter);
+            return NextQuickCandidate(q.system, dlss, fsr4, report.results, q.target_hz,
+                                      screen, Fsr31Included(runtime), &q.headset, lighter);
         };
         while (!cancel) {
             // A confirmed quick recommendation completes the search normally (only the final
@@ -496,12 +543,10 @@ Report Run(const Request &request, std::atomic_bool &cancel, const Progress &pro
                     report.time_limited=true;
                     break; // Do not start a new pair which is unlikely to fit.
                 }
-                const bool screen = completed_runs == 0 ||
-                                    elapsed() + 2 * estimated_run * 1.1 < QuickScanWorkSeconds;
-                auto next = quick ? next_quick(screen)
-                                  : NextCandidate(q.system, dlss,
-                                    Fsr4Included(Path(q.profile.runtime)), report.results, q.target_hz, Fsr31Included(Path(q.profile.runtime)), &q.headset, lighter,
-                                    LongScanOrder(spent, estimated_run));
+                auto next = quick ? next_quick(CanTryBalanced(spent, estimated_run, report.results))
+                                  : NextCandidate(q.system, dlss, fsr4, report.results, q.target_hz,
+                                                  Fsr31Included(runtime), &q.headset, lighter,
+                                                  LongScanOrder(spent, estimated_run));
                 if (!next)
                     break;
                 if (quick && completed_runs) {
@@ -528,6 +573,9 @@ Report Run(const Request &request, std::atomic_bool &cancel, const Progress &pro
                         progress("Trying a different stereo mode to compare rendering cost.");
                     else if (next->graphics[2] != previous.graphics[2])
                         progress("Comparing another upscaler/rendering option.");
+                    else if (next->graphics[2] && next->graphics[3] == BalancedPreset &&
+                             previous.graphics[3] == ScanPreset)
+                        progress("Trying Balanced at the same output resolution.");
                     else if (next->light_foveation && !previous.light_foveation)
                         progress("Trying Light foveation: a wider sharp centre.");
                     else if (next->graphics[1] > previous.graphics[1])
@@ -554,6 +602,7 @@ Report Run(const Request &request, std::atomic_bool &cancel, const Progress &pro
                 for (size_t index = begin; index < (quick ? begin + 1 : candidates.size()) && !cancel; ++index) {
                     const size_t i = repeat ? candidates.size() - 1 - (index - begin) : index;
                     auto &c = candidates[i];
+                    c.reduced_effects = q.reduced_effects;
                     c.upscale_focus = FoveatedUpscaleAvailable(c.graphics, c.stereo)
                         ? ScanFoveatedUpscale : 0;
                     const unsigned run_number = quick ? unsigned(all[i].size()) + 1 : repeat + 1;
@@ -586,7 +635,7 @@ Report Run(const Request &request, std::atomic_bool &cancel, const Progress &pro
                                          {"shadnet_enabled", false}});
                     Write(isolated.User() / "users.json",
                           Json{{"Users", {{"user", users}, {"commit_hash", ""}}}}.dump(2));
-                    auto plan = Prepare(p, isolated, c.stereo);
+                    auto plan = Prepare(p, isolated, c.stereo, false, &q.system);
                     // Prepare validates a new empty home, so no redundant save backup is
                     // needed. Remove only that empty directory, then populate it from the
                     // verified fixture.
@@ -665,15 +714,17 @@ Report Run(const Request &request, std::atomic_bool &cancel, const Progress &pro
                                   {"ini_sha256", FileHash(isolated.Ini())},
                                   {"patch_sha256", FileHash(patch)}};
                     Write(dir / "run.json", evidence.dump(2));
-                    if (RuntimeRunning())
-                        throw std::runtime_error(
-                            "Another game appeared before a benchmark run; stopped.");
+                    if (!ReadyToRun(cancel))
+                        break;
                     if (elapsed() >= run_limit) {
                         report.time_limited = true;
                         break;
                     }
                     progress("Loading the benchmark save automatically; warming up before measurement.");
+                    if (cancel) break;
                     Child child(plan);
+                    ScanProcess::Shutdown shutdown(child, unconfirmed_pid);
+                    evidence["benchmark_pid"] = child.Id();
                     std::vector<Cpu> cpu;
                     const auto begin = std::chrono::steady_clock::now();
                     unsigned deadline_seconds = q.seconds;
@@ -723,7 +774,7 @@ Report Run(const Request &request, std::atomic_bool &cancel, const Progress &pro
                         const auto log = LogFile(isolated);
                         std::error_code ec;
                         const auto bytes = fs::file_size(log, ec);
-                        cpu.push_back(ReadCpu(child.process.h, ec ? 0 : size_t(bytes)));
+                        cpu.push_back(ReadCpu(child.Process(), ec ? 0 : size_t(bytes)));
                         for (int tick = 0; tick < 20 && !cancel && !child.Finished(); ++tick)
                             std::this_thread::sleep_for(std::chrono::milliseconds(100));
                     }
@@ -735,7 +786,7 @@ Report Run(const Request &request, std::atomic_bool &cancel, const Progress &pro
                     const bool early = child.Finished();
                     const auto text = Read(
                         LogFile(isolated)); // Before shutdown/capture, never include their stalls.
-                    child.Stop();
+                    shutdown.Stop();
                     if (cancel) {
                         report.cancelled = true;
                         break;
@@ -846,11 +897,23 @@ Report Run(const Request &request, std::atomic_bool &cancel, const Progress &pro
                 summary["recommended"] = report.results[*report.recommended].candidate.id;
             if (report.provisional)
                 summary["provisional"] = report.results[*report.provisional].candidate.id;
+            if (unconfirmed_pid)
+                summary["unconfirmed_benchmark_pid"] = unconfirmed_pid;
             Write(report.folder / "summary.json", summary.dump(2));
             // Keep report evidence; discard private saves, duplicated caches and raw logs.
             // CopyCache has finished using every private cache by this point.
             try {
-                for (const auto& run : run_folders) RemoveScanTree(report.folder, run / "user");
+                // A shutdown that could not be confirmed can leave the last
+                // profile in use. Never delete or mark it safe for pruning.
+                if (unconfirmed_pid) {
+                    progress("Keeping the last benchmark's temporary files because shutdown was not confirmed.");
+                    if (!run_folders.empty()) run_folders.pop_back();
+                }
+                for (const auto& run : run_folders) {
+                    PreserveScanCrashes(report.folder / run);
+                    RemoveScanTree(report.folder, run / "user");
+                }
+                if (unconfirmed_pid) return report;
                 Write(report.folder / "scan-owner.json", Json{{"kind", "bbvr-perf-scan"}, {"complete", true}}.dump());
                 PruneScanHistory(q.paths.root / "benchmarks", 3);
             } catch (const std::exception& e) {

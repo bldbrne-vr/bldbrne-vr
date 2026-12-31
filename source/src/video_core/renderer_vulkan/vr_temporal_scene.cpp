@@ -11,7 +11,6 @@
 #include "video_core/renderer_vulkan/vr_upscaler_fast.h"
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 #include <limits>
 #include <cstdlib>
 #include <nlohmann/json.hpp>
@@ -33,6 +32,7 @@ float Halton(uint32_t n, uint32_t base) {
 } // namespace
 VrTemporalScene::VrTemporalScene(const Instance &i, Scheduler &s)
     : runtime(i, s), images(i, s), objects(i, s), camera_motion(i, s), focus_pass(i, s) {}
+
 VrTemporalScene::Result VrTemporalScene::Begin(uint64_t id, const VR::Graphics::Config &config,
                                                const VrTemporalPair::Plan &next, bool cut, bool probe) {
     // Do not apply a menu acceptance midway through a stereo frame or begin history twice.
@@ -47,9 +47,11 @@ VrTemporalScene::Result VrTemporalScene::Begin(uint64_t id, const VR::Graphics::
     }
     recovery_probe = probe;
     cut = cut || recovery_probe;
+    history_cut = cut;
     const bool consecutive = begun && frame != UINT64_MAX && id == frame + 1;
     const bool provider_changed = config.upscaler != accepted.upscaler || config.dlss5 != accepted.dlss5;
-    if (!consecutive || cut || next != plan || provider_changed ||
+    const bool plan_changed = next != plan;
+    if (!consecutive || cut || plan_changed || provider_changed ||
         VR::Graphics::EffectiveProfile(config) != VR::Graphics::EffectiveProfile(accepted)) {
         have_previous = false;
         runtime.ResetHistory();
@@ -57,9 +59,14 @@ VrTemporalScene::Result VrTemporalScene::Begin(uint64_t id, const VR::Graphics::
     problem.clear();
     frame = id;
     begun = true;
-    if (plan.focus[0].On() && accepted.upscaler != VR::Graphics::Upscaler::Off &&
-        (!next.focus[0].On() || config.upscaler == VR::Graphics::Upscaler::Off))
-        focus_pass.Release();
+    // Retire old whole-eye staging on a provider or size change, never for a
+    // transient loss of eligibility (menus, a missing layer or a missed capture).
+    if ((plan_changed || provider_changed) && accepted.upscaler != VR::Graphics::Upscaler::Off) {
+        const bool retire_whole = !plan.focus[0].On() && (provider_changed || plan.eyes[0] != next.eyes[0]);
+        if (retire_whole || config.upscaler == VR::Graphics::Upscaler::Off ||
+            (plan.focus[0].On() && !next.focus[0].On()))
+            focus_pass.Release();
+    }
     accepted = config;
     plan = next;
     active = false;
@@ -102,76 +109,54 @@ VrTemporalScene::Result VrTemporalScene::Begin(uint64_t id, const VR::Graphics::
     active = true;
     return begin_result = Result::Ready;
 }
-// Toggle bit 36: BindResources calls this for the 864-byte scene constants of every G-buffer
-// draw, and nearly all of them upload the same final camera pair. Read depends only on the bytes
-// and the viewport signs, so a pair equal to one whose capture returned true this frame gives
-// `current` again and the comparison succeeds: return true without parsing and inverting.
 bool VrTemporalScene::CaptureCamera(const CameraPair &data, float xs, float ys) {
-    return CaptureCameraImpl(&data,
-        CameraBytes{reinterpret_cast<const std::byte*>(data[0].data()), sizeof(data[0])},
-        CameraBytes{reinterpret_cast<const std::byte*>(data[1].data()), sizeof(data[1])}, xs, ys);
+    return CaptureCameraBytes(std::as_bytes(std::span(data[0])), std::as_bytes(std::span(data[1])),
+                              xs, ys);
 }
 bool VrTemporalScene::CaptureCameraBytes(CameraBytes left, CameraBytes right, float xs, float ys) {
-    // Compare immediately; no input pointers survive this call. Full parsing still owns a copy.
-    return CaptureCameraImpl(nullptr, left, right, xs, ys);
-}
-bool VrTemporalScene::CaptureCameraImpl(const CameraPair* owned, CameraBytes left,
-                                      CameraBytes right, float xs, float ys) {
-    const auto full_capture = [&] {
-        if (owned)
-            return CaptureCameraFull(*owned, xs, ys);
-        CameraPair data;
-        std::memcpy(data[0].data(), left.data(), left.size());
-        std::memcpy(data[1].data(), right.data(), right.size());
-        return CaptureCameraFull(data, xs, ys);
-    };
-    if (!FastRender::On(MotionFast))
-        return full_capture();
     if (!active || attempted)
         return false;
-    ++g_motion_fast.camera_calls;
-    if (camera_bytes_valid && xs == camera_x_sign && ys == camera_y_sign &&
-        (owned ? std::memcmp(owned, &camera_bytes, sizeof(CameraPair)) == 0
-               : std::memcmp(left.data(), camera_bytes[0].data(), left.size()) == 0 &&
-                     std::memcmp(right.data(), camera_bytes[1].data(), right.size()) == 0)) {
-        ++g_motion_fast.camera_reused;
-        if (!MotionVerifySample())
-            return true;
-        const bool full = full_capture();
-        if (!full) {
+    const bool fast = FastRender::On(MotionFast);
+    bool verify = false;
+    if (fast) {
+        ++g_motion_fast.camera_calls;
+        if (camera_bytes_valid && xs == camera_x_sign && ys == camera_y_sign &&
+            camera_inputs[0].Matches(left) && camera_inputs[1].Matches(right)) {
+            ++g_motion_fast.camera_reused;
+            if (!MotionVerifySample())
+                return true;
+            verify = true;
+        }
+    }
+    const CameraInputs inputs{VrMotionCamera::Input(left), VrMotionCamera::Input(right)};
+    if (!CaptureCameraFull(inputs, xs, ys)) {
+        if (verify) {
             ++g_motion_fast.verify_mismatches;
             camera_bytes_valid = false;
             LOG_ERROR(Render_Vulkan, "FAST motion verify: reused scene camera refused: {}",
                       problem);
         }
-        return full;
+        return false;
     }
-    const bool captured = full_capture();
-    if (captured) {
-        if (owned) {
-            camera_bytes = *owned;
-        } else {
-            std::memcpy(camera_bytes[0].data(), left.data(), left.size());
-            std::memcpy(camera_bytes[1].data(), right.data(), right.size());
-        }
+    if (fast && !verify) {
+        camera_inputs = inputs;
         camera_x_sign = xs;
         camera_y_sign = ys;
         camera_bytes_valid = true;
     }
-    return captured;
+    return true;
 }
-bool VrTemporalScene::CaptureCameraFull(const CameraPair &data, float xs, float ys) {
-    if (!active || attempted)
-        return false;
+bool VrTemporalScene::CaptureCameraFull(const CameraInputs &data, float xs, float ys) {
     std::array<VrMotionCamera::Camera, 2> pair;
     for (uint32_t eye = 0; eye < 2; ++eye) {
-        auto camera = VrMotionCamera::Read(data[eye], xs, ys);
-        if (!camera) {
+        // Only the first pair is used for reprojection. Later pairs must match its
+        // validated linear transform exactly, so they never need a second inverse.
+        if (!VrMotionCamera::ReadViewProjection(data[eye], xs, ys, pair[eye]) ||
+            (!have_camera && !VrMotionCamera::PrepareInverse(pair[eye]))) {
             problem = "invalid captured scene camera";
             valid_scene = false;
             return false;
         }
-        pair[eye] = *camera;
     }
     // Multiple scene cameras in one frame need separate histories. Refuse ambiguous
     // captures instead of silently pairing the last camera with earlier geometry/depth.
@@ -180,6 +165,10 @@ bool VrTemporalScene::CaptureCameraFull(const CameraPair &data, float xs, float 
             if (pair[eye].view != current[eye].view ||
                 pair[eye].projection != current[eye].projection ||
                 pair[eye].offset != current[eye].offset) {
+                // Always compare to the first capture, so rounding cannot accumulate.
+                if (VrMotionCamera::IpdRoundingOnly(
+                        current, pair, {plan.eyes[0].output_width, plan.eyes[1].output_width}))
+                    return true;
 #ifndef BBVR_NO_LOGS
                 static const bool trace = [] {
                     const char* value = std::getenv("VR_TEMPORAL_TRACE");
@@ -212,7 +201,10 @@ bool VrTemporalScene::CaptureCameraFull(const CameraPair &data, float xs, float 
 }
 VrTemporalScene::Result
 VrTemporalScene::Resolve(const std::array<VrTemporalImages::Source, 2> &sources, float frame_ms,
-                         unsigned render_drop) {
+                         unsigned render_drop, bool allow_dynamic_region,
+                         VrDlssFocusPass::SceneTarget* scene) {
+    if (scene)
+        scene->written = false;
     if (!active || attempted)
         return Result::Pending;
     attempted = true;
@@ -248,16 +240,32 @@ VrTemporalScene::Resolve(const std::array<VrTemporalImages::Source, 2> &sources,
     // Bit 46: plain DLSS reads the scene's own layer views (vr_dlss_direct.h). The
     // FAST_DLSS_DIRECT_VERIFY twin's eye is still copied, for the twin.
     const bool dlss = accepted.upscaler == VR::Graphics::Upscaler::Dlss;
+    const bool fsr = VR::Graphics::IsFsr(accepted.upscaler);
+    const bool focus = runtime.FocusOn();
     const bool direct_bit = dlss && FastRender::On(DlssDirect); // read once for this frame
     const bool twin = dlss && (plan.provider_flags & VrTemporalPair::DlssVerifyTwin) != 0;
     const uint32_t twin_eye = VrTemporalPair::DlssTwinEye(plan.provider_flags);
-    if (!images.Prepare(accepted, runtime.CanProduceMotion(), plan, sources,
-                        direct_bit && DlssDirectEligible(dlss, accepted.dlss5),
-                        twin ? 1u << twin_eye : 0u)) {
-        problem = "canonical eye image preparation failed";
+    // Only the S1 crop consumes a reduced input. Captures and verification
+    // can read full surfaces even when the displayed pair uses a smaller region.
+    static const bool capture = std::getenv("VR_TEMPORAL_CAPTURE_DIR") != nullptr;
+    constexpr auto verification = VrTemporalPair::DlssVerifyTwin | VrTemporalPair::Fsr4VerifyTwin |
+                                  VrTemporalPair::Fsr4VerifyInterleave;
+    const bool full_inputs = capture || (plan.provider_flags & verification);
+    const unsigned prepare_drop = full_inputs ? 0 : render_drop;
+    // Both S1 paths below must crop successfully before evaluating either eye.
+    // Only our shaders read the scene layers. The provider still gets single-layer images.
+    const bool crop = focus || render_drop;
+    const bool crop_from_scene = crop && !full_inputs && TemporalOptimizations() &&
+        (fsr || (direct_bit && !accepted.dlss5 && DlssDirectLayerCopy() == DlssDirectDepth));
+    const auto prepared = images.Prepare(accepted, runtime.CanProduceMotion(), plan, sources,
+                                         direct_bit && DlssDirectEligible(dlss, accepted.dlss5),
+                                         twin ? 1u << twin_eye : 0u, prepare_drop, crop_from_scene);
+    if (prepared != Result::Ready) {
+        problem = prepared == Result::CopyPressure ? "out of memory for upscaler input copies"
+                                                   : "canonical eye image preparation failed";
         runtime.ResetHistory();
         have_previous = false;
-        return Result::Failed;
+        return prepared;
     }
     provider_frame.eyes = images.Images();
     provider_frame.direct_inputs = images.Direct();
@@ -270,44 +278,65 @@ VrTemporalScene::Resolve(const std::array<VrTemporalImages::Source, 2> &sources,
     provider_frame.fsr4_pair = FastRender::On(Fsr4Interleave);
     const bool verify_interleave = (plan.provider_flags & VrTemporalPair::Fsr4VerifyInterleave) != 0;
 
-    S1Drs::SetRegion region=nullptr;
-    if (S1Drs::enabled) {
+    S1Drs::SetRegion region = nullptr;
+    dynamic_region_supported = false;
+    // Eligibility governs the next pair. A queued pair still needs its actual
+    // render region even if a setting or the projection has since changed.
+    if (S1Drs::enabled && (allow_dynamic_region || render_drop)) {
         // (Foveated upscaling too, 2026-11-22: DLSS's features are then the rectangles', and the
-        // cut-outs are copied so that the bridge's centred sub-rectangle holds each rectangle's
-        // part of the narrower view, vr_dlss_focus.h DrsSpan. The floor stays the whole eye's.)
+        // cut-outs hold each rectangle's part of the narrower view in their corner,
+        // vr_dlss_focus.h DrsSpan. The floor stays the whole eye's.)
         if (dlss && !VR::Graphics::Neural(accepted))
-            region=S1Drs::dlss_region.load(std::memory_order_acquire);
-        const unsigned reported = region ? region(0) : 100;
+            region = S1Drs::dlss_region.load(std::memory_order_acquire);
+        unsigned reported = region ? region(0) : 100;
+        // FSR 3.1.5's context takes nothing larger than its first frame: a full-scale one first.
+        if (fsr && plan.views == 2 && fsr_full_epoch == runtime.Epoch() &&
+            runtime.FsrDynamicResolution())
+            reported = std::max(S1Drs::FsrFloor(size.input_width, size.output_width),
+                                S1Drs::FsrFloor(size.input_height, size.output_height));
+        if (twin) // it has the whole eye's inputs only
+            reported = 100;
         const unsigned short_side = std::min(size.input_width, size.input_height);
         if (short_side != quality_short_side) {
             quality_short_side = short_side;
             quality_floor = S1Drs::QualityFloor(short_side);
         }
-        const unsigned floor = reported >= 70 && reported <= 100 ? std::max(reported, quality_floor) : 100;
-        S1Drs::floor_percent.store(floor,std::memory_order_relaxed);
-        dynamic_region_supported = floor < 100;
+        unsigned floor = S1Drs::UpscalerFloor(reported, quality_floor, focus);
+        // Focus has its cut-outs from its first frame; the whole eyes' are made here, ahead of the
+        // first step.
+        if (floor < 100 && !focus &&
+            !focus_pass.PrepareWhole(provider_frame.eyes, size.input_width, size.input_height,
+                                     frame, fsr))
+            floor = 100;
+        dynamic_region_supported = allow_dynamic_region && floor < 100;
+        S1Drs::floor_percent.store(allow_dynamic_region ? floor : 100u, std::memory_order_relaxed);
         if (render_drop > 100 - floor) {
             // The provider was reconfigured after this pair was queued. Both eyes
             // were drawn at the old scale; do not evaluate them at a different one.
-            problem = "DLSS input region no longer supported for this pair";
+            problem = "upscaler input region no longer supported for this pair";
             runtime.ResetHistory();
             have_previous = false;
             return Result::Invalid;
         }
+    } else if (S1Drs::enabled) {
+        S1Drs::floor_percent.store(100, std::memory_order_relaxed);
     }
-    bool reset = render_drop != last_render_drop || !have_previous || last_frame == UINT64_MAX ||
+    const bool rescaled = render_drop != last_render_drop;
+    bool reset = (rescaled && !S1Drs::keep_history) || !have_previous || last_frame == UINT64_MAX ||
                  last_frame + 1 != frame;
     // Tonitrus' strike: a frame where its world flash jumps (the flicker's on, its dip, its second
     // flash) starts the history afresh, or the upscaler and the TAA would average the jump away;
     // through its smooth fade the history is kept (core/vr/tonitrus_charge.h FlashJumped). The
     // level is this frame's own (SetFlashLevel), not the clock's at this resolve.
-    if (VR::TonitrusCharge::FlashJumped(flash_level, flash_next))
+    const bool flash_jump = VR::TonitrusCharge::FlashJumped(flash_level, flash_next);
+    if (flash_jump)
         reset = true;
     flash_level = flash_next;
     // FAST_FSR4_INTERLEAVE_VERIFY_RESET (diagnostic): the eyes and the twin restart together
     // halfway between comparisons, so each comparison covers only frames since that reset.
-    if (verify_interleave && Fsr4InterleaveVerifyReset() &&
-        frame % Fsr4InterleaveVerifyPeriod() == Fsr4InterleaveVerifyPeriod() / 2)
+    const bool verify_reset = verify_interleave && Fsr4InterleaveVerifyReset() &&
+        frame % Fsr4InterleaveVerifyPeriod() == Fsr4InterleaveVerifyPeriod() / 2;
+    if (verify_reset)
         reset = true;
     if (reset)
         runtime.ResetHistory();
@@ -319,6 +348,33 @@ VrTemporalScene::Resolve(const std::array<VrTemporalImages::Source, 2> &sources,
     const bool lockstep = provider_frame.verify_output.image && verify_period &&
                           UpscalerFastVerifyLockstep() && runtime.VerifyTwinValid() &&
                           frame % verify_period == verify_period / 2;
+    // What the upscaler gets of each eye: its rectangle with focus, else the whole eye; of it, the
+    // part this frame drew (DrsWindow).
+    const DlssFocus::Rect whole_eye{0, 0, size.input_width, size.input_height,
+                                    0, 0, size.output_width, size.output_height};
+    const std::array<DlssFocus::Rect, 2> rects{focus ? plan.focus[0] : whole_eye,
+                                               focus ? plan.focus[1] : whole_eye};
+    const auto windows_at = [&](unsigned drop) {
+        return std::array<DlssFocus::DrsWindow, 2>{
+            DlssFocus::Window(size.input_width, size.input_height, rects[0], drop),
+            DlssFocus::Window(size.input_width, size.input_height, rects[1], drop)};
+    };
+    const auto windows = windows_at(render_drop);
+    // A step of dynamic resolution between the two frames: each eye's last camera brought to this
+    // frame's scale, as the upscaler reads the two frames, and the objects' own vectors with it
+    // (vr_temporal_motion.comp).
+    std::array<VrMotionCamera::Step, 2> steps;
+    const bool stepped = rescaled && !reset;
+    if (stepped) {
+        const auto last_windows = windows_at(last_render_drop);
+        for (uint32_t eye = 0; eye < 2; ++eye) {
+            const auto &then = last_windows[eye], &now = windows[eye];
+            const auto x = DlssFocus::Between(then.x, now.x), y = DlssFocus::Between(then.y, now.y);
+            steps[eye] = {{x.scale, y.scale}, {x.shift, y.shift}};
+            previous[eye] = VrMotionCamera::Rescaled(previous[eye], steps[eye], size.input_width,
+                                                     size.input_height);
+        }
+    }
     std::array<VrCameraMotion::Eye, 2> eyes;
     std::optional<VrCameraMotion::Eye> twin_motion;
     for (uint32_t eye = 0; eye < 2; ++eye) {
@@ -329,16 +385,19 @@ VrTemporalScene::Resolve(const std::array<VrTemporalImages::Source, 2> &sources,
         f.reset = reset || lockstep;
         const auto constants = VrMotionCamera::Build(
             current[eye], reset ? current[eye] : previous[eye], size.input_width, size.input_height,
-            jitter, reset ? jitter : previous_jitter, have_objects);
+            jitter, reset ? jitter : previous_jitter, have_objects, stepped ? &steps[eye] : nullptr);
         eyes[eye] = {f.depth.view, object_views[eye], f.motion.view, f.motion.image, constants};
         // The twin's vectors come from the copied depth, as the old path's did.
         if (const auto &t = provider_frame.verify_inputs; twin && eye == twin_eye && t.motion.image)
             twin_motion = VrCameraMotion::Eye{t.depth.view, object_views[eye], t.motion.view,
                                               t.motion.image, constants};
     }
+    // Focus still needs the full motion image for its peripheral TAA. Captures,
+    // verification and non-layer inputs never qualify for CropInputs().
+    const bool fuse_motion = render_drop && !focus && images.CropInputs() &&
+        focus_pass.CanFuseMotion(windows, size.input_width, size.input_height);
     if (!camera_motion.Record(accepted, runtime.CanProduceMotion(), eyes,
-                              twin_motion ? &*twin_motion : nullptr, 2,
-                              region ? render_drop : 0)) {
+                              twin_motion ? &*twin_motion : nullptr, 2, render_drop, fuse_motion)) {
         problem = "camera/object motion composition failed";
         runtime.ResetHistory();
         have_previous = false;
@@ -347,37 +406,49 @@ VrTemporalScene::Resolve(const std::array<VrTemporalImages::Source, 2> &sources,
     // DLSS focus: the pair made each eye's feature its rectangle's size, so DLSS gets the
     // rectangles cut out into images of their own (origin at the corner, as any whole eye: the
     // same for both eyes), and the whole eyes are composed after it. A failure skips this frame
-    // and turns focus off from the next (whole-eye DLSS again).
-    const bool focus = runtime.FocusOn();
+    // and turns focus off from the next (whole-eye DLSS again). Dynamic resolution's smaller view
+    // is cut out the same way, focus or not: the upscaler reads it from the corner (DrsSpan).
     const auto whole = provider_frame.eyes;
-    // Dynamic resolution (only with the bridge's region, DLSS): each cut-out copied from its
-    // rectangle's part of the narrower view, and the whole eye composed from it (DrsWindow).
-    const unsigned focus_drop = region ? render_drop : 0;
-    const std::array<DlssFocus::DrsWindow, 2> windows{
-        DlssFocus::Window(size.input_width, size.input_height, plan.focus[0], focus_drop),
-        DlssFocus::Window(size.input_width, size.input_height, plan.focus[1], focus_drop)};
-    if (focus) {
-        if (!focus_pass.Crop(provider_frame.eyes, plan.focus, windows)) {
-            DlssFocus::Off("the rectangles could not be cut out");
-            problem = "DLSS focus: the rectangles could not be cut out";
+    if (crop) {
+        if (!focus_pass.Crop(provider_frame.eyes, rects, windows, !focus, fsr,
+                             fuse_motion ? &eyes : nullptr)) {
+            if (focus)
+                DlssFocus::Off("the rectangles could not be cut out");
+            problem = focus ? "DLSS focus: the rectangles could not be cut out"
+                            : "dynamic resolution: the view could not be cut out";
             runtime.ResetHistory();
             have_previous = false;
             return Result::Invalid;
         }
         provider_frame.direct_inputs = false; // the cut-outs are this frame's inputs
-        // FSR rebuilds view positions from the vertical field of view and the input's aspect:
-        // the cut-out's own (its share of the eye's height), not the whole eye's.
-        for (uint32_t eye = 0; eye < 2; ++eye)
+        for (uint32_t eye = 0; eye < 2; ++eye) {
+            // FSR rebuilds view positions from the vertical field of view and the input's aspect:
+            // the cut-out's own (its share of the eye's height), not the whole eye's.
             provider_frame.vertical_fov[eye] =
                 2 * std::atan(std::tan(provider_frame.vertical_fov[eye] / 2) *
-                              float(plan.focus[eye].in_h) / float(size.input_height));
+                              float(windows[eye].y.count) / float(size.input_height));
+            if (fsr && render_drop)
+                provider_frame.view[eye] = {windows[eye].x.count, windows[eye].y.count};
+        }
     }
     // The bridge records both evaluations synchronously on this thread. Scope the
-    // region to this pair so a menu or later provider call always starts full. (With focus the
-    // bridge centres it in each rectangle's feature, where the cut-outs put the view.)
+    // region to this pair so a menu or later provider call always starts full.
     if (region && render_drop) region(render_drop);
     const auto result = runtime.Resolve(frame, provider_frame);
     if (region && render_drop) region(0);
+    // PrepareViews selects AMD or the fallback for the lifetime of the pair.
+    // Only a failed dispatch can change that status in flight. Avoid the DLL's
+    // status lock and string copies on ordinary frames, including scale changes.
+    if (accepted.upscaler == VR::Graphics::Upscaler::Fsr41 &&
+        ((result == Result::Ready && bridge_status_epoch != epoch) || result == Result::Failed)) {
+        if (result == Result::Ready)
+            bridge_status_epoch = epoch;
+        if (auto status = runtime.FsrBridgeStatus(); !status.empty() && status != bridge_status) {
+            bridge_status = std::move(status);
+            LOG_INFO(Render_Vulkan, "FSR 4.1 bridge: {}", bridge_status);
+            Common::RenderDiagnostic::Write("FSR 4.1 bridge: " + bridge_status);
+        }
+    }
     if (result == Result::Ready && focus) {
         std::array<VrDlssFocusPass::Eye, 2> composed{};
         for (uint32_t eye = 0; eye < 2; ++eye)
@@ -386,7 +457,8 @@ VrTemporalScene::Resolve(const std::array<VrTemporalImages::Source, 2> &sources,
                              windows[eye]};
         std::array<BbDlssImage, 2> written{};
         if (!focus_pass.Compose(composed, size.input_width, size.input_height, jitter,
-                                reset || lockstep, frame, written, focus_drop)) {
+                                reset || lockstep, frame, written, render_drop,
+                                full_inputs ? nullptr : scene)) {
             DlssFocus::Off("the eyes could not be composed");
             problem = "DLSS focus: the eyes could not be composed";
             runtime.ResetHistory();
@@ -401,18 +473,20 @@ VrTemporalScene::Resolve(const std::array<VrTemporalImages::Source, 2> &sources,
     last_frame = frame;
     have_previous = result == Result::Ready;
     if (result == Result::Ready) {
+        evaluation = runtime.Evaluation();
+        evaluation.render_percent = static_cast<uint8_t>(100 - render_drop);
+        if (evaluation.reset && evaluation.cause == VrResetCause::Other) {
+            if (history_cut) evaluation.cause = VrResetCause::Cut;
+            else if (rescaled && !S1Drs::keep_history) evaluation.cause = VrResetCause::Scale;
+            else if (flash_jump || verify_reset || lockstep) evaluation.cause = VrResetCause::Effect;
+        }
         last_render_drop = render_drop;
+        if (fsr && !render_drop)
+            fsr_full_epoch = runtime.Epoch();
         for (uint32_t eye = 0; eye < 2; ++eye)
             output[eye] = provider_frame.eyes[eye].output;
         published = true;
-        // FSR 4.1: what its bridge runs (AMD's 4.1, or FSR 3.1.5 in its place and why), in the
-        // log and the play build's diagnostics whenever it changes.
-        if (auto status = runtime.FsrBridgeStatus(); !status.empty() && status != bridge_status) {
-            bridge_status = std::move(status);
-            LOG_INFO(Render_Vulkan, "FSR 4.1 bridge: {}", bridge_status);
-            Common::RenderDiagnostic::Write("FSR 4.1 bridge: " + bridge_status);
-        }
-        if (dlss && !focus) { // focus reads the eyes into its cut-outs: neither count applies
+        if (dlss && !focus && !render_drop) { // cut-outs: neither count applies
             // Bit 46 counters: an input read in place did not move its bytes (colour 16, depth 8
             // per input pixel and eye).
             const uint64_t pixels = uint64_t(size.input_width) * size.input_height;
@@ -436,7 +510,6 @@ VrTemporalScene::Resolve(const std::array<VrTemporalImages::Source, 2> &sources,
                               runtime.VerifyTwinValid(), VrTemporalImages::VerifyKind::Fsr4Post,
                               0, runtime.FsrPairInterleaved());
         }
-        static const bool capture = std::getenv("VR_TEMPORAL_CAPTURE_DIR") != nullptr;
         if (capture) {
             nlohmann::json meta{{"frame",frame},{"reset",reset},{"jitter",jitter},
                 {"recovery_probe",recovery_probe},

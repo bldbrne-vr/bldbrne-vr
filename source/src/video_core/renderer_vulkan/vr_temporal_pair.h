@@ -9,6 +9,7 @@
 #include <array>
 #include <cmath>
 #include "video_core/renderer_vulkan/vr_dlss_focus.h"
+#include "video_core/renderer_vulkan/vr_source_stats.h"
 #include "video_core/renderer_vulkan/vr_dlss_session.h"
 #include "video_core/renderer_vulkan/vr_fsr4_session.h"
 
@@ -17,7 +18,10 @@ namespace Vulkan {
 // sleeps, GPU waits or allocations in the steady-state path. Image ownership is external.
 class VrTemporalPair {
 public:
-    enum class Result { Disabled, Invalid, Unavailable, Pending, Ready, Failed, FocusFailed };
+    // CopyPressure is a transient failure to allocate S1's input copies before evaluation.
+    enum class Result {
+        Disabled, Invalid, Unavailable, Pending, Ready, Failed, FocusFailed, CopyPressure
+    };
     struct Size {
         uint32_t input_width{}, input_height{}, output_width{}, output_height{};
         bool operator==(const Size&) const = default;
@@ -77,6 +81,10 @@ public:
         // FAST bit 45: evaluate both FSR eyes through the bridge's lockstep entry when it has
         // one (identical output, interleaved dispatches). Read every frame; no recreation.
         bool fsr4_pair{};
+        // Dynamic resolution (FSR): the pixels of each eye's inputs, from their corner, that hold
+        // the view; zero: all of them. Each frame tells FSR its own render size, no larger than
+        // the context's. (DLSS: S1Drs::dlss_region.)
+        std::array<std::array<uint32_t, 2>, 2> view{};
         // DlssVerifyTwin: canonical colour/depth of verify_eye and the twin's own motion vectors.
         BbDlssEvaluate verify_inputs{};
         uint32_t verify_eye{};
@@ -108,6 +116,14 @@ public:
             dlss_twin_state = 0;
             dlss_twin_current = false;
             focus = false;
+            focus_percent = 0;
+            // Measure the configured crop once per provider creation. This also
+            // reflects test overrides, without rereading a live setting mid-pair.
+            if (plan.views == 2 && plan.focus[0].On() && plan.focus[1].On() &&
+                plan.eyes[0].input_width) {
+                const auto width = plan.eyes[0].input_width;
+                focus_percent = static_cast<uint8_t>((100ull * plan.focus[0].in_w + width / 2) / width);
+            }
             if (key.provider == VR::Graphics::Upscaler::Off) return Result::Disabled;
             // One view (the DIBR centre): plain DLSS or FSR with FSR's performance options,
             // without DLSS 5's chain or the diagnostic twins (they assume a left/right pair).
@@ -226,6 +242,7 @@ public:
     // The caller publishes output only on Ready. A failure/pending right eye cannot expose
     // an updated left eye alongside stale right-eye history. Reset both on the next attempt.
     Result Evaluate(uint64_t frame_id, VkCommandBuffer command, uint64_t ticket, const Frame& frame) {
+        evaluation = {};
         fsr_pair_used = false;
         dlss_twin_current = false;
         if (key.provider == VR::Graphics::Upscaler::Off) return Result::Disabled;
@@ -233,20 +250,33 @@ public:
         if (!command || ticket <= completed_tick || (seen_frame && frame_id <= last_frame) ||
             !Validate(frame)) { reset = true; return Result::Invalid; }
         const bool restart = reset || !seen_frame || frame_id != last_frame + 1;
+        // Only consumed after a successful stereo Resolve. Include both the
+        // caller's reset and an implicit restart from the provider transaction.
+        const VrTemporalSample sample{
+            focus ? VrUpscaleMode::Foveated : VrUpscaleMode::WholeEye,
+            restart || frame.eyes[0].reset || (key.plan.views == 2 && frame.eyes[1].reset),
+            !seen_frame ? VrResetCause::Provider :
+            frame_id != last_frame + 1 ? VrResetCause::Gap : VrResetCause::Other,
+            focus_percent};
         last_frame = frame_id;
         seen_frame = true;
         reset = true;
+        const auto image = [](const BbDlssImage& i) {
+            return VrFsr4Image{i.image, i.view, i.width, i.height};
+        };
+        const auto input = [&](const BbDlssImage& i, unsigned eye) {
+            const auto& v = frame.view[eye];
+            return v[0] && v[1] ? VrFsr4Image{i.image, i.view, v[0], v[1]} : image(i);
+        };
         if (fsr && frame.fsr4_pair && key.plan.views == 2 && fsr->SupportsPair()) {
             // FAST bit 45: the same two eye frames as the loop below, recorded by the bridge in
             // lockstep; the twin follows the left eye whenever it recorded, as in the loop.
-            const auto image = [](const BbDlssImage& i) {
-                return VrFsr4Image{i.image, i.view, i.width, i.height};
-            };
             std::array<VrFsr4Frame, 2> frames{};
             for (unsigned eye = 0; eye < 2; ++eye) {
                 auto f = frame.eyes[eye];
                 f.reset = f.reset || restart;
-                frames[eye] = VrFsr4Frame{command, image(f.color), image(f.depth), image(f.motion),
+                frames[eye] = VrFsr4Frame{command, input(f.color, eye), input(f.depth, eye),
+                                          input(f.motion, eye),
                                           image(f.output), f.jitter_x, f.jitter_y, f.frame_ms,
                                           frame.near_plane, frame.far_plane, frame.vertical_fov[eye],
                                           uint32_t(f.reset), ticket};
@@ -262,6 +292,7 @@ public:
             if (result != VrFsr4Session::Result::Ready) {
                 failed = true; ready = false; return Result::Failed;
             }
+            evaluation = sample;
             reset = false;
             return Result::Ready;
         }
@@ -293,10 +324,8 @@ public:
                     }
                 }
             } else {
-                const auto image = [](const BbDlssImage& i) {
-                    return VrFsr4Image{i.image, i.view, i.width, i.height};
-                };
-                const VrFsr4Frame fsr_frame{command, image(f.color), image(f.depth), image(f.motion),
+                const VrFsr4Frame fsr_frame{command, input(f.color, eye), input(f.depth, eye),
+                                            input(f.motion, eye),
                                             image(f.output), f.jitter_x, f.jitter_y, f.frame_ms,
                                             frame.near_plane, frame.far_plane, frame.vertical_fov[eye],
                                             uint32_t(f.reset), ticket};
@@ -314,6 +343,7 @@ public:
                 }
             }
         }
+        evaluation = sample;
         reset = false;
         return Result::Ready;
     }
@@ -336,6 +366,7 @@ public:
     bool FocusOn() const { return (dlss || fsr) && focus; }
     void RefreshCompletion(uint64_t completed) { Complete(completed); }
     uint64_t ReuseTicket() const { return fsr ? fsr->ReuseTicket() : 0; }
+    VrTemporalSample Evaluation() const { return evaluation; }
     void ResetHistory() { reset = true; }
     bool Retire(uint64_t completed) {
         configured = false;
@@ -361,6 +392,10 @@ private:
     } key;
     static Key MakeKey(const VR::Graphics::Config& c, const Plan& p) {
         Key next{c.upscaler, VR::Graphics::EffectiveProfile(c), p};
+        // The provider only sees the cut-out's dimensions. Moving it within the same
+        // image resets history in VrTemporalScene::Begin, but needs no new GPU resources.
+        for (auto& r : next.plan.focus)
+            r.in_x = r.in_y = r.out_x = r.out_y = 0;
         if (c.upscaler == VR::Graphics::Upscaler::Dlss && c.dlss5)
             next.neural = VR::Graphics::Pack(c) & ~(VR::Graphics::PackedScaleMask | uint64_t{1023});
         return c.upscaler == VR::Graphics::Upscaler::Off ? Key{} : next;
@@ -386,6 +421,7 @@ private:
         if (frame.direct_inputs && (!dlss || key.neural)) return false;
         for (unsigned eye = 0; eye < key.plan.views; ++eye) {
             const auto& f = frame.eyes[eye];
+            if (frame.view[eye][0] > f.color.width || frame.view[eye][1] > f.color.height) return false;
             // Foveated upscaling: the eye's inputs and output are its rectangle's cut-outs.
             const auto& r = key.plan.focus[eye];
             const Size size = focus ? Size{r.in_w, r.in_h, r.out_w, r.out_h} : key.plan.eyes[eye];
@@ -500,7 +536,9 @@ private:
     uint32_t fsr_post_state{}, fsr_spd_state{}, dlss_twin_state{};
     VrFsr4PairResult fsr_pair{};
     bool fsr_pair_used{};
+    VrTemporalSample evaluation{};
     bool configured{}, ready{}, failed{}, reset{true}, seen_frame{}, dlss_twin_current{};
+    uint8_t focus_percent{};
     bool focus{}; // FocusOn
 };
 } // namespace Vulkan

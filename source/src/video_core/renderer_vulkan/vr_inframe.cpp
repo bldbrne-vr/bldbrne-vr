@@ -1,3 +1,4 @@
+#include "video_core/native_stereo/native_stereo.h"
 #include "video_core/native_stereo/push_state_memo.h"
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
 // SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-GPTL-1.0
@@ -15,18 +16,25 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <string_view>
+
+#include <boost/container/static_vector.hpp>
 
 #include "common/logging/log.h"
+#include "common/scope_exit.h"
 #include "common/thread.h"
 #include "core/vr/bloodborne_assets.h"
+#include "core/vr/inframe_labels.h"
 #include "core/vr/sever_reveal.h"
 #include "core/vr/vr_session.h"
+#include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/host_shaders/vr_inframe_frag.h"
 #include "video_core/host_shaders/vr_inframe_vert.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
+#include "video_core/renderer_vulkan/vr_dibr_upscale.h"
 #include "video_core/renderer_vulkan/vr_inframe.h"
 #include "video_core/renderer_vulkan/vr_overlay_meshes.h"
 #include "video_core/renderer_vulkan/vr_syringe_mesh.h"
@@ -59,16 +67,15 @@ struct DrawConstants {
 };
 static_assert(sizeof(DrawConstants) == 128); // the guaranteed push constant size
 
-constexpr u32 AtlasWidth = 2048;
-constexpr u32 AtlasHeight = 1024;
-constexpr u32 AtlasRow = 64;
+constexpr u32 AtlasWidth = F::LabelCache::Width;
+constexpr u32 AtlasHeight = F::LabelCache::Height;
+constexpr u32 AtlasRow = F::LabelCache::RowHeight;
 constexpr u32 MaxIcons = 16;
 // (kept severed pieces: eight cuts of a piece (a few models: a texture of its own each, the
 // flesh's) and a stump each: bloodborne_sever.cpp MaxPieces, MaxPieceModels; freed as dropped)
 constexpr u32 MaxModels = 96;
 // New models uploaded a frame (a cut brings up to eleven at once: spread over a few frames).
 constexpr u32 MaxModelUploadsPerFrame = 4;
-constexpr u32 MaxUploadsPerFrame = 4;
 // vr_inframe.frag: shade + these flags (the cards' analytic edges).
 constexpr u32 EdgeDisc = 16;
 constexpr u32 EdgeRing = 32;
@@ -369,22 +376,37 @@ O::MeshData BuildMesh(F::MeshId id) {
     return QuadMesh();
 }
 
+// Only VrDibrCaptureAtMarker reads the item mask. Native stereo is fixed at startup
+// and excludes DIBR, even on a frame with no right-eye scene target. Keep the mask
+// for every non-native frame, including transitions into and out of DIBR.
+bool NeedsItemMask() {
+    return !NativeStereo::Enabled();
+}
+
+constexpr vk::Format CoverFormat = vk::Format::eR8Unorm; // the item mask
+u32 ItemColorCount() {
+    return NeedsItemMask() ? 2u : 1u;
+}
+
 struct InFrameShaders {
     std::vector<u32> vertex;
     std::vector<u32> fragment;
 };
 
-const InFrameShaders& ItemShaders() {
-    static const InFrameShaders shaders{
+const std::shared_ptr<const InFrameShaders>& ItemShaders() {
+    static const auto shaders = std::make_shared<const InFrameShaders>(InFrameShaders{
         CompileGlsl(HostShaders::VR_INFRAME_VERT, vk::ShaderStageFlagBits::eVertex),
-        CompileGlsl(HostShaders::VR_INFRAME_FRAG, vk::ShaderStageFlagBits::eFragment)};
+        CompileGlsl(HostShaders::VR_INFRAME_FRAG, vk::ShaderStageFlagBits::eFragment,
+                    NeedsItemMask() ? std::vector<std::string>{}
+                                    : std::vector<std::string>{"VR_NO_ITEM_MASK"})});
     return shaders;
 }
 
-} // Anonymous namespace
-
-VrInFrame::VrInFrame(const Instance& instance_, Scheduler& scheduler_)
-    : instance{instance_}, scheduler{scheduler_}, device{instance_.GetDevice()} {
+struct ItemLayout {
+    vk::UniqueDescriptorSetLayout set;
+    vk::UniquePipelineLayout pipeline;
+};
+ItemLayout CreateItemLayout(vk::Device device) {
     // 0: the item's texture, 1: the scene light probe.
     const std::array<vk::DescriptorSetLayoutBinding, 4> bindings{{
         {
@@ -414,10 +436,8 @@ VrInFrame::VrInFrame(const Instance& instance_, Scheduler& scheduler_)
         .pBindings = bindings.data(),
     });
     if (layout.result != vk::Result::eSuccess) {
-        Fail("descriptor set layout");
-        return;
+        return {};
     }
-    set_layout = std::move(layout.value);
     const vk::PushConstantRange push{
         .stageFlags = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
         .offset = 0,
@@ -425,16 +445,164 @@ VrInFrame::VrInFrame(const Instance& instance_, Scheduler& scheduler_)
     };
     auto pl = device.createPipelineLayoutUnique({
         .setLayoutCount = 1,
-        .pSetLayouts = &set_layout.get(),
+        .pSetLayouts = &layout.value.get(),
         .pushConstantRangeCount = 1,
         .pPushConstantRanges = &push,
     });
     if (pl.result != vk::Result::eSuccess) {
+        return {};
+    }
+    return {std::move(layout.value), std::move(pl.value)};
+}
+
+vk::UniquePipeline CreateItemPipeline(vk::Device device, vk::PipelineCache cache,
+                                      vk::PipelineLayout layout,
+                                      vk::ShaderModule vert, vk::ShaderModule frag,
+                                      vk::Format color_format, vk::Format depth_fmt, bool xray,
+                                      const std::array<float, 2>& depth, bool translucent) {
+    const std::array<vk::SpecializationMapEntry, 2> entries{{
+        {0, 0, sizeof(float)}, {1, 4, sizeof(float)},
+    }};
+    const vk::SpecializationInfo specialization{
+        .mapEntryCount = static_cast<u32>(entries.size()), .pMapEntries = entries.data(),
+        .dataSize = sizeof(depth), .pData = depth.data(),
+    };
+    const std::array<vk::PipelineShaderStageCreateInfo, 2> stages{{
+        {.stage = vk::ShaderStageFlagBits::eVertex, .module = vert, .pName = "main",
+         .pSpecializationInfo = &specialization},
+        {.stage = vk::ShaderStageFlagBits::eFragment, .module = frag, .pName = "main"},
+    }};
+    const vk::VertexInputBindingDescription binding{
+        .binding = 0,
+        .stride = sizeof(O::Vertex),
+        .inputRate = vk::VertexInputRate::eVertex,
+    };
+    const std::array<vk::VertexInputAttributeDescription, 3> attributes{{
+        {.location = 0, .binding = 0, .format = vk::Format::eR32G32B32Sfloat, .offset = 0},
+        {.location = 1, .binding = 0, .format = vk::Format::eR32G32B32Sfloat, .offset = 12},
+        {.location = 2, .binding = 0, .format = vk::Format::eR32G32Sfloat, .offset = 24},
+    }};
+    const vk::PipelineVertexInputStateCreateInfo vertex_input{
+        .vertexBindingDescriptionCount = 1,
+        .pVertexBindingDescriptions = &binding,
+        .vertexAttributeDescriptionCount = static_cast<u32>(attributes.size()),
+        .pVertexAttributeDescriptions = attributes.data(),
+    };
+    const vk::PipelineInputAssemblyStateCreateInfo assembly{
+        .topology = vk::PrimitiveTopology::eTriangleList,
+    };
+    const vk::PipelineViewportStateCreateInfo viewport{.viewportCount = 1, .scissorCount = 1};
+    const vk::PipelineRasterizationStateCreateInfo raster{
+        .polygonMode = vk::PolygonMode::eFill,
+        .cullMode = vk::CullModeFlagBits::eNone,
+        .frontFace = vk::FrontFace::eCounterClockwise,
+        .lineWidth = 1.0f,
+    };
+    const vk::PipelineMultisampleStateCreateInfo multisample{
+        .rasterizationSamples = vk::SampleCountFlagBits::e1,
+    };
+    // Items are depth-tested against the game's scene and write their depth (DIBR shows them at
+    // their own depth); x-ray items pass exactly where the others fail (something of the scene
+    // in front) and leave the depth alone.
+    const vk::PipelineDepthStencilStateCreateInfo depth_state{
+        .depthTestEnable = true,
+        .depthWriteEnable = !xray && !translucent,
+        .depthCompareOp = xray ? vk::CompareOp::eGreater : vk::CompareOp::eLessOrEqual,
+    };
+    const std::array<vk::PipelineColorBlendAttachmentState, 2> blend_attachments{{
+        {
+            .blendEnable = true,
+            .srcColorBlendFactor = vk::BlendFactor::eOne,
+            .dstColorBlendFactor = vk::BlendFactor::eOneMinusSrcAlpha,
+            .colorBlendOp = vk::BlendOp::eAdd,
+            .srcAlphaBlendFactor = vk::BlendFactor::eOne,
+            .dstAlphaBlendFactor = vk::BlendFactor::eOneMinusSrcAlpha,
+            .alphaBlendOp = vk::BlendOp::eAdd,
+            // The game's alpha channel is left alone.
+            .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+                              vk::ColorComponentFlagBits::eB,
+        },
+        {
+            // The coverage: the most any item covered each pixel.
+            .blendEnable = true,
+            .srcColorBlendFactor = vk::BlendFactor::eOne,
+            .dstColorBlendFactor = vk::BlendFactor::eOne,
+            .colorBlendOp = vk::BlendOp::eMax,
+            .srcAlphaBlendFactor = vk::BlendFactor::eOne,
+            .dstAlphaBlendFactor = vk::BlendFactor::eOne,
+            .alphaBlendOp = vk::BlendOp::eMax,
+            .colorWriteMask = vk::ColorComponentFlagBits::eR,
+        },
+    }};
+    const vk::PipelineColorBlendStateCreateInfo blend{
+        .attachmentCount = ItemColorCount(),
+        .pAttachments = blend_attachments.data(),
+    };
+    const std::array<vk::DynamicState, 2> dynamic_states{vk::DynamicState::eViewport,
+                                                         vk::DynamicState::eScissor};
+    const vk::PipelineDynamicStateCreateInfo dynamic{
+        .dynamicStateCount = static_cast<u32>(dynamic_states.size()),
+        .pDynamicStates = dynamic_states.data(),
+    };
+    const std::array<vk::Format, 2> color_formats{color_format, CoverFormat};
+    const vk::PipelineRenderingCreateInfo rendering{
+        .colorAttachmentCount = ItemColorCount(),
+        .pColorAttachmentFormats = color_formats.data(),
+        .depthAttachmentFormat = depth_fmt,
+        .stencilAttachmentFormat = vk::Format::eUndefined,
+    };
+    const vk::GraphicsPipelineCreateInfo ci{
+        .pNext = &rendering,
+        .stageCount = static_cast<u32>(stages.size()),
+        .pStages = stages.data(),
+        .pVertexInputState = &vertex_input,
+        .pInputAssemblyState = &assembly,
+        .pViewportState = &viewport,
+        .pRasterizationState = &raster,
+        .pMultisampleState = &multisample,
+        .pDepthStencilState = &depth_state,
+        .pColorBlendState = &blend,
+        .pDynamicState = &dynamic,
+        .layout = layout,
+    };
+    auto result = device.createGraphicsPipelineUnique(cache, ci);
+    if (result.result != vk::Result::eSuccess) {
+        return {};
+    }
+    return std::move(result.value);
+}
+
+// The shader's specialized depth mapping (A z + B) for a camera's near and far planes: the one
+// pipeline key that follows the camera.
+std::array<float, 2> DepthTerms(const VrInFrame::Camera& camera) {
+    const float n = camera.near_z;
+    const float f = camera.far_z;
+    return {f / (f - n), -n * f / (f - n)};
+}
+
+} // Anonymous namespace
+
+struct VrInFrame::LabelAtlas {
+    VideoCore::UniqueImage image;
+    vk::UniqueImageView view;
+    F::LabelCache cache;
+    bool ready{};
+};
+
+VrInFrame::VrInFrame(const Instance& instance_, Scheduler& scheduler_,
+                     VideoCore::BufferCache& buffer_cache_, const VrInFrame* first_eye)
+    : instance{instance_}, scheduler{scheduler_}, buffer_cache{buffer_cache_},
+      device{instance_.GetDevice()},
+      watch_sheets{first_eye ? first_eye->watch_sheets : std::make_shared<WatchSheets>()},
+      labels{first_eye ? first_eye->labels : std::make_shared<LabelAtlas>()} {
+    auto layout = CreateItemLayout(device);
+    if (!layout.pipeline) {
         Fail("pipeline layout");
         return;
     }
-    pipeline_layout = std::move(pl.value);
-    const auto& shaders = ItemShaders();
+    set_layout = std::move(layout.set);
+    pipeline_layout = std::move(layout.pipeline);
+    const auto& shaders = *ItemShaders();
     if (shaders.vertex.empty() || shaders.fragment.empty()) {
         Fail("shader compilation");
         return;
@@ -501,30 +669,32 @@ VrInFrame::VrInFrame(const Instance& instance_, Scheduler& scheduler_)
         instance.GetPhysicalDevice().getFormatProperties(vk::Format::eBc7SrgbBlock);
     bc7 = (bc7_props.optimalTilingFeatures & vk::FormatFeatureFlagBits::eSampledImage) !=
           vk::FormatFeatureFlags{};
-    // The label atlas.
-    label_atlas = VideoCore::UniqueImage(device, instance.GetAllocator());
-    label_atlas.Create(vk::ImageCreateInfo{
-        .imageType = vk::ImageType::e2D,
-        .format = vk::Format::eR8G8Unorm,
-        .extent = {AtlasWidth, AtlasHeight, 1},
-        .mipLevels = 1,
-        .arrayLayers = 1,
-        .samples = vk::SampleCountFlagBits::e1,
-        .tiling = vk::ImageTiling::eOptimal,
-        .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
-        .initialLayout = vk::ImageLayout::eUndefined,
-    });
-    auto lv = device.createImageViewUnique({
-        .image = label_atlas,
-        .viewType = vk::ImageViewType::e2D,
-        .format = vk::Format::eR8G8Unorm,
-        .subresourceRange = ColorRange,
-    });
-    if (lv.result != vk::Result::eSuccess) {
-        Fail("label atlas view");
-        return;
+    // One RG8 image for the pair. Both draws are recorded on the same scheduler.
+    if (!first_eye) {
+        labels->image = VideoCore::UniqueImage(device, instance.GetAllocator());
+        labels->image.Create(vk::ImageCreateInfo{
+            .imageType = vk::ImageType::e2D,
+            .format = vk::Format::eR8G8Unorm,
+            .extent = {AtlasWidth, AtlasHeight, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = vk::SampleCountFlagBits::e1,
+            .tiling = vk::ImageTiling::eOptimal,
+            .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
+            .initialLayout = vk::ImageLayout::eUndefined,
+        });
+        auto lv = device.createImageViewUnique({
+            .image = labels->image,
+            .viewType = vk::ImageViewType::e2D,
+            .format = vk::Format::eR8G8Unorm,
+            .subresourceRange = ColorRange,
+        });
+        if (lv.result != vk::Result::eSuccess) {
+            Fail("label atlas view");
+            return;
+        }
+        labels->view = std::move(lv.value);
     }
-    label_view = std::move(lv.value);
     if (!BuildMeshes()) {
         return;
     }
@@ -637,9 +807,57 @@ std::shared_future<std::shared_ptr<const MeshLibrary>> MeshLibraryFuture() {
 }
 } // Anonymous namespace
 
-void VrInFrame::Prewarm() {
+void VrInFrame::Prewarm(Instance& instance) {
     (void)MeshLibraryFuture();
-    (void)ItemShaders();
+    const auto& shaders = ItemShaders();
+    if (instance.item_prewarm.valid() || shaders->vertex.empty() || shaders->fragment.empty()) {
+        return;
+    }
+    const vk::Device device = instance.GetDevice();
+    auto [result, cache] = device.createPipelineCacheUnique({});
+    if (result == vk::Result::eSuccess) {
+        instance.item_pipeline_cache = std::move(cache);
+    }
+    // A cold driver build can take seconds. Share the device's internally synchronized
+    // cache with both eyes, but never wait on this worker to draw an item.
+    const auto build = [device, cache_handle = instance.item_pipeline_cache.get(), shaders,
+                        upscale = DibrUpscale::Requested()] {
+        Common::SetCurrentThreadName("VrInFrameShaders");
+        const auto start = NowNs();
+        const auto layout = CreateItemLayout(device);
+        if (!layout.pipeline) {
+            return;
+        }
+        const auto module = [device](const std::vector<u32>& words) {
+            return device.createShaderModuleUnique(vk::ShaderModuleCreateInfo{
+                .codeSize = words.size() * sizeof(u32), .pCode = words.data()});
+        };
+        auto vert = module(shaders->vertex);
+        auto frag = module(shaders->fragment);
+        if (vert.result != vk::Result::eSuccess || frag.result != vk::Result::eSuccess) {
+            return;
+        }
+        u32 count = 0;
+        for (const vk::Format color : {vk::Format::eB8G8R8A8Srgb, vk::Format::eR8G8B8A8Srgb}) {
+            for (const bool translucent : {false, true}) {
+                const auto pipeline = CreateItemPipeline(
+                    device, cache_handle, *layout.pipeline, *vert.value, *frag.value, color,
+                    vk::Format::eD32SfloatS8Uint, false, DepthTerms(Camera{}), translucent);
+                count += static_cast<bool>(pipeline);
+            }
+            if (!upscale) {
+                break;
+            }
+        }
+        LOG_INFO(Render_Vulkan,
+                 "VR inframe: {} item pipelines built at startup ({:.1f} ms, on a worker)", count,
+                 static_cast<double>(NowNs() - start) * 1e-6);
+    };
+    try {
+        instance.item_prewarm = std::async(std::launch::async, build);
+    } catch (const std::exception& e) {
+        LOG_WARNING(Render_Vulkan, "VR inframe: warming on first use ({})", e.what());
+    }
 }
 
 bool VrInFrame::BuildMeshes() {
@@ -756,116 +974,8 @@ vk::Pipeline VrInFrame::TranslucentFor(vk::Format color_format, vk::Format depth
 vk::UniquePipeline VrInFrame::CreatePipeline(vk::Format color_format, vk::Format depth_fmt,
                                              bool xray, const std::array<float, 2>& depth,
                                              bool translucent) const {
-    const std::array<vk::SpecializationMapEntry, 2> entries{{
-        {0, 0, sizeof(float)}, {1, 4, sizeof(float)},
-    }};
-    const vk::SpecializationInfo specialization{
-        .mapEntryCount = static_cast<u32>(entries.size()), .pMapEntries = entries.data(),
-        .dataSize = sizeof(depth), .pData = depth.data(),
-    };
-    const std::array<vk::PipelineShaderStageCreateInfo, 2> stages{{
-        {.stage = vk::ShaderStageFlagBits::eVertex, .module = vert, .pName = "main",
-         .pSpecializationInfo = &specialization},
-        {.stage = vk::ShaderStageFlagBits::eFragment, .module = frag, .pName = "main"},
-    }};
-    const vk::VertexInputBindingDescription binding{
-        .binding = 0,
-        .stride = sizeof(O::Vertex),
-        .inputRate = vk::VertexInputRate::eVertex,
-    };
-    const std::array<vk::VertexInputAttributeDescription, 3> attributes{{
-        {.location = 0, .binding = 0, .format = vk::Format::eR32G32B32Sfloat, .offset = 0},
-        {.location = 1, .binding = 0, .format = vk::Format::eR32G32B32Sfloat, .offset = 12},
-        {.location = 2, .binding = 0, .format = vk::Format::eR32G32Sfloat, .offset = 24},
-    }};
-    const vk::PipelineVertexInputStateCreateInfo vertex_input{
-        .vertexBindingDescriptionCount = 1,
-        .pVertexBindingDescriptions = &binding,
-        .vertexAttributeDescriptionCount = static_cast<u32>(attributes.size()),
-        .pVertexAttributeDescriptions = attributes.data(),
-    };
-    const vk::PipelineInputAssemblyStateCreateInfo assembly{
-        .topology = vk::PrimitiveTopology::eTriangleList,
-    };
-    const vk::PipelineViewportStateCreateInfo viewport{.viewportCount = 1, .scissorCount = 1};
-    const vk::PipelineRasterizationStateCreateInfo raster{
-        .polygonMode = vk::PolygonMode::eFill,
-        .cullMode = vk::CullModeFlagBits::eNone,
-        .frontFace = vk::FrontFace::eCounterClockwise,
-        .lineWidth = 1.0f,
-    };
-    const vk::PipelineMultisampleStateCreateInfo multisample{
-        .rasterizationSamples = vk::SampleCountFlagBits::e1,
-    };
-    // Items are depth-tested against the game's scene and write their depth (DIBR shows them at
-    // their own depth); x-ray items pass exactly where the others fail (something of the scene
-    // in front) and leave the depth alone.
-    const vk::PipelineDepthStencilStateCreateInfo depth_state{
-        .depthTestEnable = true,
-        .depthWriteEnable = !xray && !translucent,
-        .depthCompareOp = xray ? vk::CompareOp::eGreater : vk::CompareOp::eLessOrEqual,
-    };
-    const std::array<vk::PipelineColorBlendAttachmentState, 2> blend_attachments{{
-        {
-            .blendEnable = true,
-            .srcColorBlendFactor = vk::BlendFactor::eOne,
-            .dstColorBlendFactor = vk::BlendFactor::eOneMinusSrcAlpha,
-            .colorBlendOp = vk::BlendOp::eAdd,
-            .srcAlphaBlendFactor = vk::BlendFactor::eOne,
-            .dstAlphaBlendFactor = vk::BlendFactor::eOneMinusSrcAlpha,
-            .alphaBlendOp = vk::BlendOp::eAdd,
-            // The game's alpha channel is left alone.
-            .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
-                              vk::ColorComponentFlagBits::eB,
-        },
-        {
-            // The coverage: the most any item covered each pixel.
-            .blendEnable = true,
-            .srcColorBlendFactor = vk::BlendFactor::eOne,
-            .dstColorBlendFactor = vk::BlendFactor::eOne,
-            .colorBlendOp = vk::BlendOp::eMax,
-            .srcAlphaBlendFactor = vk::BlendFactor::eOne,
-            .dstAlphaBlendFactor = vk::BlendFactor::eOne,
-            .alphaBlendOp = vk::BlendOp::eMax,
-            .colorWriteMask = vk::ColorComponentFlagBits::eR,
-        },
-    }};
-    const vk::PipelineColorBlendStateCreateInfo blend{
-        .attachmentCount = static_cast<u32>(blend_attachments.size()),
-        .pAttachments = blend_attachments.data(),
-    };
-    const std::array<vk::DynamicState, 2> dynamic_states{vk::DynamicState::eViewport,
-                                                         vk::DynamicState::eScissor};
-    const vk::PipelineDynamicStateCreateInfo dynamic{
-        .dynamicStateCount = static_cast<u32>(dynamic_states.size()),
-        .pDynamicStates = dynamic_states.data(),
-    };
-    const std::array<vk::Format, 2> color_formats{color_format, CoverFormat};
-    const vk::PipelineRenderingCreateInfo rendering{
-        .colorAttachmentCount = static_cast<u32>(color_formats.size()),
-        .pColorAttachmentFormats = color_formats.data(),
-        .depthAttachmentFormat = depth_fmt,
-        .stencilAttachmentFormat = vk::Format::eUndefined,
-    };
-    const vk::GraphicsPipelineCreateInfo ci{
-        .pNext = &rendering,
-        .stageCount = static_cast<u32>(stages.size()),
-        .pStages = stages.data(),
-        .pVertexInputState = &vertex_input,
-        .pInputAssemblyState = &assembly,
-        .pViewportState = &viewport,
-        .pRasterizationState = &raster,
-        .pMultisampleState = &multisample,
-        .pDepthStencilState = &depth_state,
-        .pColorBlendState = &blend,
-        .pDynamicState = &dynamic,
-        .layout = *pipeline_layout,
-    };
-    auto result = device.createGraphicsPipelineUnique({}, ci);
-    if (result.result != vk::Result::eSuccess) {
-        return {};
-    }
-    return std::move(result.value);
+    return CreateItemPipeline(device, instance.item_pipeline_cache.get(), *pipeline_layout,
+                              vert, frag, color_format, depth_fmt, xray, depth, translucent);
 }
 
 bool VrInFrame::PrepareProbe(vk::Format src_format, vk::Extent2D extent) {
@@ -912,9 +1022,46 @@ bool VrInFrame::PrepareProbe(vk::Format src_format, vk::Extent2D extent) {
     return true;
 }
 
+std::array<float, 4> VrInFrame::Camera::Projection() const {
+    const float tan_half = std::tan(0.5f * vfov);
+    const float p11 = tan_half > 1e-4f ? 1.0f / tan_half : 1.0f;
+    return {p11 / std::max(aspect, 1e-3f) * clip[0], p11 * clip[1], clip[2], clip[3]};
+}
+
+#ifdef BBVR_RENDER_STUDY
+std::optional<WatchProbe::StereoCrop> VrInFrame::WatchArea(
+    const std::array<ProbeSource, 2>& sources, const F::RenderList& list,
+    const std::array<WatchProbe::Eye, 2>& eyes, float near_z, vk::Format format,
+    vk::Extent2D extent) {
+    static_assert(ProbeLevels == 6);
+    if (!list.count || !list.items[0].watch_part) return {};
+    const GpuModel* model = nullptr;
+    for (const auto& source : sources) {
+        const auto* r = source.renderer;
+        // An uncropped tail reads the entire preceding level. Initialize both images fully on
+        // first use and after any recreation, even if the watch is tiny.
+        if (!r || r->failed || !r->probe_valid || r->probe_format != format ||
+            r->probe_extent != vk::Extent2D{extent.width / 2, extent.height / 2}) {
+            return {};
+        }
+        const auto it = r->models.find(static_cast<s32>(list.items[0].tex_key));
+        if (it == r->models.end() || it->second.animation.buffer) return {};
+        if (model && (model->bounds.lo != it->second.bounds.lo ||
+                      model->bounds.hi != it->second.bounds.hi)) return {};
+        model = &it->second;
+    }
+    const auto& cache = sources[0].renderer->labels->cache;
+    return WatchProbe::Plan(list, model->bounds, eyes, near_z, extent.width, extent.height,
+                            [&](const auto& label) { return cache.StableAspect(label); });
+}
+#endif
+
 void VrInFrame::ProbeScenes(const RecorderProxy& cmdbuf, std::span<const ProbeSource> eyes,
                             vk::Image src, vk::Format src_format, vk::Extent2D extent,
-                            vk::Offset2D inset) {
+                            vk::Offset2D inset, const WatchProbe::StereoCrop* crop) {
+#ifndef BBVR_RENDER_STUDY
+    crop = nullptr; // compile out partial blits in ordinary builds
+#endif
     std::array<VrInFrame*, 2> probes{};
     std::array<u32, 2> layers{};
     u32 count = 0;
@@ -928,6 +1075,7 @@ void VrInFrame::ProbeScenes(const RecorderProxy& cmdbuf, std::span<const ProbeSo
     if (count == 0) {
         return;
     }
+    if (crop && (count != 2 || inset.x || inset.y)) crop = nullptr;
     // One barrier call for every eye's probe (the same step of each chain).
     std::array<vk::ImageMemoryBarrier2, 2> barriers{};
     const auto barrier = [&](const vk::ImageMemoryBarrier2& step, u32 level, u32 levels) {
@@ -941,13 +1089,19 @@ void VrInFrame::ProbeScenes(const RecorderProxy& cmdbuf, std::span<const ProbeSo
             .pImageMemoryBarriers = barriers.data(),
         });
     };
-    // Every level to TransferDst (the last frame's reads are done before: an execution dependency).
+    // Partial writes preserve the initialized outskirts read by the full tail.
+    // Full rebuilds can discard the previous contents as usual.
+    using Stage = vk::PipelineStageFlagBits2;
+    using Access = vk::AccessFlagBits2;
     barrier(vk::ImageMemoryBarrier2{
-                .srcStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
-                .srcAccessMask = vk::AccessFlagBits2::eNone,
-                .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
-                .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
-                .oldLayout = vk::ImageLayout::eUndefined,
+                .srcStageMask = crop ? Stage::eFragmentShader | Stage::eTransfer
+                                     : Stage::eFragmentShader,
+                .srcAccessMask = crop ? Access::eTransferWrite : Access::eNone,
+                .dstStageMask = Stage::eTransfer,
+                .dstAccessMask = crop ? Access::eTransferRead | Access::eTransferWrite
+                                      : Access::eTransferWrite,
+                .oldLayout = crop ? vk::ImageLayout::eShaderReadOnlyOptimal
+                                  : vk::ImageLayout::eUndefined,
                 .newLayout = vk::ImageLayout::eTransferDstOptimal,
             },
             0, ProbeLevels);
@@ -961,14 +1115,19 @@ void VrInFrame::ProbeScenes(const RecorderProxy& cmdbuf, std::span<const ProbeSo
         const s32 nw = std::max(w / 2, 1), nh = std::max(h / 2, 1);
         const s32 x0 = level == 0 ? ix : 0, y0 = level == 0 ? iy : 0;
         for (u32 i = 0; i < count; ++i) {
+            std::array<vk::Offset3D, 2> from{{{x0, y0, 0}, {w - x0, h - y0, 1}}};
+            std::array<vk::Offset3D, 2> to{{{0, 0, 0}, {nw, nh, 1}}};
+            if (crop && level < crop->levels) {
+                const auto r = crop->eyes[i].AtLevel(level);
+                from = {{{2 * r.x0, 2 * r.y0, 0}, {2 * r.x1, 2 * r.y1, 1}}};
+                to = {{{r.x0, r.y0, 0}, {r.x1, r.y1, 1}}};
+            }
             const vk::ImageBlit blit{
                 .srcSubresource = {vk::ImageAspectFlagBits::eColor, level == 0 ? 0u : level - 1,
                                    level == 0 ? layers[i] : 0u, 1},
-                .srcOffsets = std::array<vk::Offset3D, 2>{vk::Offset3D{x0, y0, 0},
-                                                          vk::Offset3D{w - x0, h - y0, 1}},
+                .srcOffsets = from,
                 .dstSubresource = {vk::ImageAspectFlagBits::eColor, level, 0, 1},
-                .dstOffsets =
-                    std::array<vk::Offset3D, 2>{vk::Offset3D{0, 0, 0}, vk::Offset3D{nw, nh, 1}},
+                .dstOffsets = to,
             };
             const vk::Image probe = probes[i]->probe;
             cmdbuf.blitImage(level == 0 ? src : probe, vk::ImageLayout::eTransferSrcOptimal, probe,
@@ -1000,14 +1159,6 @@ void VrInFrame::ProbeScenes(const RecorderProxy& cmdbuf, std::span<const ProbeSo
     for (u32 i = 0; i < count; ++i) {
         probes[i]->probe_valid = true;
     }
-}
-
-// The shader's specialized depth mapping (A z + B) for a camera's near and far planes: the one
-// pipeline key that follows the camera.
-static std::array<float, 2> DepthTerms(const VrInFrame::Camera& camera) {
-    const float n = camera.near_z;
-    const float f = camera.far_z;
-    return {f / (f - n), -n * f / (f - n)};
 }
 
 void VrInFrame::Warm(vk::Format color_format, vk::Format depth_fmt, float near_z, float far_z) {
@@ -1094,6 +1245,9 @@ bool VrInFrame::EnsureDepth(const Target& t) {
 }
 
 bool VrInFrame::EnsureCover(vk::Extent2D extent) {
+    if (!NeedsItemMask()) {
+        return true;
+    }
     if (cover && cover_extent == extent) {
         return true;
     }
@@ -1131,14 +1285,28 @@ bool VrInFrame::EnsureCover(vk::Extent2D extent) {
     return true;
 }
 
-bool VrInFrame::Upload(const RecorderProxy& cmdbuf, vk::Image image, const void* data, size_t size,
-                       const vk::BufferImageCopy& region, bool first_use) {
+template <class Write>
+bool VrInFrame::Upload(const RecorderProxy& cmdbuf, vk::Image image, size_t size,
+                       vk::BufferImageCopy region, bool first_use, Write write) {
+    // Only the RG8 label atlas. Keep BC7 icons on their dedicated, block-aligned upload path.
+    const auto slice = first_use ? std::nullopt : buffer_cache.TryAppendTransfer(size);
+    SCOPE_EXIT {
+        if (slice) slice->Retire();
+    };
     Buffer staging{};
-    if (!CreateBuffer(staging, size, vk::BufferUsageFlagBits::eTransferSrc)) {
-        return false;
+    if (slice) {
+        // As in BufferCache::WriteDataBuffer, this is a fresh, CPU-written range.
+        // Flush before submission. No prior GPU writer or whole-block barrier.
+        write(slice->data);
+        slice->Flush();
+        region.bufferOffset += slice->offset;
+    } else {
+        if (!CreateBuffer(staging, size, vk::BufferUsageFlagBits::eTransferSrc)) {
+            return false;
+        }
+        write(static_cast<u8*>(staging.mapped));
+        vmaFlushAllocation(instance.GetAllocator(), staging.allocation, 0, VK_WHOLE_SIZE);
     }
-    std::memcpy(staging.mapped, data, size);
-    vmaFlushAllocation(instance.GetAllocator(), staging.allocation, 0, VK_WHOLE_SIZE);
     const vk::ImageMemoryBarrier2 to_dst{
         .srcStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
         .srcAccessMask = vk::AccessFlagBits2::eNone,
@@ -1154,7 +1322,8 @@ bool VrInFrame::Upload(const RecorderProxy& cmdbuf, vk::Image image, const void*
         .imageMemoryBarrierCount = 1,
         .pImageMemoryBarriers = &to_dst,
     });
-    cmdbuf.copyBufferToImage(staging.buffer, image, vk::ImageLayout::eTransferDstOptimal, region);
+    cmdbuf.copyBufferToImage(slice ? slice->buffer->Handle() : staging.buffer, image,
+                             vk::ImageLayout::eTransferDstOptimal, region);
     const vk::ImageMemoryBarrier2 to_read{
         .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
         .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
@@ -1169,7 +1338,9 @@ bool VrInFrame::Upload(const RecorderProxy& cmdbuf, vk::Image image, const void*
         .imageMemoryBarrierCount = 1,
         .pImageMemoryBarriers = &to_read,
     });
-    DestroyBufferLater(staging);
+    if (!slice) {
+        DestroyBufferLater(staging);
+    }
     ++stats_uploads;
     return true;
 }
@@ -1231,7 +1402,9 @@ vk::ImageView VrInFrame::IconView(const RecorderProxy& cmdbuf, u32 icon_id) {
         .imageOffset = {0, 0, 0},
         .imageExtent = {icon->width, icon->height, 1},
     };
-    if (!Upload(cmdbuf, t.image, icon->bc7.data(), icon->bc7.size(), region, true)) {
+    if (!Upload(cmdbuf, t.image, icon->bc7.size(), region, true, [&](u8* dst) {
+            std::memcpy(dst, icon->bc7.data(), icon->bc7.size());
+        })) {
         return {};
     }
     t.last_used = frame;
@@ -1261,6 +1434,17 @@ vk::ImageView VrInFrame::SharedMap(const RecorderProxy& cmdbuf,
         ++it->second.users;
         return *it->second.view;
     }
+    SharedImage s;
+    if (!UploadMap(cmdbuf, t, srgb, t.Bytes(), s)) {
+        return {};
+    }
+    s.users = 1;
+    return *shared_images.emplace(t.share_key, std::move(s)).first->second.view;
+}
+
+// Copy the bytes directly to staging. Embedded sheets do not need a temporary vector.
+bool VrInFrame::UploadMap(const RecorderProxy& cmdbuf, const VR::Assets::ModelTexture& t,
+                          bool srgb, std::span<const u8> bytes, SharedImage& s) {
     using TF = VR::Assets::ModelTexture::Format;
     const vk::Format format =
         t.format == TF::Bc1   ? srgb ? vk::Format::eBc1RgbaSrgbBlock : vk::Format::eBc1RgbaUnormBlock
@@ -1271,9 +1455,8 @@ vk::ImageView VrInFrame::SharedMap(const RecorderProxy& cmdbuf,
     if (format == vk::Format::eUndefined ||
         !(instance.GetPhysicalDevice().getFormatProperties(format).optimalTilingFeatures &
           vk::FormatFeatureFlagBits::eSampledImage)) {
-        return {};
+        return false;
     }
-    SharedImage s;
     s.image = VideoCore::UniqueImage(device, instance.GetAllocator());
     if (!s.image.TryCreate(vk::ImageCreateInfo{
             .imageType = vk::ImageType::e2D,
@@ -1286,7 +1469,7 @@ vk::ImageView VrInFrame::SharedMap(const RecorderProxy& cmdbuf,
             .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
             .initialLayout = vk::ImageLayout::eUndefined,
         })) {
-        return {};
+        return false;
     }
     const vk::ImageSubresourceRange all{vk::ImageAspectFlagBits::eColor, 0, t.levels, 0, 1};
     auto view = device.createImageViewUnique({
@@ -1296,17 +1479,15 @@ vk::ImageView VrInFrame::SharedMap(const RecorderProxy& cmdbuf,
         .subresourceRange = all,
     });
     Buffer staging{};
-    const std::vector<u8>& bytes = t.Bytes();
     if (view.result != vk::Result::eSuccess ||
         !CreateBuffer(staging, bytes.size(), vk::BufferUsageFlagBits::eTransferSrc)) {
-        s.image.Destroy();
-        return {};
+        return false;
     }
     s.view = std::move(view.value);
-    s.users = 1;
     std::memcpy(staging.mapped, bytes.data(), bytes.size());
     vmaFlushAllocation(instance.GetAllocator(), staging.allocation, 0, VK_WHOLE_SIZE);
     std::vector<vk::BufferImageCopy> regions;
+    regions.reserve(t.levels);
     for (u32 level = 0; level < t.levels; ++level) {
         regions.push_back({
             .bufferOffset = t.level_offset[level],
@@ -1340,7 +1521,53 @@ vk::ImageView VrInFrame::SharedMap(const RecorderProxy& cmdbuf,
     cmdbuf.pipelineBarrier2(
         vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_read});
     DestroyBufferLater(staging);
-    return *shared_images.emplace(t.share_key, std::move(s)).first->second.view;
+    return true;
+}
+
+// The watches' one sheet: colour with the metal in alpha, and its relief and roughness at half size.
+bool VrInFrame::UploadWatch(const RecorderProxy& cmdbuf) {
+    if (!bc7 || F::watch_unavailable.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    const auto fs = cmrc::res::get_filesystem();
+    const auto sheet = [&](SharedImage& target, const char* path, u32 size, u32 levels,
+                           bool srgb) {
+        if (target.view) {
+            return *target.view;
+        }
+        if (!fs.is_file(path)) {
+            return vk::ImageView{};
+        }
+        const auto file = fs.open(path);
+        VR::Assets::ModelTexture t;
+        t.format = VR::Assets::ModelTexture::Format::Bc7;
+        t.level_offset.reserve(levels);
+        t.width = t.height = size;
+        t.levels = levels;
+        u32 bytes = 0;
+        for (u32 level = 0; level < levels; ++level) {
+            t.level_offset.push_back(bytes);
+            const u32 blocks = (size >> level) / 4;
+            bytes += blocks * blocks * 16;
+        }
+        if (file.size() != bytes) {
+            return vk::ImageView{};
+        }
+        SharedImage image;
+        const std::span blocks{reinterpret_cast<const u8*>(file.begin()), file.size()};
+        if (!UploadMap(cmdbuf, t, srgb, blocks, image)) {
+            return vk::ImageView{};
+        }
+        target = std::move(image);
+        return *target.view;
+    };
+    watch_view = sheet(watch_sheets->color, "src/resources/vr/watch_color.bc7", 2048, 6, true);
+    if (!watch_view) {
+        return false;
+    }
+    watch_surface_view =
+        sheet(watch_sheets->surface, "src/resources/vr/watch_surface.bc7", 1024, 5, false);
+    return static_cast<bool>(watch_surface_view);
 }
 
 void VrInFrame::MakePlain(const RecorderProxy& cmdbuf) {
@@ -1485,12 +1712,21 @@ const VrInFrame::GpuModel* VrInFrame::ModelOf(const RecorderProxy& cmdbuf, s32 m
     }
     ++model_uploads; // a full/pinned cache must not spend the budget without an upload
     GpuModel g;
+#ifdef BBVR_RENDER_STUDY
+    if (model->packed_indices) {
+        std::copy_n(model->min, 3, g.bounds.lo.begin());
+        std::copy_n(model->max, 3, g.bounds.hi.begin());
+    }
+#endif
     g.reveal_token = reveal_token;
     g.single_surface = model->single_surface;
     g.animation_bones = model->animation_bones;
     const size_t vbytes = model->vertices.size() * sizeof(VR::Assets::ModelVertex);
-    const bool compact_indices = !model->animation.empty() && model->vertices.size() <= 65536;
-    const size_t ibytes = model->indices.size() * (compact_indices ? sizeof(u16) : sizeof(u32));
+    const auto* packed = model->packed_indices.get();
+    const auto index_count = packed ? packed->size() : model->indices.size();
+    const bool compact_indices =
+        packed || (!model->animation.empty() && model->vertices.size() <= 65536);
+    const size_t ibytes = index_count * (compact_indices ? sizeof(u16) : sizeof(u32));
     static_assert(sizeof(VR::Assets::ModelVertex) == sizeof(O::Vertex));
     if (!CreateBuffer(g.vertices, vbytes, vk::BufferUsageFlagBits::eVertexBuffer) ||
         !CreateBuffer(g.indices, ibytes, vk::BufferUsageFlagBits::eIndexBuffer)) {
@@ -1502,6 +1738,10 @@ const VrInFrame::GpuModel* VrInFrame::ModelOf(const RecorderProxy& cmdbuf, s32 m
     std::memcpy(g.vertices.mapped, model->vertices.data(), vbytes);
     if (compact_indices) {
         g.index_type = vk::IndexType::eUint16;
+    }
+    if (packed) {
+        std::memcpy(g.indices.mapped, packed->data(), ibytes);
+    } else if (compact_indices) {
         auto* dst = static_cast<u16*>(g.indices.mapped);
         for (size_t i = 0; i < model->indices.size(); ++i)
             dst[i] = static_cast<u16>(model->indices[i]);
@@ -1510,7 +1750,7 @@ const VrInFrame::GpuModel* VrInFrame::ModelOf(const RecorderProxy& cmdbuf, s32 m
     }
     vmaFlushAllocation(instance.GetAllocator(), g.vertices.allocation, 0, VK_WHOLE_SIZE);
     vmaFlushAllocation(instance.GetAllocator(), g.indices.allocation, 0, VK_WHOLE_SIZE);
-    g.index_count = static_cast<u32>(model->indices.size());
+    g.index_count = static_cast<u32>(index_count);
     g.vertex_count = static_cast<u32>(model->vertices.size());
     // The diffuse texture with the game's mip chain (a shared one: already up, its user).
     const auto& t = model->diffuse;
@@ -1731,69 +1971,6 @@ const VrInFrame::GpuModel* VrInFrame::ModelOf(const RecorderProxy& cmdbuf, s32 m
     return &models.emplace(model_id, std::move(g)).first->second;
 }
 
-int VrInFrame::LabelRowOf(const RecorderProxy& cmdbuf, const F::Label& label) {
-    const std::string text{label.utf8.data()};
-    if (text.empty()) {
-        return -1;
-    }
-    for (u32 i = 0; i < label_rows.size(); ++i) {
-        if (label_rows[i].valid && label_rows[i].text == text) {
-            label_rows[i].last_used = frame;
-            return static_cast<int>(i);
-        }
-    }
-    static thread_local u32 uploads_frame_count = 0;
-    static thread_local u64 uploads_frame = 0;
-    if (uploads_frame != frame) {
-        uploads_frame = frame;
-        uploads_frame_count = 0;
-    }
-    if (uploads_frame_count >= MaxUploadsPerFrame) {
-        return -1;
-    }
-    VR::Assets::LabelBitmap bitmap{};
-    if (!VR::Assets::RasterizeLabel(text.c_str(), label.px, bitmap)) {
-        return -1;
-    }
-    bitmap.width = std::min(bitmap.width, AtlasWidth);
-    bitmap.height = std::min(bitmap.height, AtlasRow);
-    u32 row = 0;
-    for (u32 i = 1; i < label_rows.size(); ++i) {
-        if (!label_rows[i].valid ||
-            (label_rows[row].valid && label_rows[i].last_used < label_rows[row].last_used)) {
-            row = i;
-        }
-        if (!label_rows[row].valid) {
-            break;
-        }
-    }
-    if (label_rows[row].valid && label_rows[row].last_used == frame) {
-        return -1; // every row is in use this frame
-    }
-    // The whole row (cleared to 0 beyond the text) so a shorter label leaves no stale texels.
-    std::vector<u8> pixels(static_cast<size_t>(AtlasWidth) * AtlasRow * 2, 0);
-    const u32 src_width = static_cast<u32>(bitmap.rg.size() / 2 / std::max(bitmap.height, 1u));
-    for (u32 y = 0; y < bitmap.height; ++y) {
-        std::memcpy(pixels.data() + static_cast<size_t>(y) * AtlasWidth * 2,
-                    bitmap.rg.data() + static_cast<size_t>(y) * src_width * 2,
-                    static_cast<size_t>(bitmap.width) * 2);
-    }
-    const vk::BufferImageCopy region{
-        .bufferOffset = 0,
-        .bufferRowLength = AtlasWidth,
-        .bufferImageHeight = AtlasRow,
-        .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-        .imageOffset = {0, static_cast<s32>(row * AtlasRow), 0},
-        .imageExtent = {AtlasWidth, AtlasRow, 1},
-    };
-    if (!Upload(cmdbuf, label_atlas, pixels.data(), pixels.size(), region, false)) {
-        return -1;
-    }
-    ++uploads_frame_count;
-    label_rows[row] = {text, bitmap.width, bitmap.height, frame, true};
-    return static_cast<int>(row);
-}
-
 void VrInFrame::CollectTimes() {
     if (!query_pool) {
         return;
@@ -1820,6 +1997,9 @@ void VrInFrame::CollectTimes() {
 bool VrInFrame::Record(const RecorderProxy& cmdbuf, const Target& t, const Camera& camera,
                        const F::RenderList& list) {
     ++frame;
+    if (t.depth_layer == 0) {
+        labels->cache.BeginFrame(VR::Assets::GetLabelFontState); // once per pair or mono frame
+    }
     model_uploads = 0;
     // (Dropped pieces are swept at the frame's end, never here: a piece retired between the two
     // eyes' draws would go from one eye a frame before the other.)
@@ -1861,6 +2041,9 @@ void VrInFrame::SweepDropped() {
 
 bool VrInFrame::RecordList(const RecorderProxy& cmdbuf, const Target& t, const Camera& camera,
                            const F::RenderList& list) {
+    if (list.count > list.items.size()) {
+        return false;
+    }
     const s64 start = NowNs();
     const auto depth_terms = DepthTerms(camera);
     const vk::Pipeline pipeline = PipelineFor(t.color_format, t.depth_format, false, depth_terms);
@@ -1878,7 +2061,7 @@ bool VrInFrame::RecordList(const RecorderProxy& cmdbuf, const Target& t, const C
     // Asked every frame (built on a worker the first time): ready before a flash needs it.
     const vk::Pipeline translucent_pipeline =
         TranslucentFor(t.color_format, t.depth_format, depth_terms);
-    if (!label_atlas_ready) {
+    if (!labels->ready) {
         // Undefined -> cleared -> sampled, once.
         const vk::ImageMemoryBarrier2 to_dst{
             .srcStageMask = vk::PipelineStageFlagBits2::eNone,
@@ -1886,14 +2069,14 @@ bool VrInFrame::RecordList(const RecorderProxy& cmdbuf, const Target& t, const C
             .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
             .oldLayout = vk::ImageLayout::eUndefined,
             .newLayout = vk::ImageLayout::eTransferDstOptimal,
-            .image = label_atlas,
+            .image = labels->image,
             .subresourceRange = ColorRange,
         };
         cmdbuf.pipelineBarrier2(vk::DependencyInfo{
             .imageMemoryBarrierCount = 1,
             .pImageMemoryBarriers = &to_dst,
         });
-        cmdbuf.clearColorImage(label_atlas, vk::ImageLayout::eTransferDstOptimal,
+        cmdbuf.clearColorImage(labels->image, vk::ImageLayout::eTransferDstOptimal,
                                vk::ClearColorValue{std::array<float, 4>{0.0f, 0.0f, 0.0f, 0.0f}},
                                ColorRange);
         const vk::ImageMemoryBarrier2 to_read{
@@ -1903,14 +2086,14 @@ bool VrInFrame::RecordList(const RecorderProxy& cmdbuf, const Target& t, const C
             .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead,
             .oldLayout = vk::ImageLayout::eTransferDstOptimal,
             .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-            .image = label_atlas,
+            .image = labels->image,
             .subresourceRange = ColorRange,
         };
         cmdbuf.pipelineBarrier2(vk::DependencyInfo{
             .imageMemoryBarrierCount = 1,
             .pImageMemoryBarriers = &to_read,
         });
-        label_atlas_ready = true;
+        labels->ready = true;
     }
     if (!white_ready) {
         // Undefined -> white -> sampled, once (an untextured model samples it).
@@ -1955,25 +2138,35 @@ bool VrInFrame::RecordList(const RecorderProxy& cmdbuf, const Target& t, const C
         const GpuModel* model{nullptr}; // MeshId::Model: its own buffers
         bool skip{false};
     };
-    std::array<Prepared, F::MaxRenderItems> prepared{};
-    std::array<int, F::MaxLabels> label_row{};
-    label_row.fill(-2);
-    const auto row_of = [&](int label) {
-        if (label < 0 || label >= static_cast<int>(list.label_count)) {
-            return -1;
-        }
-        if (label_row[static_cast<size_t>(label)] == -2) {
-            label_row[static_cast<size_t>(label)] =
-                LabelRowOf(cmdbuf, list.labels[static_cast<size_t>(label)]);
-        }
-        return label_row[static_cast<size_t>(label)];
+    // Keep storage inline and addresses stable through both passes. Initialize
+    // only live entries per eye (usually three for the watch alone).
+    boost::container::static_vector<Prepared, F::MaxRenderItems> prepared(list.count);
+    auto& label_cache = labels->cache;
+    const auto upload_label = [&](u32 row, const F::LabelCache::Row& old,
+                                  const VR::Assets::LabelBitmap& bitmap, u32 width, u32 height) {
+        // The atlas starts clear. Cover both labels so even wide filter footprints see
+        // zeros beyond the new text. A counter usually fits directly, with no repack.
+        const u32 copy_width = std::max(width, old.width);
+        const u32 copy_height = std::max(height, old.height);
+        const size_t bytes = static_cast<size_t>(copy_width) * copy_height * 2;
+        const vk::BufferImageCopy region{
+            .bufferOffset = 0,
+            .bufferRowLength = copy_width,
+            .bufferImageHeight = copy_height,
+            .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+            .imageOffset = {0, static_cast<s32>(row * AtlasRow), 0},
+            .imageExtent = {copy_width, copy_height, 1},
+        };
+        return Upload(cmdbuf, labels->image, bytes, region, false, [&](u8* dst) {
+            F::LabelCache::WriteRow(dst, copy_width, copy_height, bitmap);
+        });
     };
-    const float tan_half = std::tan(0.5f * camera.vfov);
-    const float p11 = tan_half > 1e-4f ? 1.0f / tan_half : 1.0f;
+    const auto row_of = [&](int label) {
+        return label_cache.Resolve(list, label, VR::Assets::RasterizeLabel, upload_label);
+    };
     // The eye's projection, pushed (the shader's proj): the game's P00 / P11 times the eye's
     // clip scale, and the clip offset. The depth mapping is the pipeline's (DepthTerms).
-    const std::array<float, 4> proj{p11 / std::max(camera.aspect, 1e-3f) * camera.clip[0],
-                                    p11 * camera.clip[1], camera.clip[2], camera.clip[3]};
+    const auto proj = camera.Projection();
     const float exposure = list.exposure;
     u32 drawn = 0;
     u32 optical_hidden = 0;
@@ -1991,7 +2184,17 @@ bool VrInFrame::RecordList(const RecorderProxy& cmdbuf, const Target& t, const C
         if (item.mesh == F::MeshId::Model && item.group == 0 &&
             !(item.hide_from_monocular_eye &&
               camera.monocular_eye == static_cast<s32>(t.depth_layer))) {
-            prepared[i].model = ModelOf(cmdbuf, static_cast<s32>(item.tex_key));
+            if (!item.watch_lid) {
+                prepared[i].model = ModelOf(cmdbuf, static_cast<s32>(item.tex_key));
+            } else if (item.watch_lid < 0 && i + 1 < list.count) {
+                // Both parts share a single lookup. On a miss or a broken pair leave
+                // both unprepared, so the counters are skipped along with the case.
+                const auto* model = ModelOf(cmdbuf, static_cast<s32>(item.tex_key));
+                if (model && F::ValidWatchSplit(item, list.items[i + 1], model->index_count)) {
+                    prepared[i].model = prepared[i + 1].model = model;
+                    ++i;
+                }
+            }
         }
     }
     // Pending cuts are upload-only, including outside the frustum. Count every model of
@@ -2040,6 +2243,8 @@ bool VrInFrame::RecordList(const RecorderProxy& cmdbuf, const Target& t, const C
     }
     // Left-handed play (core/vr/mirror_world.h): the finished eyes are flipped left to right.
     const bool mirror = VR::MirrorWorld();
+    // DrawWatch submits the case before its counters. Readiness is local to this eye and frame.
+    bool watch_ready = false;
     for (u32 i = 0; i < list.count; ++i) {
         const F::Item& item = list.items[i];
         Prepared& p = prepared[i];
@@ -2079,7 +2284,7 @@ bool VrInFrame::RecordList(const RecorderProxy& cmdbuf, const Target& t, const C
             // The needle's least width on screen is in pixels of this frame (vr_inframe.vert).
             p.push.uv[1] = 1.0f / static_cast<float>(std::max(t.extent.height, 1u));
         }
-        p.view = *label_view;
+        p.view = *labels->view;
         p.sampler = *sampler;
         if (item.mesh == F::MeshId::Model) {
             if (item.group != 0) {
@@ -2088,6 +2293,11 @@ bool VrInFrame::RecordList(const RecorderProxy& cmdbuf, const Target& t, const C
                                   item.reveal_first ? item.group : 0);
             }
             if (p.model == nullptr) {
+                // Upload budget exhausted or an old outfit retired? Skip this frame only.
+                // A failed buffer allocation is permanent for this model, so use the old gauge.
+                if (item.watch_part && model_missing.contains(static_cast<s32>(item.tex_key))) {
+                    F::watch_unavailable.store(true, std::memory_order_relaxed);
+                }
                 p.skip = true;
                 continue;
             }
@@ -2111,6 +2321,23 @@ bool VrInFrame::RecordList(const RecorderProxy& cmdbuf, const Target& t, const C
                 p.view = p.model->textured ? p.model->View() : *white_view;
                 p.sampler = *model_sampler;
             }
+            if (item.watch_part) {
+                if (item.watch_lid > 0 && !watch_ready) {
+                    p.skip = true;
+                    continue;
+                }
+                if (!(watch_view && watch_surface_view) && !UploadWatch(cmdbuf)) {
+                    F::watch_unavailable.store(true, std::memory_order_relaxed);
+                    p.skip = true;
+                    continue;
+                }
+                p.view = watch_view;
+                p.sampler = *model_sampler;
+                watch_ready = true;
+            }
+        } else if (item.watch_part && !watch_ready) {
+            p.skip = true;
+            continue;
         }
         if (item.tex == F::Tex::None && item.shade == F::Shade::Model) {
             p.view = *white_view;
@@ -2136,7 +2363,7 @@ bool VrInFrame::RecordList(const RecorderProxy& cmdbuf, const Target& t, const C
                 p.skip = true;
                 continue;
             }
-            const LabelRow& r = label_rows[static_cast<size_t>(row)];
+            const auto& r = label_cache.At(row);
             const float v0 = static_cast<float>(row * AtlasRow) / AtlasHeight;
             p.push.uv = {0.0f, v0, static_cast<float>(r.width) / AtlasWidth,
                          v0 + static_cast<float>(r.height) / AtlasHeight};
@@ -2148,7 +2375,7 @@ bool VrInFrame::RecordList(const RecorderProxy& cmdbuf, const Target& t, const C
                 p.skip = true;
                 continue;
             }
-            const LabelRow& r = label_rows[static_cast<size_t>(row)];
+            const auto& r = label_cache.At(row);
             const float aspect =
                 static_cast<float>(r.width) / static_cast<float>(std::max(r.height, 1u));
             const float k = aspect + item.fit_pad;
@@ -2244,22 +2471,24 @@ bool VrInFrame::RecordList(const RecorderProxy& cmdbuf, const Target& t, const C
         .pImageMemoryBarriers = &to_attachment,
     });
 
-    // The coverage starts at 0 every frame (Undefined: last frame's warp copy is long done).
-    const vk::ImageMemoryBarrier2 cover_in{
-        .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
-        .srcAccessMask = vk::AccessFlagBits2::eNone,
-        .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-        .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite |
-                         vk::AccessFlagBits2::eColorAttachmentRead,
-        .oldLayout = vk::ImageLayout::eUndefined,
-        .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
-        .image = cover,
-        .subresourceRange = ColorRange,
-    };
-    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
-        .imageMemoryBarrierCount = 1,
-        .pImageMemoryBarriers = &cover_in,
-    });
+    if (NeedsItemMask()) {
+        // The coverage starts at 0 every frame (Undefined: last frame's warp copy is long done).
+        const vk::ImageMemoryBarrier2 cover_in{
+            .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .srcAccessMask = vk::AccessFlagBits2::eNone,
+            .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+            .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite |
+                             vk::AccessFlagBits2::eColorAttachmentRead,
+            .oldLayout = vk::ImageLayout::eUndefined,
+            .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            .image = cover,
+            .subresourceRange = ColorRange,
+        };
+        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &cover_in,
+        });
+    }
     const std::array<vk::RenderingAttachmentInfo, 2> color_attachments{{
         {
             .imageView = t.color_view,
@@ -2268,7 +2497,7 @@ bool VrInFrame::RecordList(const RecorderProxy& cmdbuf, const Target& t, const C
             .storeOp = vk::AttachmentStoreOp::eStore,
         },
         {
-            .imageView = *cover_view,
+            .imageView = cover_view.get(),
             .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
             .loadOp = vk::AttachmentLoadOp::eClear,
             .storeOp = vk::AttachmentStoreOp::eStore,
@@ -2286,7 +2515,7 @@ bool VrInFrame::RecordList(const RecorderProxy& cmdbuf, const Target& t, const C
     cmdbuf.beginRendering(vk::RenderingInfo{
         .renderArea = {{0, 0}, area},
         .layerCount = 1,
-        .colorAttachmentCount = static_cast<u32>(color_attachments.size()),
+        .colorAttachmentCount = ItemColorCount(),
         .pColorAttachments = color_attachments.data(),
         .pDepthAttachment = &depth_attachment,
     });
@@ -2303,7 +2532,71 @@ bool VrInFrame::RecordList(const RecorderProxy& cmdbuf, const Target& t, const C
     const GpuModel* bound = nullptr; // the buffers bound: a model's, or (nullptr) the library's
     bool library_bound = false;
     const GpuModel* animation_bound = nullptr;
-    bool animation_descriptors_ready = false;
+    bool watch_bound = false;
+    // One compatible layout and one probe throughout this pass. Adjacent counters
+    // share the label atlas, but still need their own push constants and draw.
+    const Prepared* textures = nullptr;
+    const auto bind_textures = [&](const Prepared& p, bool watch) {
+        const GpuModel* animated = p.model && p.model->animation.buffer ? p.model : nullptr;
+        const bool model_changed = !textures || animated != animation_bound || watch != watch_bound;
+        if (!model_changed && p.view == textures->view && p.sampler == textures->sampler) {
+            return;
+        }
+        const vk::DescriptorImageInfo image_info{
+            .sampler = p.sampler,
+            .imageView = p.view,
+            .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+        };
+        const vk::DescriptorImageInfo probe_info{
+            .sampler = *sampler,
+            .imageView = probe_valid ? *probe_view : *labels->view,
+            .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+        };
+        std::array<vk::WriteDescriptorSet, 4> writes{{
+            {
+                .dstBinding = 0,
+                .descriptorCount = 1,
+                .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+                .pImageInfo = &image_info,
+            },
+            {
+                .dstBinding = 1,
+                .descriptorCount = 1,
+                .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+                .pImageInfo = &probe_info,
+            },
+        }};
+        vk::DescriptorBufferInfo animation_info{};
+        vk::DescriptorImageInfo surface_info{};
+        u32 write_count = 2;
+        if (model_changed) {
+            animation_info = vk::DescriptorBufferInfo{
+                .buffer = animated ? animated->animation.buffer : vertices.buffer,
+                .offset = 0,
+                .range = animated ? VK_WHOLE_SIZE : 16};
+            surface_info = vk::DescriptorImageInfo{
+                .sampler = *model_sampler,
+                .imageView = animated ? *animated->surface_view
+                             : watch  ? watch_surface_view
+                                      : *white_view,
+                .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
+            writes[2] = vk::WriteDescriptorSet{.dstBinding = 2,
+                                               .descriptorCount = 1,
+                                               .descriptorType = vk::DescriptorType::eStorageBuffer,
+                                               .pBufferInfo = &animation_info};
+            writes[3] =
+                vk::WriteDescriptorSet{.dstBinding = 3,
+                                       .descriptorCount = 1,
+                                       .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+                                       .pImageInfo = &surface_info};
+            write_count = 4;
+            animation_bound = animated;
+            watch_bound = watch;
+        }
+        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, *pipeline_layout, 0,
+                                    {write_count, writes.data()});
+        textures = &p;
+    };
     // Two passes: the items, then the x-ray copies (their own pipeline; the viewport and the
     // scissor are dynamic state and stay set).
     vk::Pipeline bound_pipeline = pipeline;
@@ -2355,58 +2648,7 @@ bool VrInFrame::RecordList(const RecorderProxy& cmdbuf, const Target& t, const C
             library_bound = true;
             bound = nullptr;
         }
-        const vk::DescriptorImageInfo image_info{
-            .sampler = p.sampler,
-            .imageView = p.view,
-            .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-        };
-        const vk::DescriptorImageInfo probe_info{
-            .sampler = *sampler,
-            .imageView = probe_valid ? *probe_view : *label_view,
-            .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-        };
-        std::array<vk::WriteDescriptorSet, 4> writes{{
-            {
-                .dstBinding = 0,
-                .descriptorCount = 1,
-                .descriptorType = vk::DescriptorType::eCombinedImageSampler,
-                .pImageInfo = &image_info,
-            },
-            {
-                .dstBinding = 1,
-                .descriptorCount = 1,
-                .descriptorType = vk::DescriptorType::eCombinedImageSampler,
-                .pImageInfo = &probe_info,
-            },
-        }};
-        const GpuModel* animated = p.model && p.model->animation.buffer ? p.model : nullptr;
-        vk::DescriptorBufferInfo animation_info{};
-        vk::DescriptorImageInfo surface_info{};
-        u32 write_count = 2;
-        if (!animation_descriptors_ready || animated != animation_bound) {
-            animation_info = vk::DescriptorBufferInfo{
-                .buffer = animated ? animated->animation.buffer : vertices.buffer,
-                .offset = 0,
-                .range = animated ? VK_WHOLE_SIZE : 16};
-            surface_info = vk::DescriptorImageInfo{
-                .sampler = *model_sampler,
-                .imageView = animated ? *animated->surface_view : *white_view,
-                .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
-            writes[2] = vk::WriteDescriptorSet{.dstBinding = 2,
-                                               .descriptorCount = 1,
-                                               .descriptorType = vk::DescriptorType::eStorageBuffer,
-                                               .pBufferInfo = &animation_info};
-            writes[3] =
-                vk::WriteDescriptorSet{.dstBinding = 3,
-                                       .descriptorCount = 1,
-                                       .descriptorType = vk::DescriptorType::eCombinedImageSampler,
-                                       .pImageInfo = &surface_info};
-            write_count = 4;
-            animation_bound = animated;
-            animation_descriptors_ready = true;
-        }
-        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, *pipeline_layout, 0,
-                                    {write_count, writes.data()});
+        bind_textures(p, !background && p.model && list.items[i].watch_part);
         ScratchPush::Invalidate();
         cmdbuf.pushConstants(*pipeline_layout,
                              vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
@@ -2418,7 +2660,15 @@ bool VrInFrame::RecordList(const RecorderProxy& cmdbuf, const Target& t, const C
         const u32 gray = gray_world && !list.items[i].keep_charge_color
                              ? static_cast<u32>(std::lround(255 * list.world_gray)) : 0;
         if (p.model != nullptr) {
-            cmdbuf.drawIndexed(p.model->index_count, 1, 0, 0, gray);
+            const u32 total = p.model->index_count;
+            const int lid = list.items[i].watch_lid;
+            if (!lid || list.items[i].group) {
+                cmdbuf.drawIndexed(total, 1, 0, 0, gray);
+            } else {
+                // ValidWatchSplit checked both ranges against this exact model.
+                const u32 body = total - static_cast<u32>(std::abs(lid));
+                cmdbuf.drawIndexed(lid > 0 ? total - body : body, 1, lid > 0 ? body : 0, 0, gray);
+            }
             continue;
         }
         const MeshRange& r = ranges[static_cast<size_t>(list.items[i].mesh)];
@@ -2453,11 +2703,20 @@ bool VrInFrame::RecordList(const RecorderProxy& cmdbuf, const Target& t, const C
     };
     // In place: S1's depth stays an attachment (nothing reads it after; the next frame's scale
     // starts it from Undefined).
-    const std::array<vk::ImageMemoryBarrier2, 2> after{cover_out, to_read};
-    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
-        .imageMemoryBarrierCount = t.depth_in_place ? 1u : static_cast<u32>(after.size()),
-        .pImageMemoryBarriers = after.data(),
-    });
+    std::array<vk::ImageMemoryBarrier2, 2> after;
+    u32 count = 0;
+    if (NeedsItemMask()) {
+        after[count++] = cover_out;
+    }
+    if (!t.depth_in_place) {
+        after[count++] = to_read;
+    }
+    if (count != 0) {
+        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+            .imageMemoryBarrierCount = count,
+            .pImageMemoryBarriers = after.data(),
+        });
+    }
     ++stats_lists;
     stats_items += drawn;
     for (std::size_t i = 0; i < uploading_count; ++i) {

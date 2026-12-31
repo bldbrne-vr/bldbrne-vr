@@ -18,6 +18,9 @@ std::string LaunchConfig(const std::string &text, const fs::path &home, int refr
 bool BundledOldHunters(const fs::path &game);
 bool SearchFinds(const std::string &needle, const std::string &text);
 enum class StereoPreset { Native, Dibr };
+// vr.ini desktop_mirror: the value shows no headset frame in the window (vr_session.cpp reads it as
+// a number, rounded and never below 0).
+bool MirrorOff(const std::string &value);
 std::string LaunchIni(const std::string &text, StereoPreset preset = StereoPreset::Native, int refresh_hz = 90, bool follow_headset = false, bool stream_mirror = false);
 // The selected path stays unchanged. These are the files the runtime will see under /app0.
 struct GameFiles {

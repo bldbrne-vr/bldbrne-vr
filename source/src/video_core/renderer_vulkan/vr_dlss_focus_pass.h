@@ -6,6 +6,7 @@
 
 #include "common/types.h"
 #include "video_core/renderer_vulkan/vk_common.h"
+#include "video_core/renderer_vulkan/vr_camera_motion.h"
 #include "video_core/renderer_vulkan/vr_dlss_bridge.h"
 #include "video_core/renderer_vulkan/vr_dlss_focus.h"
 #include "video_core/texture_cache/image.h"
@@ -41,9 +42,21 @@ public:
     // output: its format names the cut-out output's). On true they name this pass's cut-outs
     // (GENERAL), jitter and the rest unchanged; on false nothing was recorded or changed.
     // `windows`: where each cut-out is copied from (vr_dlss_focus.h DrsWindow: the rectangle
-    // itself at full scale, its part of the narrower view under dynamic resolution).
+    // itself at full scale, its part of the narrower view under dynamic resolution), always into
+    // the images' corner. `whole`: the rectangles are the whole eyes (dynamic resolution without
+    // focus), and each eye keeps its own output. FSR always takes half-float
+    // colour, including when sampling 8-bit scene views directly.
     bool Crop(std::array<BbDlssEvaluate, 2>& eyes, const std::array<DlssFocus::Rect, 2>& rects,
-              const std::array<DlssFocus::DrsWindow, 2>& windows);
+              const std::array<DlssFocus::DrsWindow, 2>& windows, bool whole, bool fsr,
+              const std::array<VrCameraMotion::Eye, 2>* motion = nullptr);
+    // Only the whole-eye crop has no later consumer of the full motion image.
+    bool CanFuseMotion(const std::array<DlssFocus::DrsWindow, 2>& windows, u32 width,
+                       u32 height) const;
+    // Dynamic resolution without focus: what Crop's `whole` needs for these inputs, made on a
+    // full-scale frame, so that the first step under load neither compiles nor allocates. False:
+    // not now (too little memory: asked again about ten seconds later) or, once failed, never.
+    bool PrepareWhole(const std::array<BbDlssEvaluate, 2>& eyes, u32 width, u32 height, u64 frame,
+                      bool fsr);
 
     struct Eye {
         vk::ImageView render; // the render (the upscaler's colour input), sampled, GENERAL
@@ -53,6 +66,15 @@ public:
         DlssFocus::Rect rect;
         DlssFocus::DrsWindow window; // Crop's for this eye
     };
+    // The scene the UI is drawn on (RGBA8 storage, a view a layer): Compose writes both eyes into it
+    // too when it can, which saves the copy after it (-0.03 ms with DLSS and FSR on an RTX 5080,
+    // 2026-12-30). `written`: it did, and the image is in GENERAL; else nothing touched it.
+    struct SceneTarget {
+        vk::Image image{};
+        std::array<vk::ImageView, 2> views{};
+        u32 width{}, height{};
+        bool written{};
+    };
     // `render_w/h`: the render's size; `jitter`: the frame's jitter (render pixels); `reset`: no
     // history this frame (the upscaler's own reset); `frame`: the frame's number (the history
     // only from the frame before); `drop`: dynamic resolution's (0: full scale; else the eye's
@@ -61,7 +83,7 @@ public:
     // of it, GENERAL): the eye's output for this frame.
     bool Compose(const std::array<Eye, 2>& eyes, u32 render_w, u32 render_h,
                  std::array<float, 2> jitter, bool reset, u64 frame,
-                 std::array<BbDlssImage, 2>& written, u32 drop = 0);
+                 std::array<BbDlssImage, 2>& written, u32 drop = 0, SceneTarget* scene = nullptr);
 
 private:
     struct Target {
@@ -77,10 +99,13 @@ private:
         VkImage latest{}; // the image holding the last composed eye (the output or the twin)
         u64 latest_frame{}; // its frame
     };
-    bool Init();
+    bool Init(); // the cut-outs' part
+    bool InitCompose();
     // A failure: refuse from now on (the owner turns focus off), the images freed.
     void Fail();
     bool Ensure(Target& t, vk::Format format, u32 width, u32 height, const char* name);
+    // One eye's cut-out inputs, `width` x `height` each, for this colour format.
+    bool EnsureInputs(u32 eye, VkFormat color, u32 width, u32 height);
     static BbDlssImage Image(const Target& t);
     const Instance& instance;
     Scheduler& scheduler;
@@ -90,8 +115,16 @@ private:
     vk::UniquePipelineLayout crop_layout, compose_layout;
     // By format: the cut-out colour (crop) and the whole eye output (compose).
     vk::UniquePipeline crop_rgba8, crop_rgba16f, compose_rgba8, compose_rgba16f;
+    // Compose with a SceneTarget; without them (a failure) the copy after it, as before.
+    vk::UniqueDescriptorSetLayout scene_set_layout;
+    vk::UniquePipelineLayout scene_layout;
+    vk::UniquePipeline scene_rgba8, scene_rgba16f;
+    vk::UniquePipelineLayout fused_layout;
+    vk::UniquePipeline fused_rgba8, fused_rgba16f;
+    bool fused_tried{};
     std::array<EyeTargets, 2> targets;
-    bool tried{}, failed{};
+    bool tried{}, compose_tried{}, failed{};
+    u64 whole_retry{}; // PrepareWhole: the frame to try again at
 };
 
 } // namespace Vulkan

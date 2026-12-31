@@ -21,6 +21,7 @@
 #include "core/vr/mirror_world.h"
 #include "core/vr/play_style.h"
 #include "core/vr/graphics_settings.h"
+#include "core/vr/gun_settings.h"
 
 #include "core/vr/thumb_layout.h"
 #include "core/vr/vial_refill.h"
@@ -74,8 +75,7 @@ struct Row {
     float ini_scale{1.0f};          // Slider: vr.ini value = slider value * ini_scale
     bool restart{false};            // applies after a restart (the help line says so)
     bool placeholder{false};        // stored, applied by a later build (the help line says so)
-    // Number without a `zero_text`: a value above 0 shows its sign ("+3 cm", "0 cm", "-4 cm":
-    // Adjust height).
+    // Show a plus sign for positive numbers and slider values.
     bool signed_value{false};
     bool next_load{false};          // applies at the next load of an area (the help line says so)
 };
@@ -275,6 +275,11 @@ inline const std::vector<Row>& Rows() {
                      {{"Fan menu", {"fan", nullptr}}, {"Vial", {"vial", nullptr}}}});
         r.push_back({"laser", "Gun laser", "A thin line from the gun's barrel.", Widget::Choice,
                      {"laser", nullptr}, {{"Off", {"0", nullptr}}, {"On", {"1", nullptr}}}});
+        r.push_back({"gun_angle", "Gun angle",
+                     "Degrees. Negative lowers the barrel, positive raises it. 0 resets.",
+                     Widget::Slider, {"gun_angle_deg", nullptr}, {},
+                     -Gun::GunAngleMaxDeg, Gun::GunAngleMaxDeg, 1, nullptr, " deg"});
+        r.back().signed_value = true;
         // {entry:grip_adjust}: the controls the scheme table binds to it (RowLabel).
         r.push_back({"grip_adjust", "Grip adjust ({entry:grip_adjust})",
                      "Hold {entry:grip_adjust} 1.2 s standing still to set how the weapon sits in "
@@ -309,7 +314,7 @@ inline const std::vector<Row>& Rows() {
                      {"hud_vitals", nullptr},
                      {{"Wrist gauge", {"wrist", nullptr}}, {"Classic", {"classic", nullptr}}}});
         r.push_back({"low_hp", "Low-health warning",
-                     "A heartbeat in both hands and dark edges when your health is low.",
+                     "With Wrist gauge, low health darkens the edges of your view and triggers a heartbeat in your watch hand. The face pulses below 15%.",
                      Widget::Choice, {"vitals_heartbeat", "vitals_edge"},
                      {{"On", {"1", "1"}}, {"Off", {"0", "0"}}}});
         r.push_back({"counters", "Echoes & Insight",
@@ -872,7 +877,7 @@ inline const std::vector<Row>& Rows() {
                       {"Strong", {"1", "2"}},
                       {"Strongest", {"1", "3"}}}});
         r.push_back({"two_handed", "Two-handed controls",
-                     "In Optimized mode, click the right stick to transform. Grab with left trigger, or left grip on the Burial Blade. Left trigger dashes with the scythe.",
+                     "In Optimized mode, transform with {turn_click}. Grab with the left trigger. For the Burial Blade and Holy Moonlight Sword, use the left grip instead.",
                      Widget::Choice, {"two_hand_optimized_controls", "two_hand_trigger_hold"},
                      {{"Original", {"0", nullptr}}, // the default
                       {"Optimized, hold", {"1", "1"}},
@@ -904,11 +909,11 @@ inline const std::vector<Row>& Rows() {
                      Widget::Choice, {"two_hand_guide", nullptr},
                      {{"On", {"1", nullptr}}, {"Off", {"0", nullptr}}}});
         r.push_back({"two_hand_optimized_controls", "Two-handed optimized controls",
-                     "Off keeps {button:B}/{button:Y} controls. When enabled, click the right stick to transform, grab with left trigger and slide with the grips. Right trigger handles specials. The Burial Blade grabs with left grip and dashes with left trigger. Unsupported two-handed swings deal half damage. Bow controls stay unchanged.",
+                     "Transform with {turn_click}. Grab with the left trigger and slide with the grips. Grab the Burial Blade and Holy Moonlight Sword with the left grip to keep the trigger free.",
                      Widget::Choice, {"two_hand_optimized_controls", nullptr},
                      {{"Off", {"0", nullptr}}, {"On", {"1", nullptr}}}});
         r.push_back({"two_hand_trigger_hold", "Two-hand attachment",
-                     "Optimized controls only. Use left trigger near the handle, or left grip on the Burial Blade. Hold to grab and release to let go. In Toggle mode press once to grab and again to release. Your weapons do not clash while attached. Bow controls are unchanged.",
+                     "Optimized controls only. Hold to grab and release to let go. In Toggle mode, press once to grab and again to release.",
                      Widget::Choice, {"two_hand_trigger_hold", nullptr},
                      {{"Hold", {"1", nullptr}}, {"Toggle", {"0", nullptr}}}});
         r.push_back({"two_hand_swing_hum", "Swing feel",
@@ -971,7 +976,7 @@ inline const std::vector<Tab>& Tabs() {
                      defaults,
                      {{{"Aids", "Hands"},
                        {RowIndex("inject"), RowIndex("x_button"), RowIndex("laser"),
-                        RowIndex("grip_adjust"), -1}}},
+                        RowIndex("gun_angle"), RowIndex("grip_adjust")}}},
                      {"Movement & style", "Aids & hands"}});
         t.push_back({"Combat",
                      {"Weapons", "Feel"},
@@ -1554,6 +1559,11 @@ inline int CurrentOption(const Row& row, Store& store) {
     return -1;
 }
 
+// The small slider box has room for a sign and two digits. Units go in the help.
+inline std::string SliderText(const Row& row, int n) {
+    return (row.signed_value && n > 0 ? "+" : "") + std::to_string(n);
+}
+
 inline int CurrentNumber(const Row& row, Store& store) {
     double v{};
     if (!ParseNumber(store.Get(row.keys[0]), v)) {
@@ -1609,7 +1619,7 @@ inline std::string ValueText(const Row& row, Store& store) {
         return row.options[static_cast<size_t>(o)].text;
     }
     case Widget::Slider:
-        return std::to_string(CurrentNumber(row, store));
+        return SliderText(row, CurrentNumber(row, store));
     case Widget::Number:
         return NumberText(row, CurrentNumber(row, store));
     }
@@ -1713,7 +1723,7 @@ inline Change Step(const Row& row, Store& store, int delta) {
         const std::string v = FormatIni(next * static_cast<double>(row.ini_scale));
         store.Set(row.keys[0], v);
         c.set.emplace_back(row.keys[0], v);
-        c.text = std::to_string(next);
+        c.text = SliderText(row, next);
         break;
     }
     case Widget::Number: {
@@ -1753,13 +1763,13 @@ inline Change SetFraction(const Row& row, Store& store, float fraction) {
         static_cast<int>(std::lround(row.min + std::clamp(fraction, 0.0f, 1.0f) * (row.max - row.min))),
         row.min, row.max);
     if (value == CurrentNumber(row, store)) {
-        c.text = std::to_string(value);
+        c.text = SliderText(row, value);
         return c;
     }
     const std::string v = FormatIni(value * static_cast<double>(row.ini_scale));
     store.Set(row.keys[0], v);
     c.set.emplace_back(row.keys[0], v);
-    c.text = std::to_string(value);
+    c.text = SliderText(row, value);
     return c;
 }
 

@@ -34,6 +34,9 @@ public:
     bool FencedSpdInstalled() const {
         return fenced_spd;
     }
+    bool SupportsDynamicResolution() const {
+        return provider != VR::Graphics::Upscaler::Fsr41 || fsr41_dynamic_resolution;
+    }
     std::string Problem() const {
         return !problem.empty() || !session ? problem : session->Problem();
     }
@@ -52,5 +55,6 @@ private:
     std::filesystem::path assets;
     std::string problem;
     bool attempted{}, optimized_post{}, fenced_spd{};
+    bool fsr41_dynamic_resolution{};
 };
 } // namespace Vulkan

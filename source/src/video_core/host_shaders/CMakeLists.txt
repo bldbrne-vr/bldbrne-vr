@@ -27,6 +27,8 @@ set(SHADER_FILES
     vr_depth_pyramid.comp
     vr_shadow_edges.comp
     vr_fog_grid.comp
+    vr_foveation_probe.vert
+    vr_foveation_probe.frag
     vr_stencil_copy.frag
     vr_dibr_prep.comp
     vr_dibr_warp.comp

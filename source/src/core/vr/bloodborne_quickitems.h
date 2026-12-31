@@ -32,6 +32,8 @@
 // stays Square, throws use the game's own throw).
 namespace VR::Bloodborne {
 
+class RenderPalm;
+
 // OnEbootLoaded (VR enabled): checks and installs. Logs one line.
 void InstallQuickItems(VAddr base, u64 size);
 
@@ -40,7 +42,8 @@ void QuickItemsSiteA(u8* player, bool may_use);
 
 // Render-camera hook (loop thread), after the frame's camera is placed (`rows`: the render
 // camera's right / up / forward rows, 4 floats each; `position`: its position).
-void QuickItemsRenderTick(u64 record_id, const float* rows, const float* position);
+void QuickItemsRenderTick(u64 record_id, const float* rows, const float* position,
+                          RenderPalm& render_palm);
 
 // Installed (the slots can be read).
 [[nodiscard]] bool QuickItemsReady();
@@ -80,6 +83,13 @@ void QuickItemsRenderTick(u64 record_id, const float* rows, const float* positio
 // `use_anim` (core/vr/quick_items.h UseSoundsOf; the Blood Vial's injection: 26), played by the
 // render ticks that follow. Site A (the player's update).
 void QueueQuickUseSound(s32 goods, s32 use_anim);
+
+// The hunter's update: the one light of everyone else who sprays fire, for the renderer
+// (core/vr/other_flames.h).
+void OtherFlamesTick(const std::array<float, 3>& hunter, s64 now);
+// The enemies' flamethrowers (core/vr/enemy_flames.h), the hunter's first update: their bullets fly
+// the flame without a light.
+void ArmEnemyFlames();
 
 // molotov_burst: the hunter's gun fired from `start` (world) along the unit `ray` (the emitter,
 // core/vr/bloodborne_gun.cpp, the first bullet of a shot). The next render tick bursts a Molotov

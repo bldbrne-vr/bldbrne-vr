@@ -84,6 +84,7 @@ struct ArmLashState {
     bool casting{};
     unsigned stroke{};
     bool refused{};
+    bool automatic{}; // the tip belongs to an autonomous reach, never a hook sweep
 };
 [[nodiscard]] ArmLashState ArmLashNow(s64 now_ns);
 

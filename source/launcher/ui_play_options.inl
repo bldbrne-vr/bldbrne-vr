@@ -22,6 +22,30 @@
                    "desktop mirror. Applies on the next launch.");
         return changed;
     }
+    // No desktop mirror (vr.ini desktop_mirror=0; the user, 2026-12-28): the headset's frames never
+    // go to the window. The wide mirror writes that line itself (LaunchIni), so it and this box
+    // take each other off. True: the wide mirror was taken off here.
+    bool NoMirrorTicked(bool wide_mirror) {
+        const auto value = Value("desktop_mirror");
+        return !wide_mirror && value && MirrorOff(*value);
+    }
+    bool NoMirrorOption(bool& wide_mirror) {
+        bool none = NoMirrorTicked(wide_mirror), took_wide = false;
+        if (Checkbox("No desktop mirror", &none))
+            Try([&] {
+                RequireStopped();
+                // (Off again: the line as the file has it, unless that is the 0 itself.)
+                const auto file = VR::Ini::ValueOf(ini, "desktop_mirror");
+                Edit("desktop_mirror", none                        ? std::optional<std::string>("0")
+                                       : file && !MirrorOff(*file) ? file
+                                                                   : std::nullopt);
+                took_wide = none && std::exchange(wide_mirror, false);
+            });
+        HelpMarker("The game window stays on its last picture while you play, so your PC does a "
+                   "little less work. Loading screens and menus can still show there. Applies on "
+                   "the next launch.");
+        return took_wide;
+    }
     void SimplifiedRenderingOption() {
         const auto& gpu = GraphicsSystem();
         constexpr const char* help =

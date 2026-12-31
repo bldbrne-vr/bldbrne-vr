@@ -27,6 +27,7 @@
 #include "video_core/renderer_vulkan/vr_native_fsr1_probe.h"
 #include "video_core/renderer_vulkan/vr_stereo_warp.h"
 #include "video_core/renderer_vulkan/vr_ui_layer.h"
+#include "video_core/renderer_vulkan/vr_source_stats.h"
 #include "video_core/texture_cache/texture_cache.h"
 
 namespace Frontend {
@@ -46,6 +47,8 @@ struct Frame {
     vk::Image image;
     vk::ImageView image_view;
     vk::Fence present_done;
+    // The last desktop acquire waited on by the submission fenced by present_done.
+    vk::Semaphore desktop_acquire{};
     vk::Semaphore ready_semaphore;
     u64 ready_tick;
     bool is_hdr{false};
@@ -80,6 +83,8 @@ struct Frame {
     // The eyes were copied into the headset swapchains in the draw stream (RecordStereoCopy); the
     // present thread leaves the headset alone for this frame.
     bool vr_published{false};
+    // Both scene layers went straight to XR. No retained eye for a desktop redraw.
+    bool vr_xr_only{false};
     // VR UI layer (vk_presenter_vr.cpp): the frame's UI resolved onto its own layer; the eyes are
     // the scene without it.
     OpenXRPresenter::UiFrame vr_ui{};
@@ -170,7 +175,8 @@ private:
     // rasterizer's capture into the frame's eye images; anything missing leaves it mono.
     void RecordVrStereo(vk::CommandBuffer cmdbuf, Frame& frame, vk::Extent2D game_size);
     void RetireNativeTurn();
-    bool RecordNativeStereo(vk::CommandBuffer, Frame&, VideoCore::Image&, vk::Extent2D, vk::Format);
+    bool RecordNativeStereo(vk::CommandBuffer, Frame&, VideoCore::Image&, vk::Extent2D, vk::Format,
+                            bool mirror_eye);
     // ... eye_upscale / eye_sharpen: `eyes` (eTransferSrcOptimal, left so) enlarged to `out` and
     // sharpened into vr_eye_scaled (eTransferSrcOptimal). False: not done (copy them as they are).
     bool UpscaleVrEyes(vk::CommandBuffer cmdbuf, VrStereoWarp::EyeImages& eyes,
@@ -262,6 +268,7 @@ private:
         u64 ui_draws{};
         std::array<u32, 4> classes{}; // UI frames per VR::UiClass
     } vr_ui_stats;
+    VrSourceStats vr_source_stats;
     u32 vr_ui_held_run{}; // refused menu / dialog frames held in a row (RecordVrUi)
     // Gameplay UI reaching the screen's edges (the death screen, a loading page): shown whole on
     // the rest quad (VR::Ui::StepScreenWide; GPU thread).
@@ -328,7 +335,7 @@ private:
     std::vector<Frame> present_frames;
     std::queue<Frame*> free_queue;
     Frame* reserved_frame{}; // ReserveRenderFrame (the GPU command thread only)
-    Frame* last_submit_frame;
+    Frame* last_submit_frame{};
     std::mutex free_mutex;
     std::condition_variable free_cv;
     std::condition_variable_any frame_cv;

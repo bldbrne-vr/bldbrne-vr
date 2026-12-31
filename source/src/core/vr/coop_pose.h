@@ -1447,7 +1447,8 @@ inline bool DecodeWeaponClip(const std::uint8_t* data, std::size_t size, WeaponC
 //   blow on the killer's game; the others played the death animation. Sent when it goes limp there;
 //   each other game does the same to its copy once it has died there too):
 //                                   9  bit 0 the blade's velocity is there, 1 the stake's blast,
-//                                      2 the Rifle Spear's shot, 3 a charged attack, 4 a swing
+//                                      2 the Rifle Spear's shot, 3 a charged attack, 4 a swing,
+//                                      5 extra swing impulse (older builds ignore this bit)
 //                                   10 which push (0 normal, 1 two-handed heavy, 2 charged,
 //                                      3 the stake's blast, 4 the spear's shot)
 //                                   11 where it was struck, from its place, 3 x int8, steps of 2 cm
@@ -1475,6 +1476,10 @@ inline bool DecodeWeaponClip(const std::uint8_t* data, std::size_t size, WeaponC
 //                                   32 where its pelvis is on the holder's game, from its place
 //                                      at the start, 3 x int16, cm (the others' copies follow it;
 //                                      sent on while it flies and lies, not held)
+//   kind 7, thrown back and staggered by the Moonlight Sword's burst (its own shove, no hit's: the
+//   game keeps the place of the copy that runs the enemy, so each copy makes it):
+//                                   9  which way, int16, radians x 10000
+//                                   11 how far, uint8, cm
 struct EnemyEvent {
     std::uint8_t seq{0};
     std::uint8_t kind{0};
@@ -1501,6 +1506,7 @@ struct EnemyEvent {
     Vec3 killer{};
     float hit_speed{0.0f};
     float tip_speed{0.0f};
+    float yaw{0.0f}, metres{0.0f}; // (kind 7)
 };
 inline constexpr std::uint8_t EnemyHealthDown = 1;
 inline constexpr std::uint8_t EnemyThrown = 2;
@@ -1510,12 +1516,18 @@ inline constexpr float EnemyRateHoldMax = 1.5f; // seconds
 inline constexpr std::uint8_t EnemyTether = 4;
 inline constexpr std::uint8_t EnemyPlace = 5;
 inline constexpr std::uint8_t EnemyKilled = 6;
-inline constexpr std::uint8_t KillBlade = 1, KillStake = 2, KillSpear = 4, KillCharged = 8, KillSwing = 16;
+inline constexpr std::uint8_t EnemyBurst = 7;
+inline constexpr std::uint8_t EnemyKinds = 7; // 1 .. this
+inline constexpr std::uint8_t KillBlade = 1, KillStake = 2, KillSpear = 4, KillCharged = 8,
+                              KillSwing = 16, KillExtraImpact = 32;
+inline constexpr std::uint8_t KillMask =
+    KillBlade | KillStake | KillSpear | KillCharged | KillSwing | KillExtraImpact;
 inline constexpr std::size_t EnemyEventWire = 38; // the largest
 inline std::size_t EncodeEnemyEvent(const EnemyEvent& e, std::uint8_t* out, std::size_t cap) {
     if (cap < EnemyEventWire ||
         (e.kind != EnemyHealthDown && e.kind != EnemyThrown && e.kind != EnemyRate &&
-         e.kind != EnemyTether && e.kind != EnemyPlace && e.kind != EnemyKilled) ||
+         e.kind != EnemyTether && e.kind != EnemyPlace && e.kind != EnemyKilled &&
+         e.kind != EnemyBurst) ||
         e.handle == 0) {
         return 0;
     }
@@ -1528,6 +1540,15 @@ inline std::size_t EncodeEnemyEvent(const EnemyEvent& e, std::uint8_t* out, std:
     if (e.kind == EnemyHealthDown) {
         std::memcpy(out + 9, &e.amount, 2);
         return 11;
+    }
+    if (e.kind == EnemyBurst) {
+        if (!std::isfinite(e.yaw) || !std::isfinite(e.metres)) {
+            return 0;
+        }
+        const auto way = static_cast<std::int16_t>(std::lround(std::remainder(e.yaw, 6.2831853f) * 10000.0f));
+        std::memcpy(out + 9, &way, 2);
+        out[11] = static_cast<std::uint8_t>(std::clamp(std::lround(e.metres * 100.0f), 0L, 255L));
+        return 12;
     }
     if (e.kind == EnemyRate) {
         if (!std::isfinite(e.rate) || !std::isfinite(e.hold_s)) {
@@ -1550,7 +1571,7 @@ inline std::size_t EncodeEnemyEvent(const EnemyEvent& e, std::uint8_t* out, std:
             return static_cast<std::uint8_t>(
                 static_cast<std::int8_t>(std::clamp(std::lround(v / step), -127L, 127L)));
         };
-        out[9] = e.kill_flags & 31;
+        out[9] = e.kill_flags & KillMask;
         out[10] = std::min<std::uint8_t>(e.push, 4);
         out[11] = s8(e.offset.x, 0.02f), out[12] = s8(e.offset.y, 0.02f), out[13] = s8(e.offset.z, 0.02f);
         const float k[3] = {e.killer.x, e.killer.y, e.killer.z};
@@ -1636,9 +1657,14 @@ inline bool DecodeEnemyEvent(const std::uint8_t* data, std::size_t size, EnemyEv
     } else if (e.kind == EnemyRate && size == 12) {
         e.rate = std::min(static_cast<float>(data[9]) * 0.01f, EnemyRateMax);
         e.hold_s = std::min(static_cast<float>(data[10]) * 0.01f, EnemyRateHoldMax);
+    } else if (e.kind == EnemyBurst && size == 12) {
+        std::int16_t way{};
+        std::memcpy(&way, data + 9, 2);
+        e.yaw = static_cast<float>(way) * 0.0001f;
+        e.metres = static_cast<float>(data[11]) * 0.01f;
     } else if (e.kind == EnemyKilled && size == 25) {
         const auto s8 = [&](int i, float step) { return static_cast<float>(static_cast<std::int8_t>(data[i])) * step; };
-        e.kill_flags = data[9] & 31;
+        e.kill_flags = data[9] & KillMask;
         e.push = std::min<std::uint8_t>(data[10], 4);
         e.offset = {s8(11, 0.02f), s8(12, 0.02f), s8(13, 0.02f)};
         std::int16_t cm[3]{};
@@ -1695,6 +1721,8 @@ inline bool DecodeEnemyEvent(const std::uint8_t* data, std::size_t size, EnemyEv
 //   26 its gravity: uint8, steps of 0.2 m/s2 (0: the game's own flight)
 //   27 bit 0: it goes through characters (the Bowblade's over-drawn arrow: a change to its own
 //      bullet row on the shooter's game, which the copy has to get too)
+//      bit 1: the shooter extended this Bowblade arrow's lifetime
+//      bit 2: this arrow falls from the sky. Older v3 peers ignore both new bits.
 inline constexpr std::int64_t LaunchPairNs = 700'000'000;
 struct PeerRoute {
     std::uint64_t endpoint{};
@@ -1726,6 +1754,8 @@ struct Launch {
     Vec3 vel{};
     float gravity{0.0f};
     bool pierce{false};
+    bool extended_arrow{false};
+    bool sky_volley{false};
 };
 inline bool EncodeLaunch(const Launch& l, std::uint8_t* out) {
     const float v[7] = {l.pos.x, l.pos.y, l.pos.z, l.vel.x, l.vel.y, l.vel.z, l.gravity};
@@ -1749,7 +1779,7 @@ inline bool EncodeLaunch(const Launch& l, std::uint8_t* out) {
         std::memcpy(out + 20 + 2 * a, &q, 2);
     }
     out[26] = static_cast<std::uint8_t>(std::clamp(std::lround(l.gravity * 5.0f), 0L, 255L));
-    out[27] = l.pierce ? 1 : 0;
+    out[27] = (l.pierce ? 1 : 0) | (l.extended_arrow ? 2 : 0) | (l.sky_volley ? 4 : 0);
     return true;
 }
 inline bool DecodeLaunch(const std::uint8_t* data, std::size_t size, Launch& l) {
@@ -1766,7 +1796,55 @@ inline bool DecodeLaunch(const std::uint8_t* data, std::size_t size, Launch& l) 
     l.vel = {q[0] * 0.01f, q[1] * 0.01f, q[2] * 0.01f};
     l.gravity = data[26] * 0.2f;
     l.pierce = (data[27] & 1) != 0;
+    l.extended_arrow = (data[27] & 2) != 0;
+    l.sky_volley = (data[27] & 4) != 0;
     return true;
+}
+
+// A small correction belongs on the sender's ray even when the offset is below the
+// 25 cm spawn tolerance used for throws. Ignore only the packet's millimetre rounding.
+using LaunchPoint = std::array<float, 3>;
+inline constexpr float LaunchGapM = 0.25f;
+inline float LaunchGapSq(const LaunchPoint& a, const LaunchPoint& b) {
+    const float x = a[0] - b[0], y = a[1] - b[1], z = a[2] - b[2];
+    return x * x + y * y + z * z;
+}
+
+// Only credit distance already simulated along substantially the same path. A large
+// turn or displaced start/end would jump over close targets. In those cases let the
+// game check the new path from the muzzle, without extending the remaining lifetime.
+inline LaunchPoint ShotPosition(const LaunchPoint& start, const LaunchPoint& current,
+                                const LaunchPoint& origin, const LaunchPoint& velocity) {
+    if (LaunchGapSq(start, origin) > LaunchGapM * LaunchGapM) {
+        return origin;
+    }
+    const float travel2 = LaunchGapSq(current, start);
+    if (travel2 == 0.0f) {
+        return origin;
+    }
+    const auto [vx, vy, vz] = velocity;
+    const float speed2 = vx * vx + vy * vy + vz * vz;
+    if (!(speed2 > 0.0f) || !std::isfinite(speed2) || !std::isfinite(travel2)) {
+        return current;
+    }
+    const float forward = (current[0] - start[0]) * vx + (current[1] - start[1]) * vy +
+                          (current[2] - start[2]) * vz;
+    constexpr float min_cos = 0.9961947f; // 5 degrees
+    const float travel_speed = std::sqrt(travel2 * speed2);
+    if (forward < min_cos * travel_speed) {
+        return origin;
+    }
+    // A muzzle slightly behind the native one must not pull the shot back.
+    const float along = (current[0] - origin[0]) * vx + (current[1] - origin[1]) * vy +
+                        (current[2] - origin[2]) * vz;
+    const float t = std::max(travel_speed, along) / speed2;
+    const LaunchPoint on_ray{origin[0] + vx * t, origin[1] + vy * t, origin[2] + vz * t};
+    return LaunchGapSq(on_ray, current) <= LaunchGapM * LaunchGapM ? on_ray : origin;
+}
+
+inline bool MoveLaunch(float gap_sq, bool straight_shot) {
+    const float tolerance = straight_shot ? 0.001f : LaunchGapM;
+    return gap_sq > tolerance * tolerance;
 }
 
 // ---- A partner's bottle shot out of the air -------------------------------------------------------

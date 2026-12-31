@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 
+#include "core/vr/beast_claw.h"
 #include "core/vr/melee_moves.h"
 #include "core/vr/melee_settings.h"
 #include "core/vr/swing_detector.h"
@@ -2538,13 +2539,15 @@ inline float RightLightPause(const MeleeSettings& ms, const SwingStamina& rule,
     }
     const float whip = WhipLightPause(variation, form_b) ? WhipLightPauseShare : 1.0f;
     if (rule.regen_pause) {
-        return whip * (lash_s > 0.0f ? lash_s : RecoverSeconds(MoveKind::Light));
+        const float pause = lash_s > 0.0f ? lash_s : RecoverSeconds(MoveKind::Light);
+        return whip * BeastClaw::LightPause(pause, variation, form_b);
     }
     const float own = PaceRecover(FindPace(variation), form_b, MoveKind::Light);
-    return whip * RegenPauseSeconds(rule, true, MoveKind::Light, own,
-                                    LightRegenPauseOf(variation, own, ms.light_regen_pause_s,
-                                                      ms.light_regen_pause_medium_s,
-                                                      ms.light_regen_pause_large_s));
+    const float light = LightRegenPauseOf(variation, own, ms.light_regen_pause_s,
+                                          ms.light_regen_pause_medium_s,
+                                          ms.light_regen_pause_large_s);
+    return whip * BeastClaw::LightPause(
+        RegenPauseSeconds(rule, true, MoveKind::Light, own, light), variation, form_b);
 }
 
 // The extra wait of a swing's charges (BudgetConfig::extra_s; the user, 2026-12-13: "add 20ms

@@ -48,9 +48,9 @@ inline const SystemInfo* HeadsetGpu(const Profile& profile, const std::optional<
     return &headset->adapter;
 }
 
-inline bool NeedsLaunchProbe(const Profile& profile, bool multiple_gpus) {
-    return !profile.flat_screen && (profile.follow_headset ||
-           (multiple_gpus && profile.stereo == StereoChoice::Auto));
+inline bool NeedsLaunchProbe(const Profile& profile, const SystemInfo& desktop) {
+    return !profile.flat_screen && (profile.follow_headset || desktop.mixed_vr_lighting ||
+           (desktop.multiple_gpus && profile.stereo == StereoChoice::Auto));
 }
 
 inline const char* ScanGpuError(const Headset& headset, const SystemInfo& desktop) {

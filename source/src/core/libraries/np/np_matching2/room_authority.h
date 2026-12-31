@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <map>
@@ -12,6 +13,9 @@
 #include "common/types.h"
 
 namespace Libraries::Np::NpMatching2 {
+
+// Local steady clock. A peer leaving our room does not end our own membership.
+inline std::atomic<s64> last_local_exit_ns{};
 
 // A value snapshot for readers outside the matching thread. Endpoints are in network byte order.
 struct RoomAuthority {
@@ -34,21 +38,35 @@ struct RoomRoster : RoomAuthority {
     std::array<RoomPartner, 8> partners{}; // The transport exposes at most eight peers.
     u16 local_member{};
     s64 local_since{};
+
+    // A rejoin can reuse a live transport endpoint. An unrelated join or
+    // ownership change must not restart this partner's effects.
+    s64 SessionSince(u32 addr, u16 port, s64 peer_since) const {
+        const auto* match = UniquePartner(addr, port);
+        return match ? std::max({peer_since, local_since, match->joined_ns}) : peer_since;
+    }
+
     bool AcceptsHello(u32 addr, u16 port, s64 received_ns) const {
+        const auto* match = UniquePartner(addr, port);
+        return match && received_ns >= match->since_ns;
+    }
+
+private:
+    const RoomPartner* UniquePartner(u32 addr, u16 port) const {
         if (!addr || !port || partner_count > partners.size()) {
-            return false;
+            return nullptr;
         }
         const RoomPartner* match = nullptr;
         for (size_t i = 0; i < partner_count; ++i) {
             const auto& p = partners[i];
             if (p.addr == addr && p.port == port) {
                 if (match) {
-                    return false;
+                    return nullptr;
                 }
                 match = &p;
             }
         }
-        return match && received_ns >= match->since_ns;
+        return match;
     }
 };
 
@@ -165,6 +183,8 @@ struct OwnerLookup {
 
 // Lock-free presence hint across all contexts, independent of pose traffic.
 [[nodiscard]] bool AnyRoomHasPartner();
+// Changes only when the cached membership or its endpoints may need refreshing.
+[[nodiscard]] u64 RoomMembershipRevision();
 RoomRoster CurrentRoomAuthority();
 RoomRoster CurrentRoomAuthority(std::array<u16, 8>* member_ids);
 bool OwnerLookupCurrent(u16 ctx, u64 room, u64 revision);

@@ -53,6 +53,39 @@ struct In {
     float shorten_s{0.0f};    // stagger_shorten_ms / 1000
 };
 
+// Only the two cannon draws with a 16/30 s shot (TAE 318). The 525xx variants
+// already fire at 11/30 s. Exclude the empty, recovery and unrelated clips.
+constexpr bool CannonDraw(std::int32_t id) {
+    if ((id < 118051000 || id > 118052265) && (id < 152051000 || id > 152052265)) {
+        return false;
+    }
+    const auto clip = id >= 152051000 ? id - 152000000 : id - 118000000;
+    const auto variant = clip % 10;
+    if (variant != 0 && variant != 2 && variant != 3 && variant != 5) {
+        return false;
+    }
+    const auto group = clip / 10;
+    return group == 5100 || group == 5101 || group == 5215 || group == 5216 ||
+           group == 5225 || group == 5226;
+}
+
+// Finish the boost before the shot so the game runs the projectile, flash, sound
+// and recovery at their normal relative times. Never advance a paused or long frame.
+inline float CannonDrawRate(const In& in) {
+    constexpr float end = 0.46f;
+    constexpr float gain = 0.150f; // 533 ms to ~400 ms including input and the first unscaled tick
+    if (!CannonDraw(in.anim_id) || !(in.clip_time >= 0.0f && in.clip_time < end) ||
+        !(in.dt > 0.0f && in.dt <= 0.05f)) {
+        return 1.0f;
+    }
+    constexpr float extra = gain / (end - gain);
+    const float left = end - in.clip_time;
+    if (left >= in.dt * (1.0f + extra)) {
+        return 1.0f + extra;
+    }
+    return 1.0f + (left * (gain / end)) / in.dt;
+}
+
 class Shortener {
 public:
     // The factor for this update's frame time (1 = the game's).

@@ -89,6 +89,25 @@
                     }
                 });
         }
+        // The partners' name and health bar over them (the user, 2026-12-29; the game: the HUD's
+        // RemotePCTag clips, core/vr/bloodborne_enemy_bars.cpp; vr.ini ui_partner_tags, shown
+        // unless it says off). Launcher only: the in-game VR page has no row for it.
+        if (Finds(nullptr, "online co-op coop partner partners friend name names health hp bar bars "
+                           "tag over head hide hidden hud")) {
+            const bool shown = VR::Ini::PartnerTagsShown(Value("ui_partner_tags").value_or("1"));
+            Row("Partner name and health bar",
+                shown ? "Shown over the other hunters." : "Hidden. Your own health bar stays.",
+                "Shown (the default): the game shows each co-op partner's name and health bar "
+                "over them. Hidden: no name or bar over the other hunters, in VR and on a flat "
+                "screen. Your own health bar and the boss's stay. Restart to apply.", [&] {
+                    const int pick = Combo(shown ? "Shown" : "Hidden",
+                                           {{"Shown", shown, true, ""}, {"Hidden", !shown, true, ""}});
+                    if (pick == 0)
+                        Edit("ui_partner_tags", std::nullopt);
+                    else if (pick == 1)
+                        Edit("ui_partner_tags", "0");
+                });
+        }
         if (Finds(nullptr, "online friends router port mapping multiplayer connection UPnP NAT-PMP PCP")) {
             const bool mapping = Value("friends_port_mapping").value_or("1") != "0";
             Row("Automatic port mapping",

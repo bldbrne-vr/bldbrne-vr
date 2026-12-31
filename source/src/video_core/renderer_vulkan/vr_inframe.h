@@ -21,9 +21,14 @@
 #include "common/types.h"
 #include "core/vr/inframe.h"
 #include "video_core/renderer_vulkan/vk_common.h"
+#include "video_core/renderer_vulkan/vr_watch_probe.h"
 #include "video_core/texture_cache/image.h"
 
 VK_DEFINE_HANDLE(VmaAllocation)
+
+namespace VideoCore {
+class BufferCache;
+}
 
 namespace VR::Assets {
 struct ModelTexture;
@@ -48,7 +53,7 @@ class RecorderProxy;
 //  - camera: the record's own view (the list is built in it) and its projection (vfov, aspect,
 //    near, far: the game's D3D-style depth, not reversed), viewport depth = the scene's range.
 // One pipeline (premultiplied blend, depth LEQUAL + write, no culling: the game's view space is
-// left-handed; a second attachment takes the coverage, blended MAX, for the DIBR warp); push
+// left-handed; only non-native modes keep the MAX coverage attachment for DIBR); push
 // descriptors (one texture per draw), push constants (128 bytes per draw). Single-sampled after the
 // game's AA: the cards' round edges are anti-aliased analytically in the shader and the icons and
 // labels (one mip level) are box-filtered over each pixel's footprint.
@@ -62,13 +67,15 @@ class RecorderProxy;
 // session (one log line) and the frame goes on as if it did not exist.
 class VrInFrame {
 public:
-    VrInFrame(const Instance& instance, Scheduler& scheduler);
+    VrInFrame(const Instance& instance, Scheduler& scheduler, VideoCore::BufferCache& buffer_cache,
+              const VrInFrame* first_eye = nullptr);
     ~VrInFrame();
     VrInFrame(const VrInFrame&) = delete;
     VrInFrame& operator=(const VrInFrame&) = delete;
 
-    /// At VR startup, start the mesh worker and compile the two shaders shared by both eyes.
-    static void Prewarm();
+    /// At VR startup: the mesh worker, the two shaders shared by both eyes, and on another worker
+    /// the driver's build of their pipelines, so that the first item drawn does not wait for it.
+    static void Prewarm(Instance& instance);
 
     struct Target {
         vk::ImageView color_view;   // sRGB view of the scene colour (eColorAttachmentOptimal)
@@ -97,6 +104,7 @@ public:
         std::array<float, 4> clip{1.0f, 1.0f, 0.0f, 0.0f}; // Vulkan clip xy scale/offset
         bool collect_probe{true}; // one arm-fit result per frame
         u32 model_eye_mask{1}; // staged sever models: mono/DIBR 1, native stereo 3
+        std::array<float, 4> Projection() const;
     };
 
     // Records the depth copy, the texture uploads and the draws (outside a render pass). False:
@@ -119,9 +127,8 @@ public:
     [[nodiscard]] bool HasDepthCopy() const {
         return depth_copied;
     }
-    // After a Record that returned true: our items' coverage (R8, the depth copy's size, 0 where
-    // nothing of ours is), in eTransferSrcOptimal. The DIBR warp keeps the HUD's edges from
-    // cutting our items with it (VrStereoWarp::CaptureItemMask).
+    // Non-native modes provide an R8 coverage mask in eTransferSrcOptimal after Record succeeds.
+    // VrStereoWarp::CaptureItemMask uses it to keep HUD edges from cutting through items.
     [[nodiscard]] vk::Image CoverImage() const {
         return cover;
     }
@@ -139,9 +146,15 @@ public:
         VrInFrame* renderer{};
         u32 source_layer{0};
     };
+#ifdef BBVR_RENDER_STUDY
+    static std::optional<WatchProbe::StereoCrop> WatchArea(
+        const std::array<ProbeSource, 2>& sources, const VR::InFrame::RenderList& list,
+        const std::array<WatchProbe::Eye, 2>& eyes, float near_z, vk::Format format,
+        vk::Extent2D extent);
+#endif
     static void ProbeScenes(const RecorderProxy& cmdbuf, std::span<const ProbeSource> eyes,
                             vk::Image src, vk::Format src_format, vk::Extent2D extent,
-                            vk::Offset2D inset = {});
+                            vk::Offset2D inset = {}, const WatchProbe::StereoCrop* crop = nullptr);
     // Creates the pipeline for these formats ahead of the first list (no hitch at the first use),
     // for this camera's planes (0: the usual ones); the translucent one on a worker.
     void Warm(vk::Format color_format, vk::Format depth_format, float near_z = 0.0f,
@@ -184,13 +197,7 @@ private:
         vk::UniqueImageView view;
         u64 last_used{0};
     };
-    struct LabelRow {
-        std::string text;
-        u32 width{0};
-        u32 height{0};
-        u64 last_used{0};
-        bool valid{false};
-    };
+    struct LabelAtlas;
     struct MeshRange {
         u32 first_index{0};
         u32 index_count{0};
@@ -199,6 +206,9 @@ private:
     // A game model (VR::Assets::GetModel): its own buffers and diffuse texture (with the game's
     // mip chain), uploaded on first use, up to MaxModels (the least recently used goes).
     struct GpuModel {
+#ifdef BBVR_RENDER_STUDY
+        WatchProbe::Bounds bounds{};
+#endif
         Buffer vertices{};
         Buffer indices{};
         Buffer animation{};
@@ -263,13 +273,15 @@ private:
     void DestroyModelLater(GpuModel& model);
     // A user of shared_images' `key` gone: the last one's image with it.
     void ReleaseShared(u64 key);
+    bool UploadWatch(const RecorderProxy& cmdbuf);
+    bool UploadMap(const RecorderProxy& cmdbuf, const VR::Assets::ModelTexture& texture,
+                   bool srgb, std::span<const u8> bytes, SharedImage& out);
     // One of a severed piece's other maps, up and shared by its key; null: not there, or refused.
     vk::ImageView SharedMap(const RecorderProxy& cmdbuf, const VR::Assets::ModelTexture& texture,
                             bool srgb);
-    // The atlas row of a label (rasterised and uploaded on first use); -1 when not ready.
-    int LabelRowOf(const RecorderProxy& cmdbuf, const VR::InFrame::Label& label);
-    bool Upload(const RecorderProxy& cmdbuf, vk::Image image, const void* data, size_t size,
-                const vk::BufferImageCopy& region, bool first_use);
+    template <class Write>
+    bool Upload(const RecorderProxy& cmdbuf, vk::Image image, size_t size,
+                vk::BufferImageCopy region, bool first_use, Write write);
     void CollectTimes();
     // The depth probe (VR::InFrame::Probe): its texels of the game's depth copied for the CPU.
     void RecordProbe(const RecorderProxy& cmdbuf, const Target& t, const Camera& camera,
@@ -279,6 +291,7 @@ private:
 
     const Instance& instance;
     Scheduler& scheduler;
+    VideoCore::BufferCache& buffer_cache;
     vk::Device device;
     bool failed{false};
     bool bc7{false};
@@ -304,7 +317,6 @@ private:
     std::array<MeshRange, static_cast<size_t>(VR::InFrame::MeshId::Count)> ranges{};
 
     // The private depth copy, and the coverage (the same size).
-    static constexpr vk::Format CoverFormat = vk::Format::eR8Unorm;
     VideoCore::UniqueImage depth;
     vk::UniqueImageView depth_attachment_view;
     vk::UniqueImageView depth_sampled_view;
@@ -330,11 +342,20 @@ private:
     u32 dropped_models{0}; // VR::Assets::DroppedModels as last checked
     bool runtime_held{false}; // a runtime model uploaded (or refused) and maybe not dropped yet
     u32 model_uploads{0};  // new models uploaded this frame (MaxModelUploadsPerFrame)
+    // Both eyes record serially on one scheduler. Only these immutable sheets are shared.
+    // Cache the views locally after the first use. Neither eye can evict the other's images.
+    struct WatchSheets {
+        SharedImage color;
+        SharedImage surface;
+    };
+    std::shared_ptr<WatchSheets> watch_sheets;
+    vk::ImageView watch_view{};
+    vk::ImageView watch_surface_view{};
     vk::UniqueSampler model_sampler; // trilinear, repeat (the models' own uvs)
     VideoCore::UniqueImage white;    // 1 x 1 white: an untextured model
     vk::UniqueImageView white_view;
     bool white_ready{false};
-    VideoCore::UniqueImage label_atlas;
+    std::shared_ptr<LabelAtlas> labels;
     // The scene light probe (half the scene's size, ProbeLevels mips; read at its last level).
     static constexpr u32 ProbeLevels = 6;
     VideoCore::UniqueImage probe;
@@ -342,9 +363,6 @@ private:
     vk::Extent2D probe_extent{};
     vk::Format probe_format{};
     bool probe_valid{false}; // filled this frame
-    vk::UniqueImageView label_view;
-    bool label_atlas_ready{false};
-    std::array<LabelRow, 16> label_rows{};
 
     // The depth probe's readback slots (one probe each, collected once the GPU is past them): the
     // depth in a box of at most ProbeBox x ProbeBox texels round the probe's points.

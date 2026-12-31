@@ -40,6 +40,7 @@ int wmain(int argc, wchar_t **argv) {
                 }
                 candidate.upscale_focus = item.value("upscale_focus", 0);
                 candidate.light_foveation = item.value("light_foveation", false);
+                candidate.reduced_effects = item.value("reduced_effects", false);
                 std::vector<Benchmark::Sample> samples;
                 unsigned repeat = 0;
                 for (const auto &original : item.at("repeats")) {

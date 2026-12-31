@@ -1,4 +1,5 @@
 #include "benchmark.h"
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -25,6 +26,144 @@ Candidate Configuration(int scale, int preset=2, StereoPreset stereo=StereoPrese
     return c;
 }
 }
+static void CheckAutomaticPreset(const Candidate& c, const std::vector<Result>& history) {
+    const int preset = c.graphics[c.graphics[2] == 1 ? 3 : 4];
+    Check(c.graphics[2] && (preset == ScanPreset || preset == BalancedPreset),
+          "automatic trials use Quality or Balanced");
+    if (preset == BalancedPreset) {
+        Check(std::any_of(history.begin(), history.end(), [&](const Result& r) {
+            const auto& q = r.candidate;
+            return q.stereo == c.stereo && q.graphics[2] == c.graphics[2] &&
+                   q.graphics[1] == c.graphics[1] && q.graphics[3] == ScanPreset &&
+                   !r.meets_target && r.fps >= r.target_hz * .92 &&
+                   r.gpu_ms > 1000.0 / (r.target_hz * RequiredReserve);
+        }), "Balanced only follows a measured Quality near miss at the same size");
+    }
+}
+
+static void ReducedEffectsOffer() {
+    Report scan;
+    scan.target_hz = 90;
+    scan.lighting_vram = 12ull << 30;
+    auto c = Configuration(80);
+    const auto slow = Measurement(63, 14);
+    scan.results = {Summarize(c, {slow}, 90)};
+    Check(OfferReducedEffects(scan), "low screening result with card-default effects");
+    scan.results.push_back(Summarize(c, {Measurement(83, 12)}, 90));
+    Check(!OfferReducedEffects(scan), "a single usable result inside tolerance rules out a retry");
+    scan.results = {Summarize(c, {slow, slow}, 90)};
+    scan.lighting_vram = 8ull << 30;
+    Check(!OfferReducedEffects(scan), "no retry when the GPU defaults are already light");
+    scan.lighting_vram = 0;
+    Check(!OfferReducedEffects(scan), "forced base lighting skips the retry");
+    scan.picture = {{"fog_banks","true"}};
+    Check(OfferReducedEffects(scan), "explicit effects still count on smaller cards");
+    scan.cancelled = true;
+    Check(!OfferReducedEffects(scan), "no retry on cancellation");
+    scan.cancelled = false;
+    scan.error = "interrupted";
+    Check(!OfferReducedEffects(scan), "no retry on errors");
+    scan.error.clear();
+    scan.lighting_vram = 16ull << 30;
+    scan.picture = {{"light_shadows","0"},{"fog_banks","0"},{"ambient_occlusion","0"},{"bounce_light","0"}};
+    Check(!OfferReducedEffects(scan), "explicit off wins over card defaults");
+    scan.picture.clear();
+    c.graphics[2] = 0;
+    scan.results = {Summarize(c, {slow, slow}, 90)};
+    Check(!OfferReducedEffects(scan), "no card-default effects without upscaling");
+    scan.picture = {{"light_shadows","1"}};
+    Check(OfferReducedEffects(scan), "manual lamp shadows apply without upscaling");
+    c.reduced_effects = true;
+    scan.results = {Summarize(c, {slow, slow}, 90)};
+    Check(!OfferReducedEffects(scan), "no repeated retry after the lighter scan");
+    scan.results = {Summarize(Configuration(80), {Sample{}}, 90)};
+    Check(!OfferReducedEffects(scan), "no retry for unusable data");
+}
+
+static void BalancedFallbacks() {
+    const Headset headset{"test", {1800,1800}, {1900,1900}, 4096,4096,90};
+    const auto miss = Measurement(90, 10.8);
+    const auto fast = Measurement(115, 8);
+    for (const int provider : {1, 2, 3}) {
+        SystemInfo pc;
+        pc.nvidia = provider == 1;
+        pc.vram = 16ull << 30;
+        const auto quick = [&](const std::vector<Result>& results, bool room = true) {
+            return NextQuickCandidate(pc, pc.nvidia, provider == 2, results, 90, room,
+                                      provider == 3, &headset);
+        };
+        const auto quality = quick({});
+        Check(quality && quality->graphics[3] == ScanPreset, "start at Quality");
+        const auto first = Summarize(*quality, {miss}, 90);
+        // Four 59-second runs with a 10% margin take 259.6 seconds.
+        Check(CanTryBalanced(120, 59, {first}) && !CanTryBalanced(126, 59, {first}),
+              "the 6:25 limit allows a late probe only when fallback and confirmation still fit");
+        const auto trial = quick({first});
+        Check(trial && trial->graphics[2] == provider && trial->graphics[1] == 0 &&
+              trial->graphics[3] == BalancedPreset && trial->graphics[4] == BalancedPreset &&
+              trial->label.find(" Balanced,") != std::string::npos, "Balanced keeps provider and output");
+        const auto screened = Summarize(*trial, {fast}, 90);
+        const auto confirm = quick({first, screened});
+        Check(confirm && confirm->id == trial->id && !Recommend({first, screened}),
+              "one good Balanced run needs a second measurement");
+        const auto passed = Summarize(*trial, {fast, fast}, 90);
+        Check(Recommend({first, passed}) == 1u && !quick({first, passed}),
+              "confirmed Balanced wins over limited Quality");
+        const auto saved = VR::Ini::ApplyEdits("", SettingEdits(*trial, 90));
+        Check(ParseGraphics(VR::Ini::ValueOf(saved, "graphics_config")) == trial->graphics,
+              "Apply preserves the measured Balanced preset");
+        const auto cheaper = quick({first}, false);
+        Check(cheaper && cheaper->graphics[1] < 0 && cheaper->graphics[3] == ScanPreset,
+              "reserve time for the normal fallback and confirmation");
+        // Two providers failed twice, then the third narrowly missed at Quality.
+        // Even a fast machine cannot fit four more runs under the eight-run cap.
+        auto failed1 = *quality, failed2 = *quality;
+        failed1.id = "unavailable-a";
+        failed2.id = "unavailable-b";
+        const auto late = quick({Summarize(failed1, {Sample{}, Sample{}}, 90),
+                                 Summarize(failed2, {Sample{}, Sample{}}, 90), first});
+        Check(late && late->id == cheaper->id, "attempt limit preserves fallback and confirmation");
+        for (const auto& failed : {Summarize(*trial, {Sample{}}, 90),
+                                   Summarize(*trial, {fast, miss}, 90)}) {
+            const auto resumed = quick({first, failed});
+            Check(resumed && resumed->id == cheaper->id, "failed Balanced resumes Quality");
+        }
+        for (const auto& sample : {Measurement(90, 6), Measurement(90, 10.8, .86)}) {
+            const auto fallback = quick({Summarize(*quality, {sample}, 90)});
+            Check(fallback && fallback->graphics[3] == ScanPreset, "skip Balanced for CPU or VRAM pressure");
+        }
+        const auto long_next = [&](const std::vector<Result>& results) {
+            return NextCandidate(pc, pc.nvidia, provider == 2, results, 90, provider == 3, &headset);
+        };
+        const auto pair = Summarize(*quality, {miss, miss}, 90);
+        const auto retry = long_next({pair});
+        Check(retry && retry->id == trial->id && !long_next({pair, passed}),
+              "thorough search accepts a confirmed Balanced pair");
+    }
+}
+
+// Quality at 80% runs like the Balanced trial at 90% that just missed: about as many pixels go in.
+// Only a card that also had less to do was not the limit.
+static void SameSpeedAcrossPresets() {
+    const Headset headset{"test", {1800,1800}, {1900,1900}, 4096,4096,90};
+    SystemInfo pc;
+    pc.nvidia = true;
+    pc.vram = 16ull << 30;
+    const auto after = [&](const Sample& smaller) {
+        return NextQuickCandidate(pc, true, false,
+                                  {Summarize(Configuration(90), {Measurement(89, 11.2)}, 90),
+                                   Summarize(Configuration(90, BalancedPreset), {Measurement(101, 9.9)}, 90),
+                                   Summarize(Configuration(80), {smaller}, 90)},
+                                  90, true, false, &headset);
+    };
+    const auto card = after(Measurement(99, 10.1));
+    Check(card && card->id == Configuration(70).id,
+          "the same speed as Balanced at a larger output is no processor limit");
+    const auto processor = after(Measurement(99, 8.2));
+    Check(processor && processor->stereo == StereoPreset::Dibr,
+          "less graphics time at the same speed is a processor limit, whatever the preset");
+}
+
 static void LongScanProviderFallbacks() {
     const Headset headset{"large", {2500, 2500}, {2600, 2600}, 4200, 4200, 90};
     SystemInfo pc;
@@ -78,14 +217,15 @@ static void LongScanProviderFallbacks() {
     pc.nvidia = false;
     pc.amd = pc.multiview_limited = true;
     measure("dibr-3-2-50", 101);
+    measure("dibr-3-1-50", 102);
     measure("dibr-2-2-50", 104);
     const auto winner = Recommend(history);
-    Check(!next() && winner && *winner == 1 && history[*winner].meets_target,
+    Check(!next() && winner && history[*winner].candidate.id == "dibr-2-2-50" && history[*winner].meets_target,
           "a later upscaler with headroom beats the first provider's near miss");
 }
 
 // Whole scans on many kinds of PC, as the runner drives them: what is suggested must have an
-// upscaler at Quality, keep its reserve, and be close to the best this PC could really hold.
+// upscaler, keep its reserve, and be close to the best this PC could really hold.
 void WholeScans() {
     struct Pc { const char* name; SystemInfo system; bool dlss, fsr31; };
     SystemInfo nvidia; nvidia.nvidia=true; nvidia.vram=16ull<<30;
@@ -103,7 +243,8 @@ void WholeScans() {
             const auto measure=[&](const Candidate& c) {
                 const bool dibr=c.stereo==StereoPreset::Dibr;
                 const double size=(100+c.graphics[1])/100.0;
-                double gpu=gpu100*(1/3.+2/3.*size*size)*(dibr?.6:1.)*(c.graphics[2]==2?1.25:1.);
+                double gpu=gpu100*(1/3.+2/3.*size*size)*(dibr?.6:1.)*(c.graphics[2]==2?1.25:1.)*
+                    (c.graphics[2] && c.graphics[c.graphics[2]==1?3:4]==BalancedPreset?.9:1.);
                 if(foveated && c.light_foveation) gpu*=1.07;
                 auto s=Measurement(std::min(1000/gpu,cpu*(dibr?1.3:1.)),gpu,.4*size);
                 s.foveation_available=foveated;
@@ -120,7 +261,7 @@ void WholeScans() {
                 if(quick) {
                     const auto chosen=Recommend(history);
                     if(chosen && history[*chosen].meets_target) break;
-                    c=NextQuickCandidate(pc.system,pc.dlss,true,history,target,false,pc.fsr31,&headset,light);
+                    c=NextQuickCandidate(pc.system,pc.dlss,true,history,target,CanTryBalanced(runs*62,62,history),pc.fsr31,&headset,light);
                     if(!c) break;
                     if(runs && (runs+2)*62*1.05>QuickScanHardSeconds)
                         if(const auto best=Recommend(history,true)) c=history[*best].candidate;
@@ -129,7 +270,7 @@ void WholeScans() {
                     c=NextCandidate(pc.system,pc.dlss,true,history,target,pc.fsr31,&headset,light);
                     if(!c) break;
                 }
-                Check(c->graphics[2]!=0 && c->graphics[c->graphics[2]==1?3:4]==2,"a scan only tries upscalers at Quality");
+                CheckAutomaticPreset(*c, history);
                 Check(!c->light_foveation || (light && foveated),"Light foveation only where it can help");
                 Check(!pc.system.multiview_limited || c->stereo==StereoPreset::Dibr,"no native stereo without multiview");
                 auto it=std::find_if(history.begin(),history.end(),[&](const auto& r){return r.candidate.id==c->id;});
@@ -152,12 +293,14 @@ void WholeScans() {
             feasible+=possible;
             const auto winner=Recommend(history);
             const bool good=winner && history[*winner].meets_target;
-            if(good!=possible) {
+            if(good!=possible && possible) {
                 std::cout<<"Miss: "<<pc.name<<" target "<<target<<" GPU "<<gpu100<<" CPU "<<cpu<<" best "<<best_native<<"/"<<best_dibr<<":";
                 for(const auto& r:history) std::cout<<" "<<r.candidate.id<<"="<<r.fps<<"/"<<r.gpu_ms;
                 std::cout<<'\n';
             }
-            Check(good==possible,"a scan finds a comfortable choice whenever this PC has one, and never invents one");
+            // (`best_` is Quality's: the Balanced trial may hold a target that Quality does not.)
+            const bool balanced=good && history[*winner].candidate.graphics[pc.dlss?3:4]==BalancedPreset;
+            Check(good==possible || balanced,"a scan finds a comfortable choice whenever this PC has one, and never invents one");
             if(!good) continue;
             ++found;
             const auto& c=history[*winner].candidate;
@@ -179,7 +322,7 @@ void WholeScans() {
                  <<" that can hold the target; "<<lights<<" with Light foveation, "<<above<<" at 110%; output "
                  <<gap/std::max(1u,found)<<" points under the best on average, "<<worst<<" at most; "
                  <<double(runs_total)/scans<<" runs on average, "<<most<<" at most\n";
-        // (The quick scan's six minutes end some slow PCs' climb early, and a rate just over the
+        // (The quick scan's time limit ends some slow PCs' climb early, and a rate just over the
         // reserve allows no larger step.)
         Check(worst<=30 && far_off*50<=found,"suggestions are close to what the PC can hold");
         Check(lights>0 && above>0,"fast PCs get Light foveation and 110%");
@@ -190,8 +333,8 @@ int main() {
         SystemInfo system;system.nvidia=true;system.vram=16ull<<30;
         Headset headset{"test",{2448,2448},{2672,2672},8192,8192,90};
         const auto base=Configuration(70);
-        auto next=[&](std::vector<Result> history, int target=90) {
-            return NextQuickCandidate(system,true,true,history,target,false,true,&headset);
+        auto next=[&](std::vector<Result> history, int target=90, bool allow_balanced=true) {
+            return NextQuickCandidate(system,true,true,history,target,allow_balanced,true,&headset);
         };
         for(int target:{72,80,90,120,144}) {
             const double minimum = target * RequiredReserve;
@@ -258,15 +401,20 @@ int main() {
                                   Summarize(Configuration(60),{Measurement(86,10)},90)});
         Check(reversal && reversal->stereo==StereoPreset::Native && reversal->graphics[1]==-50,
               "a large performance reversal is not mistaken for a stable CPU plateau");
-        const auto after_dibr=next({Summarize(Configuration(50),{Measurement(100,9)},90),
-            Summarize(Configuration(50,2,StereoPreset::Dibr),{Measurement(90,10)},90)});
+        std::vector<Result> dibr_miss{Summarize(Configuration(50),{Measurement(100,9)},90),
+            Summarize(Configuration(50,2,StereoPreset::Dibr),{Measurement(90,10)},90)};
+        const auto dibr_balanced = next(dibr_miss);
+        Check(dibr_balanced && dibr_balanced->id == "dibr-1-1-50",
+              "a GPU-bound Simplified near miss can try Balanced at the floor");
+        dibr_miss.push_back(Summarize(*dibr_balanced,{Measurement(90,10)},90));
+        const auto after_dibr=next(dibr_miss);
         Check(after_dibr && after_dibr->stereo==StereoPreset::Native &&
               after_dibr->graphics[1]==-50 && after_dibr->graphics[2]!=0 && after_dibr->graphics[3]==2,
               "failed DIBR still tests another native upscaler at Quality");
         const auto floor=next({Summarize(Configuration(50),{Measurement(60,16)},90)});
         Check(floor && floor->graphics[1]==-50 && floor->graphics[3]==2 && floor->graphics[2]==1 &&
               floor->stereo==StereoPreset::Dibr,
-              "output floor goes to Simplified Rendering with the same upscaler, never below Quality");
+              "a severe miss at the output floor goes straight to Simplified Rendering");
         const auto limited=Summarize(base,{weak,weak},90);
         const auto continue_search=next({limited});
         Check(continue_search && continue_search->id!=base.id,
@@ -298,8 +446,8 @@ int main() {
                 const double gpu=gpu100*std::pow((100+c.graphics[1])/100.0*ratio,2)*(dibr?.55:1.);
                 return Measurement(std::min(1000/gpu,cpu*(dibr?1.3:1.)),gpu);
             };
-            const auto at_floor=measure(Configuration(50));
-            const auto at_dibr_floor=measure(Configuration(50,2,StereoPreset::Dibr));
+            const auto at_floor=measure(Configuration(50,1));
+            const auto at_dibr_floor=measure(Configuration(50,1,StereoPreset::Dibr));
             const bool possible=Summarize(base,{at_floor,at_floor},target).meets_target ||
                                 Summarize(base,{at_dibr_floor,at_dibr_floor},target).meets_target;
             std::vector<Result> history;
@@ -307,14 +455,14 @@ int main() {
             while(runs<12) {
                 const auto chosen=Recommend(history);
                 if(chosen && history[*chosen].meets_target) break;
-                auto c=next(history,target);
+                auto c=next(history,target,CanTryBalanced(runs*run_seconds,run_seconds,history));
                 if(!c) break;
                 const double elapsed=runs*run_seconds;
                 if(runs && elapsed+2*run_seconds*1.1>QuickScanHardSeconds)
                     if(const auto best=Recommend(history,true)) c=history[*best].candidate;
                 if(runs && elapsed+run_seconds*1.1>QuickScanHardSeconds) break;
                 Check(c->graphics[1]>=-50 && c->graphics[1]<=10,"all search outputs stay within supported bounds");
-                Check(c->graphics[2]!=0 && c->graphics[3]==2,"every trial has an upscaler at Quality");
+                CheckAutomaticPreset(*c, history);
                 auto it=std::find_if(history.begin(),history.end(),[&](const auto& r){return r.candidate.id==c->id;});
                 auto samples=it==history.end()?std::vector<Sample>{}:it->repeats;
                 samples.push_back(measure(*c));
@@ -340,6 +488,9 @@ int main() {
         }
         std::cout<<scenarios<<" simulated scans; "<<found<<" comfortable results / "<<feasible<<" feasible models\n";
         Check(found==feasible,"bounded search finds comfortable values for every feasible model in this matrix");
+        ReducedEffectsOffer();
+        BalancedFallbacks();
+        SameSpeedAcrossPresets();
         LongScanProviderFallbacks();
         WholeScans();
         std::cout<<checks<<" performance strategy checks passed\n";

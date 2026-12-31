@@ -899,6 +899,7 @@ void Rasterizer::VrAfterDraw(const GraphicsPipeline* pipeline, const RenderState
     if (vr_temporal && vr_temporal->s1.pending &&
         VertexHash(pipeline) == VR::GetSettings().hud_after_vs) {
         VrS1Reconstruct();
+        vr_ui.s1_resolved = vr_temporal->s1.valid;
     }
     if (VR::IsImmersive()) {
         VrMatchCamera(pipeline, state);
@@ -1119,6 +1120,15 @@ VR::CameraRecord Rasterizer::VrItemRecord() const {
     return rec;
 }
 
+#ifdef BBVR_RENDER_STUDY
+// Explicit 0 profiles the same eligible frames at full size. The launcher filters VR_*.
+static const int g_watch_probe_crop = [] {
+    const char* mode = std::getenv("BBVR_WATCH_PROBE_CROP");
+    if (mode && mode[0] && !mode[1] && (mode[0] == '0' || mode[0] == '1')) return mode[0] - '0';
+    return -1;
+}();
+#endif
+
 bool Rasterizer::VrInjectInFrame(bool upscaled) {
     vr_dibr.inframe = false;
     if (!VR::Quick::GetQuickSettings().inframe) {
@@ -1130,7 +1140,7 @@ bool Rasterizer::VrInjectInFrame(bool upscaled) {
             return false;
         }
         created = true;
-        vr_inframe = std::make_unique<VrInFrame>(instance, scheduler);
+        vr_inframe = std::make_unique<VrInFrame>(instance, scheduler, buffer_cache);
     }
     if (!vr_inframe->Active()) {
         return false;
@@ -1238,7 +1248,8 @@ bool Rasterizer::VrInjectInFrame(bool upscaled) {
         return false; // no matching right-eye depth: do not claim the wrist was rendered
     }
     if (stereo && !vr_inframe_right) {
-        vr_inframe_right = std::make_unique<VrInFrame>(instance, scheduler);
+        vr_inframe_right =
+            std::make_unique<VrInFrame>(instance, scheduler, buffer_cache, vr_inframe.get());
     }
     if (stereo && !vr_inframe_right->Active()) {
         return false;
@@ -1416,9 +1427,53 @@ bool Rasterizer::VrInjectInFrame(bool upscaled) {
     const std::array<VrInFrame::ProbeSource, 2> probe_eyes{{{vr_inframe.get(), 0},
                                                             {vr_inframe_right.get(), 1}}};
     const std::span<const VrInFrame::ProbeSource> probe_list{probe_eyes.data(), stereo ? 2u : 1u};
+    VrInFrame::Camera camera{};
+    camera.vfov = rec.proj_vfov;
+    camera.aspect = aspect;
+    camera.near_z = rec.near_z;
+    camera.far_z = rec.far_z;
+    camera.monocular_eye = stereo ? rec.monocular_eye : -1;
+    camera.model_eye_mask = stereo ? 3u : 1u;
+    const auto select_eye = [&](u32 eye) {
+        camera.eye_x = (eye ? 1.0f : -1.0f) * eye_half_width;
+        camera.collect_probe = eye == 0;
+        const auto& projection = projections[eye];
+        // The scene projection is remapped before its Vulkan Y flip. Our shader's position
+        // already has that flip, so the Y offset has the opposite sign.
+        camera.clip = {projection.x_scale, projection.y_scale,
+                       projection.x_offset, -projection.y_offset};
+    };
     if (FastRender::AbOn(8)) {
+#ifdef BBVR_RENDER_STUDY
+        std::optional<WatchProbe::StereoCrop> area;
+        if (g_watch_probe_crop >= 0 && list.count && list.items[0].watch_part &&
+            WatchProbe::EligibleFrame(stereo, !!up, rec.s1_render_drop, drs.drop,
+                                      drs.clip_scene)) [[unlikely]] {
+            std::array<WatchProbe::Eye, 2> eyes;
+            for (u32 eye = 0; eye < 2; ++eye) {
+                select_eye(eye);
+                eyes[eye] = {camera.eye_x, camera.Projection()};
+            }
+            area = VrInFrame::WatchArea(probe_eyes, list, eyes, rec.near_z, x_format, depth_extent);
+            if (area) {
+                GpuPassProfiler::MarkAt(scheduler, g_watch_probe_crop ? 0x1F4A'0000'0004ull
+                                                                      : 0x1F4A'0000'0005ull,
+                                        GpuPassProfiler::Group::VrHost,
+                                        g_watch_probe_crop ? "filter VR watch probe cropped"
+                                                           : "filter VR watch probe full");
+            }
+        }
+        VrInFrame::ProbeScenes(scheduler.Commands(), probe_list, x->GetImage(), x_format,
+                               depth_extent, probe_inset,
+                               area && g_watch_probe_crop == 1 ? &*area : nullptr);
+        if (area) {
+            GpuPassProfiler::MarkAt(scheduler, 0x1F4A'0000'0001ull, GpuPassProfiler::Group::VrHost,
+                                    "VR in-frame items: transits and scene probes");
+        }
+#else
         VrInFrame::ProbeScenes(scheduler.Commands(), probe_list, x->GetImage(), x_format,
                                depth_extent, probe_inset);
+#endif
     } else {
         for (const auto& eye : probe_list) {
             VrInFrame::ProbeScenes(scheduler.Commands(), {&eye, 1}, x->GetImage(), x_format,
@@ -1461,13 +1516,6 @@ bool Rasterizer::VrInjectInFrame(bool upscaled) {
         target.extent = target.depth_extent = up->extent;
         target.depth_image = up->depth;
     }
-    VrInFrame::Camera camera{};
-    camera.vfov = rec.proj_vfov;
-    camera.aspect = aspect;
-    camera.near_z = rec.near_z;
-    camera.far_z = rec.far_z;
-    camera.monocular_eye = stereo ? rec.monocular_eye : -1;
-    camera.model_eye_mask = stereo ? 3u : 1u;
     GpuPassProfiler::MarkAt(scheduler, 0x1F4A'0000'0003ull, GpuPassProfiler::Group::VrHost,
                             "VR in-frame items: draws (and depth copies unless in place)");
     bool drawn = true;
@@ -1481,13 +1529,7 @@ bool Rasterizer::VrInjectInFrame(bool upscaled) {
         // cleared: the copy, as before.
         target.depth_in_place =
             whole && FastRender::AbOn(7) ? vr_temporal->S1DepthTarget(eye) : vk::ImageView{};
-        camera.eye_x = (eye ? 1.0f : -1.0f) * eye_half_width;
-        camera.collect_probe = eye == 0;
-        const auto& projection = projections[eye];
-        // The scene projection is remapped before its Vulkan Y flip. Our shader's position
-        // already has that flip, so the Y offset has the opposite sign.
-        camera.clip = {projection.x_scale, projection.y_scale,
-                       projection.x_offset, -projection.y_offset};
+        select_eye(eye);
         auto& renderer = eye ? vr_inframe_right : vr_inframe;
         const bool eye_drawn = renderer->Record(scheduler.Commands(), target, camera, list);
         drawn = drawn && eye_drawn;
@@ -1517,6 +1559,17 @@ VideoCore::Image* Rasterizer::VrUiTarget() {
     }
     return texture_cache.TryGetImage(vr_ui.x_id, vr_ui.x_uid);
 }
+
+namespace {
+constexpr PassMerge::UiPass ShadowPass(VrUiLayer::Which which) {
+    using Pass = PassMerge::UiPass;
+    constexpr Pass passes[] = {Pass::Black, Pass::Grey, Pass::MarkBlack, Pass::MarkGrey};
+    static_assert(passes[VrUiLayer::Black] == Pass::Black && passes[VrUiLayer::Grey] == Pass::Grey &&
+                  passes[VrUiLayer::MarkBlack] == Pass::MarkBlack &&
+                  passes[VrUiLayer::MarkGrey] == Pass::MarkGrey);
+    return passes[which];
+}
+} // namespace
 
 // The composite of a UI-layer frame. X, the target the UI is drawn into, is the DIBR capture's
 // (whose scene copy the eyes are warped from), else the newest colour target of the frame's aspect
@@ -1615,6 +1668,7 @@ void Rasterizer::VrUiArm(s32 mode) {
                                                  whole->color_layout, format,
                                                  {whole->width, whole->height}, components, 2, 0,
                                                  whole->color);
+            vr_ui.s1_captured = captured;
             whole->ui_scene += captured ? 1 : 0;
             // The native turn warp: the depth at the render's (input) size; the eyes come at the
             // reconstruction's size (vr_native_turn.h scales between them).
@@ -1665,6 +1719,20 @@ void Rasterizer::VrUiArm(s32 mode) {
     vr_ui.x_format = format;
     vr_ui.hud_sx = hud_out ? static_cast<float>(layer_extent.width) / extent.width : 1.0f;
     vr_ui.hud_sy = hud_out ? static_cast<float>(layer_extent.height) / extent.height : 1.0f;
+    // The transfer capture of X already orders its stores. A reconstructed or warped scene
+    // can skip that copy. A skipped resolve can also leave either pair in attachment layout.
+    u8 unresolved = (whole || vr_ui.scene_in_warp)
+                        ? PassMerge::UiStores::Color(PassMerge::UiPass::Game)
+                        : 0;
+    for (const auto which : {VrUiLayer::Black, VrUiLayer::Grey, VrUiLayer::MarkBlack,
+                             VrUiLayer::MarkGrey}) {
+        if (vr_ui_layer->TargetBound(which)) {
+            unresolved |= PassMerge::UiStores::Color(ShadowPass(which));
+        }
+    }
+    if (VR::GetSettings().ui_order) {
+        scheduler.StartUiReplay(vr_ui.hud_sx != 1.0f || vr_ui.hud_sy != 1.0f, unresolved);
+    }
     vr_ui_ds_wrote = false;
     if (hud_out) {
         whole->ui_ds_dirty = true; // the game's depth/stencil is taken again at the first test
@@ -1729,12 +1797,14 @@ bool Rasterizer::VrUiPrepare(const GraphicsPipeline* pipeline, const RenderState
     const auto& image = texture_cache.GetImage(cb_descs[0].first);
     if (image.image_uid != vr_ui.x_uid) {
         vr_ui.incomplete = true;
+        vr_ui.refused = "target-replaced";
         UiWarnOnce(1u << 8, "the composite target was replaced during the UI");
         return false;
     }
     const auto& range = cb_descs[0].second.view_info.range;
     if (range.base.layer != 0 || range.base.level != 0) {
         vr_ui.incomplete = true;
+        vr_ui.refused = "other-layer-or-mip";
         UiWarnOnce(1u << 9, "a UI draw targets another layer or mip of the composite target");
         return false;
     }
@@ -2266,7 +2336,7 @@ void Rasterizer::VrUiMaskReplay(const GraphicsPipeline* pipeline, const RenderSt
     GpuPassProfiler::LabelPassAt(scheduler, mask, 0x0151'0000'0002ull,
                                  GpuPassProfiler::Group::VrHost,
                                  "VR UI layer mask replay (the HUD's depth/stencil twin)");
-    scheduler.BeginRendering(mask);
+    scheduler.BeginRendering(mask, PassMerge::UiPass::Mask);
     const auto cmdbuf = scheduler.Commands();
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics,
                         EyeSpecVariants::Bound(pipeline, static_cast<const Pipeline*>(pipeline)));
@@ -2366,6 +2436,7 @@ void Rasterizer::VrUiShadowDraw(const GraphicsPipeline* pipeline, const RenderSt
         }
         if (!attachment.image_view) {
             vr_ui.incomplete = true;
+            vr_ui.refused = "attachment-view";
             break;
         }
         attachment.image_layout = vk::ImageLayout::eColorAttachmentOptimal;
@@ -2394,6 +2465,7 @@ void Rasterizer::VrUiShadowDraw(const GraphicsPipeline* pipeline, const RenderSt
                               : vk::ImageView{};
                 if (!twin) {
                     vr_ui.incomplete = true;
+                    vr_ui.refused = "depth-twin";
                     UiWarnOnce(1u << 13, "bit 58: the HUD's depth/stencil has no output-size "
                                          "twin; that frame's layer is incomplete");
                     break;
@@ -2414,13 +2486,15 @@ void Rasterizer::VrUiShadowDraw(const GraphicsPipeline* pipeline, const RenderSt
                 scheduler.EndRendering();
             } else {
                 ++merge.kept;
-                merge.continued += scheduler.Continues(shadow) ? 1 : 0;
             }
         }
         GpuPassProfiler::LabelPassAt(scheduler, shadow, 0x0151'0000'0001ull,
                                      GpuPassProfiler::Group::VrHost,
                                      "VR UI layer shadow draws (K/W)");
-        scheduler.BeginRendering(shadow);
+        // Count actual continuations without comparing the entire render state twice.
+        const u64 begins = scheduler.PassBegins();
+        scheduler.BeginRendering(shadow, ShadowPass(which));
+        merge.continued += scheduler.PassBegins() == begins;
         const auto cmdbuf = scheduler.Commands();
         if (hud_clear) {
             // Inside the pass: the rows back to the target's clear colour (the render area is
@@ -2466,7 +2540,8 @@ void Rasterizer::VrUiShadowDraw(const GraphicsPipeline* pipeline, const RenderSt
         // VR_UI_MASK_REPLAY: both shadows tested the masks as they were, as the game's draw does;
         // now its writes, in the last shadow pass (the twin attached, no colour written).
         if (drawn && twin_last && !vr_ui.incomplete) {
-            UpdateDepthStencilState(); // the game's depth/stencil writes (the shadows' are off)
+            // Restore the game's depth/stencil writes for the mask replay.
+            UpdateDepthStencilState(ScratchDraw::Registers(liverpool));
             dynamic_state.Commit(instance, scheduler.Commands());
             issue(scheduler.Commands());
             ++vr_temporal->s1.hud_masks;
@@ -2479,8 +2554,9 @@ void Rasterizer::VrUiShadowDraw(const GraphicsPipeline* pipeline, const RenderSt
         dynamic_state.SetScissors(game_vp->second);
     }
     // The game's own writes for its pass.
-    UpdateDepthStencilState();
-    UpdateColorBlendingState(pipeline);
+    const auto& regs = ScratchDraw::Registers(liverpool);
+    UpdateDepthStencilState(regs);
+    UpdateColorBlendingState(pipeline, regs);
     dynamic_state.Commit(instance, scheduler.Commands());
     if (drawn) {
         ++vr_ui.shadowed;
@@ -2527,11 +2603,20 @@ std::optional<RenderState> Rasterizer::VrUiMemoVerify(const GraphicsPipeline* pi
     return reference;
 }
 
-// A dispatch in the UI phase that binds X (a compute pass writing it): the K/W pair misses it.
-void Rasterizer::VrUiNoteDispatch() {
+// A compute write to X bypasses UI replay. A purely read-only dispatch cannot
+// change it. Check only on an actual match, never infer access from descriptor
+// order (array/mip expansion, aliases and cached pipelines can make it ambiguous).
+void Rasterizer::VrUiNoteDispatch(const Shader::Info& cs) {
     for (const auto id : bound_images) {
         if (id == vr_ui.x_id) {
+            if (!vr_ui.incomplete && vr_ui.native && NativeStereo::Enabled() &&
+                !cs.images.empty() && !PipelineSkip::StageMayWrite(cs) && VrUiTarget()) {
+                return;
+            }
             ++vr_ui.x_writes;
+            if (!vr_ui.incomplete) {
+                vr_ui.refused = "compute-access";
+            }
             vr_ui.incomplete = true;
             UiWarnOnce(1u << 12, "a compute pass uses the composite target during the UI; that "
                                  "frame's layer is incomplete");
@@ -2944,6 +3029,7 @@ void Rasterizer::VrEndFrame(bool used_layer_scene) {
         vr_fog.density = density;
         vr_fog.on = Fog::Enabled(VR::GraphicsOn(), VR::GetSettings().fog_light,
                                  fog_override);
+        VR::FlameLight::drawn.store(vr_fog.on, std::memory_order_relaxed);
     }
     VrMoonEndFrame(); // the moonlight in the air's frame (vk_rasterizer_moon.cpp)
     VrBumpEndFrame(); // the raised brickwork's depth for the next frame (vk_rasterizer.cpp)
@@ -2961,6 +3047,7 @@ void Rasterizer::VrEndFrame(bool used_layer_scene) {
     VrProbeEndFrame();
     vr_dibr = {};
     vr_ui = {};
+    scheduler.StopUiReplay();
     scheduler.BlockFoveation(false);
     vr_ui_sigs.clear();
     vr_ui_solid.clear();

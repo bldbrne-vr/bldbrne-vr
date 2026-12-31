@@ -40,11 +40,11 @@
 //
 //   ✕ (KG_Cancel) -> A     ○ (KG_OK) -> B       □ (KG_R_L) -> LG     △ (KG_R_U) -> RG
 //   L1 -> LT               R1 -> RT              OPTIONS (KG_Start) -> ≡ (the Menu button)
-//   L3 / R3 -> a round LS / RS (a stick click tapped)    L2 / R2 -> a long LS / RS (held)
+//   L3 / R3 -> a round LS / RS (a stick click tapped)    L2 / R2 -> HOLD above LS / RS
 //   the touchpad's left half (KG_TP_L) -> a round X (tapped), its right (KG_TP_R) -> a long X
 //
-// Round is a tap, long a hold (2026-11-12, the game menu branch's tap / hold rules). The rest stay
-// the game's: the sticks (their pushes) and the D-pad.
+// Round marks a tap. HOLD marks a held stick click. Stick directions and the D-pad keep
+// the original icons.
 //
 // The gameplay HUD (fe.gfx: the action prompts, "Operate Device", "Open Door") draws its own
 // smaller ✕, ○ and △ from two of its atlases (HudGlyphs). Those are shown in gameplay, so they get
@@ -58,7 +58,7 @@ using u32 = std::uint32_t;
 constexpr int Size = 32; // texels
 constexpr int Super = 4; // supersampling per axis
 
-enum class Shape : u8 { Disc, Pill, Menu, View };
+enum class Shape : u8 { Disc, Pill, Menu, View, HoldStick };
 
 struct Ink {
     u8 r, g, b;
@@ -81,8 +81,8 @@ inline constexpr std::array<Glyph, 13> Glyphs{{
     {u"KG_R1", Shape::Pill, "RT"},    // the right trigger
     {u"KG_L3", Shape::Disc, "LS"},    // L3: the left stick's click, tapped (as the Xbox pad's)
     {u"KG_R3", Shape::Disc, "RS"},    // R3: the right one's (the inventory's Help)
-    {u"KG_L2", Shape::Pill, "LS"},    // L2: the left stick's click held (the storage box)
-    {u"KG_R2", Shape::Pill, "RS"},    // R2: the right one held
+    {u"KG_L2", Shape::HoldStick, "LS"}, // L2: the left stick's click held (the storage box)
+    {u"KG_R2", Shape::HoldStick, "RS"}, // R2: the right one held
     {u"KG_TP_L", Shape::Disc, "X"},   // the touchpad's left half: X tapped (Controls)
     {u"KG_TP_R", Shape::Pill, "X"},   // its right half: X held (Sort)
     {u"KG_Start", Shape::Menu, ""},   // OPTIONS: the Menu button (≡); stays last (the tests)
@@ -146,7 +146,7 @@ inline constexpr std::array<Thumbs::Control, Glyphs.size()> GlyphControls{{
 
 // Glyphs named as the controllers in your hands print them (Thumbs::Badge), where your hands
 // press them (`mirror`: left-handed play, the other hand's control). The shapes stay: a disc for a
-// tap of a face button or a stick click, a pill for a grip, a trigger or a hold. Touch gives
+// tap of a face button or a stick click, a pill for a grip, trigger or held face button. Touch gives
 // exactly Glyphs (MirroredGlyphs with `mirror`).
 inline constexpr std::array<Glyph, Glyphs.size()> MenuGlyphs(Thumbs::Printed printed, bool mirror) {
     std::array<Glyph, Glyphs.size()> out = Glyphs;
@@ -233,6 +233,69 @@ inline void Over(std::vector<Rgba>& c, int i, float r, float g, float b, float a
     p.a = a + p.a * (1.0f - a);
 }
 
+// Two lines in a 32 px menu tile. Pixel-aligned strokes keep HOLD legible after
+// BC7 compression. The colour split sits on a block boundary. No font dependency.
+inline std::vector<u8> HoldStick(std::string_view label) {
+    if (label != "LS" && label != "RS" && label != "L3" && label != "R3") {
+        return {};
+    }
+    static constexpr char Hold[8][30] = {
+        "##..## ..####.. ##.... #####.",
+        "##..## .######. ##.... ######",
+        "##..## .##..##. ##.... ##..##",
+        "###### .##..##. ##.... ##..##",
+        "###### .##..##. ##.... ##..##",
+        "##..## .##..##. ##.... ##..##",
+        "##..## .######. ###### ######",
+        "##..## ..####.. ###### #####.",
+    };
+    // Two 10 x 13 letters, with a two-pixel gap.
+    static constexpr char Left[13][11] = {
+        "###.......", "###.......", "###.......", "###.......", "###.......",
+        "###.......", "###.......", "###.......", "###.......", "###.......",
+        "##########", "##########", "##########",
+    };
+    static constexpr char Right[13][11] = {
+        "########..", "#########.", "###....###", "###....###", "###....###",
+        "#########.", "########..", "###..###..", "###..###..", "###...###.",
+        "###...###.", "###....###", "###....###",
+    };
+    static constexpr char Stick[13][11] = {
+        "..#######.", ".#########", "###.......", "###.......", "####......",
+        ".#######..", "..#######.", "......####", ".......###", ".......###",
+        ".......###", "#########.", ".#######..",
+    };
+    static constexpr char Three[13][11] = {
+        ".#######..", "#########.", ".......###", ".......###", ".......###",
+        "...######.", "...######.", ".......###", ".......###", ".......###",
+        ".......###", "#########.", ".#######..",
+    };
+    const auto* first = label[0] == 'L' ? Left : Right;
+    const auto* second = label[1] == 'S' ? Stick : Three;
+    constexpr Ink Dark{22, 21, 21}, Paper{249, 222, 164}, White{250, 249, 245};
+    std::vector<u8> out(Size * Size * 4);
+    for (int y = 0; y < Size; ++y) {
+        for (int x = 0; x < Size; ++x) {
+            Ink ink = y < 12 ? Paper : Dark;
+            if (y >= 2 && y < 10 && x >= 2 && x < 31 && Hold[y - 2][x - 2] == '#') {
+                ink = Dark;
+            }
+            if (y >= 15 && y < 28) {
+                if ((x >= 5 && x < 15 && first[y - 15][x - 5] == '#') ||
+                    (x >= 17 && x < 27 && second[y - 15][x - 17] == '#')) {
+                    ink = White;
+                }
+            }
+            const int i = (y * Size + x) * 4;
+            out[i] = ink.r;
+            out[i + 1] = ink.g;
+            out[i + 2] = ink.b;
+            out[i + 3] = 255;
+        }
+    }
+    return out;
+}
+
 } // namespace detail
 
 // The badge in `size` x `size` texels (its parts `scale` x their size in a 32-texel icon), straight
@@ -242,6 +305,9 @@ inline void Over(std::vector<Rgba>& c, int i, float r, float g, float b, float a
 inline std::vector<u8> Draw(const Glyph& g, const GameText::GameFont* font, int size = Size,
                             float scale = 1.0f) {
     using namespace detail;
+    if (g.shape == Shape::HoldStick) {
+        return size == Size ? HoldStick(g.text) : std::vector<u8>{};
+    }
     const int Hi = size * Super;
     std::vector<Rgba> c(static_cast<std::size_t>(Hi) * Hi, Rgba{0, 0, 0, 0});
     const float s = static_cast<float>(Super) * scale;

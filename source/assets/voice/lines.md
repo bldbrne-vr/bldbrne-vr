@@ -8,19 +8,15 @@ none. Switching the right hand's weapon stops a line. A line counts as heard whe
 end, or after 3/4 of it. The lines run about 9 to 20 seconds with the reverb (the user: first "16s
 is the upper limit", then "maybe 18-20s so it doesn't feel rushed").
 
-**Recordings:** `make_recordings.py` writes each line dry into `dry/<key>.mp3`; `add_reverb.py` then
-puts the same touch of stone-hall reverb on every line into `<key>.mp3` here, the file the game plays.
+**Recordings:** each line is kept dry in `dry/<key>.mp3`; with the same touch of stone-hall reverb on
+every line it is `<key>.mp3` here, the file the game plays.
 `launcher/package.ps1` ships the approved MP3s beside `shadps4.exe` in `runtime/voice/` and verifies
 each recording in the full update package.
-
-**Placeholders:** `make_placeholders.ps1 -Out <folder>` speaks these lines with Windows' own voices.
-Write them outside this folder (next to a test build's `shadps4.exe`, in `voice/`), so a release
-never ships them.
 
 The lines describe the default controls: the right grip transforms, Original two-handed controls.
 They say "your other hand", never left or right, so one recording also fits left-handed play.
 The [bracketed] words are Eleven v3 audio tags (emotion, laughs, whispers): spoken as
-performance, never as words; the placeholder voices skip them.
+performance, never as words.
 
 ## Voices
 

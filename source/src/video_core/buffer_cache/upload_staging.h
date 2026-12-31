@@ -27,6 +27,8 @@ public:
 
     UploadStagingPool(const Vulkan::Instance& instance, Vulkan::Scheduler& scheduler);
     Allocation Request(u64 size, u64 alignment = 4);
+    // Opportunistic transfer source. Never grow, rewind or query the GPU.
+    [[nodiscard]] std::optional<Allocation> TryAppendTransfer(u64 size);
     bool TickFrame(); // true if a retired allocation was released
 
 private:

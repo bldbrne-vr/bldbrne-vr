@@ -863,6 +863,7 @@ struct Loader {
     std::atomic<bool> names_ready{false};
     std::atomic<Font*> font{nullptr};
     std::atomic<GameFont*> game_font{nullptr};
+    std::atomic<LabelFontState> label_font_state{LabelFontState::Loading};
     // The VR pages' font (their text is English): engus's when the console language's font is
     // another file (Korean, Chinese: their Latin glyphs are smaller and Korean has no "·" / "—"),
     // else the same as game_font. Set together with it.
@@ -1299,6 +1300,10 @@ void Run() {
     Guarded("goods names", [&] { LoadNames(l); });
     Guarded("the VR font", [&] { BuildFont(l); });
     Guarded("the game font", [&] { LoadGameFont(l); });
+    l.label_font_state.store(l.game_font.load(std::memory_order_relaxed)
+                                 ? LabelFontState::Ready
+                                 : LabelFontState::Fallback,
+                             std::memory_order_release);
     for (;;) {
         s32 id = -1;
         s32 model = -1;
@@ -1569,6 +1574,10 @@ std::shared_ptr<const MenuTexture> GetMenuTexture(const std::string& name) {
     return nullptr;
 }
 
+LabelFontState GetLabelFontState() {
+    return L().label_font_state.load(std::memory_order_acquire);
+}
+
 const GameText::GameFont* GetGameFont() {
     const GameFont* const font = L().game_font.load(std::memory_order_acquire);
     if (font == nullptr) {
@@ -1705,7 +1714,8 @@ bool RasterizeLabel(const char* utf8, u32 px, LabelBitmap& out) {
     const GameFont* const game = L().game_font.load(std::memory_order_acquire);
     Font* const f = L().font.load(std::memory_order_acquire);
     std::vector<u8> fill;
-    if (game == nullptr || !RasterizeGameFont(*game, utf8, fill, out.width, out.height)) {
+    out.game_font = game && RasterizeGameFont(*game, utf8, fill, out.width, out.height);
+    if (!out.game_font) {
         if (f == nullptr) {
             Start(); // the fonts load in the background
             return false;

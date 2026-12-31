@@ -22,6 +22,8 @@ namespace VR::Bloodborne {
 std::string SetFriendsSetting(const std::string& key, const std::string& value);
 // Native Network settings and the boss clear's Lua steps (CUSA03173 1.09), VR and flat alike.
 void InstallSeamless(u64 base, u64 size);
+// Configured at startup, before a partner joins.
+[[nodiscard]] bool SeamlessEnabled();
 // From CoopNotePeers (game thread, the main player alive or not): the players the game sends to
 // now. Sends our "on", decides whether the session is kept, runs the unlocks after a kept clear.
 void SeamlessNotePeers(s64 now, const Libraries::Net::P2PSidePeerInfo* peers, int n);
@@ -41,6 +43,8 @@ bool SeamlessPacket(u32 addr, u16 port, const u8* data, std::size_t size);
 // A downed co-op partner's body is kept in sight (bloodborne_seamless.cpp DownedBodyTick): called
 // where a character's pose is written. Nothing for anyone else.
 void SeamlessKeepDownedBody(u8* chr);
+// Game thread. A remote hunter's native healing pulse in our world.
+void SeamlessChoirBell(u32 caster, const CoopDown::ChoirBell& pulse);
 // The game's own Online / Offline (GameMan+0x1590, IsOnlineMode); true before the game is up.
 [[nodiscard]] bool GameOnlineMode();
 

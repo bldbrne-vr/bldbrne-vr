@@ -12,6 +12,7 @@
 
 #include "common/types.h"
 #include "core/vr/arm_ik.h"
+#include "core/vr/gun_settings.h"
 
 // VR combat: data handed between the OpenXR frame thread and the game (no guest code), like the
 // body and quick-item channels.
@@ -62,21 +63,31 @@ bool LatestWheelSpin(WheelSpin& out);
 struct GunPull {
     std::uint32_t serial{0};  // +1 per edge
     bool direct{false};       // the game fires it (else the game's own L2 path)
-    std::int64_t press_ns{0}; // steady clock at the edge
     bool grip_valid{false}; // the left grip of that frame (OpenXR LOCAL, as published to the body)
+    std::int16_t aligned_mount{-1}; // only controller alignment depends on the gun's attachment
+    std::int64_t press_ns{0}; // steady clock at the edge
     Body::Quat grip_q{};
     Body::Vec3 grip_p{};
     std::uint32_t space_serial{0}; // the tracking space it is in (recenters)
+    Gun::GunAngles gun_angles{Gun::NoGunAngles}; // sampled at the trigger edge when available
+
+    // A buffered trigger can outlive a weapon swap. Keep the wrist at the pull,
+    // but let the new gun use its own applied angles if the attachment changed.
+    Gun::GunAngles AnglesFor(int mount) const {
+        return aligned_mount > 0 && aligned_mount != mount ? Gun::NoGunAngles : gun_angles;
+    }
 };
 
 struct GunStatus {
     std::int64_t player_since_ns{0};
     std::uint32_t player_epoch{0}; // changes on character load; clears the old reload state
-    std::int64_t ns{0};      // steady clock of the update
-    std::uint8_t family{0};  // VR::Gun::Family of the left weapon (0 = no gun)
     std::int32_t attach{-1}; // its L_Weapon attach dummy
+    std::int64_t ns{0};      // steady clock of the update
+    Gun::GunAngles gun_angles{}; // applied if visible, calibration alone if hidden
+    std::uint8_t family{0};  // VR::Gun::Family of the left weapon (0 = no gun)
     bool aim{false};         // the barrel-ray hook is installed
     bool in_hand{false};     // the gun is in the hunter's left hand (one hand, arm on IK)
+    bool hidden_gun{false};  // held-item hide on a one-handed gun, not a two-hand special
     bool direct_ok{false};   // a pull now goes to the direct path (supported gun, hooks, in hand)
     bool ready{false};       // ... and would fire at once (no cooldown, arm free, bullets)
     bool can_fire{false};    // enough bullets for one shot
@@ -285,6 +296,7 @@ enum class MeleeEventKind : std::uint8_t {
     SpearImpale,
     SpearSlipping, // The pinned enemy is about to work free (RifleSpear::WarnNs before).
     GrindHit, // A native saw or Wheel pulse: impact feedback outside ordinary swing windows.
+    ArmStir, // brief warning before the tentacle lashes out
 };
 
 // A shot refused for want of stamina (Shot's why): no arrow, and no game shot in its place.
@@ -324,6 +336,7 @@ void PublishMeleeWindowLeft(const MeleeWindow& window);
 // Any thread. False before the first left window.
 bool LatestMeleeWindowLeft(MeleeWindow& out);
 // No swing yet counts as idle. A contested read after publication does not.
+bool MeleeRightIdle(std::int64_t now, std::int64_t max_age);
 bool MeleeHandsIdle(std::int64_t now, std::int64_t max_age);
 
 // Presenter (one writer).

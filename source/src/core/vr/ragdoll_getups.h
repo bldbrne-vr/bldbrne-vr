@@ -40,6 +40,28 @@ inline constexpr std::array<GetUp, 36> GetUps{{
     {4140, 2100, 1833, 3067}, {7010, 2100, 1833, 3633}, {7500, 2100, 1833, 3067},
 }};
 
+// The enemies with the game's smallest front flinch (a2600), for the Arm's slap, and its front
+// stagger (a2610). From the same files. The great beasts have neither, so a slap never interrupts
+// them; the bosses that do are left out.
+inline constexpr std::int32_t FlinchClip = 2600, StaggerClip = 2610;
+inline constexpr std::array<std::int16_t, 86> Flinches{{
+    1000, 1010, 1020, 1030, 1040, 1050, 1080, 1090, 1100, 1110, 1120, 1130, 1140, 1150, 1160,
+    1170, 1190, 1210, 1220, 1230, 1240, 1250, 1260, 1290, 1300, 1400, 2000, 2010, 2020, 2030,
+    2040, 2050, 2090, 2100, 2110, 2120, 2130, 2150, 2160, 2170, 2180, 2250, 2260, 2300, 2310,
+    2320, 2330, 2500, 2520, 2530, 2540, 2550, 2560, 2570, 2600, 2610, 2630, 2640, 2700, 2710,
+    2740, 2800, 2810, 2910, 3000, 3010, 3020, 3030, 3040, 3050, 3060, 3100, 3110, 3120, 4000,
+    4010, 4020, 4040, 4080, 4100, 4120, 4130, 4140, 7000, 7010, 7500,
+}};
+inline bool CanFlinch(std::int32_t chr) {
+    return std::binary_search(Flinches.begin(), Flinches.end(), chr);
+}
+// ... out of the clip it plays now: standing, moving or attacking. Never a reaction it is already in
+// (that would stand a fallen one up), a ladder or a scripted scene.
+constexpr bool FlinchFrom(std::int32_t clip) {
+    const std::int32_t base = clip % 1'000'000;
+    return clip >= 0 && (base < 2000 || (base >= 3000 && base < 4000));
+}
+
 inline const GetUp* FindGetUp(std::int32_t chr) {
     const auto it = std::lower_bound(GetUps.begin(), GetUps.end(), chr,
                                      [](const GetUp& g, std::int32_t c) { return g.chr < c; });

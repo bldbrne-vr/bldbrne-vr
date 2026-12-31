@@ -1005,6 +1005,14 @@ set(CORE src/core/aerolib/stubs.cpp
          src/core/vr/bloodborne_cold_one.h
          src/core/vr/bloodborne_kos_lights.cpp
          src/core/vr/bloodborne_kos_lights.h
+         src/core/vr/enemy_flames.h
+         src/core/vr/other_flames.h
+         src/core/vr/nozzle_smoke.h
+         src/core/vr/flame_light.h
+         src/core/vr/flame_spray.h
+         src/core/vr/flame_spray_codec.h
+         src/core/vr/bloodborne_flame_spray.cpp
+         src/core/vr/bloodborne_flame_spray.h
          src/core/vr/bloodborne_ebrietas.cpp
          src/core/vr/bloodborne_ebrietas.h
          src/core/vr/ebrietas_effect.h
@@ -1096,6 +1104,8 @@ set(CORE src/core/aerolib/stubs.cpp
          src/core/vr/bloodborne_menu.h
          src/core/vr/bloodborne_enemy_bars.cpp
          src/core/vr/bloodborne_enemy_bars.h
+         src/core/vr/bloodborne_partner_parts.cpp
+         src/core/vr/bloodborne_partner_parts.h
          src/core/vr/bloodborne_push.cpp
          src/core/vr/bloodborne_push.h
          src/core/vr/push_policy.h
@@ -1174,6 +1184,13 @@ set(CORE src/core/aerolib/stubs.cpp
          src/core/vr/bloodborne_tuning.cpp
          src/core/vr/bloodborne_tuning.h
          src/core/vr/bloodborne_vitals.cpp
+         src/core/vr/bloodborne_watch.cpp
+         src/core/vr/bloodborne_watch.h
+         src/core/vr/wrist_watch.h
+         src/core/vr/watch_lid.h
+         src/core/vr/watch_audio.cpp
+         src/core/vr/watch_audio.h
+         src/core/vr/beast_breath.h
          src/core/vr/bloodborne_vitals.h
          src/core/vr/bloodborne_vrtile.cpp
          src/core/vr/bloodborne_vrtile.h
@@ -1253,6 +1270,8 @@ set(CORE src/core/aerolib/stubs.cpp
          src/core/vr/iframe_extend.h
          src/core/vr/inframe.cpp
          src/core/vr/inframe.h
+         src/core/vr/inframe_labels.h
+         src/core/vr/render_palm.h
          src/core/vr/inject_hold.h
          src/core/vr/lean_dodge.h
          src/core/vr/live_tune.cpp
@@ -1598,6 +1617,9 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/renderer_vulkan/vk_resource_pool.h
                src/video_core/renderer_vulkan/vk_recorder.cpp
                src/video_core/renderer_vulkan/vr_render_core_placement.cpp
+               src/video_core/renderer_vulkan/vk_foveation_probe.cpp
+               src/video_core/renderer_vulkan/vk_foveation_probe.h
+               src/video_core/renderer_vulkan/vr_foveation_check.h
                src/video_core/renderer_vulkan/vk_scheduler.cpp
                src/video_core/renderer_vulkan/vk_scheduler.h
                src/video_core/renderer_vulkan/vk_pass_breaks.h
@@ -1616,8 +1638,10 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/renderer_vulkan/vk_shader_util.h
                src/video_core/renderer_vulkan/vk_swapchain.cpp
                src/video_core/renderer_vulkan/vk_swapchain.h
+               src/video_core/renderer_vulkan/vr_mirror_handoff.h
                src/video_core/renderer_vulkan/vr_inframe.cpp
                src/video_core/renderer_vulkan/vr_inframe.h
+               src/video_core/renderer_vulkan/vr_watch_probe.h
                src/video_core/renderer_vulkan/vr_eye_scale.h
                src/video_core/renderer_vulkan/vr_eye_cant.cpp
                src/video_core/renderer_vulkan/vr_eye_cant.h
@@ -1892,6 +1916,12 @@ cmrc_add_resource_library(embedded-resources
         src/resources/vr/messenger_skull.bin
         src/resources/vr/cold_one_label_l.bin
         src/resources/vr/cold_one_label_r.bin
+        src/resources/vr/watch_color.bc7
+        src/resources/vr/watch_surface.bc7
+        src/resources/vr/watch_models.bin
+        src/resources/vr/watch_audio.pcm
+        src/resources/vr/beast_breath.pcm
+        src/resources/vr/watch_sleeves.bin
         src/resources/vr/messenger_chunks.bin)
 
 if(NOT ENABLE_TESTS)

@@ -33,24 +33,21 @@ MasterSemaphore::MasterSemaphore(const Instance& instance_) : instance{instance_
 MasterSemaphore::~MasterSemaphore() = default;
 
 void MasterSemaphore::Refresh() {
-    u64 this_tick{};
-    u64 counter{};
-    do {
-        this_tick = gpu_tick.load(std::memory_order_acquire);
-        auto [counter_result, cntr] = instance.GetDevice().getSemaphoreCounterValue(*semaphore);
-        if (counter_result != vk::Result::eSuccess) {
-            // The GPU report first (2026-11-13: lost devices reached this check before any
-            // reporting path, so gpu-crash.txt never got the driver's fault or the markers).
-            GpuCrash::Report(counter_result, "the master semaphore's value read");
-        }
-        ASSERT_MSG(counter_result == vk::Result::eSuccess,
-                   "Failed to get master semaphore value: {}", vk::to_string(counter_result));
-        counter = cntr;
-        if (counter < this_tick) {
-            return;
-        }
-    } while (!gpu_tick.compare_exchange_weak(this_tick, counter, std::memory_order_release,
-                                             std::memory_order_relaxed));
+    const auto [result, counter] = instance.GetDevice().getSemaphoreCounterValue(*semaphore);
+    if (result != vk::Result::eSuccess) {
+        GpuCrash::Report(result, "the master semaphore's value read");
+    }
+    ASSERT_MSG(result == vk::Result::eSuccess,
+               "Failed to get master semaphore value: {}", vk::to_string(result));
+
+    // The timeline never goes backwards. A racing refresh can only raise
+    // our lower bound. Retry publication, never the Vulkan query.
+    u64 known = gpu_tick.load(std::memory_order_acquire);
+    while (counter > known) {
+        if (gpu_tick.compare_exchange_weak(known, counter, std::memory_order_acq_rel,
+                                           std::memory_order_acquire))
+            break;
+    }
 }
 
 void MasterSemaphore::Wait(u64 tick) {

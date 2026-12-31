@@ -111,6 +111,9 @@ void ArmHookPlayerTick();
 bool RagdollKillPending(const u8* target);
 // Game:Main only, after the native handle resolver confirms it no longer exists.
 void ForgetArmHook(u32 missing_handle);
+// The Arm's slap (core/vr/amygdalan_hunger.h SlapStagger), Game:Main: now and then the enemy's own
+// small flinch and a little stagger damage. True when it flinches.
+bool ArmSlapStagger(u8* target, u64 bits);
 const std::atomic<u64>* ArmHookTargetSlot();
 float ArmHookAnimationRate(u8* chr);
 // The animation rate of an enemy the Amygdalan Arm has hooked and that is still on its feet (the
@@ -148,5 +151,14 @@ float RagdollOnPlayerHit(u8* res, u8* player, float damage, bool spear_shot = fa
 // claw's heavy or lethal physical hits: the struck body, the limb and the verdict. Independent of
 // the instant ragdoll (melee_kill_ragdoll) and its die. Changes nothing.
 void SeverOnPlayerHit(u8* res, u8* player, float damage);
+
+// ... before everything that asks for the final damage: the lit Moonlight Sword's hits counted
+// (core/vr/moonlight.h Counter), the damage as it is, or the burst's. One load while it is dark.
+float MoonlightOnPlayerHit(u8* res, u8* player, float damage);
+// The burst's stagger for `target`, Game:Main: false for one that has no such clip (or is busy).
+bool BlastStagger(u8* target);
+// Whether the Moonlight Sword's burst may throw it back and stagger it: never a boss. Also on a flat
+// copy, for the other players' bursts.
+bool MoonBurstTarget(const u8* enemy);
 
 } // namespace VR::Bloodborne

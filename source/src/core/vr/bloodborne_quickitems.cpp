@@ -6,8 +6,10 @@
 // https://gptl.ai; LICENSES/LicenseRef-GPTL-1.0.txt). Keep every copyright notice, credit Bldbrne-VR,
 // and meet the conditions of the licence you choose.
 
+#include "core/emulator_settings.h"
 #include "core/libraries/network/sockets.h"
 #include "core/vr/bloodborne_coop.h"
+#include "core/vr/bloodborne_seamless.h"
 #include "core/vr/coop_pose.h"
 #include "core/vr/coop_touch.h"
 #include "core/vr/coop_down.h"
@@ -31,30 +33,39 @@
 #include <mutex>
 #include <openssl/rand.h>
 #include <string>
+#include <utility>
 #include <xbyak/xbyak.h>
 
 #include "common/logging/log.h"
 #include "common/thread.h"
 #include "core/vr/bloodborne_assets.h"
+#include "core/vr/bloodborne_flame_spray.h"
 #include "core/vr/bloodborne_deflect.h"
 #include "core/vr/body_channel.h"
 #include "core/vr/bloodborne_weapon_shape.h"
 #include "core/vr/c0000_skeleton.h"
 #include "core/vr/trick_weapons.h"
 #include "core/vr/body_frame.h"
+#include "core/vr/enemy_flames.h"
+#include "core/vr/nozzle_smoke.h"
+#include "core/vr/other_flames.h"
 #include "core/vr/feature_cost.h"
+#include "core/vr/flame_spray.h"
 #include "core/vr/fog_impulse.h"
 #include "core/vr/muzzle_flash.h"
 #include "core/vr/game_area.h"
 #include "core/vr/bloodborne_gun.h"
+#include "core/vr/gun_aim.h"
 #include "core/vr/bow.h"
 #include "core/vr/bloodborne_held.h"
 #include "core/vr/bloodborne_heal.h"
 #include "core/vr/bloodborne_melee.h"
 #include "core/vr/chikage.h"
+#include "core/vr/coop_moon.h"
 #include "core/vr/combat_channel.h"
 #include "core/vr/dual_blades.h"
 #include "core/vr/bloodborne_quickitems.h"
+#include "core/vr/render_palm.h"
 #include "core/vr/bloodborne_whip.h"
 #include "core/vr/hook_util.h"
 #include "core/vr/hook_wrap.h"
@@ -239,6 +250,7 @@ constexpr u32 OffsetPQuat = 0x30;
 constexpr u32 OffsetPVel = 0x40;
 constexpr u32 OffsetPPrevVel = 0x50;
 constexpr u32 OffsetPMode = 0x2E0;
+constexpr u32 OffsetPBehavior = 0x2F0;
 constexpr u32 OffsetPBullet = 0x2F4;
 constexpr u32 OffsetPOwner = 0x2FC;
 constexpr u32 OffsetPPos = 0x10;
@@ -298,6 +310,13 @@ constexpr std::array<u8, 32> EndFlightSig = {
     0xF8, 0x06, 0x00, 0x00, 0x48, 0x89, 0x95, 0xE8, 0xF8, 0xFF, 0xFF, 0x89, 0xF3, 0x49, 0x89, 0xFD,
 };
 constexpr u8 FlagChildSpawned = 0x80; // P+0x7F1
+// BulletParamRow, `void(out {s32 id, u8* row at +8}, s32 id)` (as GoodsParamRow; every launch and
+// every end of flight looks its row up with it).
+constexpr u64 BulletRowRva = 0x1F14860;
+constexpr std::array<u8, 32> BulletRowSig = {
+    0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x41, 0x89, 0xF4, 0x49, 0x89,
+    0xFE, 0x31, 0xC9, 0x45, 0x85, 0xE4, 0x0F, 0x88, 0xF2, 0x00, 0x00, 0x00, 0x4C, 0x8D, 0x3D, 0xBD,
+};
 constexpr u32 OffsetPLife = 0x734;    // P: the mode's life left (s)
 constexpr u32 OffsetPChild = 0x850;   // P: the HitBulletID its end of flight spawns
 // P's per-mode objects (modes 1 / 2 / 3; each: +0x08 the bullet id, +0x10 its BulletParam row,
@@ -316,7 +335,7 @@ constexpr s64 Ms = 1'000'000;
 constexpr s64 RequestTtlMs = 400;   // a request older than this is answered Expired
 constexpr s64 ArmedTtlNs = 500 * Ms; // a throw's launch must come this soon
 constexpr u32 UsableEvery = 6;       // CanUseGoods every this many updates
-constexpr s32 PalmDummy = 3;         // L_Hand, the palm (FFX 173's dummy)
+constexpr s32 PalmDummy = RenderPalm::Dummy; // L_Hand, the palm (FFX 173's dummy)
 // L_Weapon's dummy: the centre of the hunter's fist, which the left arm's IK puts on your
 // controller's grip (the arc's hover point; the palm is 3.1 cm toward the wrist and the palm).
 constexpr s32 GripDummy = 340;
@@ -340,13 +359,15 @@ using PlaySoundFn = void(PS4_SYSV_ABI*)(u64* handle, const float* pos, s32 type,
 using EndFlightFn = void(PS4_SYSV_ABI*)(u8* p, s32 hit, const float* at);
 
 PlaySoundFn g_play_sound = nullptr; // throw_sound (null: the signatures did not match)
-EndFlightFn g_end_flight = nullptr; // molotov_burst (null: the signature did not match)
+// Shared by the Flamesprayer and Molotov bursts, independent of the quick-item menu.
+EndFlightFn g_end_flight = nullptr; // null if the signature did not match
+GoodsRowFn g_bullet_row = nullptr;
 const u8* g_sound_table = nullptr;
 u8* g_base = nullptr;
 bool g_ready = false;     // the slots are read, select and use work
 bool g_hud_bytes = false; // the D-pad window matched: the HUD bytes are known
 bool g_can_use_ok = false;
-bool g_launch_hook = false; // H2 installed
+bool g_launch_hook = false; // H2 installed for items/weapons, not just co-op
 UseGoodsFn g_use_goods = nullptr;
 // VR_QUICK_USEGOODS_TRACE (tests): the game's own UseGoods calls through the PlayerIns vtables
 // (0x538F310 / 0x538FA80, slot +0x408): the item clips' TAE event 65 handler (0x1A25A66: `r13 =
@@ -1133,11 +1154,10 @@ void RegisterMolotov(u8* p, s32 bullet, s64 now, bool enemy, Coop::PeerRoute par
     }
 }
 
-// At a projectile's launch (VR's hook; the flat one with `flat`): the hunter's own Molotov, an
-// enemy's bottle (VR only: the flat screen has no shot or lash of ours to burst it), and another
-// player's Molotov. Never from inside the air burst's own spawn (MolotovBurstTick and
-// CoopBurstTick hold g_flying_mutex around it, on this thread).
-void BottleLaunched(u8* p, bool flat) {
+// Track the hunter's own Molotov and another player's. Only the full VR hook also tracks
+// enemy bottles for local shots and lashes. Skip nested launches during a burst
+// because MolotovBurstTick and CoopBurstTick hold g_flying_mutex on this thread.
+void BottleLaunched(u8* p, bool hunters_only) {
     if (g_end_flight == nullptr || p == nullptr ||
         g_burst_spawning.load(std::memory_order_relaxed) >= 0) {
         return;
@@ -1172,8 +1192,17 @@ void BottleLaunched(u8* p, bool flat) {
     const auto partner = hunter != 0 && (owner >> 28) == 1 && CoopInSession()
                              ? CoopHunterRoutes(now).Find(owner)
                              : Coop::PeerRoute{};
-    if (partner.endpoint || (bottle && !flat)) {
+    if (partner.endpoint || (bottle && !hunters_only)) {
         RegisterMolotov(p, bullet, now, !partner.endpoint, partner);
+    }
+}
+
+// The reduced VR hooks still see the game's own throws. Leave solo play, enemy
+// projectiles and the local item/deflection features alone.
+void CoopBottleLaunched(u8* p) {
+    if (p && IsMolotov(Read<s32>(p + OffsetPBullet)) && CoopInSession() &&
+        Q::GetQuickSettings().molotov_burst && g_player_handle.load(std::memory_order_relaxed)) {
+        BottleLaunched(p, true);
     }
 }
 
@@ -1387,7 +1416,7 @@ void LashBottles(s64 now) {
 } // Anonymous namespace
 
 bool QuickItemsLashWanted() {
-    return g_enemy_bottle.load(std::memory_order_acquire) && g_end_flight != nullptr &&
+    return g_enemy_bottle.load(std::memory_order_acquire) && g_ready && g_end_flight != nullptr &&
            Q::GetQuickSettings().molotov_burst;
 }
 
@@ -1408,7 +1437,7 @@ namespace {
 
 // The gun's shot for the next render tick (QuickItemsGunShot, VR_BURST_TEST).
 void QuickItemsGunShotAt(const std::array<float, 3>& start, const std::array<float, 3>& ray) {
-    if (g_end_flight == nullptr || !Q::GetQuickSettings().molotov_burst) {
+    if (!g_ready || g_end_flight == nullptr || !Q::GetQuickSettings().molotov_burst) {
         return;
     }
     g_gun_shot.Store({g_gun_shot_serial.load(std::memory_order_relaxed) + 1, NowNs(), start, ray});
@@ -1700,17 +1729,16 @@ void FogBurstLaunch(u8* p) {
     }
 }
 
-// ---- Co-op: a VR player's throw on the other players' games (TRIAL) -------------------------------
-// Mock, 2026-12-08: the other game makes the thrower's projectile again (the same bullet, the same
-// start), but with the game's flight (20 m/s along his facing), not the throw's own velocity and
-// arc. So each throw goes out as a 36-byte packet (three times: UDP may lose one) and is put on
-// the other game's copy: at its launch when the packet is first, else on the flying copy.
+// The native game reconstructs a partner's projectile with its own aim. Match the sender's
+// launch to that copy, either immediately or while it is still flying.
 struct CoopLaunch {
     s32 bullet{0};
     std::array<float, 3> pos{};
     std::array<float, 3> vel{};
     float gravity{0.0f}; // 0: the game's own flight
     bool pierce{false};  // it goes through characters (the over-drawn arrow)
+    bool extended_arrow{false};
+    bool sky_volley{false};
     s64 ns{0};
     u8 seq{0};
     bool used{true};
@@ -1729,7 +1757,8 @@ std::array<CoopLaunch, 32> g_coop_launches{}; // (a volley's twelve and its own 
 std::array<CoopFlying, 32> g_coop_flying{}; // game thread only
 std::atomic<int> g_coop_launch_new{0};
 
-void CoopSendLaunch(s32 bullet, const std::array<float, 3>& pos, Q::V3 v, float gravity, bool pierce = false) {
+void CoopSendLaunch(s32 bullet, const std::array<float, 3>& pos, Q::V3 v, float gravity,
+                    bool extended_arrow = false) {
     if (!CoopInSession()) {
         return;
     }
@@ -1755,7 +1784,12 @@ void CoopSendLaunch(s32 bullet, const std::array<float, 3>& pos, Q::V3 v, float 
     l.pos = {pos[0], pos[1], pos[2]};
     l.vel = {v.x, v.y, v.z};
     l.gravity = gravity;
-    l.pierce = pierce;
+    if (gravity == 0.0f && Bow::IsArrowProjectile(bullet)) {
+        const auto kind = GunBowLaunchKind(now);
+        l.pierce = kind == BowLaunchKind::Pierce;
+        l.sky_volley = kind == BowLaunchKind::Volley;
+        l.extended_arrow = extended_arrow;
+    }
     if (!VR::Coop::EncodeLaunch(l, w.data())) {
         return;
     }
@@ -1765,20 +1799,50 @@ void CoopSendLaunch(s32 bullet, const std::array<float, 3>& pos, Q::V3 v, float 
     }
 }
 
-// The thrown velocity (and its gravity) on another player's projectile. Game thread.
-void CoopApplyLaunch(u8* p, const CoopLaunch& e) {
-    // Launched from somewhere else than this game made it (the Bowblade's volley: from the sky; the
-    // game makes every copy at his hand): put where he launched it.
-    const std::array<float, 3> made{Read<float>(p + OffsetPPos), Read<float>(p + OffsetPPos + 4),
-                                    Read<float>(p + OffsetPPos + 8)};
-    const float mx = e.pos[0] - made[0], my = e.pos[1] - made[1], mz = e.pos[2] - made[2];
-    if (const float moved2 = mx * mx + my * my + mz * mz; moved2 > 0.25f * 0.25f) {
-        std::memcpy(p + OffsetPPos, e.pos.data(), sizeof(float) * 3);
+bool CoopNear(const std::array<float, 3>& a, const std::array<float, 3>& b) {
+    return Coop::LaunchGapSq(a, b) < 4.0f; // 2 m: his hunter as the two games have him
+}
+
+bool CoopGunshot(const u8* p, s32 bullet) {
+    const auto gun = Gun::GunOfBehavior(Read<s32>(p + OffsetPBehavior));
+    if (gun.family != Gun::Family::None) {
+        return !gun.gravity && gun.family != Gun::Family::Sprayer;
+    }
+    // A follow-on segment may no longer carry the gun's behavior. Use the same flight
+    // effects as blade deflection, only on the active, matching bullet row.
+    const s32 mode = Read<s32>(p + OffsetPMode);
+    if (mode < 1 || mode > 3) {
+        return false;
+    }
+    const auto* object = p + OffsetPModes[static_cast<size_t>(mode - 1)];
+    const auto* row = Read<const u8*>(object + OffsetModeRow);
+    return Read<s32>(object + OffsetModeId) == bullet && Plausible(row, 4) &&
+           Deflect::IsGunshot(Read<s32>(row + RowFlyEffect), bullet);
+}
+
+// At launch the hook still has to replay the lifetime store from xmm0. Later, only the
+// game's remaining lifetime is live. Each matched launch is consumed exactly once.
+void CoopApplyLaunch(u8* p, const CoopLaunch& e, u8* remaining, const Coop::LaunchPoint* start) {
+    const bool arrow = Bow::IsArrowProjectile(e.bullet) && e.gravity == 0.0f;
+    if (arrow && e.extended_arrow && Bow::IsBowbladeBehavior(Read<s32>(p + OffsetPBehavior))) {
+        const float life = Bow::ArrowFlightLife(Read<float>(remaining));
+        std::memcpy(remaining, &life, sizeof(life));
+    }
+    const auto current = Read3(p + OffsetPPos);
+    // Volley copies spawn at the hand instead of in the sky. Keep that deliberate
+    // relocation and the original throw physics out of the straight-shot correction.
+    // ShotPosition also detects the large spawn gap of a legacy, unflagged volley.
+    const bool straight = e.gravity == 0.0f &&
+                          (arrow ? !e.sky_volley : CoopGunshot(p, e.bullet));
+    const auto target = straight && start ? Coop::ShotPosition(*start, current, e.pos, e.vel) : e.pos;
+    const float moved2 = Coop::LaunchGapSq(target, current);
+    if (Coop::MoveLaunch(moved2, straight)) {
+        std::memcpy(p + OffsetPPos, target.data(), sizeof(float) * 3);
         static int told_place = 0;
         if (told_place < 30) {
             ++told_place;
-            LOG_INFO(Core, "VR coop: another player's projectile (bullet {}) starts where he launched it: ({:.2f},{:.2f},{:.2f}), "
-                           "{:.1f} m from where this game made it", e.bullet, e.pos[0], e.pos[1], e.pos[2], std::sqrt(moved2));
+            LOG_INFO(Core, "VR coop: corrected partner projectile {} to ({:.2f},{:.2f},{:.2f}), "
+                           "moved {:.1f} m", e.bullet, target[0], target[1], target[2], std::sqrt(moved2));
         }
     }
     const Q::V3 v0{Read<float>(p + OffsetPVel), Read<float>(p + OffsetPVel + 4),
@@ -1832,14 +1896,24 @@ void CoopApplyLaunch(u8* p, const CoopLaunch& e) {
     }
 }
 
-bool CoopNear(const std::array<float, 3>& a, const std::array<float, 3>& b) {
-    const float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
-    return dx * dx + dy * dy + dz * dz < 4.0f; // 2 m: his hunter as the two games have him
+// Use the game's local copy of the healing pulse, including the radius it
+// expands to. No polling, extra casts, or dependence on a VR shake gesture.
+void ChoirBellLaunch(const u8* p, u32 owner) {
+    const s32 mode = Read<s32>(p + OffsetPMode);
+    if (mode < 1 || mode > 3)
+        return;
+    const u8* const object = p + OffsetPModes[static_cast<size_t>(mode - 1)];
+    const u8* const row = Read<u8*>(object + OffsetModeRow);
+    if (!Plausible(row, 4) || Read<s32>(object + OffsetModeId) != CoopDown::ChoirBell::Bullet)
+        return;
+    const float start = Read<float>(row + RowHitRadius), end = Read<float>(row + RowHitRadiusMax);
+    if (std::isfinite(start) && std::isfinite(end))
+        SeamlessChoirBell(owner, {Read3(p + OffsetPPos), std::max(start, end)});
 }
 
 // At another player's projectile's launch: a waiting packet goes on it now, else it is kept a
 // moment for a late one.
-void CoopRemoteLaunch(u8* p) {
+void CoopRemoteLaunch(u8* p, u8* saved_ymm) {
     const u32 owner = Read<u32>(p + OffsetPOwner);
     if (owner == 0 || owner == g_player_handle.load(std::memory_order_relaxed) || owner >> 28 != 1) {
         return; // ours, or no player's
@@ -1849,6 +1923,8 @@ void CoopRemoteLaunch(u8* p) {
     }
     const s64 now = NowNs();
     const s32 bullet = Read<s32>(p + OffsetPBullet);
+    if (bullet == CoopDown::ChoirBell::Bullet)
+        ChoirBellLaunch(p, owner);
     const std::array<float, 3> pos{Read<float>(p + OffsetPPos), Read<float>(p + OffsetPPos + 4),
                                    Read<float>(p + OffsetPPos + 8)};
     const auto sender = CoopHunterRoutes(now).Find(owner);
@@ -1867,34 +1943,454 @@ void CoopRemoteLaunch(u8* p) {
     }
     if (match) {
         match->used = true;
-        CoopApplyLaunch(p, *match);
+        CoopApplyLaunch(p, *match, saved_ymm, nullptr);
         return;
     }
     static size_t next = 0;
     g_coop_flying[next++ % g_coop_flying.size()] = {p, owner, Read<u32>(p + OffsetPHandle), bullet, pos, now};
 }
 
-void PS4_SYSV_ABI LaunchHook(u8* p, u8* saved_ymm) {
-    NarrowBladeContact(p);
-    if (p != nullptr && CoopInSession()) {
-        CoopRemoteLaunch(p);
-        // Every projectile of our own hunter that is not a hand throw (a gun's shot and its
-        // followers, an arrow, a blade's wave): the line our hand gave it at the emitter, which
-        // the other games would replace with the game's own aim. (A throw sends its own below,
-        // once its velocity is the thrown one.)
-        const u32 hunter = g_player_handle.load(std::memory_order_relaxed);
-        if (hunter != 0 && Read<u32>(p + OffsetPOwner) == hunter &&
-            g_armed_serial.load(std::memory_order_acquire) ==
-                g_consumed_serial.load(std::memory_order_relaxed)) {
-            const s32 launched = Read<s32>(p + OffsetPBullet);
-            CoopSendLaunch(launched, Read3(p + OffsetPPos),
-                           {Read<float>(p + OffsetPVel), Read<float>(p + OffsetPVel + 4),
-                            Read<float>(p + OffsetPVel + 8)},
-                           0.0f, VR::Bow::IsArrowProjectile(launched) && GunBowPierceArmed());
+// Both VR hook variants need the same ownership, Choir Bell and launch handling,
+// even when the player disabled quick throws and projectile deflection.
+void SyncVrLaunch(u8* p, u8* saved_ymm, bool extended_arrow) {
+    if (!p || !CoopInSession()) {
+        return;
+    }
+    const u32 hunter = g_player_handle.load(std::memory_order_relaxed);
+    if (!hunter || Read<u32>(p + OffsetPOwner) != hunter) {
+        CoopRemoteLaunch(p, saved_ymm);
+        return;
+    }
+    // A hand throw sends its own velocity after the release calculation below.
+    if (g_armed_serial.load(std::memory_order_acquire) ==
+        g_consumed_serial.load(std::memory_order_relaxed)) {
+        const auto v = Read3(p + OffsetPVel);
+        CoopSendLaunch(Read<s32>(p + OffsetPBullet), Read3(p + OffsetPPos),
+                       {v[0], v[1], v[2]}, 0.0f, extended_arrow);
+    }
+}
+
+// ---- The Flamesprayer's flame (core/vr/flame_spray.h) -------------------------------------------
+
+// The hunter's own handle (the flat screen has it from its pose hook).
+u32 FlameHunter() {
+    const u32 hunter = g_player_handle.load(std::memory_order_relaxed);
+    return hunter != 0 ? hunter : CoopOurHandle();
+}
+
+// (Any address: our own rows are appended to the game's table and need not start on a multiple of
+// four. Asked for that, no flame was ever sent and the gun sprayed nothing.)
+u8* SprayRow(s32 id) {
+    GoodsRowOut out{};
+    g_bullet_row(&out, id);
+    return Plausible(out.row, 1) ? out.row : nullptr;
+}
+
+// The mouth of the hunter's own barrel and the way its bore points (unit), while the barrel is
+// turned forward to spray; it stands up along the gun at rest, and folds as soon as he stops.
+enum class Barrel { Unknown, Folded, Forward };
+Barrel FlameMouth(std::array<float, 3>& mouth, std::array<float, 3>& way) {
+    u8* const world = g_base != nullptr ? Read<u8*>(g_base + WorldChrManRva) : nullptr;
+    u8* const chr = Plausible(world) ? Read<u8*>(world + OffsetMainPlayer) : nullptr;
+    if (g_dmy_poly == nullptr || !Plausible(chr)) {
+        return Barrel::Unknown;
+    }
+    const auto look_up = [chr](s32 id, std::array<float, 3>& at, std::array<float, 3>& forward) {
+        alignas(16) std::array<float, 8 * 12> m{};
+        if (g_dmy_poly(chr, m.data(), &id, 1) < 1) {
+            return false;
+        }
+        const float length = std::hypot(m[2], m[6], m[10]);
+        at = {m[3], m[7], m[11]};
+        forward = {m[2] / length, m[6] / length, m[10] / length};
+        return length > 1e-3f && std::isfinite(length + at[0] + at[1] + at[2]);
+    };
+    std::array<float, 3> nozzle{}, bore{}, body{}, ahead{};
+    if (!look_up(FlameSpray::NozzleDummy, nozzle, bore) ||
+        !look_up(FlameSpray::BodyDummy, body, ahead)) {
+        return Barrel::Unknown;
+    }
+    way = bore;
+    for (std::size_t c = 0; c < 3; ++c) {
+        mouth[c] = nozzle[c] + bore[c] * FlameSpray::MouthM;
+    }
+    const float along = bore[0] * ahead[0] + bore[1] * ahead[1] + bore[2] * ahead[2];
+    return along < FlameSpray::ForwardCos ? Barrel::Folded : Barrel::Forward;
+}
+
+// An enemy's flame bullet flies the effect without a light from here on (flame_spray.h QuietOf),
+// written into the loaded parameters. False: it flies something else, another mod's: left alone.
+bool QuietEnemyFlame(s32 bullet) {
+    GoodsRowOut out{};
+    if (g_bullet_row == nullptr) {
+        return false;
+    }
+    g_bullet_row(&out, bullet);
+    if (!Plausible(out.row, 4)) {
+        return false;
+    }
+    const s32 effect = Read<s32>(out.row + RowFlyEffect), quiet = FlameSpray::QuietOf(effect);
+    if (quiet != 0 && quiet != effect) {
+        std::memcpy(out.row + RowFlyEffect, &quiet, sizeof(quiet));
+    }
+    return quiet != 0;
+}
+
+// Everyone else's sprays (core/vr/other_flames.h): noted where bullets are launched, stepped in the
+// hunter's update, which the game may run on another of its threads.
+void NoteOtherFlame(u32 owner, const std::array<float, 3>& from, const std::array<float, 3>& way,
+                    const OtherFlames::Front& front) {
+    OtherFlames::tracker.Note(owner, NowNs(), from, way, front);
+}
+
+// The way a projectile faces (unit): the game draws it along its rotation's +z.
+std::array<float, 3> BulletForward(const u8* p) {
+    const float x = Read<float>(p + OffsetPQuat), y = Read<float>(p + OffsetPQuat + 4),
+                z = Read<float>(p + OffsetPQuat + 8), w = Read<float>(p + OffsetPQuat + 12);
+    const Q::V3 d = Q::Normalize({2.0f * (x * z + w * y), 2.0f * (y * z - w * x),
+                                  1.0f - 2.0f * (x * x + y * y)},
+                                 {0.0f, 0.0f, 1.0f});
+    return {d.x, d.y, d.z};
+}
+// The effect takes this long to catch fire.
+constexpr float FlameCatchS = 0.15f;
+// The standing bullets come 0.1 s apart (0.115 at 60 fps): without the next, the gun is being put
+// down and the flames stop. Another player's come as the net brings them (seen: every third gap was
+// longer than that), and his gun is not in this hand.
+constexpr s64 FlameHoldNs = 125'000'000, FlameHoldOthersNs = 300'000'000;
+
+// A projectile just launched turned onto another velocity, its drawn orientation with it.
+void TurnFlame(u8* p, const std::array<float, 3>& from, const std::array<float, 3>& to) {
+    const Q::V3 d0 = Q::Normalize({from[0], from[1], from[2]}, {0.0f, 0.0f, 1.0f});
+    const Q::V3 d1 = Q::Normalize({to[0], to[1], to[2]}, d0);
+    const Qf q0{Read<float>(p + OffsetPQuat), Read<float>(p + OffsetPQuat + 4),
+                Read<float>(p + OffsetPQuat + 8), Read<float>(p + OffsetPQuat + 12)};
+    const Qf q1 = QMul(ShortestArc(d0, d1), q0);
+    const std::array<float, 4> v{to[0], to[1], to[2], 0.0f};
+    std::memcpy(p + OffsetPVel, v.data(), sizeof(v));
+    std::memcpy(p + OffsetPPrevVel, v.data(), sizeof(v));
+    std::memcpy(p + OffsetPQuat, &q1, sizeof(q1));
+}
+
+// The share of the way from `from` to `to` that is free of the map (1: all of it).
+float FlameFree(const std::array<float, 3>& from, const std::array<float, 3>& to, float radius) {
+    Body::Vec3 normal{};
+    float fraction = 1.0f;
+    return SweepMapSphere({from[0], from[1], from[2]}, {to[0], to[1], to[2]}, radius, normal,
+                          fraction) == MapSweep::Hit
+               ? std::clamp(fraction, 0.0f, 1.0f)
+               : 1.0f;
+}
+
+// Who sprays (him, another player, a hunter the game plays): his pilot, a bullet of ours that
+// stands at the nozzle and sends the flames. A projectile's place in the game's pool
+// stays readable; it is his pilot only while its handle and its row say so.
+struct FlamePilot {
+    u8* p{nullptr};
+    u32 handle{0};
+    u32 owner{0};
+    const FlameSpray::Spray* spray{nullptr};
+    s64 start_ns{0}, burst_ns{0}; // the spray's first and last standing bullets
+    bool forward{false};          // his own barrel has been turned forward in this spray
+    std::array<float, 3> mouth{}, way{};
+    FlameSpray::Clock clock{};
+    struct Sent {
+        u8* p{nullptr};
+        u32 handle{0};
+    };
+    std::array<Sent, 64> sent{}; // his last flames
+    std::size_t next_sent{0};
+};
+std::array<FlamePilot, 4> g_flame_pilots{};
+std::atomic<bool> g_flame_pilots_on{false};
+std::atomic<s64> g_quick_render_ns{0}; // the render tick's last (CoopLaunchTick)
+// (Launches and the render tick are the game's main thread; the flat screen's tick may not be.
+// Recursive: a flame sent is launched inside.)
+std::recursive_mutex g_flame_pilots_lock;
+
+bool FlameLives(u8* p, u32 handle, const FlameSpray::Spray* spray, bool pilot) {
+    if (p == nullptr || !Plausible(p) || Read<u32>(p + OffsetPHandle) != handle ||
+        (Read<u8>(p + OffsetPFlags) & 1) == 0) {
+        return false;
+    }
+    const auto is = FlameSpray::LookOf(Read<s32>(p + OffsetPBullet));
+    return is.spray != nullptr && is.spray == spray &&
+           (is.look == FlameSpray::Look::Pilot) == pilot;
+}
+bool FlamePilotLives(const FlamePilot& f) {
+    return FlameLives(f.p, f.handle, f.spray, true);
+}
+
+// The hunter's own nozzle, smoking after the spray (core/vr/nozzle_smoke.h).
+NozzleSmoke::Wisp g_nozzle_smoke{};
+
+// The spray stops: the pilot ends, what is in the air burns out sooner, his own nozzle smokes.
+void FlameStop(FlamePilot& f, float last, s64 now) {
+    if (f.owner == FlameHunter()) {
+        g_nozzle_smoke.Start(now, static_cast<float>(f.burst_ns - f.start_ns) * 1e-9f);
+    }
+    if (FlamePilotLives(f)) {
+        const float none = 0.0f;
+        std::memcpy(f.p + OffsetPLife, &none, sizeof(none));
+    }
+    for (const auto& s : f.sent) {
+        if (FlameLives(s.p, s.handle, f.spray, false)) {
+            const float left = Read<float>(s.p + OffsetPLife) * last;
+            std::memcpy(s.p + OffsetPLife, &left, sizeof(left));
         }
     }
-    // VR_COOP_LOG=1 (co-op trial): every projectile as the game has it at its launch's end, before
-    // any change of ours, so two players' logs can be compared (does a throw arrive as thrown?).
+    f = {};
+}
+
+// The game's own way to make a bullet out of a bullet (BurstFlying above): `row` leaves `p` at
+// `from`, and `p` stands on as if nothing had been. (All it marks on it is taken back: with its
+// "ended" bit kept, a mock run had only half of the damaging bullets.)
+void FlameSend(u8* p, s32 row, const std::array<float, 3>& from) {
+    const s32 child = Read<s32>(p + OffsetPChild);
+    const u8 flags = Read<u8>(p + OffsetPFlags);
+    std::memcpy(p + OffsetPChild, &row, sizeof(row));
+    alignas(16) const std::array<float, 4> where{from[0], from[1], from[2], 1.0f};
+    g_end_flight(p, -1, where.data());
+    std::memcpy(p + OffsetPChild, &child, sizeof(child));
+    std::memcpy(p + OffsetPFlags, &flags, sizeof(flags));
+}
+
+// One of our bullets was launched. The pilot is taken note of. A flame leaves along the pilot's
+// line, a little off it, and its life ends at the wall or the floor it flies at.
+void FlameLookLaunched(u8* p, u8* saved_ymm, const FlameSpray::LookBullet& look) {
+    static u32 count = 0;
+    const u32 owner = Read<u32>(p + OffsetPOwner);
+    const auto pilot = std::ranges::find(g_flame_pilots, owner, &FlamePilot::owner);
+    if (pilot == g_flame_pilots.end()) {
+        return;
+    }
+    if (look.look == FlameSpray::Look::Pilot) {
+        pilot->p = p;
+        pilot->handle = Read<u32>(p + OffsetPHandle);
+        return;
+    }
+    const auto shape = FlameSpray::Tuned();
+    const auto flight = FlameSpray::FlightOf(*look.spray, shape.flight);
+    const auto at = Read3(p + OffsetPPos), v = Read3(p + OffsetPVel);
+    const auto way = FlameSpray::Scattered(pilot->way, count++, shape.scatter_deg);
+    // (Its path in three straight pieces: ahead, then sinking.)
+    const float whole = FlameSpray::LifeS(flight);
+    const float straight = FlameSpray::TimeTo(flight, flight.straight_m);
+    const std::array<float, 3> times{straight, 0.5f * (straight + whole), whole};
+    float life = whole, a = 0.0f;
+    std::array<float, 3> from = at;
+    for (const float b : times) {
+        if (!(b > a)) {
+            continue;
+        }
+        const auto off = FlameSpray::PlaceAt(flight, way, b);
+        const std::array<float, 3> to{at[0] + off[0], at[1] + off[1], at[2] + off[2]};
+        if (const float free = FlameFree(from, to, 0.1f); free < 1.0f) {
+            life = a + (b - a) * free;
+            break;
+        }
+        from = to;
+        a = b;
+    }
+    // (The effect takes a moment to catch: at a wall right before the mouth it flies there slower.)
+    const float slower = std::min(life / FlameCatchS, 1.0f);
+    life = std::max(life, FlameCatchS);
+    const float speed = flight.from_ms * std::max(slower, 0.02f);
+    TurnFlame(p, v, {way[0] * speed, way[1] * speed, way[2] * speed});
+    // (The game stores the life from xmm0 after this hook.)
+    std::memcpy(saved_ymm, &life, sizeof(life));
+    pilot->sent[pilot->next_sent++ % pilot->sent.size()] = {p, Read<u32>(p + OffsetPHandle)};
+    if (owner != FlameHunter()) {
+        NoteOtherFlame(owner, at, pilot->way,
+                       {flight.from_ms, FlameSpray::Gather(flight), FlameLight::WholeM,
+                        look.spray == &FlameSpray::Sprays[0] ? 1.0f : FlameLight::AshFull});
+    }
+}
+
+// At every launch. True for a bullet of ours: it is only a look, so nothing else follows it (no
+// blade turns it away, nothing of it is sent to the other players). A standing bullet of the spray
+// keeps the shooter's pilot in the air, or sets it up.
+bool FlameLaunch(u8* p, u8* saved_ymm) {
+    if (p == nullptr || g_bullet_row == nullptr) {
+        return false;
+    }
+    const s32 bullet = Read<s32>(p + OffsetPBullet);
+    if (EnemyFlames::IsFlame(bullet)) {
+        // An enemy's flame: only counted for his light.
+        if (EnemyFlames::ours.load(std::memory_order_relaxed) && QuietEnemyFlame(bullet)) {
+            NoteOtherFlame(Read<u32>(p + OffsetPOwner), Read3(p + OffsetPPos),
+                           Read3(p + OffsetPVel), EnemyFlames::Stream);
+        }
+        return false;
+    }
+    if (g_end_flight == nullptr || !FlameSpray::Ready()) {
+        return false;
+    }
+    if (const auto look = FlameSpray::LookOf(bullet); look.spray != nullptr) {
+        std::scoped_lock lock{g_flame_pilots_lock};
+        FlameLookLaunched(p, saved_ymm, look);
+        return true;
+    }
+    const auto* const spray = FlameSpray::SprayFrom(bullet);
+    if (spray == nullptr) {
+        return false;
+    }
+    std::scoped_lock lock{g_flame_pilots_lock};
+    if (!FlameSpray::HideDamagingFlames(*spray, SprayRow)) {
+        if (static bool told = false; !std::exchange(told, true)) {
+            LOG_WARNING(Core, "VR flame spray: the bullets loaded are not the ones we made; no flame of ours");
+        }
+        return false;
+    }
+    static std::array<FlameSpray::Bursts, 4> shooters{};
+    const u32 owner = Read<u32>(p + OffsetPOwner);
+    const s64 now = NowNs();
+    auto fan = std::ranges::find(shooters, owner, &FlameSpray::Bursts::owner);
+    if (fan == shooters.end()) {
+        fan = std::ranges::min_element(shooters, {}, &FlameSpray::Bursts::last_ns);
+        *fan = {owner};
+    }
+    fan->Note(now);
+    if (fan->index != FlameSpray::Bursts::Middle || owner == 0) {
+        return false;
+    }
+    auto pilot = std::ranges::find(g_flame_pilots, owner, &FlamePilot::owner);
+    if (pilot == g_flame_pilots.end()) {
+        pilot = std::ranges::min_element(g_flame_pilots, {}, &FlamePilot::burst_ns);
+        *pilot = {}; // (four sprays at once: the longest silent one's flames stop)
+        pilot->owner = owner;
+    }
+    const auto start = Read3(p + OffsetPPos);
+    if (owner != FlameHunter() ||
+        FlameMouth(pilot->mouth, pilot->way) != Barrel::Forward) {
+        // Another's gun: its mouth from his bullets' start and line. (The standing bullet has no
+        // speed: its line is its rotation's forward.)
+        pilot->way = BulletForward(p);
+        for (std::size_t c = 0; c < 3; ++c) {
+            pilot->mouth[c] = start[c] + pilot->way[c] * FlameSpray::PalmToMouthM;
+        }
+        pilot->mouth[1] += FlameSpray::PalmToMouthUpM;
+    }
+    pilot->burst_ns = now;
+    g_flame_pilots_on.store(true, std::memory_order_release);
+    if (pilot->spray == spray && FlamePilotLives(*pilot)) {
+        return false;
+    }
+    if (Tune::Active()) {
+        GoodsRowOut out{};
+        g_bullet_row(&out, FlameSpray::RowOf(*spray, FlameSpray::Look::Flame));
+        if (Plausible(out.row, 1)) {
+            FlameSpray::MakeLook({out.row, FlameSpray::BulletRow}, FlameSpray::Look::Flame,
+                                 FlameSpray::FlightOf(*spray, FlameSpray::Tuned().flight));
+        }
+    }
+    pilot->spray = spray;
+    pilot->p = nullptr;
+    pilot->clock = {now};
+    if (pilot->start_ns == 0) {
+        pilot->start_ns = now;
+    }
+    if (owner == FlameHunter()) {
+        g_nozzle_smoke.Stop(now);
+    }
+    FlameSend(p, FlameSpray::RowOf(*spray, FlameSpray::Look::Pilot), pilot->mouth);
+    if constexpr (Common::Log::Enabled) {
+        static u32 logged = 0;
+        if (logged++ < 6) {
+            LOG_INFO(Core,
+                     "VR flame spray: {:#x} sprays from ({:.2f},{:.2f},{:.2f}), {:.0f} cm from "
+                     "bullet {}'s start",
+                     owner, pilot->mouth[0], pilot->mouth[1], pilot->mouth[2],
+                     100.0f * std::hypot(pilot->mouth[0] - start[0], pilot->mouth[1] - start[1],
+                                         pilot->mouth[2] - start[2]),
+                     bullet);
+        }
+    }
+    return false;
+}
+
+// Every update: each pilot stays at its nozzle, points where the bore does and sends the flames
+// that are due. When the standing bullets stop coming, it ends.
+void FlameSprayTick(s64 now) {
+    if (!g_flame_pilots_on.load(std::memory_order_acquire)) {
+        return; // (the usual case)
+    }
+    std::scoped_lock lock{g_flame_pilots_lock};
+    const auto shape = FlameSpray::Tuned();
+    const u32 hunter = FlameHunter();
+    bool any = false;
+    for (FlamePilot& f : g_flame_pilots) {
+        if (f.owner == 0) {
+            continue;
+        }
+        if (now - f.burst_ns >= (f.owner == hunter ? FlameHoldNs : FlameHoldOthersNs)) {
+            FlameStop(f, shape.last, now);
+            continue;
+        }
+        if (!FlamePilotLives(f)) {
+            continue; // (the next standing bullets set another up)
+        }
+        any = true;
+        const auto before = f.way;
+        const Barrel barrel = f.owner == hunter ? FlameMouth(f.mouth, f.way) : Barrel::Unknown;
+        if (barrel == Barrel::Folded) {
+            if (f.forward) {
+                FlameStop(f, shape.last, now); // (he puts it down: no flame follows it round)
+            }
+            continue;
+        }
+        if (barrel == Barrel::Forward) {
+            f.forward = true;
+            const std::array<float, 4> at{f.mouth[0], f.mouth[1], f.mouth[2], 1.0f};
+            std::memcpy(f.p + OffsetPPos, at.data(), sizeof(at));
+            TurnFlame(f.p, before, f.way);
+            const std::array<float, 4> still{};
+            std::memcpy(f.p + OffsetPVel, still.data(), sizeof(still));
+            std::memcpy(f.p + OffsetPPrevVel, still.data(), sizeof(still));
+        }
+        std::memcpy(f.p + OffsetPLife, &FlameSpray::PilotLifeS, sizeof(float));
+        const auto flight = FlameSpray::FlightOf(*f.spray, shape.flight);
+        for (int most = 4; most > 0; --most) {
+            const auto ago_s = f.clock.Take(now, shape.per_s);
+            if (!ago_s) {
+                break;
+            }
+            // (One that should have left between two updates starts as far on as it would be.)
+            const float on = flight.from_ms * *ago_s - shape.back_m;
+            const std::array<float, 3> ahead{f.mouth[0] + f.way[0] * on, f.mouth[1] + f.way[1] * on,
+                                             f.mouth[2] + f.way[2] * on};
+            const float free = FlameFree(f.mouth, ahead, 0.05f);
+            FlameSend(f.p, FlameSpray::RowOf(*f.spray, FlameSpray::Look::Flame),
+                      {f.mouth[0] + f.way[0] * on * free, f.mouth[1] + f.way[1] * on * free,
+                       f.mouth[2] + f.way[2] * on * free});
+            if (!FlamePilotLives(f)) {
+                break;
+            }
+        }
+    }
+    if (g_nozzle_smoke.Any()) {
+        std::array<float, 3> mouth{}, way{};
+        if (FlameMouth(mouth, way) != Barrel::Unknown) {
+            g_nozzle_smoke.Tick(now, mouth, NozzleSmoke::Tuned());
+        } else {
+            g_nozzle_smoke = {}; // (the gun is gone from his hand)
+        }
+        any = true;
+    }
+    if (!any && std::ranges::none_of(g_flame_pilots, [](const auto& f) { return f.owner != 0; })) {
+        g_flame_pilots_on.store(false, std::memory_order_release);
+    }
+}
+
+void PS4_SYSV_ABI LaunchHook(u8* p, u8* saved_ymm) {
+    if (FlameLaunch(p, saved_ymm)) {
+        return;
+    }
+    NarrowBladeContact(p);
+    const bool extended_arrow = WeaponLaunch(p, saved_ymm);
+    SyncVrLaunch(p, saved_ymm, extended_arrow);
+    // VR_COOP_LOG=1: compare both copies at launch, after any waiting partner correction
+    // but before applying our own hand throw.
     static const bool coop_log = [] {
         const char* v = std::getenv("VR_COOP_LOG");
         return v != nullptr && v[0] == '1';
@@ -1911,10 +2407,11 @@ void PS4_SYSV_ABI LaunchHook(u8* p, u8* saved_ymm) {
                  Read<float>(p + 0x44), Read<float>(p + 0x48), Read<s32>(p + OffsetPMode));
     }
     FogBurstLaunch(p);
-    GunLaunchTail(p, saved_ymm);
+    GunLaunchTail(p);
     DeflectLaunch(p); // melee_deflect: an enemy's bullet (core/vr/bloodborne_deflect.h)
     if (!g_ready) {
-        return; // installed for melee_deflect alone (quick items off or not installed)
+        CoopBottleLaunched(p); // deflection installed without quick items
+        return;
     }
     const s32 burst = g_burst_spawning.load(std::memory_order_relaxed);
     // molotov_burst: his own Molotovs, an enemy's bottles, another player's Molotovs.
@@ -4414,6 +4911,33 @@ bool SparksDue(s64 now) {
     }
     return quiet(&st);
 }
+void AddNozzleSmoke(F::List& list, const Mapping& map, s64 now) {
+    if (!g_nozzle_smoke.Any() || F::translucent_state.load(std::memory_order_relaxed) == 2) {
+        return;
+    }
+    const auto look = NozzleSmoke::Tuned();
+    const auto view = [&map](const NozzleSmoke::Vec& at) {
+        return map.WorldToView(Body::Vec3{at[0], at[1], at[2]});
+    };
+    const auto from = view(g_nozzle_smoke.From());
+    const float risen = g_nozzle_smoke.RisenM(now, look);
+    g_nozzle_smoke.Each(
+        now,
+        [&](const NozzleSmoke::Puff& puff) {
+            const auto centre = view(puff.at);
+            const float size = puff.size * map.scale;
+            auto smoke = MakeItem(F::MeshId::Quad, centre, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}, size,
+                                  size * 1.3f, 1.0f);
+            smoke.shade = F::Shade::Unlit;
+            smoke.translucent = true;
+            // (Where it is in the wisp's own air, m: vr_inframe.frag.)
+            smoke.uv = {-9001.0f, puff.size, (centre.x - from.x) / map.scale,
+                        (centre.y - from.y) / map.scale - risen};
+            smoke.color = {.46f, .45f, .43f, puff.alpha};
+            list.Add(smoke);
+        },
+        look);
+}
 void AddSparks(F::List& list, const Mapping& map, s64 now) {
     namespace Sp = VR::Sparks;
     namespace WW = VR::WeaponWall;
@@ -6524,12 +7048,47 @@ void BuildMusicBox(F::List& list, const Mapping& map, const VR::MusicBox::Scene&
     list.Add(knob);
 }
 
-// With throws and deflection off, dispatch only the weapon launch work.
-bool InstallLaunchHook(u8* module, bool weapons_only) {
-    if (g_launch_hook) {
+// Keep co-op independent of local item, weapon and deflection settings. The
+// co-op-only hook must not open the gates for local quick throws or blade contacts.
+void PS4_SYSV_ABI CoopOnlyLaunch(u8* p, u8* saved_ymm) {
+    if (FlameLaunch(p, saved_ymm)) {
+        return;
+    }
+    SyncVrLaunch(p, saved_ymm, false);
+    CoopBottleLaunched(p);
+}
+
+void PS4_SYSV_ABI WeaponCoopLaunch(u8* p, u8* saved_ymm) {
+    if (FlameLaunch(p, saved_ymm)) {
+        return;
+    }
+    const bool extended_arrow = WeaponLaunch(p, saved_ymm);
+    SyncVrLaunch(p, saved_ymm, extended_arrow);
+    CoopBottleLaunched(p);
+    // Only the local physical bow can set this flag. Consume its pending overdraw or
+    // volley after sending the flags, alone or in co-op, as LaunchHook does.
+    if (extended_arrow) {
+        GunLaunchTail(p);
+    }
+}
+
+// The full VR, reduced VR and flat hooks all need the same validated game calls.
+void FindLaunchCalls(u8* module, u64 size) {
+    if (size >= EndFlightRva + EndFlightSig.size() &&
+        std::memcmp(module + EndFlightRva, EndFlightSig.data(), EndFlightSig.size()) == 0) {
+        g_end_flight = reinterpret_cast<EndFlightFn>(module + EndFlightRva);
+    }
+    if (size >= BulletRowRva + BulletRowSig.size() &&
+        std::memcmp(module + BulletRowRva, BulletRowSig.data(), BulletRowSig.size()) == 0) {
+        g_bullet_row = reinterpret_cast<GoodsRowFn>(module + BulletRowRva);
+    }
+}
+
+bool InstallLaunchHook(u8* module, decltype(&LaunchHook) handler, bool flat = false) {
+    if (g_code) {
         return true;
     }
-    if (std::getenv("VR_THROW_H2_OFF") != nullptr) {
+    if (!flat && std::getenv("VR_THROW_H2_OFF") != nullptr) {
         return false;
     }
     u8* const site = module + LaunchRva;
@@ -6538,17 +7097,22 @@ bool InstallLaunchHook(u8* module, bool weapons_only) {
         return false;
     }
     try {
-        g_code = std::make_unique<Xbyak::CodeGenerator>(1024);
+        auto code = std::make_unique<Xbyak::CodeGenerator>(1024);
         void* const stub = Hook::EmitHostCallStub(
-            *g_code, reinterpret_cast<void*>(weapons_only ? &WeaponLaunch : &LaunchHook),
+            *code, reinterpret_cast<void*>(handler),
             LaunchCtxSig.data() + LaunchSiteOffset,
             LaunchLen, reinterpret_cast<u64>(site + LaunchLen), Xbyak::util::r14);
         Hook::WriteJump(site, LaunchLen, stub);
-        g_launch_hook = true;
+        g_code = std::move(code);
+        g_launch_hook = handler != &CoopOnlyLaunch;
     } catch (const Xbyak::Error& e) {
         LOG_ERROR(Core, "VR quick: launch hook not generated ({})", e.what());
+        return false;
     }
-    return g_launch_hook;
+    // Matching the signatures alone is insufficient. Only replace the nozzle
+    // effect once the hook that sends its replacement really is installed.
+    PrepareFlameEffects(g_end_flight && g_bullet_row);
+    return true;
 }
 
 } // Anonymous namespace
@@ -6577,15 +7141,23 @@ void InstallQuickItems(VAddr base, u64 size) {
     const auto matches = [module](u64 rva, const auto& sig) {
         return std::memcmp(module + rva, sig.data(), sig.size()) == 0;
     };
+    FindLaunchCalls(module, size);
     const bool launch_ok = matches(LaunchCtxRva, LaunchCtxSig);
     const auto setup_launch = [&](bool throws) -> std::string {
         const bool deflect = DeflectWanted();
         const bool bow = Bow::GetBowSettings().enabled;
         const bool wave = Tricks::GetTrickSettings().moon_wave;
-        if (!throws && !deflect && !bow && !wave) {
+        auto handler = throws || deflect ? &LaunchHook : bow || wave ? &WeaponCoopLaunch : nullptr;
+        if (!handler && (SeamlessEnabled() || EmulatorSettings.IsShadNetEnabled() ||
+                         FlameSpray::row_pack.Planned())) {
+            handler = &CoopOnlyLaunch;
+        }
+        if (!handler) {
             return "off";
         }
-        const bool hooked = launch_ok && InstallLaunchHook(module, !throws && !deflect);
+        const bool hooked = launch_ok && InstallLaunchHook(module, handler);
+        if (hooked && handler == &CoopOnlyLaunch)
+            return "co-op and the Flamesprayer's flame only";
         return fmt::format("{} (throws {}, deflection {}, bow range {}, moon wave range {})",
                            hooked ? "hooked" : launch_ok ? "not hooked" : "MISMATCH",
                            throws, deflect, bow, wave);
@@ -6644,9 +7216,7 @@ void InstallQuickItems(VAddr base, u64 size) {
     } else {
         LOG_WARNING(Core, "VR quick: PlaySound / sound type signature MISMATCH: throws are silent");
     }
-    if (matches(EndFlightRva, EndFlightSig)) {
-        g_end_flight = reinterpret_cast<EndFlightFn>(module + EndFlightRva);
-    } else {
+    if (!g_end_flight) {
         dump("end of flight", EndFlightRva, EndFlightSig.size());
         LOG_WARNING(Core, "VR quick: end-of-flight signature MISMATCH: no Molotov bursts");
     }
@@ -6962,6 +7532,10 @@ void ToolSpendTick() {
 }
 
 void QuickItemsSiteA(u8* player, bool may_use) {
+    // The local shooter must still be known with quick_items=0.
+    if (player && (g_ready || CoopInSession())) {
+        g_player_handle.store(Read<u32>(player + OffsetHandle), std::memory_order_relaxed);
+    }
     if (!g_ready || player == nullptr) {
         g_deferred_cast = {};
         return;
@@ -6969,7 +7543,6 @@ void QuickItemsSiteA(u8* player, bool may_use) {
     Pointers p{};
     const bool valid = PointersOf(player, p);
     SampleMotion();
-    g_player_handle.store(Read<u32>(player + OffsetHandle), std::memory_order_relaxed);
     TraceTick(player);
     WipeBuffTick(player);
     ToolSpendTick();
@@ -7047,7 +7620,7 @@ void LogWipeTrail(u8* chr, const Mapping& map, Q::V3 base, Q::V3 tip) {
              std::acos(std::clamp(std::abs(cosang), 0.0f, 1.0f)) * 57.2958f);
 }
 
-void WipeSample(u8* chr, const std::array<float, 8 * 12>& palm, const Mapping& map, s32 goods,
+void WipeSample(u8* chr, const RenderPalm::Matrix& palm, const Mapping& map, s32 goods,
                 const VR::Body::BodyStatus& status, bool status_fresh, s64 now) {
     const s64 cost_from = NowNs();
     const auto& c = Q::GripCentre;
@@ -7682,9 +8255,10 @@ void AddScabbard(F::List& list, const Mapping& map, const float* g, s32 model, f
 // in the look's line), not a hone's sheen.
 void AddBladeShine(F::List& list, const Mapping& map, u8* chr, const VR::DualBlades::Lines& lines,
                    const std::array<VR::DualBlades::Look, 2>& looks, s64 steady,
-                   const std::array<bool, 2>& blood, VR::Chikage::BladeClip clip) {
+                   const std::array<bool, 2>& blood, VR::Chikage::BladeClip clip,
+                   const std::array<float, 12>* partner_grip = nullptr) {
     namespace D = VR::DualBlades;
-    if (g_dmy_poly == nullptr) {
+    if (!partner_grip && (!chr || !g_dmy_poly)) {
         return;
     }
     // Tests: VR_BLADE_SHINE_DEBUG=1 both models magenta (where they are drawn), =left the left one.
@@ -7697,10 +8271,14 @@ void AddBladeShine(F::List& list, const Mapping& map, u8* chr, const VR::DualBla
         if (!look.Any() || lines.model[hand] == 0) {
             continue;
         }
-        alignas(16) std::array<float, 8 * 12> g{};
-        const s32 id = hand == 0 ? 340 : 300; // the grips: L_Weapon's, R_Weapon's origin
-        if (g_dmy_poly(chr, g.data(), &id, 1) < 1) {
-            continue;
+        alignas(16) std::array<float, 8 * 12> local{};
+        const float* g = local.data();
+        if (partner_grip) {
+            if (hand != 1) continue;
+            g = partner_grip->data();
+        } else {
+            const s32 id = hand == 0 ? 340 : 300;
+            if (g_dmy_poly(chr, local.data(), &id, 1) < 1) continue;
         }
         // View <- the grip's frame (the model's): the grip's axes (its matrix' columns) and origin.
         const Q::V3 x = map.DirToView({g[0], g[4], g[8]});
@@ -7739,7 +8317,9 @@ void AddBladeShine(F::List& list, const Mapping& map, u8* chr, const VR::DualBla
         // (w: the blood's flash, chikage.h BloodFlash; 0 for the hone's shine.)
         item.emissive = {tip[0], tip[1], tip[2],
                          blood[static_cast<std::size_t>(hand)] ? look.glint_strength : 0.0f};
-        if (hand == 1 && clip.normal) {
+        if (lines.moon_ready_ns) {
+            item.uv[0] = -2095.f;
+        } else if (hand == 1 && clip.normal) {
             item.uv[0] = blood[1] ? -2093.0f : -2094.0f;
             item.color[0] = clip.offset;
             item.color[2] = std::bit_cast<float>(clip.normal);
@@ -7777,9 +8357,9 @@ void AddBladeShine(F::List& list, const Mapping& map, u8* chr, const VR::DualBla
     MarkHand(list, first);
 }
 
-void PS4_SYSV_ABI CoopFlatLaunch(u8* p, u8*) {
-    if (p != nullptr) {
-        CoopRemoteLaunch(p);
+void PS4_SYSV_ABI CoopFlatLaunch(u8* p, u8* saved_ymm) {
+    if (p != nullptr && !FlameLaunch(p, saved_ymm)) {
+        CoopRemoteLaunch(p, saved_ymm);
         // Our own Molotov and another player's: one of them may shoot it out of the air.
         BottleLaunched(p, true);
         // The flat screen with our graphics: an explosion parts the fog as in VR (three loads a
@@ -7826,25 +8406,9 @@ void InstallFlatCoopLaunch(u64 base, u64 size) {
         std::memcmp(module + LaunchCtxRva, LaunchCtxSig.data(), LaunchCtxSig.size()) != 0) {
         return; // installed already, or not the code we know
     }
-    // (The game's end of a flight: our Molotov bursts where another player shot it, CoopBurstTick.)
-    if (g_end_flight == nullptr && size > EndFlightRva + EndFlightSig.size() &&
-        std::memcmp(module + EndFlightRva, EndFlightSig.data(), EndFlightSig.size()) == 0) {
-        g_end_flight = reinterpret_cast<EndFlightFn>(module + EndFlightRva);
-    }
-    u8* const site = module + LaunchRva;
-    if (!Hook::MakeWritable(site, LaunchLen)) {
-        return;
-    }
-    try {
-        g_code = std::make_unique<Xbyak::CodeGenerator>(1024);
-        void* const stub = Hook::EmitHostCallStub(
-            *g_code, reinterpret_cast<void*>(&CoopFlatLaunch), LaunchCtxSig.data() + LaunchSiteOffset,
-            LaunchLen, reinterpret_cast<u64>(site + LaunchLen), Xbyak::util::r14);
-        Hook::WriteJump(site, LaunchLen, stub);
-        g_launch_hook = true;
+    FindLaunchCalls(module, size);
+    if (InstallLaunchHook(module, &CoopFlatLaunch, true)) {
         LOG_INFO(Core, "VR coop: VR is off: the other players' projectiles still get their real line");
-    } catch (const Xbyak::Error& e) {
-        LOG_ERROR(Core, "VR coop: flat launch hook not generated ({})", e.what());
     }
 }
 
@@ -7860,6 +8424,8 @@ bool CoopLaunchPacket(u32 addr, u16 port, s64 peer_since, const u8* data, size_t
     e.vel = {l.vel.x, l.vel.y, l.vel.z};
     e.gravity = l.gravity;
     e.pierce = l.pierce;
+    e.extended_arrow = l.extended_arrow;
+    e.sky_volley = l.sky_volley;
     for (const float f : {e.pos[0], e.pos[1], e.pos[2], e.vel[0], e.vel[1], e.vel[2], e.gravity}) {
         if (!std::isfinite(f)) {
             return true; // ours, but not numbers: dropped
@@ -7901,10 +8467,12 @@ bool CoopBurstPacket(u32 addr, u16 port, s64 peer_since, const u8* data, size_t 
 }
 
 void CoopLaunchTick() {
-    // The flat screen (and a headset whose quick items did not install) has no render tick of
-    // ours: a bottle another player shot bursts from here.
-    if (!g_ready) {
-        CoopBurstTick(NowNs());
+    // While our render tick does not run (third person, which the launcher's flat screen starts in,
+    // the virtual screen, the free camera, a headset whose quick items did not install), a bottle
+    // another player shot bursts from here, and here the Flamesprayer's flames leave.
+    if (const s64 now = NowNs(); now - g_quick_render_ns.load(std::memory_order_relaxed) > 100 * Ms) {
+        CoopBurstTick(now);
+        FlameSprayTick(now);
     }
     if (g_coop_launch_new.load(std::memory_order_relaxed) == 0 ||
         g_coop_launch_new.exchange(0, std::memory_order_relaxed) == 0) {
@@ -7947,7 +8515,7 @@ void CoopLaunchTick() {
         }
         if (match) {
             e.used = true;
-            CoopApplyLaunch(match->p, e);
+            CoopApplyLaunch(match->p, e, match->p + OffsetPLife, &match->pos);
             match->p = nullptr;
         } else {
             g_coop_launch_new.fetch_add(1, std::memory_order_relaxed);
@@ -7955,7 +8523,8 @@ void CoopLaunchTick() {
     }
 }
 
-void QuickItemsRenderTick(u64 record_id, const float* rows, const float* position) {
+void QuickItemsRenderTick(u64 record_id, const float* rows, const float* position,
+                          RenderPalm& render_palm) {
     // Publish exactly once, including every early exit; never leave invisible grab targets.
     struct MountPublication {
         VR::Holsters::Targets targets{};
@@ -7972,7 +8541,9 @@ void QuickItemsRenderTick(u64 record_id, const float* rows, const float* positio
     PlayWhoosh(now);
     PlayUseSounds(now, position);
     PlayBladeSwing(now, position, have_scene ? &scene : nullptr);
+    g_quick_render_ns.store(now, std::memory_order_relaxed);
     MolotovBurstTick(now);
+    FlameSprayTick(now);
     VR::MessengerGift::Visual gift_visual{};
     if(have_scene && scene.held_goods==VR::MessengerGift::Goods) {
         VR::MessengerGift::Use use{};
@@ -8039,7 +8610,7 @@ void QuickItemsRenderTick(u64 record_id, const float* rows, const float* positio
         tonitrus_known && tonitrus_age >= 0.0f &&
         tonitrus_age < std::max(static_cast<float>(VR::HunterRelics::BridgeLifeNs) * 1e-9f,
                                 VR::TonitrusCharge::BlinkS); // the bolt, the world's flash
-    // The split weapons use the game's material. Only the Chikage blood coat needs an overlay.
+    // The fitted steel overlay is shared by the Chikage and Holy Moonlight Sword.
     VR::DualBlades::Lines blade_lines{};
     std::array<VR::DualBlades::Look, 2> blade_looks{};
     const s64 steady = VR::Body::SteadyNowNs();
@@ -8047,9 +8618,17 @@ void QuickItemsRenderTick(u64 record_id, const float* rows, const float* positio
     // The Chikage's scabbard left blood on its clean blade (core/vr/chikage.h): the coat on the
     // right blade's steel while it lasts.
     std::array<bool, 2> blade_blood{};
-    if (VR::Combat::ChikageBlood blood{};
+    VR::Moonlight::Light moon{};
+    if (VR::Moonlight::Latest(steady, moon) &&
+        VR::DualBlades::LinesChannel().Load(blade_lines, 4) && blade_lines.moon_ready_ns &&
+        blade_lines.model[1] != 0) {
+        const float ready = VR::Moonlight::Sheen(steady, blade_lines.moon_ready_ns);
+        blade_looks[1] = {moon.strength * ready, std::min(moon.level, ready), 0.f};
+        blade_shine = ready > 0.f;
+    } else if (VR::Combat::ChikageBlood blood{};
         VR::Combat::LatestChikageBlood(blood) && steady < blood.until_ns &&
-        VR::DualBlades::LinesChannel().Load(blade_lines, 4) && blade_lines.model[1] != 0) {
+        VR::DualBlades::LinesChannel().Load(blade_lines, 4) && !blade_lines.moon_ready_ns &&
+        blade_lines.model[1] != 0) {
         const float left = static_cast<float>(blood.until_ns - steady) * 1e-9f;
         const float coat = VR::Chikage::BloodCoat(left);
         if (coat > 0.0f) {
@@ -8076,12 +8655,23 @@ void QuickItemsRenderTick(u64 record_id, const float* rows, const float* positio
     // Co-op: the quick items the other players hold (none: one load).
     std::array<CoopHeldItem, 4> coop_held{};
     const int coop_held_n = CoopRemoteHeld(coop_held.data(), static_cast<int>(coop_held.size()));
+    // ... and their lit Moonlight Swords' runes (none lit: one load).
+    std::array<VR::Moonlight::Partner, 4> partner_moons{};
+    std::size_t partner_moon_n = 0;
+    if (VR::Moonlight::AnyPartner(steady)) {
+        for (std::size_t i = 0; i < partner_moons.size(); ++i) {
+            auto& p = partner_moons[partner_moon_n];
+            if (VR::Moonlight::LatestPartner(i, steady, p) && p.ready_ns) {
+                ++partner_moon_n;
+            }
+        }
+    }
     static Coop::Touch::Toasts toasts{};
     if (coop_held_n || toasts.current)
         toasts.Begin(coop_held_n ? steady : 0);
-    if (coop_held_n == 0 && !scabbard && !open && !folding && !held_mesh && !flashing && !g_markers && !drain && !syringe &&
+    if (coop_held_n == 0 && partner_moon_n == 0 && !scabbard && !open && !folding && !held_mesh && !flashing && !g_markers && !drain && !syringe &&
         !holsters && g_solid_shapes == 0 && !gift_visual.active && !kos_notice && !kos_toss && !cold_one_found && !cold_one_thrown &&
-        !tonitrus_bolt && !blade_shine && !ArmGushDue(now) && !SparksDue(now)) {
+        !tonitrus_bolt && !blade_shine && !ArmGushDue(now) && !SparksDue(now) && !g_nozzle_smoke.Any()) {
         return;
     }
     u8* const world = Read<u8*>(g_base + WorldChrManRva);
@@ -8089,11 +8679,11 @@ void QuickItemsRenderTick(u64 record_id, const float* rows, const float* positio
     if (!Plausible(chr)) {
         return;
     }
-    alignas(16) std::array<float, 8 * 12> m{};
-    const s32 id = PalmDummy;
-    if (g_dmy_poly(chr, m.data(), &id, 1) < 1) {
+    const auto* palm_matrix = render_palm.Sample(chr, g_dmy_poly);
+    if (!palm_matrix) {
         return;
     }
+    const auto& m = *palm_matrix;
     // The hover point: the fist's centre (else the palm, logged once).
     alignas(16) std::array<float, 8 * 12> g{};
     const s32 grip_id = GripDummy;
@@ -8313,9 +8903,7 @@ void QuickItemsRenderTick(u64 record_id, const float* rows, const float* positio
         // Never expose holsters, hover cards or other attachments during disguise.
         // The successful-use cue lasts at most 850 ms and remains tied to this take.
         if(gift_visual.active) {
-            std::array<float,12> palm_m{};
-            std::memcpy(palm_m.data(),m.data(),sizeof(palm_m));
-            BuildHeld(list,map,palm_m,scene,snap,now,map.scale,false);
+            BuildHeld(list, map, m, scene, snap, now, map.scale, false);
             MarkHand(list,0);
             if(list.count) F::Submit(list);
         }
@@ -8344,23 +8932,19 @@ void QuickItemsRenderTick(u64 record_id, const float* rows, const float* positio
         VR::MusicBox::LatestScene(music_box) && VR::MusicBox::ActiveAt(music_box, now)) {
         // quick_music_box_crank: the box and its crank (the presenter's LOCAL pose).
         const u32 first = list.count;
-        std::array<float, 12> palm_m{};
-        std::memcpy(palm_m.data(), m.data(), sizeof(palm_m));
-        BuildMusicBox(list, map, music_box, now, map.scale, palm_m);
-        CaptureGripLab(list, map, palm_m, first, scene.held_goods);
+        BuildMusicBox(list, map, music_box, now, map.scale, m);
+        CaptureGripLab(list, map, m, first, scene.held_goods);
         MarkHand(list, first);
     } else if (held_mesh) {
-        std::array<float, 12> palm_m{};
-        std::memcpy(palm_m.data(), m.data(), sizeof(palm_m));
         const u32 first = list.count;
         static const bool native_stereo = std::getenv("VR_NATIVE_STEREO") != nullptr;
         s32 arm_armor = -1;
         if (scene.held_goods == VR::BlackskyEye::Goods || scene.held_goods == VR::HunterRelics::Tonitrus) {
             arm_armor = EquippedArmArmor(chr);
         }
-        BuildHeld(list, map, palm_m, scene, snap, now, map.scale,
+        BuildHeld(list, map, m, scene, snap, now, map.scale,
                   rec.dibr && rec.monocular_eye >= 0 && !native_stereo, arm_armor, &our_bottle);
-        CaptureGripLab(list, map, palm_m, first, scene.held_goods);
+        CaptureGripLab(list, map, m, first, scene.held_goods);
         MarkHand(list, first); // (in his fist: inframe_hand_sync carries it, F::Carry)
         if (scene.held_goods == VR::Cigarette::Goods) {
             // Follow the actual lit end after attachment/scale tuning. Three analytic wisps:
@@ -8920,11 +9504,9 @@ void QuickItemsRenderTick(u64 record_id, const float* rows, const float* positio
         }
     }
     if (drain) {
-        std::array<float, 12> palm_m{};
-        std::memcpy(palm_m.data(), m.data(), sizeof(palm_m));
         const u32 first = list.count;
-        BuildVialDrain(list, map, palm_m, now, drain_word);
-        CaptureGripLab(list, map, palm_m, first, 1000);
+        BuildVialDrain(list, map, m, now, drain_word);
+        CaptureGripLab(list, map, m, first, 1000);
         MarkHand(list, first);
     }
     if (syringe) {
@@ -9009,6 +9591,17 @@ void QuickItemsRenderTick(u64 record_id, const float* rows, const float* positio
     if (blade_shine) {
         AddBladeShine(list, map, chr, blade_lines, blade_looks, steady, blade_blood, overlay_clip);
     }
+    for (std::size_t i = 0; i < partner_moon_n; ++i) {
+        const auto& p = partner_moons[i];
+        const float ready = VR::Moonlight::Sheen(steady, p.ready_ns);
+        const u32 first = list.count;
+        AddBladeShine(list, map, nullptr, p.RightBlade(),
+                      {VR::DualBlades::Look{}, {p.light.strength * ready, std::min(p.light.level, ready), 0.f}},
+                      steady, {}, {}, &p.grip);
+        for (u32 k = first; k < list.count; ++k) {
+            list.items[k].hand = false; // (on his hand, not ours: never carried with our play space)
+        }
+    }
     for (int i = 0; i < coop_held_n; ++i) {
         // Co-op: another player's quick item, in his hunter's left palm (the same dummy as ours).
         alignas(16) std::array<float, 8 * 12> rows_m{};
@@ -9030,9 +9623,32 @@ void QuickItemsRenderTick(u64 record_id, const float* rows, const float* positio
     }
     AddArmGush(list, map, now); // (the Amygdalan Arm's latch: its blood; nothing while none is due)
     AddSparks(list, map, now);  // (the weapons' sparks: nothing while none fly and nothing touches)
+    AddNozzleSmoke(list, map, now); // (the Flamesprayer's after a spray: nothing else ever)
     if (list.count > 0 || list.world_storm > 0.0f) { // the flash outlasts the bolt
         F::Submit(list);
     }
+}
+
+void ArmEnemyFlames() {
+    static bool done = false; // (a later load's rows: at their next launch)
+    if (!done && EnemyFlames::ours.load(std::memory_order_acquire)) {
+        done = true;
+        for (const s32 bullet : EnemyFlames::Bullets) {
+            QuietEnemyFlame(bullet);
+        }
+    }
+}
+
+void OtherFlamesTick(const std::array<float, 3>& hunter, s64 now) {
+    const auto free = [](const std::array<float, 3>& from, const std::array<float, 3>& to) {
+        Body::Vec3 normal{};
+        float fraction = 1.0f;
+        return SweepMapSphere({from[0], from[1], from[2]}, {to[0], to[1], to[2]}, 0.1f, normal,
+                              fraction) == MapSweep::Hit
+                   ? fraction
+                   : 1.0f;
+    };
+    OtherFlames::tracker.Update(now, hunter, free, FlameLight::Tuned());
 }
 
 } // namespace VR::Bloodborne

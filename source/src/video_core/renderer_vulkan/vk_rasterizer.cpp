@@ -1,3 +1,4 @@
+#include "core/vr/coop_moon.h"
 #include "core/vr/bloodborne_visceral_stage.h"
 #include "core/vr/s1_dynamic_resolution.h"
 #include "video_core/native_stereo/draw_registers.h"
@@ -57,6 +58,7 @@
 #include "core/vr/hidden_scenery.h"
 #include "core/vr/hidden_view.h"
 #include "core/vr/map_objects.h"
+#include "core/vr/flame_light.h"
 #include "core/vr/muzzle_flash.h"
 #include "core/vr/tonitrus_charge.h"
 #include "core/vr/torch_glow.h"
@@ -65,6 +67,7 @@
 #include "shader_recompiler/ir/passes/light_shadow.h"
 #include "core/vr/graphics_settings.h"
 #include "video_core/renderer_vulkan/vr_eye_axes.h"
+#include "video_core/renderer_vulkan/vr_foveation.h"
 #include "shader_recompiler/ir/passes/ambient_occlusion.h"
 #include "core/vr/lamp_glow.h"
 #include "core/vr/c0000_skeleton.h"
@@ -2588,9 +2591,8 @@ struct Rasterizer::DynSkip {
     }
 
     void Update(const Rasterizer& r, const GraphicsPipeline* pipeline, bool is_indexed,
-                std::array<float, 2> jitter) {
+                const AmdGpu::Regs& regs, std::array<float, 2> jitter) {
         auto& state = r.scheduler.GetDynamicState();
-        const auto& regs = ScratchDraw::Registers(r.liverpool);
         const bool owned = owner && owner == r.binding_packet && &regs == &owner->registers.regs;
         ++calls;
         unowned += !owned;
@@ -2602,7 +2604,7 @@ struct Rasterizer::DynSkip {
              NativeProjection::ScreenQuadShader(light_vertex->pgm_hash))) {
             // The light-scissor union depends on the per-eye cameras: always recompute.
             ++bypass;
-            r.UpdateViewportScissorState(pipeline, jitter);
+            r.UpdateViewportScissorState(pipeline, regs, jitter);
         } else {
             const ViewportInputs inputs{
                 .primitive_type = primitive_type,
@@ -2616,11 +2618,11 @@ struct Rasterizer::DynSkip {
                 .clip_key=r.drs.scissor_key,
             };
             if (!Lookup(0, viewport, inputs, owned, regs, DynSkipViewportRanges)) {
-                r.UpdateViewportScissorState(pipeline, jitter);
+                r.UpdateViewportScissorState(pipeline, regs, jitter);
                 viewports = state.viewports;
                 scissors = state.scissors;
             } else if (Verify()) {
-                r.UpdateViewportScissorState(pipeline, jitter);
+                r.UpdateViewportScissorState(pipeline, regs, jitter);
                 if (!SameViewports(state.viewports, viewports) ||
                     !std::ranges::equal(state.scissors, scissors)) {
                     Mismatch("viewport", owned);
@@ -2634,10 +2636,10 @@ struct Rasterizer::DynSkip {
         }
 
         if (!Lookup(1, depth, NoInputs{}, owned, regs, DynSkipDepthRanges)) {
-            r.UpdateDepthStencilState();
+            r.UpdateDepthStencilState(regs);
             depth_state.Read(state);
         } else if (Verify()) {
-            r.UpdateDepthStencilState();
+            r.UpdateDepthStencilState(regs);
             DepthState fresh;
             fresh.Read(state);
             if (!fresh.Same(depth_state)) {
@@ -2651,10 +2653,10 @@ struct Rasterizer::DynSkip {
         const PrimitiveInputs primitive_inputs{.primitive_type = primitive_type,
                                                .indexed = is_indexed};
         if (!Lookup(2, primitive, primitive_inputs, owned, regs, DynSkipPrimitiveRanges)) {
-            r.UpdatePrimitiveState(is_indexed);
+            r.UpdatePrimitiveState(regs, is_indexed);
             primitive_state.Read(state);
         } else if (Verify()) {
-            r.UpdatePrimitiveState(is_indexed);
+            r.UpdatePrimitiveState(regs, is_indexed);
             PrimitiveState fresh;
             fresh.Read(state);
             if (!fresh.Same(primitive_state)) {
@@ -7204,21 +7206,71 @@ u32 Rasterizer::VrFogUpload(std::span<u32> out) {
             }
         }
     }
-    // The slot's light at `world`. A negative signed core requests unshadowed surface lighting.
+    // A carried light at `world` (fog_light.h CarriedLights, the flash's first). A negative signed
+    // core requests unshadowed surface lighting. Its block (the last one again when all are taken:
+    // the callers add the nearest first).
+    u32 carried = vr_fog.muzzle_on ? 1u : 0u;
     const auto light_slot = [&](const std::array<float, 3>& world, const std::array<float, 3>& colour,
-                                float radius, float signed_core) {
+                                float radius, float signed_core, bool wraps = false) -> const u32* {
         const std::array<float, 3> d{world[0] - view[3], world[1] - view[7], world[2] - view[11]};
-        u32* const mz = out.data() + Fog::MuzzleDword;
+        if (carried == Fog::CarriedLights) {
+            return out.data() + Fog::MuzzleDword + Fog::CarriedDwords * (carried - 1);
+        }
+        u32* const mz = out.data() + Fog::MuzzleDword + Fog::CarriedDwords * carried++;
         for (u32 c = 0; c < 3; ++c) {
             mz[c] = std::bit_cast<u32>(view[c] * d[0] + view[4 + c] * d[1] + view[8 + c] * d[2]);
             mz[4 + c] = std::bit_cast<u32>(colour[c]);
         }
-        mz[3] = std::bit_cast<u32>(1.0f / (radius * radius));
+        // (`wraps`: close to a body, shaded round it: fog_light.h WrapShare.)
+        mz[3] = std::bit_cast<u32>((wraps ? -1.0f : 1.0f) / (radius * radius));
         mz[7] = std::bit_cast<u32>(signed_core);
+        return mz;
     };
+    // A stream of fire's lights (flame_light.h): its own, with shadows while the lamp shadows are on
+    // and it is one that casts them, warm in the mist too; and the weaker one at the nozzle, never
+    // with shadows (without it, its share is the stream's).
+    const auto stream_lights = [&](const VR::FlameLight::Light& flame, bool casts, bool nozzle) {
+        namespace Flame = VR::FlameLight;
+        const auto look = Flame::Tuned();
+        const auto colour_of = [&look](float strength) {
+            return std::array<float, 3>{look.colour[0] * strength, look.colour[1] * strength,
+                                        look.colour[2] * strength};
+        };
+        const bool shadows = casts && air_shadows && VrLampShadowsOn() &&
+                             VR::Tune::Get("lighting.air_shadows", 1.0f) >= 0.5f;
+        const auto colour = colour_of(nozzle ? flame.strength : flame.strength / (1.0f - look.nozzle));
+        const u32* const mz =
+            light_slot(flame.world, colour, flame.reach, shadows ? flame.soft : -flame.soft);
+        if (nozzle && flame.nozzle_strength > 0.0f) {
+            light_slot(Flame::TowardEye(flame.nozzle, {view[3], view[7], view[11]}, look.nozzle_eye),
+                       colour_of(flame.nozzle_strength), std::max(look.nozzle_reach, 0.5f),
+                       -std::max(flame.nozzle_soft, 0.51f), true);
+        }
+        if (grid_lamps && vr_fog.grid_light_count < vr_fog.grid_lights.size()) {
+            const float mist = Flame::MistShare * VR::Tune::Get("lighting.flame_mist", 1.0f);
+            vr_fog.grid_lights[vr_fog.grid_light_count++] = {
+                {std::bit_cast<float>(mz[0]), std::bit_cast<float>(mz[1]), std::bit_cast<float>(mz[2])},
+                1.0f / (flame.reach * flame.reach),
+                {colour[0] * mist, colour[1] * mist, colour[2] * mist}, flame.soft};
+        }
+    };
+    bool slot_lit = vr_fog.muzzle_on;
+    // The hunter's Flamesprayer (flame_light.h), while no shot flashes.
+    if (memory && !slot_lit) {
+        namespace Flame = VR::FlameLight;
+        if (vr_fog.flame_frame != vr_fog.frame) { // (both eyes one sample)
+            vr_fog.flame_frame = vr_fog.frame;
+            if (!Flame::Latest(vr_fog.flame)) {
+                vr_fog.flame = {};
+            }
+        }
+        if (vr_fog.flame.strength > 0.0f || vr_fog.flame.nozzle_strength > 0.0f) {
+            stream_lights(vr_fog.flame, true, true);
+            slot_lit = true;
+        }
+    }
     // The Tonitrus charged (tonitrus_charge.h HeadGlow): when no flash shines, a faint blue light
     // at its head, before the torch's glow (the charge's 7 s at most).
-    bool slot_lit = vr_fog.muzzle_on;
     std::array<float, 3> head{};
     int head_lit = 0;
     float head_fade = 1.0f;
@@ -7241,6 +7293,45 @@ u32 Rasterizer::VrFogUpload(std::span<u32> out) {
                        std::max(VR::Tune::Get("lighting.tonitrus_radius", T::GlowRadiusM), 0.5f),
                        -T::GlowSoftM2);
             slot_lit = true;
+        }
+    }
+    constexpr float MoonMist = 1.4f;
+    const auto MoonRadius = [](float strength) {
+        return VR::Moonlight::Radius * std::clamp(strength / 1.4f, 1.f, 1.9f);
+    };
+    // The transformed sword occupies both hands. Reuse the carried-light slot.
+    // A real gun flash always has priority.
+    if (memory && !slot_lit) {
+        namespace Moon = VR::Moonlight;
+        if (vr_fog.moon_frame != vr_fog.frame) {
+            vr_fog.moon_frame = vr_fog.frame;
+            if (!Moon::lit.load(std::memory_order_acquire) ||
+                !Moon::Latest(VR::TorchGlow::NowNs(), vr_fog.moon))
+                vr_fog.moon = {};
+        }
+        const auto& moon = vr_fog.moon;
+        if (moon.strength > 0.f) {
+            const float intensity = 2.4f * moon.strength;
+            const std::array<float, 3> colour{Moon::Colour[0] * intensity,
+                                               Moon::Colour[1] * intensity,
+                                               Moon::Colour[2] * intensity};
+            // Enemies and pillars throw their shadows; the blade, the light itself, does not
+            // (fog_light.h BladeClearM). Hits and the burst extend its reach.
+            const bool shadows = air_shadows && VrLampShadowsOn() &&
+                                 VR::Tune::Get("lighting.air_shadows", 1.f) >= .5f;
+            const float radius = MoonRadius(moon.strength);
+            const u32* const mz =
+                light_slot(moon.world, colour, radius, shadows ? Moon::Core : -Moon::Core);
+            slot_lit = true;
+            if (grid_lamps && vr_fog.grid_light_count < vr_fog.grid_lights.size()) {
+                // (1.4, was .24: in the Forbidden Woods' thick bank it gave 4 levels of 255 over
+                // a fog of 85, seen by nobody. Only the fog; walls and blade are as they were.)
+                constexpr float mist = MoonMist;
+                vr_fog.grid_lights[vr_fog.grid_light_count++] = {
+                    {std::bit_cast<float>(mz[0]), std::bit_cast<float>(mz[1]), std::bit_cast<float>(mz[2])},
+                    1.f / (radius * radius),
+                    {colour[0] * mist, colour[1] * mist, colour[2] * mist}, Moon::Core};
+            }
         }
     }
     // The torch held up (torch_glow.h): when no flash shines, a gentle glow at its flame, a share
@@ -7266,6 +7357,62 @@ u32 Rasterizer::VrFogUpload(std::span<u32> out) {
             const float radius = std::max(torch->radius * range, 0.5f);
             light_slot(flame, {torch->colour[0] * share, torch->colour[1] * share, torch->colour[2] * share},
                        radius, Fog::TorchSoftM2);
+            slot_lit = true;
+        }
+    }
+    // Another player's lit sword (core/vr/coop_moon.h): the nearest lights the slot when nothing of
+    // our own does; every one glows in the mist.
+    if (memory) {
+        namespace Moon = VR::Moonlight;
+        if (vr_fog.partner_moon_frame != vr_fog.frame) {
+            vr_fog.partner_moon_frame = vr_fog.frame;
+            vr_fog.partner_moon_count = 0;
+            if (const auto now = VR::TorchGlow::NowNs(); Moon::AnyPartner(now)) {
+                for (std::size_t i = 0; i < Moon::partners.size(); ++i) {
+                    if (Moon::Partner p{}; Moon::LatestPartner(i, now, p))
+                        vr_fog.partner_moons[vr_fog.partner_moon_count++] = p.light;
+                }
+            }
+        }
+        const std::array<float, 3> eye{view[3], view[7], view[11]};
+        const Moon::Light* nearest = nullptr;
+        for (u32 i = 0; i < vr_fog.partner_moon_count; ++i) {
+            const auto& moon = vr_fog.partner_moons[i];
+            if (nearest == nullptr || distance2(moon.world, eye) < distance2(nearest->world, eye)) nearest = &moon;
+            if (grid_lamps && vr_fog.grid_light_count < vr_fog.grid_lights.size()) {
+                const std::array<float, 3> d{moon.world[0] - view[3], moon.world[1] - view[7], moon.world[2] - view[11]};
+                std::array<float, 3> p{};
+                for (u32 c = 0; c < 3; ++c) p[c] = view[c] * d[0] + view[4 + c] * d[1] + view[8 + c] * d[2];
+                const float radius = MoonRadius(moon.strength), glow = 2.4f * moon.strength * MoonMist;
+                vr_fog.grid_lights[vr_fog.grid_light_count++] = {
+                    p, 1.f / (radius * radius),
+                    {Moon::Colour[0] * glow, Moon::Colour[1] * glow, Moon::Colour[2] * glow}, Moon::Core};
+            }
+        }
+        if (nearest != nullptr && !slot_lit) {
+            const float intensity = 2.4f * nearest->strength;
+            const bool shadows = air_shadows && VrLampShadowsOn() &&
+                                 VR::Tune::Get("lighting.air_shadows", 1.f) >= .5f;
+            light_slot(nearest->world,
+                       {Moon::Colour[0] * intensity, Moon::Colour[1] * intensity, Moon::Colour[2] * intensity},
+                       MoonRadius(nearest->strength), shadows ? Moon::Core : -Moon::Core);
+        }
+    }
+    // Everyone else's flames (core/vr/other_flames.h): one light in each stream, the nearest few
+    // with shadows, in what the lights above leave free.
+    if (memory) {
+        namespace Other = VR::OtherFlames;
+        if (vr_fog.other_flames_frame != vr_fog.frame) {
+            vr_fog.other_flames_frame = vr_fog.frame;
+            if (!Other::Latest(vr_fog.other_flames)) {
+                vr_fog.other_flames.count = 0;
+            }
+        }
+        const u32 casting = static_cast<u32>(
+            VR::Tune::Get("flame.other_shadows", static_cast<float>(Other::ShadowSprays)));
+        for (u32 i = 0; i < vr_fog.other_flames.count && carried < Fog::CarriedLights; ++i) {
+            // (A light at the nozzle only for the nearest.)
+            stream_lights(vr_fog.other_flames.lights[i].light, i < casting, i == 0);
         }
     }
     // Lit smoke (particle_air.h): this frame's strongest lights and the camera's world-to-view
@@ -7277,8 +7424,12 @@ u32 Rasterizer::VrFogUpload(std::span<u32> out) {
             return env ? std::clamp(static_cast<float>(std::atof(env)), 0.0f, 4.0f)
                        : Air::Strength;
         }();
+        const float amount = VR::Tune::Get("lighting.smoke", strength);
+        if (!count || !(amount > 0.f) || !std::isfinite(amount)) {
+            vr_fog.particle_dwords = 0;
+            return Fog::BufferDwords * sizeof(u32);
+        }
         auto& p = vr_fog.particle;
-        std::ranges::fill(p, 0u);
         // Not the light in your hand (within NearEyeM: your lantern lit all the mist round you
         // grey, 2026-11-11 pictures): the strongest others, as the air has them.
         u32 lights = 0;
@@ -7322,11 +7473,15 @@ u32 Rasterizer::VrFogUpload(std::span<u32> out) {
             ++lights;
         }
         p[0] = lights;
-        p[1] = std::bit_cast<u32>(VR::Tune::Get("lighting.smoke", strength));
+        p[1] = std::bit_cast<u32>(amount);
+        // VrParticleUpload supplies the two moon words after the composite.
+        static_assert(Air::DirectionWord == 2 && Air::TintWord == 3 && Air::RowsDword == 4);
+        const auto to_camera = Air::ToCamera(view.data());
         for (u32 r = 0; r < 3; ++r) {
             p[Air::RowsDword + 4 * r + 0] = std::bit_cast<u32>(view[r]);
             p[Air::RowsDword + 4 * r + 1] = std::bit_cast<u32>(view[4 + r]);
             p[Air::RowsDword + 4 * r + 2] = std::bit_cast<u32>(view[8 + r]);
+            p[Air::RowsDword + 4 * r + 3] = std::bit_cast<u32>(to_camera[r]);
         }
         vr_fog.particle_dwords = Air::HeaderDwords + Air::LightDwords * lights;
         vr_fog.particle_frame = vr_fog.frame;
@@ -7341,15 +7496,22 @@ static_assert(Shader::Optimization::ParticleAir::LightDwords ==
 
 u32 Rasterizer::VrParticleUpload(std::span<u32> out) {
     namespace Air = Shader::Optimization::ParticleAir;
-    std::ranges::fill(out, 0u); // no lights: the smoke as the game draws it
-    if (VrInMirrorPass()) {
+    // The stream only copies the returned range. Every word in a lit draw is
+    // overwritten, and a draw without lights only needs a zeroed header.
+    const auto unlit = [&]() -> u32 {
+        std::fill_n(out.begin(), Air::HeaderDwords, 0u);
         return Air::HeaderDwords * sizeof(u32);
+    };
+    if (VrInMirrorPass()) {
+        return unlit();
     }
     std::scoped_lock lock{vr_fog.mutex};
     if (!vr_fog.on || vr_fog.particle_frame != vr_fog.frame || vr_fog.particle_dwords == 0) {
-        return Air::HeaderDwords * sizeof(u32);
+        return unlit();
     }
     std::copy_n(vr_fog.particle.begin(), vr_fog.particle_dwords, out.begin());
+    out[Air::DirectionWord] = vr_air.smoke_filter[0];
+    out[Air::TintWord] = vr_air.smoke_filter[1];
     return vr_fog.particle_dwords * sizeof(u32);
 }
 
@@ -7647,6 +7809,8 @@ void Rasterizer::VrPyramidBeforeDraw(const GraphicsPipeline* pipeline) {
     TransitTexture(*image, false, desc.view_info.range);
     const vk::ImageView left = *view.image_view;
     const vk::ImageView right = view.native_right ? *view.native_right : left;
+    const GpuPassProfiler::Scope pass_scope{scheduler, 0xED6E'5000'0002ull, GpuPassProfiler::Group::VrHost,
+                                            "VR depth pyramid (its dispatch)"};
     vr_pyramid_ready = vr_pyramid->Record(scheduler.Commands(), left, right,
                                           image->backing->state.layout, tsharp.width + 1,
                                           tsharp.height + 1);
@@ -7843,7 +8007,9 @@ void Rasterizer::VrEdgesBeforeDraw(const GraphicsPipeline* pipeline) {
             if (zones.on) {
                 radius = std::max(zones.inner, Scene::MaskFoveaInner()) - Scene::EdgeFoveaMargin;
                 radius = std::max(radius, 0.05f);
-                EyeAxes(VR::GetHead(), cx, cy);
+                const auto& axes = scheduler.FoveationAxes();
+                cx = axes.x;
+                cy = axes.y;
                 if (!instance.IsFoveationLayered()) {
                     cx = {0.5f * (cx[0] + cx[1]), 0.5f * (cx[0] + cx[1])};
                     cy = {0.5f * (cy[0] + cy[1]), 0.5f * (cy[0] + cy[1])};
@@ -7885,6 +8051,8 @@ void Rasterizer::VrEdgesBeforeDraw(const GraphicsPipeline* pipeline) {
                             Scene::EdgeBits());
     auto& stream = buffer_cache.GetUtilityBuffer(VideoCore::MemoryUsage::Stream);
     const u64 head_offset = stream.Copy(head.data(), sizeof(head), instance.StorageMinAlignment());
+    const GpuPassProfiler::Scope pass_scope{scheduler, 0xED6E'5000'0001ull, GpuPassProfiler::Group::VrHost,
+                                            "VR lamp shadow edges (their dispatch)"};
     const bool ok = vr_edges->Record(scheduler.Commands(), left, right, image->backing->state.layout, width,
                                      height, vr_scene.mask->Handle(), mask_bytes, stream.Handle(), head_offset,
                                      Scene::EdgeBits());
@@ -8088,79 +8256,82 @@ bool Rasterizer::GameLampMapSkipped() {
     return skip;
 }
 
+// Stage A and the draw census must agree. Bloodborne's directional shadow map
+// uses single-sample D32. The scene uses D32S8 even on draws with stencil testing
+// disabled. Reject it before consulting the extent or changing the cascade round.
+static u32 ShadowAtlasSide(const AmdGpu::Regs& regs, AmdGpu::Liverpool* liverpool) {
+    const auto& db = regs.depth_buffer;
+    if (!db.DepthValid() || db.z_info.format != AmdGpu::DepthBuffer::ZFormat::Z32Float ||
+        db.stencil_info.format != AmdGpu::DepthBuffer::StencilFormat::Invalid ||
+        db.NumSamples() != 1) {
+        return 0;
+    }
+    const u32 side = db.Pitch();
+    const auto& vp = regs.viewports[0];
+    if (!ShadowHold::IsAtlasSize(side, db.Height(), ScratchDraw::DepthExtent(liverpool)) ||
+        !ShadowHold::FitsAtlasViewport(side, vp.xscale, vp.yscale, regs.depth_control.depth_enable)) {
+        return 0;
+    }
+    return side;
+}
+
 bool Rasterizer::ShadowCellSkipped(bool can_confine) {
     shadow_near_a = 0;
+    const bool active = ShadowHold::Active();
+    if (active) {
+        ShadowHold::NoCell();
+    }
+    const auto& regs = std::as_const(ScratchDraw::Registers(liverpool));
+    const u32 side = ShadowAtlasSide(regs, liverpool);
+    if (!side) {
+        return false;
+    }
+    const auto& vp = regs.viewports[0];
+    const u32 cell = u32(std::clamp(int(vp.yoffset * 4.0f / side), 0, 3)) * 4u +
+                     u32(std::clamp(int(vp.xoffset * 4.0f / side), 0, 3));
     if constexpr (Common::Log::Enabled) {
-        // Test diagnostics (VR_SHADOW_CELL_LOG): every square 2048..8192 depth target's draws by
-        // the 4x4 cell of their viewport centre, with the viewport's size and the depth clears
-        // among them, logged every 20000 such draws: the atlas layout per area, and whether a
-        // skipped cell is cleared by the game.
         static const bool diag = std::getenv("VR_SHADOW_CELL_LOG") != nullptr;
         if (diag) {
-            const auto& regs = std::as_const(ScratchDraw::Registers(liverpool));
             const auto& db = regs.depth_buffer;
-            const u32 w = db.Pitch(), h = db.Height();
-            if (db.DepthValid() && ShadowHold::IsAtlasSize(w, h, ScratchDraw::DepthExtent(liverpool))) {
-                struct Cell { u64 draws{}, clears{}; float half_w{}, half_h{}; u64 target{}; };
-                static std::array<Cell, 16> cells{};
-                static u64 total = 0;
-                const auto& vp = regs.viewports[0];
-                const int col = std::clamp(int(vp.xoffset * 4.0f / w), 0, 3);
-                const int row = std::clamp(int(vp.yoffset * 4.0f / h), 0, 3);
-                auto& c = cells[row * 4 + col];
-                ++c.draws;
-                c.clears += regs.depth_render_control.depth_clear_enable ? 1 : 0;
-                c.half_w = vp.xscale;
-                c.half_h = vp.yscale;
-                c.target = db.DepthAddress();
-                if (++total % 20000 == 0) {
-                    std::string text;
-                    for (int i = 0; i < 16; ++i) {
-                        if (cells[i].draws)
-                            text += fmt::format(" [{},{}: {} draws, {} clears, vp {:.0f}x{:.0f}, "
-                                                "target {:#x}]",
-                                                i % 4, i / 4, cells[i].draws, cells[i].clears,
-                                                2 * cells[i].half_w, 2 * std::abs(cells[i].half_h),
-                                                cells[i].target);
-                    }
-                    LOG_INFO(Render_Vulkan, "Shadow cell diag ({}x{}):{}", w, h, text);
-                    cells = {};
+            struct Cell { u64 draws{}, clears{}; float half_w{}, half_h{}; u64 target{}; };
+            static std::array<Cell, 16> cells{};
+            static u64 total = 0;
+            auto& c = cells[cell];
+            ++c.draws;
+            c.clears += regs.depth_render_control.depth_clear_enable ? 1 : 0;
+            c.half_w = vp.xscale;
+            c.half_h = vp.yscale;
+            c.target = db.DepthAddress();
+            if (++total % 20000 == 0) {
+                std::string text;
+                for (int i = 0; i < 16; ++i) {
+                    if (cells[i].draws)
+                        text += fmt::format(" [{},{}: {} draws, {} clears, vp {:.0f}x{:.0f}, "
+                                            "target {:#x}]",
+                                            i % 4, i / 4, cells[i].draws, cells[i].clears,
+                                            2 * cells[i].half_w, 2 * std::abs(cells[i].half_h),
+                                            cells[i].target);
                 }
+                LOG_INFO(Render_Vulkan, "Shadow cell diag ({}x{}):{}", side, side, text);
+                cells = {};
             }
         }
     }
-    // The atlas held over frames (vr_shadow_hold.h; a test switch): every draw into it left out.
-    if (ShadowHold::Active()) [[unlikely]] {
-        ShadowHold::NoCell();
-        const auto& regs = std::as_const(ScratchDraw::Registers(liverpool));
-        const auto& db = regs.depth_buffer;
-        if (db.DepthValid()) {
-            const u32 width = db.Pitch(), height = db.Height();
-            if (ShadowHold::IsAtlasSize(width, height, ScratchDraw::DepthExtent(liverpool))) {
-                const auto& hold_vp = regs.viewports[0];
-                const u32 hold_cell = u32(std::clamp(int(hold_vp.yoffset * 4.0f / height), 0, 3)) * 4u +
-                                      u32(std::clamp(int(hold_vp.xoffset * 4.0f / width), 0, 3));
-                const bool whole_atlas = 2.0f * std::abs(hold_vp.xscale) >= 0.99f * float(width);
-                const auto hold_verdict = ShadowHold::SkipDraw(whole_atlas, hold_cell);
-                if (hold_verdict != ShadowHold::Verdict::Skip && !whole_atlas && regs.viewport_control.xoffset_enable &&
-                    regs.viewport_control.xscale_enable && regs.viewport_control.yoffset_enable &&
-                    regs.viewport_control.yscale_enable && !regs.IsClipDisabled()) {
-                    ShadowHold::CellDraw(hold_cell, {hold_vp.xoffset, hold_vp.xscale, hold_vp.yoffset, hold_vp.yscale}, width);
-                }
-                switch (hold_verdict) {
-                case ShadowHold::Verdict::Skip:
-                    return true;
-                case ShadowHold::Verdict::NearClear:
-                    // (Every draw into a near cascade of a held frame, direct or indirect. Until
-                    // 2026-11-18 only the first direct one had the mark: one not recorded after
-                    // all, its pipeline not ready or left out by the VR draw rules, took it along,
-                    // and the next such draw cleared the whole atlas, the held cascades with it.)
-                    shadow_near_a = ShadowHold::HeldFrame();
-                    break;
-                default:
-                    break;
-                }
-            }
+    if (active) {
+        const bool whole_atlas = ShadowHold::WholeAtlas(side, vp.xscale);
+        const auto verdict = ShadowHold::SkipDraw(whole_atlas, cell);
+        if (verdict == ShadowHold::Verdict::Skip) {
+            return true;
+        }
+        if (!whole_atlas && regs.viewport_control.xoffset_enable && regs.viewport_control.xscale_enable &&
+            regs.viewport_control.yoffset_enable && regs.viewport_control.yscale_enable &&
+            !regs.IsClipDisabled()) {
+            ShadowHold::CellDraw(cell, {vp.xoffset, vp.xscale, vp.yoffset, vp.yscale}, side);
+        }
+        if (verdict == ShadowHold::Verdict::NearClear) {
+            // Mark every near draw, direct or indirect. The first can be discarded
+            // later (e.g. pipeline not ready), so the recorder consumes the clear.
+            shadow_near_a = ShadowHold::HeldFrame();
         }
     }
     // Busy frames (shadows_busy): the farthest cascade and the next one, cells 3,3 and 1,3.
@@ -8168,24 +8339,7 @@ bool Rasterizer::ShadowCellSkipped(bool can_confine) {
                       : g_busy.load(std::memory_order_relaxed) ? (1u << 15) | (1u << 13)
                       : VR::GetSettings().shadows_far_reduced ? (1u << 15)
                                                               : 0u;
-    if (cells == 0) {
-        return false;
-    }
-    // Stage A, registers only: a square depth target of 2048..8192 (a shadow atlas) and the
-    // viewport centre's cell of its 4x4 grid.
-    const auto& regs = std::as_const(ScratchDraw::Registers(liverpool));
-    const auto& db = regs.depth_buffer;
-    if (!db.DepthValid()) {
-        return false;
-    }
-    const u32 width = db.Pitch(), height = db.Height();
-    if (!ShadowHold::IsAtlasSize(width, height, ScratchDraw::DepthExtent(liverpool))) {
-        return false;
-    }
-    const auto& vp = regs.viewports[0];
-    const int col = std::clamp(int(vp.xoffset * 4.0f / width), 0, 3);
-    const int row = std::clamp(int(vp.yoffset * 4.0f / height), 0, 3);
-    return (cells >> (row * 4 + col)) & 1;
+    return (cells >> cell) & 1;
 }
 
 namespace {
@@ -8687,15 +8841,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, bool is_indexed, u
     const RenderState& state = found_state ? *found_state : pass_memo->state;
     if (S1Drs::enabled) drs.Target(state.width,state.height,state.probe_view_mask);
     if (DrawCensus::Enabled()) [[unlikely]] {
-        // The shadow atlas cell as ShadowCellSkipped finds it (a square 2048..8192 depth target).
         int cell = -1;
-        if (regs.depth_buffer.DepthValid()) {
-            const u32 w = regs.depth_buffer.Pitch(), h = regs.depth_buffer.Height();
-            if (ShadowHold::IsAtlasSize(w, h, ScratchDraw::DepthExtent(liverpool))) {
-                const auto& vp = regs.viewports[0];
-                cell = std::clamp(int(vp.yoffset * 4.0f / h), 0, 3) * 4 +
-                       std::clamp(int(vp.xoffset * 4.0f / w), 0, 3);
-            }
+        if (const u32 side = ShadowAtlasSide(regs, liverpool)) {
+            const auto& vp = regs.viewports[0];
+            cell = std::clamp(int(vp.yoffset * 4.0f / side), 0, 3) * 4 +
+                   std::clamp(int(vp.xoffset * 4.0f / side), 0, 3);
         }
         DrawCensus::Get().Note(state.width, state.height, state.num_color_attachments,
                                state.depth_stencil_attachment.image_view != vk::ImageView{},
@@ -9977,7 +10127,7 @@ void Rasterizer::DispatchDirectRecord(const ComputePipeline* pipeline) {
     const u32 dim_x = vr_rect_groups[0] ? vr_rect_groups[0] : cs_program.dim_x;
     const u32 dim_y = vr_rect_groups[1] ? vr_rect_groups[1] : cs_program.dim_y;
     if (vr_ui.armed) {
-        VrUiNoteDispatch();
+        VrUiNoteDispatch(cs);
     }
 
     scheduler.EndRendering();
@@ -10199,7 +10349,7 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
         return;
     }
     if (vr_ui.armed) {
-        VrUiNoteDispatch();
+        VrUiNoteDispatch(pipeline->GetStage(Shader::LogicalStage::Compute));
     }
 
     const auto [buffer, base] = buffer_cache.ObtainBuffer(address + offset, size, false);
@@ -10543,11 +10693,62 @@ bool Rasterizer::DeferGuestFlush() {
         auto& self = *static_cast<Rasterizer*>(context);
         const u64 tick = std::exchange(self.guest_deferred_tick, 0);
         if (tick == self.scheduler.CurrentTick()) {
+            ++self.submit_cadence.hold_flush;
             if (g_task_publish)
                 self.scheduler.PublishRecorder();
             self.scheduler.Flush();
         }
+    }, +[](void* context, bool first) {
+        return static_cast<Rasterizer*>(context)->HoldGuestFlush(first);
     });
+    return true;
+}
+
+// Stage B has no packet after the one that held a guest flush. The game hands its frame over in
+// about eight parts and the stage runs dry for a moment between two of them, so the submission the
+// hold had saved was made here after all: 8 of the 12 submissions a frame at 2880x3120 (2026-12-28,
+// VR_SUBMIT_CENSUS), each about 43 us of GPU idle. While the GPU still runs the previous game frame
+// a moment's wait costs nothing: this asks for one, up to FAST_GUEST_FLUSH_HOLD_US, spinning,
+// until more work comes, the GPU gets there, the open work is old enough for a cut, or another
+// thread waits for the stage (vk_draw_pipe.h MoreCame). Then the work is submitted as before.
+// Mock, RTX 5080, 5800X3D, on against off in one run: 2880x3120 +2.0..2.2% FPS, with DLSS +0.5..0.9%,
+// a paced 90 Hz unchanged. The spin needs a CPU to spare: with 8 (4 cores) it lost 0.7%, so it
+// takes 12. vr.ini gpu_batching=0 (the launcher's Graphics > Performance) turns it off.
+bool Rasterizer::HoldGuestFlush(bool first) {
+    static const float default_us = [] {
+        const char* value = std::getenv("FAST_GUEST_FLUSH_HOLD_US");
+        return value ? std::clamp(float(std::atof(value)), 0.0f, 5000.0f)
+               : VR::GetSettings().gpu_batching && FastRender::ProcessCpus() >= 12 ? 1000.0f
+                                                                                   : 0.0f;
+    }();
+    auto& s = submit_cadence;
+    const auto now = std::chrono::steady_clock::now();
+    if (first) {
+        guest_hold_since = now;
+    }
+    const float limit = VR::Tune::Get("batch.hold_us", default_us); // (live, for tests)
+    if (limit <= 0.0f || guest_deferred_tick != scheduler.CurrentTick()) {
+        return false;
+    }
+    if (first) {
+        ++s.holds;
+        scheduler.PublishRecorder(); // the replay goes on meanwhile
+    }
+    if (now - guest_hold_since >= std::chrono::duration<float, std::micro>(limit) ||
+        scheduler.RecordingTime() >= std::chrono::duration<float, std::milli>(SubmitCadenceBusyMs())) {
+        ++s.hold_timeout;
+        return false;
+    }
+    MasterSemaphore& semaphore = *scheduler.GetMasterSemaphore();
+    if (!semaphore.IsFree(frame_end_tick) && now - cadence_poll >= SubmitCadencePoll()) {
+        cadence_poll = now;
+        ++s.polls;
+        semaphore.Refresh();
+    }
+    if (semaphore.IsFree(frame_end_tick)) {
+        ++s.hold_idle;
+        return false;
+    }
     return true;
 }
 
@@ -10561,12 +10762,14 @@ void Rasterizer::ReportSubmitCadence() {
              "cuts={} (gpu known idle {}); bit on: eligible={} (pass switches past gpu_submit_ms) "
              "taken idle={} cap={} fallback signals={} deferred={} ({:.2f}/f) polls/f={:.2f} "
              "busy_ms={:.2f}; open_tick_flushes={} on_deferred_tick={}; verify={} verify_idle={}; "
-             "guest flushes held={:.2f}/f taken caught_up={:.2f}/f cap={:.2f}/f",
+             "guest flushes held={:.2f}/f taken caught_up={:.2f}/f cap={:.2f}/f; idle waits={:.2f}/f "
+             "ended limit={:.2f}/f gpu={:.2f}/f, submitted at idle={:.2f}/f",
              FastRender::On(SubmitCadence) ? 1 : 0, s.frames, s.submits / frames,
              s.midframe / frames, s.old_cuts, s.old_idle_known, eligible, s.idle, s.cap, s.signals,
              s.deferred, s.deferred / frames, s.polls / frames, SubmitCadenceBusyMs(), waits.flushes,
              waits.deferred, s.verified, s.verify_idle, s.guest_deferred / frames,
-             s.guest_idle / frames, s.guest_cap / frames);
+             s.guest_idle / frames, s.guest_cap / frames, s.holds / frames, s.hold_timeout / frames,
+             s.hold_idle / frames, s.hold_flush / frames);
     const u64 sequence = s.verify_sequence;
     s = {};
     s.verify_sequence = sequence;
@@ -15120,8 +15323,56 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
     }
 }
 
+// Only reached for an indexed small draw or a possible indexed depth prepass. Position
+// flags come from the shader's actual inputs, not merely a bound camera buffer.
+bool Rasterizer::VrTemporalMeshJitter(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs,
+                                      bool indirect) {
+    auto& t = *vr_temporal;
+    const auto& key = pipeline->GetGraphicsKey();
+    if (!t.s1.on || key.probe_view_mask != 3 || recording_vr.shadow_snapped ||
+        (key.mrt_mask != 0 && (!t.gbuffer || !t.depth_id)) || !pipeline->GetFetchShader())
+        return false;
+
+    const auto& dc = regs.depth_control;
+    if (!dc.depth_enable || regs.depth_render_control.depth_clear_enable ||
+        !regs.depth_buffer.DepthValid() || regs.IsClipDisabled() ||
+        (!indirect && regs.num_indices < 3))
+        return false;
+
+    using Compare = AmdGpu::CompareFunc;
+    const auto& vp = regs.viewports[0];
+    const auto& ctl = regs.viewport_control;
+    constexpr u32 paired = Shader::PushData::NativeWorld | Shader::PushData::NativeCameraPaired |
+                           Shader::PushData::NativeProjectionPaired;
+    const TemporalMesh draw{
+        .indexed_triangles = regs.primitive_type == AmdGpu::PrimitiveType::TriangleList,
+        .paired_world = (u32(push_data.vr_hud) & paired) == paired,
+        .full_view = ctl.xscale_enable && ctl.yscale_enable && ctl.xoffset_enable &&
+                     ctl.yoffset_enable && std::abs(vp.xscale) == t.width * .5f &&
+                     std::abs(vp.yscale) == t.height * .5f && vp.xoffset == t.width * .5f &&
+                     vp.yoffset == t.height * .5f,
+        .depth_only = key.mrt_mask == 0,
+        .gbuffer = t.gbuffer,
+        .writes_depth = dc.depth_write_enable &&
+                        (dc.depth_func == Compare::Less || dc.depth_func == Compare::LessEqual),
+        .matches_depth = dc.depth_func == Compare::Equal || dc.depth_func == Compare::LessEqual,
+    };
+    if (!TemporalMeshUsesJitter(draw, t.jittered_prepass_uid == t.depth_uid) || VrInMirrorPass())
+        return false;
+    if (draw.depth_only) {
+        const auto uid = t.depth_id ? t.depth_uid : t.views[1].uid;
+        // Recheck the live binding without touching the LRU or retaining the image.
+        const auto* depth = texture_cache.TryGetImage(db_desc.first, uid);
+        if (!depth || !depth->native_stereo || depth->info.size.width != t.width ||
+            depth->info.size.height != t.height)
+            return false;
+        t.jittered_prepass_uid = uid;
+    }
+    return true;
+}
+
 void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool is_indexed,
-                                    bool indirect, DynamicState* deferred) const {
+                                    bool indirect, DynamicState* deferred) {
     FastRender::BProfile::Scope b_profile{FastRender::BProfile::RecDynamicState};
     ScratchProfile::Cpu scratch_dynamic(29, "Rasterizer::UpdateDynamicState");
     // FAST_CPU_STAGEB_SPLIT stage 2: the draw's values go into split_dynamic (resolve side; it
@@ -15134,14 +15385,25 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
         }
         scheduler.SetDesiredDynamic(split_dynamic.get());
     }
+    // All dynamic state for this draw reads the same packet (or live registers).
+    // Resolve the recording thread's register scope once, never across draws.
+    const auto& regs = ScratchDraw::Registers(liverpool);
     // Decide once for both the viewport and its memo key. Indirect arguments are GPU-owned;
     // CPU counts left by a previous draw must not turn scene jitter off for this one.
     std::array<float, 2> jitter{};
-    if (vr_temporal && vr_temporal->active && !vr_temporal->resolved && db_desc.first &&
-        db_desc.first == vr_temporal->depth_id) {
-        const auto& regs = std::as_const(ScratchDraw::Registers(liverpool));
-        jitter = TemporalDrawJitter(indirect, regs.num_indices, regs.num_instances.NumInstances(),
-                                    vr_temporal->scene.Jitter());
+    if (vr_temporal && vr_temporal->active && !vr_temporal->resolved && db_desc.first) {
+        const auto& t = *vr_temporal;
+        if (db_desc.first == t.depth_id) [[likely]] {
+            const auto instances = regs.num_instances.NumInstances();
+            if (TemporalDrawUsesJitter(indirect, regs.num_indices, instances)) [[likely]] {
+                jitter = t.scene.Jitter();
+            } else if (is_indexed && VrTemporalMeshJitter(pipeline, regs, indirect)) {
+                jitter = t.scene.Jitter();
+            }
+        } else if (!t.depth_id && is_indexed && db_desc.first == t.prepass_depth_id &&
+                   VrTemporalMeshJitter(pipeline, regs, indirect)) {
+            jitter = t.scene.Jitter();
+        }
     } else if (vr_dibr_upscale && db_desc.first && VR::DibrFrameActive()) {
         // The DIBR upscaler (vr_dibr_upscale.h): the same viewport jitter for the draws into a
         // depth of its input size (the centre's scene, not shadow maps, probes or light grids).
@@ -15150,7 +15412,6 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
             const auto& depth = db_desc.second.info; // the bound depth's own description
             if (depth.size.width == frame_jitter.width &&
                 depth.size.height == frame_jitter.height) {
-                const auto& regs = std::as_const(ScratchDraw::Registers(liverpool));
                 jitter = TemporalDrawJitter(indirect, regs.num_indices,
                                             regs.num_instances.NumInstances(),
                                             {frame_jitter.px_x, frame_jitter.px_y});
@@ -15158,14 +15419,14 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
         }
     }
     if (FastRender::On(DynStateSkip)) {
-        dyn_skip->Update(*this, pipeline, is_indexed, jitter);
+        dyn_skip->Update(*this, pipeline, is_indexed, regs, jitter);
     } else {
-        UpdateViewportScissorState(pipeline, jitter);
-        UpdateDepthStencilState();
-        UpdatePrimitiveState(is_indexed);
+        UpdateViewportScissorState(pipeline, regs, jitter);
+        UpdateDepthStencilState(regs);
+        UpdatePrimitiveState(regs, is_indexed);
     }
-    UpdateRasterizationState();
-    UpdateColorBlendingState(pipeline);
+    UpdateRasterizationState(regs);
+    UpdateColorBlendingState(pipeline, regs);
     if (vr_glow_depth_min >= 0.0f) {
         // After the depth state (DynSkip keeps the game's own): no depth test or write, as the
         // game draws it, and the bounds test keeps the glow over the far scene and the sky.
@@ -15190,9 +15451,8 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
 }
 
 void Rasterizer::UpdateViewportScissorState(const GraphicsPipeline* pipeline,
+                                           const AmdGpu::Regs& regs,
                                            std::array<float, 2> jitter) const {
-    const auto& regs = std::as_const(ScratchDraw::Registers(liverpool));
-
     const auto combined_scissor_value_tl = [](s16 scr, s16 win, s16 gen, s16 win_offset) {
         return std::max({scr, s16(win + win_offset), s16(gen + win_offset)});
     };
@@ -15372,8 +15632,7 @@ void Rasterizer::UpdateViewportScissorState(const GraphicsPipeline* pipeline,
     dynamic_state.SetScissors(scissors);
 }
 
-void Rasterizer::UpdateDepthStencilState() const {
-    const auto& regs = std::as_const(ScratchDraw::Registers(liverpool));
+void Rasterizer::UpdateDepthStencilState(const AmdGpu::Regs& regs) const {
     auto& dynamic_state = scheduler.GetDynamicState();
 
     const auto depth_test_enabled =
@@ -15456,8 +15715,7 @@ void Rasterizer::UpdateDepthStencilState() const {
     }
 }
 
-void Rasterizer::UpdatePrimitiveState(const bool is_indexed) const {
-    const auto& regs = std::as_const(ScratchDraw::Registers(liverpool));
+void Rasterizer::UpdatePrimitiveState(const AmdGpu::Regs& regs, bool is_indexed) const {
     auto& dynamic_state = scheduler.GetDynamicState();
 
     const auto is_list_topology = [](const AmdGpu::PrimitiveType type) {
@@ -15493,14 +15751,13 @@ void Rasterizer::UpdatePrimitiveState(const bool is_indexed) const {
     dynamic_state.SetFrontFace(front_face);
 }
 
-void Rasterizer::UpdateRasterizationState() const {
-    const auto& regs = std::as_const(ScratchDraw::Registers(liverpool));
+void Rasterizer::UpdateRasterizationState(const AmdGpu::Regs& regs) const {
     auto& dynamic_state = scheduler.GetDynamicState();
     dynamic_state.SetLineWidth(regs.line_control.Width());
 }
 
-void Rasterizer::UpdateColorBlendingState(const GraphicsPipeline* pipeline) const {
-    const auto& regs = std::as_const(ScratchDraw::Registers(liverpool));
+void Rasterizer::UpdateColorBlendingState(const GraphicsPipeline* pipeline,
+                                          const AmdGpu::Regs& regs) const {
     auto& dynamic_state = scheduler.GetDynamicState();
     dynamic_state.SetBlendConstants(regs.blend_constants);
     dynamic_state.SetColorWriteMasks(pipeline->GetGraphicsKey().write_masks);

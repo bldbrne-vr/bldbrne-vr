@@ -43,3 +43,36 @@ function Copy-BenchmarkPackage {
         Copy-Item -LiteralPath (Join-Path $benchmark $name) -Destination (Join-Path $target $name)
     }
 }
+
+# Shared by make_release.ps1 and direct package.ps1 runs. All paths except the
+# supplied package are private to this release. Never fall back to its old DLL.
+function New-ReleaseBenchmarkPackage {
+    param([Parameter(Mandatory)][string]$SourceDirectory,
+          [Parameter(Mandatory)][string]$WorkDirectory,
+          [Parameter(Mandatory)][string]$DestinationDirectory)
+    $ErrorActionPreference = 'Stop'
+    $fixture = Join-Path $WorkDirectory 'xr-input'
+    $build = Join-Path $WorkDirectory 'xr-build'
+    $fresh = Join-Path $WorkDirectory 'xr-package'
+    if (Test-Path -LiteralPath $build) { throw 'Benchmark build directory must be new.' }
+
+    # Validate the existing package and isolate only the listed save files.
+    Copy-BenchmarkPackage -SourceDirectory $SourceDirectory -DestinationDirectory $fixture
+    $manifest = Get-Content -LiteralPath (Join-Path $fixture 'manifest.json') -Raw | ConvertFrom-Json
+    $navigation = if ($manifest.startup_navigation) { $manifest.startup_navigation } else { 'timed' }
+
+    cmake -S (Join-Path $PSScriptRoot 'benchmark_runtime') -B $build -A x64 | Out-Host
+    if ($LASTEXITCODE) { throw 'Perf Scan runtime configure failed. Check the Vulkan SDK and submodules.' }
+    cmake --build $build --config Release --target benchmark_xr | Out-Host
+    if ($LASTEXITCODE) { throw 'Perf Scan runtime build failed.' }
+    $dll = Join-Path $build 'Release/benchmark_xr.dll'
+    if (!(Test-Path -LiteralPath $dll -PathType Leaf) -or !(Get-Item -LiteralPath $dll).Length) {
+        throw 'Perf Scan build produced no usable benchmark_xr.dll.'
+    }
+
+    # Recheck the save against the trusted fixture and regenerate both hashes.
+    & (Join-Path $PSScriptRoot 'make_benchmark_fixture.ps1') -SaveHome (Join-Path $fixture 'home') `
+        -TestRuntime $dll -OutputDirectory $fresh -GameVersions $manifest.game_versions `
+        -StartupNavigation $navigation | Out-Host
+    Copy-BenchmarkPackage -SourceDirectory $fresh -DestinationDirectory $DestinationDirectory
+}

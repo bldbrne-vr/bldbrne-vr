@@ -7,6 +7,8 @@
 #include "common/shader_cache_lock.h"
 #include "benchmark.h"
 #include "benchmark_gpu.h"
+#include "benchmark_fsr4.h"
+#include "benchmark_process.h"
 #include "benchmark_runtime/file_io.h"
 #include <cmath>
 #include <iostream>
@@ -30,6 +32,130 @@ template <class F> void Throws(F f, const char *message) {
     }
     Check(yes, message);
 }
+static void TestScanGate() {
+    std::atomic_bool cancel{false};
+    int probes = 0, waits = 0;
+    const auto pause = [&](auto delay) {
+        Check(delay == std::chrono::milliseconds(100), "short scan retry interval");
+        ++waits;
+    };
+    Check(ScanProcess::Ready(cancel, [] { return 0u; }, pause) && !waits,
+          "idle scan does not wait");
+    Check(ScanProcess::Ready(cancel, [&] { return ++probes < 3 ? 17u : 0u; }, pause) &&
+          probes == 3 && waits == 2, "a disappearing runtime does not abort the scan");
+    probes = waits = 0;
+    std::string error;
+    try {
+        ScanProcess::Ready(cancel, [&] { return ++probes < 3 ? 17u : 42u; }, pause);
+    } catch (const std::runtime_error& e) {
+        error = e.what();
+    }
+    Check(waits == 20 && error.find("PID 42") != std::string::npos,
+          "a different process still blocks after a bounded wait and is identified");
+    probes = 0;
+    Check(!ScanProcess::Ready(cancel, [&] { ++probes; return 42u; },
+                              [&](auto) { cancel = true; }) && probes == 1,
+          "cancelling while waiting prevents a launch");
+    Check(!ScanProcess::Ready(cancel, [&] { ++probes; return 0u; }, pause) && probes == 1,
+          "pre-cancelled scan does no work");
+    cancel = false;
+    Check(!ScanProcess::Ready(cancel, [&] { cancel = true; return 0u; }, pause),
+          "a cancellation during the final process check still prevents launch");
+    cancel = false;
+    Throws([&] { ScanProcess::Ready(cancel, []() -> DWORD {
+        throw std::runtime_error("snapshot failed");
+    }, pause); }, "cannot treat a failed process check as idle");
+}
+
+static void TestBenchmarkShutdown(const fs::path& temp) {
+    // Both are copies of this test executable. The simulated game is outside
+    // the benchmark job, even though its executable name and path match.
+    const auto self = ExecutableDirectory() / "benchmark_tests.exe";
+    LaunchPlan plan{self, temp};
+    plan.command = Quote(self.wstring()) + L" --probe-service";
+    ScanProcess::Child other(plan, false);
+    plan.command = Quote(self.wstring()) + L" --benchmark-headset job-test.json";
+    ScanProcess::Child run(plan);
+    Check(WaitForSingleObject(run.Process(), 10000) == WAIT_OBJECT_0,
+          "benchmark root exits before its helper");
+    const auto data = Json::parse(Read(temp / "job-test.json"));
+    const auto pid = std::stoul(data.at("name").get<std::string>());
+    ScanProcess::Handle helper(OpenProcess(SYNCHRONIZE, FALSE, pid));
+    Check(helper.h && WaitForSingleObject(helper.h, 0) == WAIT_TIMEOUT,
+          "benchmark helper is still active");
+    run.Stop();
+    Check(WaitForSingleObject(helper.h, 0) == WAIT_OBJECT_0, "shutdown waits for the whole job");
+    run.Stop();
+    Check(!other.Finished(), "stopping one run leaves the other process untouched");
+
+    // Whether it is ended normally or fails while the game is up, a run is seen
+    // closed, with its helper, before its files are judged.
+    for (const bool fails : {false, true}) {
+        struct RunFailed {};
+        DWORD unconfirmed = 0;
+        ScanProcess::Handle last;
+        try {
+            ScanProcess::Child child(plan);
+            ScanProcess::Shutdown shutdown(child, unconfirmed);
+            Check(unconfirmed == child.Id(), "a running benchmark is unconfirmed");
+            Check(WaitForSingleObject(child.Process(), 10000) == WAIT_OBJECT_0,
+                  "benchmark root exits before its helper");
+            const auto run_data = Json::parse(Read(temp / "job-test.json"));
+            last.h = OpenProcess(SYNCHRONIZE, FALSE, std::stoul(run_data.at("name").get<std::string>()));
+            Check(last.h && WaitForSingleObject(last.h, 0) == WAIT_TIMEOUT,
+                  "benchmark helper is still active");
+            if (fails) throw RunFailed{};
+            shutdown.Stop();
+        } catch (const RunFailed&) {
+        }
+        Check(WaitForSingleObject(last.h, 0) == WAIT_OBJECT_0 && !unconfirmed,
+              fails ? "a failed run is confirmed on the way out" : "a normal run is confirmed");
+    }
+    Check(!other.Finished(), "a failed run leaves the other process untouched");
+}
+
+// Exercise both extension spellings and every required feature without a GPU.
+namespace Fsr4ProbeTest {
+static const char* extension;
+static int missing;
+static VKAPI_ATTR VkResult VKAPI_CALL Extensions(VkPhysicalDevice, const char*, uint32_t* n,
+                                                VkExtensionProperties* out) {
+    *n = 1;
+    if (!out) return VK_SUCCESS;
+    if (!extension) return VK_INCOMPLETE;
+    std::copy_n(extension, std::char_traits<char>::length(extension) + 1, out->extensionName);
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL Features(VkPhysicalDevice, VkPhysicalDeviceFeatures2* f) {
+    auto* f11 = static_cast<VkPhysicalDeviceVulkan11Features*>(f->pNext);
+    auto* f12 = static_cast<VkPhysicalDeviceVulkan12Features*>(f11->pNext);
+    auto* f13 = static_cast<VkPhysicalDeviceVulkan13Features*>(f12->pNext);
+    auto* d = static_cast<VkPhysicalDeviceComputeShaderDerivativesFeaturesNV*>(f13->pNext);
+    f->features.shaderInt16 = missing != 1;
+    f->features.shaderStorageImageExtendedFormats = missing != 2;
+    f11->storageBuffer16BitAccess = missing != 3;
+    f12->storageBuffer8BitAccess = missing != 4;
+    f12->shaderInt8 = missing != 5;
+    f12->shaderFloat16 = missing != 6;
+    f13->shaderIntegerDotProduct = missing != 7;
+    d->computeDerivativeGroupLinear = missing != 8;
+}
+static void Test() {
+    const auto probe = [] {
+        return Fsr4Features(VK_NULL_HANDLE, VK_API_VERSION_1_3, Extensions, Features);
+    };
+    for (auto name : {"VK_KHR_compute_shader_derivatives", "VK_NV_compute_shader_derivatives"}) {
+        extension = name;
+        for (missing = 0; missing <= 8; ++missing)
+            Check(probe() == (missing == 0), "FSR 4 needs exactly the renderer's features");
+    }
+    extension = "VK_KHR_swapchain";
+    Check(probe() == false, "missing derivatives rules out FSR 4");
+    extension = nullptr;
+    Check(!probe().has_value(), "incomplete extension report is inconclusive");
+}
+} // namespace Fsr4ProbeTest
+
 static void TestScanGpu() {
     const std::string first = "11223344556677889900aabbccddeeff";
     const std::string second = "11223344556677889900aabbccddee00";
@@ -55,24 +181,38 @@ static void TestScanGpu() {
         {"multiview_limited",true}, {"discrete_available",true}}}};
     ReadHeadsetGpu(probe, h);
     Profile play;
-    Check(NeedsLaunchProbe(play, false) && !HeadsetGpu(play, std::nullopt),
+    const SystemInfo single{};
+    Check(NeedsLaunchProbe(play, single) && !HeadsetGpu(play, std::nullopt),
           "follow-headset launches probe and tolerate missing detection");
     std::optional<Headset> detected = h;
     Check(HeadsetGpu(play, detected) == &detected->adapter &&
               play.SelectedStereo(*HeadsetGpu(play, detected)) == StereoPreset::Dibr,
           "Auto honors the detected GPU's multiview limit");
     play.flat_screen = true;
-    Check(!NeedsLaunchProbe(play, true) && !HeadsetGpu(play, detected),
+    Check(!NeedsLaunchProbe(play, desktop) && !HeadsetGpu(play, detected),
           "flat mode ignores a previous headset and needs no OpenXR probe");
     play.flat_screen = false;
     play.follow_headset = false;
-    Check(!NeedsLaunchProbe(play, false) && NeedsLaunchProbe(play, true) &&
+    Check(!NeedsLaunchProbe(play, single) && NeedsLaunchProbe(play, desktop) &&
               GameRefreshRate(play.follow_headset, 72, 90) == 72,
           "manual FPS stays fixed when resolving Auto on multiple GPUs");
     play.stereo = StereoChoice::Native;
-    Check(!NeedsLaunchProbe(play, true) &&
+    Check(!NeedsLaunchProbe(play, desktop) &&
               play.SelectedStereo(*HeadsetGpu(play, detected)) == StereoPreset::Native,
           "manual stereo stays native even on a limited card");
+    auto mixed = desktop;
+    mixed.gpu = "NVIDIA GeForce GTX 1080 Ti";
+    mixed.mixed_vr_lighting = true;
+    Check(NeedsLaunchProbe(play, mixed) && !BaseVrLighting(mixed) &&
+          !BaseVrLighting(ScanSystem(h, mixed)), "do not guess GTX defaults from the desktop");
+    auto gtx = h;
+    gtx.adapter.nvidia = true;
+    gtx.adapter.integrated = false;
+    gtx.adapter.gpu = mixed.gpu;
+    Check(BaseVrLighting(ScanSystem(gtx, mixed)), "confirmed GTX gets base lighting");
+    play.flat_screen = true;
+    Check(!NeedsLaunchProbe(play, mixed), "mixed lighting never probes in flat mode");
+    play.flat_screen = false;
     detected->adapter.gpu_uuid.clear();
     Check(!HeadsetGpu(play, detected), "a partial probe cannot change Play");
     const auto selected = ScanSystem(h, desktop);
@@ -141,7 +281,9 @@ int main(int argc, char **argv) {
         return 0;
     }
     try {
+        TestScanGate();
         TestScanGpu();
+        Fsr4ProbeTest::Test();
         const auto probe = ScanHeadset(ExecutableDirectory() / "benchmark_tests.exe");
         const auto service = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, std::stoul(probe.name));
         const bool service_alive = service && WaitForSingleObject(service,0) == WAIT_TIMEOUT;
@@ -475,7 +617,7 @@ int main(int argc, char **argv) {
                 for (int step=0; step<10; ++step) {
                     const auto chosen=Recommend(results);
                     if(chosen && results[*chosen].meets_target) break;
-                    const bool screen=total==0 || elapsed+2*run*1.1<QuickScanWorkSeconds;
+                    const bool screen=CanTryBalanced(elapsed,run,results);
                     auto next=NextQuickCandidate(quick_system,true,true,results,72,screen,true,&quest3);
                     if (!next) break;
                     const bool known=std::any_of(results.begin(),results.end(),
@@ -543,12 +685,17 @@ int main(int argc, char **argv) {
         Check(next_quick && next_quick->graphics[3]==2 && next_quick->graphics[1]==-50,
               "large GPU shortfall lowers output straight to the predicted size");
         {
-            // Within 8% but short of the 10% reserve: one step down is tried before settling.
+            // Try Balanced at the same output before dropping one step at Quality.
             auto near_pass=a; near_pass.fps=88; near_pass.gpu_ms=10.5; near_pass.frame_p99=11;
             auto at100=quick;at100.graphics[1]=0;at100.id="upscale-1-2-100";
-            const auto step=NextQuickCandidate(quick_system,true,true,{Summarize(at100,{near_pass},90)},90,true,true);
+            const auto miss=Summarize(at100,{near_pass},90);
+            const auto balanced=NextQuickCandidate(quick_system,true,true,{miss},90,true,true);
+            Check(balanced && balanced->id=="upscale-1-1-100" && balanced->label=="DLSS Balanced, 100% output",
+                  "a small GPU miss tries Balanced without reducing output");
+            const auto step=NextQuickCandidate(quick_system,true,true,
+                {miss,Summarize(*balanced,{near_pass},90)},90,true,true);
             Check(step && step->graphics[1]==-10 && step->graphics[2]==1 && step->graphics[3]==2,
-                  "near-target pass tries one output step down before confirming, still at Quality");
+                  "a failed Balanced trial resumes the Quality descent");
             // That step passing with headroom is confirmed ahead of the higher-ranked near pass.
             auto roomy=a; roomy.fps=104; roomy.gpu_ms=8.5; roomy.frame_p99=10;
             const auto confirm=NextQuickCandidate(quick_system,true,true,
@@ -652,6 +799,39 @@ int main(int argc, char **argv) {
                     named|=row.name=="Foveated rendering" && row.value=="Light" && !row.before.empty();
                 Check(named,"the applied list names the foveation change");
             }
+        }
+        {
+            Profile player;
+            const std::string before = "light_shadows=1\nlight_shadow_detail=high\nfog_banks=1\n"
+                "ambient_occlusion=1\nbounce_light=1\nmoon_shafts=1\nfoveation=1\n";
+            Report done;
+            done.picture = PictureSettings(before);
+            done.native_views = player.native_views;
+            done.intel_sfx_workaround = player.intel_sfx_workaround;
+            done.frame_hooks = ScanFrameHooks(before);
+            auto retry = at80;
+            retry.reduced_effects = retry.light_foveation = true;
+            const auto trial = ScanIni("", CandidatePicture(done.picture, retry), done.frame_hooks,
+                                       GraphicsText(retry.graphics), retry.upscale_focus, 90);
+            const auto after = VR::Ini::ApplyEdits(before, SettingEdits(retry, 90));
+            for (const auto* key : {"light_shadows", "fog_banks", "ambient_occlusion", "bounce_light"})
+                Check(VR::Ini::ValueOf(trial,key) == "0" && VR::Ini::ValueOf(after,key) == "0" &&
+                      VR::Ini::ValueOf(before,key) == "1", "scan and Apply use identical effect switches");
+            Check(PictureSettings(trial) == PictureSettings(after) &&
+                  VR::Ini::ValueOf(after,"moon_shafts") == "1" && VR::Ini::ValueOf(after,"foveation") == "3",
+                  "retry preserves moon glow and combines with Light");
+            Check(CandidatePicture(done.picture,at80) == done.picture &&
+                  PictureSettings(VR::Ini::ApplyEdits(before,SettingEdits(at80,90))) == done.picture,
+                  "ordinary scans leave the graphics rows alone");
+            done.results = {Summarize(retry,{high,high},90)};
+            done.recommended = 0;
+            Check(ToJson(done.results[0]).at("reduced_effects") == true &&
+                  !ScanMismatch(done,player,before) && !ScanMismatch(done,player,after) &&
+                  SettingsInUse(AppliedProfile(player,retry,90),after,retry,90),
+                  "the lighter recommendation survives Apply and is labelled in the report");
+            Check(ScanMismatch(done,player,VR::Ini::ApplyEdits(after,{{"fog_banks","1"}})) &&
+                  ScanMismatch(done,player,VR::Ini::ApplyEdits(after,{{"moon_shafts","0"}})),
+                  "partial overrides and unrelated edits invalidate the recommendation");
         }
         auto cpu=slow_probe;cpu.fps=50;cpu.gpu_ms=5;
         next_quick=NextQuickCandidate(quick_system,true,true,{Summarize(at80,{cpu},90)},90,false,true);
@@ -903,7 +1083,25 @@ int main(int argc, char **argv) {
                   "missing pacing evidence rejected");
             const auto temp = fs::temp_directory_path() /
                               ("bbvr-benchmark-tests-" + std::to_string(GetCurrentProcessId()));
+            fs::remove_all(temp); // an earlier run's, under the same process id
             fs::create_directories(temp / "package");
+            TestBenchmarkShutdown(temp);
+            const auto failed_run = temp / "failed-run";
+            const auto logs = failed_run / "user/log";
+            fs::create_directories(logs);
+            PreserveScanCrashes(failed_run);
+            Check(!fs::exists(failed_run / "crash.txt"), "no fabricated Perf Scan crash");
+            Write(logs / "crash.txt", "game crash");
+            Write(logs / "gpu-crash.txt", "device lost");
+            Write(logs / "shad_log.txt", "private log");
+            Write(logs / "crash-20261230-120000.dmp", "memory dump");
+            PreserveScanCrashes(failed_run);
+            Check(Read(failed_run / "crash.txt") == "game crash" &&
+                  Read(failed_run / "gpu-crash.txt") == "device lost" &&
+                  Read(failed_run / "crash-20261230-120000.dmp") == "memory dump" &&
+                  !fs::exists(failed_run / "shad_log.txt"), "only crash evidence preserved");
+            Throws([&] { PreserveScanCrashes(failed_run); }, "existing evidence not replaced");
+            Check(Read(logs / "crash.txt") == "game crash", "source retained on copy failure");
             Check(Common::PrepareShaderCacheDirectory(temp / "new-cache" / "game"),
                   "cache directory can be prepared recursively");
             Check(Common::PrepareShaderCacheDirectory(temp / "new-cache" / "game"),

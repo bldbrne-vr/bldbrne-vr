@@ -24,10 +24,14 @@
 #include <pthread.h>
 #elif defined(_WIN32)
 #include <windows.h>
+#include <atomic>
+#include <cstddef>
+#include <cstring>
 #include "video_core/native_stereo/reusable_sleep.h"
 #include "common/string_util.h"
 #include "common/render_cpu_layout.h"
 #include "common/render_diagnostic.h"
+#include "common/windows_startup.h"
 #else
 #if defined(__Bitrig__) || defined(__DragonFly__) || defined(__FreeBSD__) || defined(__OpenBSD__)
 #include <pthread_np.h>
@@ -129,7 +133,7 @@ void SetCurrentThreadPriority(ThreadPriority new_priority) {
     }
 }
 
-int DisableProcessPowerThrottling() {
+ProcessPowerResult DisableProcessPowerThrottling() {
 #ifndef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
 #define PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION 0x4
 #endif
@@ -140,17 +144,110 @@ int DisableProcessPowerThrottling() {
     state.StateMask = 0; // both off: full speed, timer requests honoured
     if (SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state,
                               sizeof(state))) {
-        return 2;
+        return {true, true};
     }
-    // Before Windows 11 the timer bit is unknown: execution speed alone still applies.
+    const DWORD combined_error = GetLastError();
     state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
-    return SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state,
-                                 sizeof(state))
-               ? 1
-               : 0;
+    if (SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof(state))) {
+        return {true, false, combined_error};
+    }
+    return {false, false, combined_error, GetLastError()};
 }
 
 namespace {
+// Workers publish one small result at entry. Never wait for an optional or late worker.
+constexpr auto worker_count = static_cast<unsigned>(RenderWorker::Recorder) + 1;
+std::array<std::atomic<WindowsStartup::Hint>, worker_count> startup_hints{};
+
+std::string WindowsVersion() {
+    using GetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+    const auto dll = GetModuleHandleW(L"ntdll.dll");
+    const auto get = dll ? reinterpret_cast<GetVersionFn>(GetProcAddress(dll, "RtlGetVersion"))
+                         : nullptr;
+    OSVERSIONINFOW version{};
+    version.dwOSVersionInfoSize = sizeof(version);
+    if (!get || get(&version) != 0) return "unknown";
+    return fmt::format("{}.{}.{}", version.dwMajorVersion, version.dwMinorVersion,
+                       version.dwBuildNumber);
+}
+
+const char* ActivePowerPlan() noexcept {
+    // Read the base scheme, not the Settings power-mode overlay. Never log custom names.
+    const auto dll = LoadLibraryExW(L"powrprof.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dll) return "unknown";
+    using GetPlan = DWORD(WINAPI*)(HKEY, GUID**);
+    const auto get = reinterpret_cast<GetPlan>(GetProcAddress(dll, "PowerGetActiveScheme"));
+    GUID* plan = nullptr;
+    const char* name = "unknown";
+    if (get && get(nullptr, &plan) == ERROR_SUCCESS && plan) {
+        // Local constants avoid a link-time dependency on the SDK GUID library.
+        constexpr GUID balanced{0x381b4222, 0xf694, 0x41f0,
+                                {0x96, 0x85, 0xff, 0x5b, 0xb2, 0x60, 0xdf, 0x2e}};
+        constexpr GUID high{0x8c5e7fda, 0xe8bf, 0x4a96,
+                            {0x9a, 0x85, 0xa6, 0xe2, 0x3a, 0x8c, 0x63, 0x5c}};
+        constexpr GUID saver{0xa1841308, 0x3541, 0x4fab,
+                             {0xbc, 0x81, 0xf7, 0x15, 0x56, 0xf2, 0x0b, 0x4a}};
+        constexpr GUID ultimate{0xe9a42b02, 0xd5df, 0x448d,
+                                {0xaa, 0x00, 0x03, 0xf1, 0x47, 0x49, 0xeb, 0x61}};
+        if (*plan == balanced) name = "balanced";
+        else if (*plan == high) name = "high-performance";
+        else if (*plan == saver) name = "power-saver";
+        else if (*plan == ultimate) name = "ultimate-performance";
+        else name = "custom";
+        LocalFree(plan);
+    }
+    FreeLibrary(dll);
+    return name;
+}
+
+const char* ProcessPriority() noexcept {
+    switch (GetPriorityClass(GetCurrentProcess())) {
+    case IDLE_PRIORITY_CLASS: return "idle";
+    case BELOW_NORMAL_PRIORITY_CLASS: return "below-normal";
+    case NORMAL_PRIORITY_CLASS: return "normal";
+    case ABOVE_NORMAL_PRIORITY_CLASS: return "above-normal";
+    case HIGH_PRIORITY_CLASS: return "high";
+    case REALTIME_PRIORITY_CLASS: return "realtime";
+    default: return "unknown";
+    }
+}
+
+std::string TimerProbe() {
+    // Same flags as PreciseSleepUntil. Never arm this timer or change system resolution.
+    const auto timer = CreateWaitableTimerExW(nullptr, nullptr,
+                                              CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                              TIMER_ALL_ACCESS);
+    if (!timer) return fmt::format("failed({})", GetLastError());
+    CloseHandle(timer);
+    return "available";
+}
+
+WindowsStartup::Cores PhysicalCores() {
+    // One record per physical core, unlike CPU sets which include SMT siblings.
+    using Entry = SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX;
+    DWORD size{};
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &size);
+    if (!size || size > 1024 * 1024) return {};
+    std::vector<u8> bytes(size);
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore,
+                                         reinterpret_cast<Entry*>(bytes.data()), &size) ||
+        size > bytes.size()) return {};
+
+    WindowsStartup::Cores cores;
+    for (DWORD pos = 0; pos < size;) {
+        constexpr auto minimum = offsetof(Entry, Processor) + sizeof(PROCESSOR_RELATIONSHIP);
+        // The union can be larger than a core record. Only read its fixed prefix.
+        if (size - pos < minimum) return {};
+        Entry entry{};
+        std::memcpy(&entry, bytes.data() + pos, minimum);
+        if (entry.Size < minimum || entry.Size > size - pos ||
+            entry.Relationship != RelationProcessorCore) return {};
+        cores.Add(entry.Processor.EfficiencyClass);
+        pos += entry.Size;
+    }
+    return cores;
+}
+
 struct WorkerLayout {
     RenderCpu::Plan ids{};
     DWORD_PTR mask{};
@@ -217,11 +314,44 @@ const WorkerLayout& RenderLayout() {
 }
 } // namespace
 
+void ReportWindowsStartup(ProcessPowerResult power) noexcept {
+    try {
+        SYSTEM_POWER_STATUS status{};
+        const char* source = "unknown";
+        if (GetSystemPowerStatus(&status)) {
+            if (status.ACLineStatus == 1) source = "AC";
+            if (status.ACLineStatus == 0) source = status.BatteryFlag == 128 ? "offline" : "battery";
+        }
+        const auto hint = [](RenderWorker worker) {
+            const auto& slot = startup_hints[static_cast<unsigned>(worker)];
+            return slot.load(std::memory_order_relaxed).Text();
+        };
+        const auto line = fmt::format(
+            "Windows {} power={} plan={} priority={} EcoQoS-opt-out={} high-res-timer={} "
+            "cores={} CPU-set hints [command={} stageB={} recorder={} split={}]",
+            WindowsVersion(), source, ActivePowerPlan(), ProcessPriority(),
+            WindowsStartup::PowerText(power), TimerProbe(), PhysicalCores().Text(),
+            hint(RenderWorker::CommandProcessor), hint(RenderWorker::StageB),
+            hint(RenderWorker::Recorder), hint(RenderWorker::Other));
+        RenderDiagnostic::Write(line);
+        LOG_BENCHMARK_INFO(Common, "{}", line);
+    } catch (...) {
+        // Even a failed topology allocation or formatting error must not prevent launch.
+    }
+}
+
 bool RenderL3Enabled() {
     return RenderLayout().mask != 0;
 }
 
 int PreferPerformanceCores(RenderWorker worker) {
+    using WindowsStartup::Hint;
+    const auto record = [worker](Hint result) {
+        const auto index = static_cast<unsigned>(worker);
+        if (index < startup_hints.size()) {
+            startup_hints[index].store(result, std::memory_order_relaxed);
+        }
+    };
     const bool try_layout = worker != RenderWorker::Other && RenderL3Enabled();
     if (try_layout) {
         const auto& layout = RenderLayout();
@@ -234,6 +364,7 @@ int PreferPerformanceCores(RenderWorker worker) {
             GetThreadSelectedCpuSets(thread, nullptr, 0, &count) && count == 0) {
             const ULONG id = layout.ids[index];
             if (SetThreadSelectedCpuSets(thread, &id, 1)) {
+                record({Hint::L3, id});
                 // One startup record per opted-in worker, including in release builds.
                 try {
                     RenderDiagnostic::Write(fmt::format("Render L3: {} prefers CPU set {}",
@@ -241,6 +372,9 @@ int PreferPerformanceCores(RenderWorker worker) {
                 } catch (...) {}
                 return 1;
             }
+            record({Hint::Rejected, GetLastError()});
+        } else {
+            record({Hint::L3Skipped});
         }
         RENDER_DIAGNOSTIC_ONCE("Render L3: a worker has custom affinity or rejected its CPU set");
         return 0;
@@ -248,20 +382,27 @@ int PreferPerformanceCores(RenderWorker worker) {
     // The fastest cores, read once: the CPU sets with the highest efficiency class. Empty when
     // every core has the same class, so nothing is preferred.
     // VR_ANY_CORE=1: no preference, for A/B tests.
-    static const std::vector<ULONG> fastest = [] {
+    struct Selection {
         std::vector<ULONG> ids;
+        Hint unavailable{Hint::None};
+    };
+    static const Selection selection = [] {
+        Selection result;
         if (const char* any = std::getenv("VR_ANY_CORE"); any && *any == '1') {
-            return ids;
+            result.unavailable = {Hint::Disabled};
+            return result;
         }
         ULONG length = 0;
-        GetSystemCpuSetInformation(nullptr, 0, &length, GetCurrentProcess(), 0);
+        const auto sized = GetSystemCpuSetInformation(nullptr, 0, &length, GetCurrentProcess(), 0);
         if (length == 0) {
-            return ids;
+            if (!sized) result.unavailable = {Hint::QueryFailed, GetLastError()};
+            return result;
         }
         std::vector<u8> buffer(length);
         auto* const first = reinterpret_cast<SYSTEM_CPU_SET_INFORMATION*>(buffer.data());
         if (!GetSystemCpuSetInformation(first, length, &length, GetCurrentProcess(), 0)) {
-            return ids;
+            result.unavailable = {Hint::QueryFailed, GetLastError()};
+            return result;
         }
         BYTE lowest = 0xff;
         BYTE highest = 0;
@@ -275,30 +416,29 @@ int PreferPerformanceCores(RenderWorker worker) {
             offset += set->Size;
         }
         if (lowest >= highest) {
-            return ids;
+            return result;
         }
         for (ULONG offset = 0; offset < length;) {
             const auto* const set = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(
                 buffer.data() + offset);
             if (set->Type == CpuSetInformation && set->CpuSet.EfficiencyClass == highest) {
-                ids.push_back(set->CpuSet.Id);
+                result.ids.push_back(set->CpuSet.Id);
             }
             offset += set->Size;
         }
-        return ids;
+        return result;
     }();
-    static const bool logged = [] {
-        LOG_BENCHMARK_INFO(Common, "Fast-core preference for the render threads: {}",
-                           fastest.empty() ? std::string{"none (all cores alike)"}
-                                           : fmt::format("{} cores", fastest.size()));
-        return true;
-    }();
-    (void)logged;
-    if (fastest.empty() ||
-        !SetThreadSelectedCpuSets(GetCurrentThread(), fastest.data(),
-                                  static_cast<ULONG>(fastest.size()))) {
+    const auto& fastest = selection.ids;
+    if (fastest.empty()) {
+        record(selection.unavailable);
         return 0;
     }
+    const auto count = static_cast<ULONG>(fastest.size());
+    if (!SetThreadSelectedCpuSets(GetCurrentThread(), fastest.data(), count)) {
+        record({Hint::Rejected, GetLastError()});
+        return 0;
+    }
+    record({Hint::Accepted, count});
     return static_cast<int>(fastest.size());
 }
 
@@ -329,8 +469,8 @@ bool AccurateSleep(const std::chrono::nanoseconds duration, std::chrono::nanosec
 
 #else
 
-int DisableProcessPowerThrottling() {
-    return 0;
+ProcessPowerResult DisableProcessPowerThrottling() {
+    return {};
 }
 
 int PreferPerformanceCores(RenderWorker) {

@@ -3,12 +3,20 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
 #include <limits>
+#include <mutex>
+#include <string_view>
+#include <system_error>
+#include <utility>
 #include "common/assert.h"
 #include "common/logging/log.h"
+#include "common/thread.h"
 #include "core/emulator_settings.h"
 #include "imgui/renderer/imgui_core.h"
 #include "sdl_window.h"
+#include "video_core/renderer_vulkan/vk_gpu_crash.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_submit_lock_trace.h"
@@ -31,18 +39,55 @@ Swapchain::Swapchain(const Instance& instance_, const Frontend::WindowSDL& windo
 }
 
 Swapchain::~Swapchain() {
+    StopMirrorWorker();
     Destroy();
     instance.GetInstance().destroySurfaceKHR(surface);
 }
 
+void Swapchain::StartMirrorWorker() {
+    const char* setting = std::getenv("VR_MIRROR_ASYNC");
+    if (!instance.HasOwnPresentQueue() || mirror_thread.joinable() ||
+        (setting && std::string_view{setting} == "0")) {
+        return;
+    }
+#ifdef _WIN32
+    fetch_ahead = instance.CrossGpuDesktop();
+#endif
+    try {
+        mirror_thread = std::thread([this] {
+            Common::SetCurrentThreadName("VR:Mirror");
+            mirror_handoff.Run([this] {
+                if (std::exchange(present_wanted, false)) {
+                    PresentOnOwnQueue();
+                }
+                if (fetch_ahead) {
+                    FetchAhead();
+                }
+            });
+        });
+    } catch (const std::system_error& error) {
+        LOG_WARNING(Render_Vulkan, "Desktop mirror worker unavailable: {}", error.what());
+        fetch_ahead = false;
+    }
+}
+
+void Swapchain::StopMirrorWorker() {
+    if (mirror_thread.joinable()) {
+        mirror_handoff.Stop();
+        mirror_thread.join();
+        fetch_ahead = false;
+    }
+}
+
 void Swapchain::Recreate() {
+    // Includes HDR changes. No outstanding present may refer to the old images or semaphores.
+    mirror_handoff.Drain();
     Destroy();
     // A drag may have moved on while the GPU finished using the old images.
     const auto size = window.GetPixelSize();
     width = size.width;
     height = size.height;
     needs_recreation = false;
-    frame_index = 0;
     LOG_DEBUG(Render_Vulkan, "Recreate the swapchain: width={} height={} HDR={}", width, height, needs_hdr);
 
     SetSurfaceProperties();
@@ -96,36 +141,157 @@ void Swapchain::SetHDR(bool hdr) {
                                                  : surface_format.format);
 }
 
-bool Swapchain::AcquireNextImage() {
-    vk::Device device = instance.GetDevice();
-    vk::Result result =
-        device.acquireNextImageKHR(swapchain, std::numeric_limits<u64>::max(),
-                                   image_acquired[frame_index], VK_NULL_HANDLE, &image_index);
+bool Swapchain::AcquireNextImage(AcquireMode mode) {
+    // The worker owns the swapchain indices until vkQueuePresentKHR returns. A late
+    // desktop keeps its previous image. The next free slot takes the current frame.
+    if (mirror_handoff.Busy()) {
+        if (mode == AcquireMode::Poll) {
+            return false;
+        }
+        mirror_handoff.Drain();
+    }
+    const auto size = window.GetPixelSize();
+    if (mode == AcquireMode::Poll && (size.width == 0 || size.height == 0)) {
+        return false;
+    }
+    const bool resized = size.width != width || size.height != height;
+    if (!resized && std::exchange(ahead_ready, false)) {
+        return true; // (a suboptimal one is shown before the rebuild too)
+    }
+    if (resized || needs_recreation) {
+        if (mode == AcquireMode::Poll && WindowMinimized()) {
+            return false;
+        }
+        Recreate();
+    }
+    if (mode == AcquireMode::Poll && fetch_ahead) {
+        mirror_handoff.Request(); // for one of the next frames
+        return false;
+    }
 
+    const u64 timeout = mode == AcquireMode::Poll ? 0 : std::numeric_limits<u64>::max();
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        u32 next_index{};
+        const auto result = instance.GetDevice().acquireNextImageKHR(
+            swapchain, timeout, image_acquired, VK_NULL_HANDLE, &next_index);
+        switch (result) {
+        case vk::Result::eSuccess:
+        case vk::Result::eSuboptimalKHR:
+            // Both acquired an image. Consume its semaphore before any rebuild.
+            needs_recreation = result == vk::Result::eSuboptimalKHR;
+            image_index = next_index;
+            return true;
+        case vk::Result::eNotReady:
+        case vk::Result::eTimeout:
+            // No semaphore was signalled. Leave both indices and the swapchain alone.
+            return false;
+        case vk::Result::eErrorSurfaceLostKHR:
+        case vk::Result::eErrorOutOfDateKHR:
+        case vk::Result::eErrorUnknown:
+            needs_recreation = true;
+            if (mode == AcquireMode::Poll && WindowMinimized()) {
+                return false;
+            }
+            if (attempt == 0) {
+                Recreate();
+            }
+            break;
+        default:
+            GpuCrash::Report(result, "the desktop window's next image");
+            LOG_CRITICAL(Render_Vulkan, "Swapchain acquire returned unknown result {}",
+                         vk::to_string(result));
+            UNREACHABLE();
+        }
+    }
+    return false;
+}
+
+// A minimized window has no size: rebuilding for it waits for the whole GPU and cannot work.
+// Its next picture comes once it is back.
+bool Swapchain::WindowMinimized() const {
+    const auto [result, caps] = instance.GetPhysicalDevice().getSurfaceCapabilitiesKHR(surface);
+    return result == vk::Result::eSuccess &&
+           (caps.currentExtent.width == 0 || caps.currentExtent.height == 0);
+}
+
+// On the worker.
+void Swapchain::FetchAhead() {
+    if (needs_recreation) {
+        return; // the flip thread rebuilds
+    }
+    constexpr u64 Timeout = 10'000'000; // 10 ms; the next due frame asks again
+    u32 next_index{};
+    const auto result = instance.GetDevice().acquireNextImageKHR(
+        swapchain, Timeout, image_acquired, VK_NULL_HANDLE, &next_index);
     switch (result) {
     case vk::Result::eSuccess:
-        break;
     case vk::Result::eSuboptimalKHR:
-        // Acquire succeeded. Consume its semaphore in the normal submit before rebuilding.
-        needs_recreation = true;
-        return true;
+        break;
+    case vk::Result::eNotReady:
+    case vk::Result::eTimeout:
+        return;
     case vk::Result::eErrorSurfaceLostKHR:
     case vk::Result::eErrorOutOfDateKHR:
     case vk::Result::eErrorUnknown:
         needs_recreation = true;
-        break;
+        return;
     default:
-        LOG_CRITICAL(Render_Vulkan, "Swapchain acquire returned unknown result {}",
-                     vk::to_string(result));
-        UNREACHABLE();
-        break;
+        GpuCrash::Report(result, "the desktop window's next image, ahead");
+        UNREACHABLE_MSG("Swapchain acquire ahead failed: {}", vk::to_string(result));
     }
-
-    return !needs_recreation;
+    needs_recreation = result == vk::Result::eSuboptimalKHR;
+    image_index = next_index;
+    ahead_ready = true;
 }
 
-bool Swapchain::Present() {
+void Swapchain::Present(AcquireMode mode) {
+    if (mode == AcquireMode::Poll && mirror_thread.joinable()) {
+        // AcquireNextImage excluded any previous request. A suboptimal/outdated
+        // result is handled by the next acquire on this thread, never by the worker.
+        present_wanted = true;
+        mirror_handoff.Request();
+        return;
+    }
 
+    if (instance.HasOwnPresentQueue()) {
+        PresentOnOwnQueue();
+    } else {
+        const Common::Log::DeferScope log_defer;
+        const LockTrace::Start lock_start;
+        std::scoped_lock submit_lock{Scheduler::submit_mutex};
+        LockTrace::Hold trace{"desktop present", lock_start};
+        LockTrace::Phase phase{"vkQueuePresentKHR"};
+        if (mode == AcquireMode::Poll) {
+            // Exclude time waiting for the game or OpenXR to release submit_mutex.
+            const auto start = SharedPresentBackoff::Clock::now();
+            QueuePresent();
+            shared_backoff.Observe(start, SharedPresentBackoff::Clock::now());
+        } else {
+            QueuePresent();
+        }
+    }
+    if (needs_recreation) {
+        Recreate();
+    }
+}
+
+void Swapchain::PresentOnOwnQueue() {
+    // Never hold the game or OpenXR queue mutex during a desktop present.
+    const auto start = LockTrace::Now();
+    {
+        std::scoped_lock present_lock{instance.GetPresentQueueMutex()};
+        QueuePresent();
+    }
+    if (LockTrace::Enabled()) {
+        const double ms = std::chrono::duration<double, std::milli>(LockTrace::Now() - start).count();
+        if (ms >= 2.0) {
+            LOG_INFO(Render_Vulkan, "VR lock: desktop present on its own queue {:.2f} ms "
+                                    "(submit_mutex not held)", ms);
+        }
+    }
+}
+
+void Swapchain::QueuePresent() {
     const vk::PresentInfoKHR present_info = {
         .waitSemaphoreCount = 1,
         .pWaitSemaphores = &present_ready[image_index],
@@ -138,13 +304,11 @@ bool Swapchain::Present() {
     if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eSuboptimalKHR) {
         needs_recreation = true;
     } else {
+        // A lost GPU often shows here first: gpu-crash.txt before the check ends the process.
+        GpuCrash::Report(result, "the desktop window's present");
         ASSERT_MSG(result == vk::Result::eSuccess, "Swapchain presentation failed: {}",
                    vk::to_string(result));
     }
-
-    frame_index = (frame_index + 1) % image_count;
-
-    return !needs_recreation;
 }
 
 void Swapchain::FindPresentFormat() {
@@ -279,30 +443,23 @@ void Swapchain::Destroy() {
 
     device.destroySwapchainKHR(swapchain);
     swapchain = nullptr;
+    ahead_ready = false;
 
-    for (const auto& sem : image_acquired) {
-        device.destroySemaphore(sem);
-    }
+    device.destroySemaphore(image_acquired);
+    image_acquired = nullptr;
     for (const auto& sem : present_ready) {
         device.destroySemaphore(sem);
     }
 
-    image_acquired.clear();
     present_ready.clear();
 }
 
 void Swapchain::RefreshSemaphores() {
     const vk::Device device = instance.GetDevice();
-    image_acquired.resize(image_count);
     present_ready.resize(image_count);
 
-    for (vk::Semaphore& semaphore : image_acquired) {
-        auto [semaphore_result, sem] = device.createSemaphore({});
-        ASSERT_MSG(semaphore_result == vk::Result::eSuccess,
-                   "Failed to create image acquired semaphore: {}",
-                   vk::to_string(semaphore_result));
-        semaphore = sem;
-    }
+    image_acquired = Check<"create swapchain acquire semaphore">(device.createSemaphore({}));
+    SetObjectName(device, image_acquired, "Desktop acquire spare");
     for (vk::Semaphore& semaphore : present_ready) {
         auto [semaphore_result, sem] = device.createSemaphore({});
         ASSERT_MSG(semaphore_result == vk::Result::eSuccess,
@@ -311,7 +468,6 @@ void Swapchain::RefreshSemaphores() {
     }
 
     for (u32 i = 0; i < image_count; ++i) {
-        SetObjectName(device, image_acquired[i], "Swapchain Semaphore: image_acquired {}", i);
         SetObjectName(device, present_ready[i], "Swapchain Semaphore: present_ready {}", i);
     }
 }

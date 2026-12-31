@@ -30,6 +30,7 @@
 #include "shader_recompiler/ir/passes/fog_grid.h"
 #include "shader_recompiler/ir/passes/fog_light.h"
 #include "shader_recompiler/ir/passes/moon_shafts.h"
+#include "shader_recompiler/ir/passes/particle_air.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -40,6 +41,7 @@ namespace {
 
 namespace Air = Shader::Optimization::AirLight;
 namespace Moon = Shader::Optimization::MoonShafts;
+namespace Smoke = Shader::Optimization::ParticleAir;
 
 // The draw's first image of its own (the picture a blur or a copy reads): its guest address.
 u64 FirstInput(const Shader::Info& stage) {
@@ -241,6 +243,7 @@ void Rasterizer::VrAirFrame(u64 frame) {
         return;
     }
     vr_air.probe_frame = frame;
+    vr_air.smoke_filter = {};
     ++vr_air.probe_counter;
     const auto now = std::chrono::steady_clock::now();
     const float dt = std::clamp(std::chrono::duration<float>(now - vr_air.probe_time).count(), 0.0f, 10.0f);
@@ -276,6 +279,15 @@ void Rasterizer::VrAirFrame(u64 frame) {
     vr_air_aim.read_camera = vr_air_aim.cameras[read];
     vr_air_aim.pending = true;
     const float weight = float(sums[3]) / Air::ProbeWeightScale;
+    // The mist remembers sky for twelve seconds. Smoke should lose the tint
+    // promptly indoors. Use this probe's sky and light readings together.
+    const auto& camera = vr_air_aim.read_camera;
+    const u32 map = VR::GameArea::Slot().load(std::memory_order_relaxed);
+    const bool same_map = map && map == vr_air.smoke_map && map == camera.map &&
+                          VR::GameArea::AreaOf(map) != VR::GameArea::ChaliceArea;
+    const bool sky = camera.valid && (vr_air_aim.read_word >> 20) != 0 && weight > 1e-3f;
+    vr_air.smoke_sky = Smoke::SkyShare(vr_air.smoke_sky, dt, same_map, sky);
+    vr_air.smoke_map = map;
     if (weight > 1e-3f) {
         std::array<float, 3> colour;
         for (u32 k = 0; k < 3; ++k) {
@@ -332,6 +344,20 @@ void Rasterizer::VrAirMoon(std::span<u32> moon, u64 pgm_hash) {
     VrAirProbeBuffer();
     VrAirFrame(VR::DrawFrameRecord().id);
     moon[23] = vr_air.probe_counter % Air::ProbeSlots;
+    // A planar reflection has no moon of its own. Leave the main view intact.
+    if (VrInMirrorPass()) {
+        return;
+    }
+    // The composite has the actual moon direction and precedes the smoke.
+    // Use the same colour as the fog, including the blood moon transition.
+    vr_air.smoke_filter = {};
+    if (moon[0] && vr_air.smoke_sky > 0.f && vr_air.colour_valid && vr_fog.on &&
+        Air::Sources() && std::bit_cast<float>(moon[4]) > 0.f) {
+        const float share = vr_air.smoke_sky * std::bit_cast<float>(moon[11]) / Moon::WoodsStrength;
+        vr_air.smoke_filter = Smoke::MoonFilter(
+            {std::bit_cast<float>(moon[8]), std::bit_cast<float>(moon[9]), std::bit_cast<float>(moon[10])},
+            VrAirColour(), share);
+    }
 }
 
 // The list of lights for the scene copy (after VrFogUpload): each light's reach in the air
@@ -721,6 +747,7 @@ u32 Rasterizer::VrAirUpload(std::span<u32> out, const Shader::Info& stage) {
         flags |= Air::FlagMoonAim;
         auto& camera = vr_air_aim.cameras[vr_air.probe_counter % Air::ProbeSlots];
         camera.valid = VrAirView(frame, camera.view) != AirViewSource::Missing;
+        camera.map = VR::GameArea::Slot().load(std::memory_order_relaxed);
         camera.inverse = inverse[0];
         camera.ndc = {1.0f / vp.xscale, 1.0f / vp.yscale, -vp.xoffset / vp.xscale, -vp.yoffset / vp.yscale};
     }

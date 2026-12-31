@@ -21,7 +21,10 @@
 #include "common/recursive_lock.h"
 #include "common/shared_first_mutex.h"
 #include "core/vr/chikage_clip.h"
+#include "core/vr/other_flames.h"
+#include "core/vr/flame_light.h"
 #include "core/vr/fog_impulse.h"
+#include "core/vr/moonlight.h"
 #include "core/vr/render_taa.h"
 #include "core/vr/s1_dynamic_resolution.h"
 #include "video_core/buffer_cache/buffer_cache.h"
@@ -37,11 +40,13 @@
 #include "video_core/renderer_vulkan/vr_lamp_maps.h"
 #include "video_core/renderer_vulkan/vr_shadow_edges.h"
 #include "video_core/renderer_vulkan/vr_fog_grid.h"
+#include "video_core/renderer_vulkan/vr_source_stats.h"
 #include "video_core/texture_cache/download_log.h"
 #include "video_core/texture_cache/texture_cache.h"
 
 namespace AmdGpu {
 struct Liverpool;
+union Regs;
 }
 
 namespace Core {
@@ -261,6 +266,9 @@ public:
         bool armed{};      // ... and X was accepted: the UI draws are shadowed
         bool native{};     // ... and drawn at native size (mode 1: not the HUD panel)
         bool incomplete{}; // X was evicted or written outside a shadowed draw in the UI phase
+        VrTemporalSample temporal{}; // Reset with this flip, even if the UI marker was absent.
+        bool s1_resolved{}; // This flip produced a whole-frame reconstruction.
+        bool s1_captured{}; // That exact output was captured before the UI.
         bool scene_in_warp{}; // the eyes' scene copy is the DIBR warp's (else the UI layer's)
         VideoCore::ImageId x_id{};
         u64 x_uid{};
@@ -283,7 +291,7 @@ public:
         // the frame is the HUD's.
         s32 hud_draws{-1};
         u64 first_other{}; // that draw's signature (VrUiDrawSignature)
-        const char* refused{}; // why X was not accepted (nullptr: accepted or no composite)
+        const char* refused{}; // static reason for refusal or incomplete replay
         // The lock-on marker's draws drawn into its own pair (VrUiIsLockMarker) and the factors
         // they were drawn for (vr.ini ui_lock_marker_scale / ui_lock_marker_alpha).
         u32 marker_draws{};
@@ -619,6 +627,19 @@ private:
         float held_reach{};
         std::array<float, 3> held_colour{};
         u64 held_frame{};
+        // One world-space sample per stereo frame under the existing fog lock.
+        VR::Moonlight::Light moon{};
+        u64 moon_frame{};
+        // The Flamesprayer's light (core/vr/flame_light.h), sampled likewise.
+        VR::FlameLight::Light flame{};
+        u64 flame_frame{};
+        // Everyone else's flames (core/vr/other_flames.h).
+        VR::OtherFlames::Frame other_flames{};
+        u64 other_flames_frame{};
+        // The other players' lit swords (core/vr/coop_moon.h), sampled likewise; none: count 0.
+        std::array<VR::Moonlight::Light, 4> partner_moons{};
+        u32 partner_moon_count{};
+        u64 partner_moon_frame{};
         bool grid_flash{}; // the last of them is the muzzle flash
         u64 grid_lights_frame{};
         // The spawned lights seen bright lately (fog_light.h BrightHoldFrames): where, their
@@ -986,6 +1007,9 @@ private:
         std::chrono::steady_clock::time_point probe_time{};
         std::array<float, 3> colour{};
         bool colour_valid{};
+        float smoke_sky{};
+        u32 smoke_map{};
+        std::array<u32, 2> smoke_filter{};
         float blood_moon{}; // the blood moon's share of the air's colour (air_light.h BloodMoon), eased
         // The source votes (AirLight::Sources): the lights each probe slot's frame gave the
         // scene's copy (where they are in the world), and the votes read back but not yet
@@ -1005,6 +1029,7 @@ private:
     struct VrAirAim {
         struct Camera {
             bool valid{};
+            u32 map{};
             std::array<float, 12> view{}; // view to world (the lamp memory's rows)
             std::array<float, 16> inverse{};
             std::array<float, 4> ndc{};
@@ -1175,7 +1200,9 @@ private:
     void EliminateFastClear();
 
     void UpdateDynamicState(const GraphicsPipeline* pipeline, bool is_indexed, bool indirect,
-                            DynamicState* deferred = nullptr) const;
+                            DynamicState* deferred = nullptr);
+    bool VrTemporalMeshJitter(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs,
+                              bool indirect);
     struct DynSkip; // Recording-owner only: memo of the Update*State results (bit 29).
     std::unique_ptr<DynSkip> dyn_skip;
     struct PassHold; // Recording-owner only: the pass of the draw before (VR_PASS_HOLD).
@@ -1187,11 +1214,11 @@ private:
     void KeepPass(const GraphicsPipeline* pipeline);
     RenderState VerifyHeldPass(const GraphicsPipeline* pipeline);
     void UpdateViewportScissorState(const GraphicsPipeline* pipeline,
-                                    std::array<float, 2> jitter) const;
-    void UpdateDepthStencilState() const;
-    void UpdatePrimitiveState(bool is_indexed) const;
-    void UpdateRasterizationState() const;
-    void UpdateColorBlendingState(const GraphicsPipeline* pipeline) const;
+                                    const AmdGpu::Regs& regs, std::array<float, 2> jitter) const;
+    void UpdateDepthStencilState(const AmdGpu::Regs& regs) const;
+    void UpdatePrimitiveState(const AmdGpu::Regs& regs, bool is_indexed) const;
+    void UpdateRasterizationState(const AmdGpu::Regs& regs) const;
+    void UpdateColorBlendingState(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs) const;
 
     u32 recording_view_mask{}; // B-owned; never participates in A pipeline selection.
     // Layer draws: the draw being recorded, for its right eye's copy (vk_layer_draws.h). B-owned.
@@ -1344,7 +1371,7 @@ private:
     // differs (logged), else none.
     std::optional<RenderState> VrUiMemoVerify(const GraphicsPipeline* pipeline,
                                               const RenderState& state);
-    void VrUiNoteDispatch();
+    void VrUiNoteDispatch(const Shader::Info& cs);
     [[nodiscard]] std::string VrUiLogTag() const;
     // VR draw filter (vk_rasterizer_vr_draws.cpp): the player's cape in first person (vr.ini
     // hide_cape) and the VR_DRAW_CTL inspector. True = drop this draw.
@@ -1642,11 +1669,16 @@ private:
         u64 verify_sequence{};
         u64 guest_deferred{}, guest_idle{}, guest_cap{}; // DeferGuestFlush: held; taken: the GPU
                                                          // past the previous frame, the cap
+        u64 holds{}, hold_timeout{}, hold_idle{}, hold_flush{}; // HoldGuestFlush: waits begun;
+                                                                // ended by the limit, by the GPU;
+                                                                // the idle hook's submissions
     } submit_cadence{};
     u64 submit_count_mark{};
     u64 frame_end_tick{}; // DeferGuestFlush: the last tick submitted by the previous frame's end
     u64 guest_deferred_tick{}; // recording owner only; idle flush ignores an already submitted tick
     std::chrono::steady_clock::time_point cadence_poll{};
+    std::chrono::steady_clock::time_point guest_hold_since{}; // recording owner only
+    bool HoldGuestFlush(bool first);
     void ReportSubmitCadence();
 
     // Per-draw CPU shortcuts (vk_perf_memo.h; vr.ini perf_spec_memo / perf_rt_memo /

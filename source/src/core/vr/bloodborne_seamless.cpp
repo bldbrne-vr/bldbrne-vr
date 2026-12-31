@@ -106,6 +106,7 @@ constexpr u64 PickRespawnRva = 0x1332BC0;  // (unused, point): where a reload go
 constexpr u64 ReloadRva = 0x13CDE30;       // the death / warp reload (StageTransition)
 constexpr u64 PlayAnimRva = 0x1A19F60, IdleWildRva = 0x4992C40; // (behaviour, L"Idle_wild")
 constexpr u64 SetHpRva = 0x18BCD40;        // (chr, hp)
+constexpr u64 RoleTableRva = 0x553D750;    // 0x80 bytes per role: +0x40..+0x4C the farewells (text ids)
 constexpr u64 PhysicsResetRva = 0x18BCF30; // (chr, 1): a remote copy's place from its transform
 constexpr u64 SessionRva = 0x5540290;    // +0x124: 3 = we host a session, 6 = we are a guest
 constexpr u64 RulesRva = 0x553D6D0;      // +0x84: the summon reload phase (3: a load stays in it)
@@ -238,12 +239,16 @@ struct Spot {
 Spot g_alive_spot{}, g_death_spot{};
 void ResetVials(bool keep_receipts = false);
 void DeclineHeals();
-void DeclineEarlyVials();
+void ClearEarlyAid();
 CoopVial::Queue<CoopVial::Heal, 3> g_heals;
 void ApplyEarlyVials(s64 now, bool reject = false);
 // Blood Vials given to us while down before our countdown began (the death step comes a few
 // seconds after 0 HP: mock vial1 12-14, a vial in that gap was lost): apply once the countdown starts.
 int g_early_vials = 0;
+// The bell can reach us between losing our last HP and the death step.
+// Keep only the identity of the hit, never a projectile or a live area.
+CoopDown::PendingBells g_early_bells;
+void ApplyChoirBell(s64 now);
 // Down, we saw everyone else down too (their words), at any moment since we fell: a trip of the
 // host's then is his reload after the wipe (up with all our HP), not a lamp of his (30%).
 bool g_saw_all_down = false;
@@ -816,6 +821,67 @@ void KeepGuestType() {
         g_type_swapped = true;
     }
     g_saved_type = type;
+}
+
+// See GuestRoles. The host's PC alone is enough for his world; a guest's own puts it right for the
+// others too.
+void RolesTick() {
+    // A Dream trip or character change has already forgotten this party, but
+    // the native game can still report its old session during teardown.
+    if (g_no_latch)
+        return;
+    const s32 state = SessionState();
+    auto* const roles = g_party.RolesFor(state, g_session);
+    if (!roles)
+        return;
+    u8* const data = Read<u8*>(g_base + GameDataRva);
+    if (!Plausible(data))
+        return;
+    const auto keep = [&](std::size_t seat, u8* player) {
+        if (!Plausible(player))
+            return;
+        const bool guest = VR::Coop::GuestRoles::Guest(Read<s32>(player + 0xA4), state == 3);
+        const s32 role = roles->Lost(seat, Read<s32>(player + 0x10), guest, Read<s32>(player + 0x5D8));
+        if (role == 0)
+            return;
+        Write<s32>(player + 0x5D8, role);
+        static int told = 0; // (once a trip; never a line a frame, should the game insist)
+        if (told < 50) {
+            ++told;
+            LOG_INFO(Core, "VR seamless: {} role {} put back after a load", seat < 4 ? "a guest's" : "our", role);
+            Common::RenderDiagnostic::WriteCoop(
+                fmt::format("{} role put back after a load", seat < 4 ? "a guest's" : "our"));
+        }
+    };
+    if (u8* const others = Read<u8*>(data + 0x10); Plausible(others)) {
+        for (std::size_t i = 0; i < 4; ++i)
+            keep(i, others + i * 0x6A0);
+    }
+    // A guest's farewell can come when his hunter is gone already: the game then reads the host's row,
+    // whose farewells are blank ("?ActionEventInfo?"). A cooperator's stand in for them.
+    static bool farewells = false;
+    if (!std::exchange(farewells, true)) {
+        for (const u32 at : {0x40u, 0x44u, 0x48u}) {
+            if (u8* const text = g_base + RoleTableRva + at; Read<s32>(text) == 0)
+                Write<s32>(text, Read<s32>(text + VR::Coop::GuestRoles::Cooperator * 0x80));
+        }
+    }
+    if (const u8* const g = GameMan(); state == 6 && Plausible(g) && !g[0x1592])
+        keep(4, Read<u8*>(data + 0x08));
+}
+
+// The marks of a trip home that does not happen (0x1316640 and its like): they lock the player. A
+// death sets the same ones, and takes care of them itself.
+void ClearTripHome() {
+    if (!MainAlive())
+        return;
+    SetFlag(4047, 0);
+    if (u8* const state = Read<u8*>(g_base + EventStateRva); Plausible(state, 4) && Read<s32>(state) == 2)
+        Write<s32>(state, 0);
+    if (u8* const man = Read<u8*>(g_base + LuaEventManRva); Plausible(man)) {
+        if (u8* const lua = Read<u8*>(man + 8); Plausible(lua))
+            lua[0x8D] = 0;
+    }
 }
 
 void PutTypeBack() {
@@ -2199,22 +2265,34 @@ void PS4_SYSV_ABI Decide(int tag, u64 arg) {
         // A guest timing out after lamp travel can send BOTH survivors through
         // the visitor's return routine. It arms forced placement (+0x1520)
         // before picking the map, then restores the visiting hunter's old type.
-        if (!g_latched || g_expected_end || g_unlatch_since || ReturningToTitle())
-            return;
         const auto* g = GameMan();
-        if (!Plausible(g))
+        if (!Plausible(g) || ReturningToTitle())
+            return;
+        // The host is home already, whatever became of the session: with his last guest gone it is
+        // not a kept one any more, and his world loaded again.
+        if (type == 0 && VR::Coop::InvalidHostReturn(g[0x1592] != 0, Read<u32>(g + 0x14F0))) {
+            g_skip[tag] = 1;
+            ClearTripHome();
+            LOG_INFO(Core, "VR seamless: ignored a guest return without a destination on the host");
+            Common::RenderDiagnostic::WriteCoop("a guest's trip home stopped on the host");
+            return;
+        }
+        if (!g_latched || g_expected_end || g_unlatch_since)
             return;
         const auto state = SessionState();
-        if (type == 0 && VR::Coop::InvalidHostReturn(state, g[0x1592] != 0, Read<u32>(g + 0x14F0))) {
-            g_skip[tag] = 1;
-            LOG_INFO(Core, "VR seamless: ignored a guest return without a destination on the host");
-        } else if (type == 1 && state == 6 && !g[0x1592] && g_death_pair && !g_vanilla_reload &&
+        if (type == 1 && state == 6 && !g[0x1592] && g_death_pair && !g_vanilla_reload &&
                    g_follow.have_base && !g_follow.loading_map && !Loading() && CanKeepSession(now) &&
                    g_party.roster.partner_count >= 2 && !g_party.roster.local_owner) {
             const auto map = CurrentMap();
-            std::lock_guard lock(g_seen_mutex);
-            if (g_host.StillTogether(g_party.roster.room, map, g_follow.followed, now))
+            bool together = false;
+            {
+                std::lock_guard lock(g_seen_mutex);
+                together = g_host.StillTogether(g_party.roster.room, map, g_follow.followed, now);
+            }
+            if (together) {
                 g_skip[tag] = 1;
+                ClearTripHome();
+            }
         }
         return;
     }
@@ -2495,7 +2573,7 @@ void WipeTick(s64 now, bool active) {
     g_death = {};
     g_dead_since = 0;
     g_step_ns = 0;
-    DeclineEarlyVials();
+    ClearEarlyAid();
 }
 
 void ApplyReviveVial(s64 now, const CoopVial::Heal& heal) {
@@ -2509,9 +2587,23 @@ void ApplyReviveVial(s64 now, const CoopVial::Heal& heal) {
         std::max<s64>(g_death.timer.until - now, 0) / 1e9));
 }
 
+// Recheck when processing an early pulse. A load, boss or team wipe in
+// the gap before the death script must not turn it into a later revive.
+bool CanReceiveChoirBell() {
+    // g_death.boss includes the ten seconds BEFORE this death for reload
+    // handling. Only a boss encounter overlapping this death blocks the bell.
+    const bool boss_during_death = g_dead_since &&
+        (g_bar_seen_ns >= g_dead_since || g_boss_failed_ns >= g_dead_since);
+    return g_session && !g_unlatch_since && !g_expected_end && g_life.any_alive &&
+           !g_death.wipe && !g_death.wipe_since && !boss_during_death && !g_death.told_wait &&
+           !g_life.boss_up && g_active.load(std::memory_order_relaxed) &&
+           !g_load_from.load(std::memory_order_relaxed);
+}
+
 // Our own death, game thread: the watchdog, the wait, getting up, or the reload after all.
 void DeathTick(s64 now) {
-    if (BarUp()) {
+    const bool boss_bar = BarUp();
+    if (boss_bar) {
         g_bar_seen_ns = now;
     }
     if (g_stash.held && now - g_step_ns > 200'000'000) {
@@ -2522,7 +2614,7 @@ void DeathTick(s64 now) {
         g_alive_spot = {};
         g_death_spot = {};
         g_kept_this_load = false;
-        DeclineEarlyVials();
+        ClearEarlyAid();
         g_death = {};
         g_dead_since = 0;
         g_host_dead_told = false;
@@ -2540,7 +2632,8 @@ void DeathTick(s64 now) {
     }
     if (alive) {
         VR::CoopDown::Clear();
-        DeclineEarlyVials();
+        if (g_early_vials || g_early_bells.Pending())
+            ClearEarlyAid();
         if (Transform t{}; ReadTransform(MainPlayer(), t)) {
             g_alive_spot = {true, t.pos, t.rot};
         }
@@ -2575,6 +2668,8 @@ void DeathTick(s64 now) {
     if (active && !g_life.any_alive) {
         g_saw_all_down = true;
     }
+    if (g_early_bells.Pending() && (boss_bar || !CanReceiveChoirBell()))
+        g_early_bells.Clear();
     if (!g_death.kept) {
         // A death that gets no death step (g_kept_this_load).
         if (!g_kept_this_load || (g_step_ns && g_step_ns >= g_dead_since - 2 * Second) ||
@@ -2634,6 +2729,7 @@ void DeathTick(s64 now) {
         }
     }
     if (g_death.wipe) {
+        g_early_bells.Clear();
         WipeTick(now, together);
         return;
     }
@@ -2689,6 +2785,8 @@ void DeathTick(s64 now) {
     }
     if (g_early_vials)
         ApplyEarlyVials(now);
+    if (g_early_bells.Pending())
+        ApplyChoirBell(now);
     // Publish zero even when early vials skipped the entire visible countdown.
     VR::CoopDown::Set(VR::CoopDown::Kind::Up, g_death.timer.until);
     if (!g_death.timer.Ready(now))
@@ -3752,7 +3850,8 @@ void DeclineHeals() {
             SeamlessVialRejected(h, false);
 }
 
-void DeclineEarlyVials() {
+void ClearEarlyAid() {
+    g_early_bells.Clear();
     while (g_early_vials) {
         const auto& h = g_early[--g_early_vials];
         if (h.from == VialPeer(h.from.endpoint, h.at))
@@ -3768,12 +3867,13 @@ void ResetVials(bool keep_receipts) {
     if (keep_receipts) {
         // VialInTick declines pre-load gifts through the usual duplicate filter.
         DeclineHeals();
-        DeclineEarlyVials();
+        ClearEarlyAid();
     } else {
         g_vial_in.Clear();
         g_vial_receipts.Clear();
         g_heals.Clear();
         g_early_vials = 0;
+        g_early_bells.Clear();
     }
 }
 
@@ -3792,6 +3892,21 @@ void ApplyEarlyVials(s64 now, bool reject) {
             SeamlessVialRejected(h, true);
         else
             ApplyReviveVial(now, h);
+    }
+}
+
+void ApplyChoirBell(s64 now) {
+    u8* const main = MainPlayer();
+    if (ChrHp(main) != 0) {
+        g_early_bells.Clear();
+        return;
+    }
+    if (!g_early_bells.Take(main, Read<u32>(main + 8), VialPeer))
+        return;
+    if (const s64 cut = g_death.timer.CutForBell(now); cut > 0) {
+        Common::RenderDiagnostic::WriteCoop(fmt::format(
+            "Choir Bell: {:.3f} s removed, {:.3f} s left", cut / 1e9,
+            (g_death.timer.until - now) / 1e9));
     }
 }
 
@@ -4502,6 +4617,7 @@ void SeamlessNotePeers(s64 now, const Libraries::Net::P2PSidePeerInfo* peers, in
         const auto wire = VR::Coop::EncodeSeamless(state);
         Libraries::Net::P2PSideSend(wire.data(), static_cast<u32>(wire.size()));
     }
+    RolesTick();
     LoadsTick(now, agreement.keep);
     if (g_latched) SkyTick(now);
     FollowTick(now, n);
@@ -4570,6 +4686,10 @@ const char* TakeRegroupNotice() {
     if (!g_regroup_notice.load(std::memory_order_acquire))
         return nullptr;
     return g_regroup_notice.exchange(nullptr);
+}
+
+bool SeamlessEnabled() {
+    return LocalOn();
 }
 
 bool SeamlessKept() {
@@ -4720,6 +4840,36 @@ static void SendVialReply(const CoopVial::Heal& heal, u16 ms, bool down) {
     // Like the gift, send twice. The donor consumes at most one confirmation.
     Libraries::Net::P2PSideSend(wire.data(), static_cast<u32>(wire.size()));
     Libraries::Net::P2PSideSend(wire.data(), static_cast<u32>(wire.size()));
+}
+
+void SeamlessChoirBell(u32 caster, const CoopDown::ChoirBell& pulse) {
+    if (!g_base || g_death.timer.bell_used || !CanReceiveChoirBell() || Loading() || BarUp())
+        return;
+    u8* const main = MainPlayer();
+    Transform body{};
+    if (!caster || ChrHp(main) != 0 || !ReadTransform(main, body) || !pulse.Reaches(body.pos))
+        return;
+    const u32 hunter = Read<u32>(main + 8);
+    if (!hunter || caster == hunter || (caster >> 28) != 1)
+        return;
+    // The local game creates a copy of each partner's projectile. Check its
+    // owner in this world as well as the current room, never the closest body.
+    bool ally = false;
+    ForEachPlayer([&](u8* chr) {
+        if (Read<u32>(chr + 8) == caster) {
+            const s32 type = Read<s32>(chr + 0x78);
+            ally = (type == 0 || type == 1) && ChrHp(chr) > 0;
+        }
+    });
+    if (!ally)
+        return;
+    const s64 now = NowNs();
+    const auto route = CoopHunterRoutes(now).Find(caster);
+    if (route.endpoint) {
+        const auto peer = VialPeer(route.endpoint, now);
+        if (peer.room)
+            g_early_bells.Add({peer, now, main, hunter});
+    }
 }
 
 void SeamlessVialApplied(const CoopVial::Heal& heal, s64 cut_ns) {

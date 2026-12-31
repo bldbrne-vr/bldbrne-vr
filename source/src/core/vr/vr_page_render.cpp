@@ -140,14 +140,16 @@ View MakeView(Model& model, const Glyphs& glyphs) {
         rv.present = true;
         rv.label = RowLabel(*row, store); // {A}+{B}: the buttons of the layout
         rv.widget = row->widget;
-        rv.value = ValueText(*row, store);
         rv.enabled = Enabled(*row, store);
         rv.selected = rv.enabled && !s.confirm && s.focus == slot;
         if (row->widget == Widget::Slider) {
             rv.number = CurrentNumber(*row, store);
+            rv.value = SliderText(*row, rv.number);
             rv.fraction = row->max > row->min ? static_cast<float>(rv.number - row->min) /
                                                     static_cast<float>(row->max - row->min)
                                               : 0.0f;
+        } else {
+            rv.value = ValueText(*row, store);
         }
     }
     if (s.confirm) {
@@ -534,7 +536,7 @@ bool Render(const Assets& assets, const View& v, Image& page_out, Image& glow_ou
             for (const Piece& p : PageArt::SliderFill) {
                 DrawPiece(page, assets, p, ox, oy, false, 1.0f, fill_end);
             }
-            DrawText(page, font, std::to_string(r.number), NumberCentreX, oy + NumberDy,
+            DrawText(page, font, r.value, NumberCentreX, oy + NumberDy,
                      Align::Centre, ink, 1.0f, 23.0f);
             if (r.selected && r.enabled) {
                 DrawPieces(glow, assets, PageArt::SliderGlow, ox, oy);

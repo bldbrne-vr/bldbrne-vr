@@ -446,6 +446,18 @@ inline bool Link(const char* label) {
     return clicked;
 }
 
+// Quiet text that is a link: no underline, brighter and a hand under the mouse.
+inline bool TextButton(const char* label, const ImVec4& color, const ImVec4& hover) {
+    const ImVec2 at = ImGui::GetCursorScreenPos();
+    const bool clicked = ImGui::InvisibleButton(label, ImGui::CalcTextSize(label, nullptr, true),
+                                                ImGuiButtonFlags_EnableNav);
+    const bool bright = ImGui::IsItemHovered() ||
+                        (ImGui::IsItemFocused() && ImGui::GetIO().NavVisible);
+    if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    ImGui::GetWindowDrawList()->AddText(at, ImGui::GetColorU32(bright ? hover : color), label);
+    return clicked;
+}
+
 enum class ButtonFace { Standard, Launch, Utility, Gilt };
 
 inline void JoinGlowRings(ImDrawList* draw, unsigned base, int ring_size, int rings) {

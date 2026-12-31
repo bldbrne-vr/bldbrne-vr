@@ -20,7 +20,7 @@
 
 // Kos Lights (goods 9000) built in memory from the player's own game files, the ones the game
 // really loads (a -mods or patch copy included): the row in EquipParamGoods and the texts in
-// item.msgbnd, as scripts/build_cigarette_patch.py builds them but for the icon, one the game
+// item.msgbnd; the icon is one the game
 // ships (core/vr/cigarette.h). A mod's own copy of these files no longer hides the item
 // (2026-11-04: a -mods gameparam did, and the game had no goods 9000). Header-only, no emulator
 // dependencies; zlib is the caller's (core/vr/bloodborne_kos_lights.cpp; tests/test_kos_lights.cpp).
@@ -180,7 +180,7 @@ inline std::optional<std::vector<u8>> KosRow(std::span<const u8> p, const std::v
     return GoodsRow(p, rows, Icon, why);
 }
 
-// The PARAM with `row` appended as `id` (scripts/build_cigarette_patch.py's append_good: the row
+// The PARAM with `row` appended as `id` (the row
 // table grows by one entry and is written in id order, every original byte after it moves 24 bytes
 // down unchanged, the new row's data goes at the end and has no name).
 inline std::optional<std::vector<u8>> AppendRow(std::span<const u8> p, s32 id,

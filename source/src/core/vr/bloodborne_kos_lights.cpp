@@ -19,10 +19,12 @@
 #include "core/file_sys/file_override.h"
 #include "core/file_sys/fs.h"
 #include "core/libraries/np/friends/community_glyphs.h"
+#include "core/vr/beast_breath.h"
 #include "core/vr/bloodborne_cold_one.h"
 #include "core/vr/bloodborne_held.h"
 #include "core/vr/cold_one.h"
 #include "core/vr/chikage_wave_data.h"
+#include "core/vr/flame_spray.h"
 #include "core/vr/vr_session.h"
 #include "core/vr/kos_lights_data.h"
 #include "core/vr/kos_lights_icon.h"
@@ -33,7 +35,7 @@
 // the Sedative's bottle for its menu icon) in the game's parameter archive and item texts, before
 // the game opens them (an eboot-loaded hook); in the same archive, the Tonitrus' idle crackle blanked
 // (core/vr/tonitrus_charge.h). A -mods copy of the archive hid the item that
-// scripts/build_cigarette_patch.py installs (2026-11-04: "no goods 9000 in the game"); built here
+// an earlier patch of the files added (2026-11-04: "no goods 9000 in the game"); built here
 // from whichever file the game loads, it never can. Nothing is written to disk. The reads and
 // checks take a few ms at boot; the packing runs on the file override's worker, which an early
 // open waits for.
@@ -76,11 +78,22 @@ Bytes Pack(const Bytes& original, const VR::TpfPatch::Dcx& dcx, const Bytes& dat
 }
 
 void Serve(const char* path, Bytes original, VR::TpfPatch::Dcx dcx, Bytes data,
-           bool echo_added = false) {
+           bool echo_added = false, bool flames = false) {
     Core::FileSys::SetFileOverrideDeferred(
         path,
-        [original = std::move(original), dcx, data = std::move(data), echo_added]() {
-            auto packed = Pack(original, dcx, data);
+        [original = std::move(original), dcx, data = std::move(data), echo_added, flames]() {
+            Bytes packed;
+            try {
+                packed = Pack(original, dcx, data);
+            } catch (...) {
+                if (flames) {
+                    VR::FlameSpray::row_pack.Finish(false);
+                }
+                throw;
+            }
+            if (flames) {
+                VR::FlameSpray::row_pack.Finish(!packed.empty());
+            }
             if (echo_added && !packed.empty()) {
                 Libraries::Np::Friends::Glyphs::echo_chalice_ready.store(true, std::memory_order_relaxed);
             }
@@ -235,16 +248,43 @@ std::string PrepareParams(Core::FileSys::MntPoints& mnt) {
     const std::string crackle = BlankIdleCrackle(*bnd);
     const bool wave = VR::IsEnabled() && VR::Chikage::AddWaveRows(*bnd);
     VR::Chikage::wave_rows_ready.store(wave, std::memory_order_release);
-    if (echo_added || wave || goods[0].empty() || goods[1].empty() || crackle.empty()) {
-        Serve(ParamPath, std::move(*file), dcx, std::move(*bnd), echo_added);
+    // The Flamesprayer's flames (core/vr/flame_spray.h), VR or not.
+    const bool flames = VR::FlameSpray::AddLookRows(*bnd);
+    if (flames) {
+        VR::FlameSpray::row_pack.Begin();
+    }
+    if (echo_added || wave || flames || goods[0].empty() || goods[1].empty() || crackle.empty()) {
+        Serve(ParamPath, std::move(*file), dcx, std::move(*bnd), echo_added, flames);
     }
     const auto row = [](const std::string& why) {
         return why.empty() ? std::string{"served"} : "left as it is (" + why + ")";
     };
-    return fmt::format("the goods row {}; the Great Cold One's row {}; the Tonitrus' idle crackle {}; Chikage wave rows {}",
+    return fmt::format("the goods row {}; the Great Cold One's row {}; the Tonitrus' idle crackle {}; Chikage wave rows {}; the Flamesprayer's flames {}",
                        row(goods[0]), row(goods[1]),
                        crackle.empty() ? "hidden" : "left as it is (" + crackle + ")",
-                       wave ? "served" : "skipped");
+                       wave ? "served" : "skipped", flames ? "served" : "skipped");
+}
+
+// The beasthood's ringing silenced in the game's sound table (core/vr/beast_breath.h), only where
+// our own sound takes its place: with the effect sites matched, as the idle crackle above.
+// Returns why it was left as it is ("" when silenced).
+std::string SilenceBeasthood(Core::FileSys::MntPoints& mnt) {
+    static constexpr const char* Table = "/app0/dvdroot_ps4/sound/sprj_main.fev";
+    if (!TonitrusEffectsReady()) {
+        return "kept (no VR, or the effect sites did not match)";
+    }
+    if (const char* keep = std::getenv("VR_BEAST_RINGING"); keep != nullptr && std::atoi(keep) != 0) {
+        return "kept (VR_BEAST_RINGING)"; // (tests)
+    }
+    auto file = mnt.ReadFile(Table);
+    if (!file) {
+        return "the sound table is not readable";
+    }
+    if (!VR::BeastBreath::Silence(*file)) {
+        return "not in the sound table";
+    }
+    Core::FileSys::SetFileOverride(Table, std::move(*file), "VR beast breath");
+    return {};
 }
 
 // The texts, unless they have them (any missing one is added; the rest kept).
@@ -365,6 +405,9 @@ void KosLightsEbootLoaded() {
     const auto started = std::chrono::steady_clock::now();
     auto& mnt = *Common::Singleton<Core::FileSys::MntPoints>::Instance();
     const std::string param = PrepareParams(mnt);
+    const std::string ringing = SilenceBeasthood(mnt);
+    LOG_INFO(Core, "VR beast breath: the beasthood's ringing {}",
+             ringing.empty() ? "silenced, our breathing in its place" : ringing);
     std::string texts;
     // The console language's texts and its other region's.
     std::vector<std::string> folders{LanguageFolder(EmulatorSettings.GetConsoleLanguage())};

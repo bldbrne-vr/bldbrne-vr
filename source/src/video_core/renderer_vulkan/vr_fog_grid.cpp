@@ -352,7 +352,7 @@ void VrFogGrid::Record(const RecorderProxy& cmd, const vk::DescriptorBufferInfo&
         cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &written});
     }
     if (volume) {
-        // The world-fixed volume first (a thread a column of cubes), then the grid reads it.
+        // The world volume uses two local Z lanes per column. Dispatch one group in Z.
         cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *world_pipeline);
         const std::array<vk::WriteDescriptorSet, 3> world_writes{{
             {.dstBinding = 0, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &params},

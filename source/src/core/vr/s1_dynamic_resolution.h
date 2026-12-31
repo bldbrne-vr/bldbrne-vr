@@ -30,14 +30,24 @@ inline const unsigned pinned_level = [] {
 inline std::atomic<unsigned> requested{};
 inline std::atomic<unsigned> floor_percent{100};
 // Never reduce either eye dimension below this many input pixels. A user who
-// already chose a smaller input keeps that exact size. 1160 since 2026-11-24 (the
-// user, after a Quest 3 session with DLSS Quality's 1336x1440 input, which 1280
-// let drop to 96% only: "we should make the floor for dynamic resolution be 1160
-// or so"; now 87%).
-inline constexpr unsigned MinShortSidePx = 1160;
+// already chose a smaller input keeps that exact size. A 1096px side gives a 94%
+// quality floor. Whole-eye upscalers still need room for 90% (UpscalerFloor).
+inline constexpr unsigned MinShortSidePx = 1024;
 inline constexpr unsigned QualityFloor(unsigned short_side) {
     return short_side <= MinShortSidePx ? 100u :
         std::max(70u, 1u + (100u * MinShortSidePx - 1u) / short_side);
+}
+// FSR enlarges up to 3 times a side. The least percent of this input's side that stays within it.
+inline constexpr unsigned FsrFloor(unsigned input, unsigned output) {
+    return input ? std::clamp((100u * output + 3u * input - 1u) / (3u * input), 70u, 100u) : 100u;
+}
+// A whole-eye step adds two crop dispatches. Require room for the first 10% step
+// before paying for them. Focus already crops every frame, even at full scale.
+inline constexpr unsigned UpscalerFloor(unsigned reported, unsigned quality, bool focus) {
+    if (reported < 70 || reported > 100)
+        return 100;
+    const unsigned floor = std::max(reported, quality);
+    return !focus && floor > 90 ? 100u : floor;
 }
 inline std::atomic<bool> native_ready{};
 template <class Q>
@@ -56,15 +66,28 @@ inline unsigned Percent(unsigned step) {
 inline constexpr unsigned Margin(unsigned n, unsigned drop) {
     return n * drop / 200u;
 }
-// The motion shader uses absolute pixel coordinates and 8x8 groups. Round both
-// edges outwards so even odd-sized DLSS subrectangles get every requested vector.
+// A change of scale keeps the upscaler's history (vr_temporal_scene.cpp Resolve): DLSS and FSR take
+// a smaller or larger input from one frame to the next, given motion vectors between the two scales.
+// Until 2026-12-28 every step started the history over, and the middle of the view (all that
+// foveated upscaling gives DLSS) dropped to one raw low-resolution frame and built up again.
+// VR_DRS_KEEP_HISTORY=0: as before.
+inline const bool keep_history = [] {
+    const char* p = std::getenv("VR_DRS_KEEP_HISTORY");
+    return !p || *p != '0';
+}();
+// Both motion (8x8) and input preparation (8x16) use absolute pixels.
+// Round outwards so odd-sized crops include their first and last texels.
 struct GroupRange {
     unsigned first, count;
 };
-inline constexpr GroupRange MotionGroups(unsigned extent, unsigned drop) {
+template <unsigned Group>
+inline constexpr GroupRange DispatchGroups(unsigned extent, unsigned drop) {
     const unsigned inset = Margin(extent, drop);
-    const unsigned first = inset / 8;
-    return {first, (extent - inset + 7) / 8 - first};
+    const unsigned first = inset / Group;
+    return {first, (extent - inset + Group - 1) / Group - first};
+}
+inline constexpr GroupRange MotionGroups(unsigned extent, unsigned drop) {
+    return DispatchGroups<8>(extent, drop);
 }
 // Guest scissors are signed. Intersect each endpoint with the same closed
 // interval; a fully offscreen or inverted scissor remains empty.
@@ -101,6 +124,21 @@ F Expanded(F f, unsigned drop, unsigned eye) {
     }
     return e.out;
 }
+// One writer (AdoptStereo under xr_mutex). Publish both cumulative counts together
+// so a GPU sample cannot charge one window for a miss and the next for its refresh.
+struct HeadsetTiming {
+    uint32_t due{}, late{};
+
+    bool OverBudgetSince(HeadsetTiming start, unsigned window) const {
+        const uint32_t refreshes = due - start.due;
+        const uint32_t misses = late - start.late;
+        // Count actual opportunities, including empty queues. Keep the existing minimum
+        // evidence (4 misses at full resolution, 2 below) for a short or partial window.
+        return misses >= window / 16 && misses <= refreshes && uint64_t(misses) * 16 >= refreshes;
+    }
+};
+static_assert(std::atomic<HeadsetTiming>::is_always_lock_free);
+alignas(64) inline std::atomic<HeadsetTiming> headset_timing{};
 using SetRegion = unsigned (*)(unsigned);
 inline std::atomic<SetRegion> dlss_region{};
 inline std::atomic<bool> timing_wanted{};
@@ -151,6 +189,8 @@ struct FrameState {
 struct Governor {
     unsigned last{}, count{}, over{}, quiet{}, level{};
     unsigned transition{}, settle{}, ready{};
+    // A replacement renderer starts at the current counters, not the previous session's start.
+    HeadsetTiming headset_start = headset_timing.load(std::memory_order_relaxed);
     unsigned retry_frames = 8;
     bool retrying_reduction{};
     bool suspended{};
@@ -173,15 +213,21 @@ struct Governor {
     // A climb is only a prediction: a level a climb reached goes back whenever one of its
     // windows runs over the budget, the first (a wrong prediction) or any later one (the scene
     // grew), where a level never left holds up to 1.07 of the budget (the pressure rule). Each
-    // climb that goes back makes the next one wait twice as many quiet windows (3, 6, 12, up to
-    // 24); a climbed level that holds 8 windows, or 32 windows without a change, eases it again.
-    // (2026-11-24, closed-loop sessions against the old rule: frames over the budget 18.2% ->
-    // 14.9% near the budget, time below full scale while it fit 10.0% -> 3.6%; loads swinging
-    // around the budget every few seconds 3.95 -> 1.2 level changes a minute.)
+    // climb that goes back makes the next one wait twice as long (below).
     bool climbed{};
-    unsigned climb_need = 3; // quiet windows a climb needs
-    unsigned held{};         // windows the climbed level has held
-    unsigned still{};        // windows without a change
+    // A step down keeps its level for HoldMs before the first climb, so a fight that comes and goes
+    // stays at one scale (the user, 2026-12-28: "stay active for 15-20s at least so it doesn't jump
+    // between low and high all the time"). Further steps down never wait. After the hold a climb
+    // needs ClimbWindows quiet windows, and each level it reaches waits NextClimbMs for the next.
+    // A climb that goes back within SettledMs doubles the hold, up to MaxHoldMs; a level that lasts
+    // SettledMs beyond its hold restores it. Another scene (a rest, a death, a load) ends the hold.
+    static constexpr float HoldMs = 15'000, MaxHoldMs = 60'000, NextClimbMs = 5'000;
+    static constexpr float SettledMs = 30'000;
+    static constexpr unsigned ClimbWindows = 3;
+    float hold{};               // time left before a climb, ms
+    float hold_after = HoldMs;  // the next step down's
+    float lasted{};             // time since the last change, ms
+    float restore{SettledMs};   // ... at which the hold is HoldMs again
     void DiscardWindow() {
         count = over = quiet = ready = 0;
         sum = 0;
@@ -200,17 +246,25 @@ struct Governor {
         }
         DiscardWindow();
     }
-    bool Sample(unsigned serial, float ms, float budget, unsigned event, bool playing) {
+    bool Sample(unsigned serial, float ms, float budget, unsigned event, bool playing,
+                HeadsetTiming headset = {}) {
         if (transition != event || (event & 1u) || !playing) {
+            headset_start = headset;
             transition = event;
             last = serial;
             DiscardWindow();
+            hold = 0;
             return false;
         }
         if (serial == last || !(ms > 0 && ms < 100 && budget > 0))
             return false;
         last = serial;
+        // (The game's frame takes the longer of the GPU's work and the headset's frame.)
+        const float frame_ms = std::max(ms, budget);
+        hold = std::max(hold - frame_ms, 0.f);
+        lasted += frame_ms;
         if (suspended) {
+            headset_start = headset;
             if (++ready < retry_frames)
                 return false;
             suspended = false;
@@ -219,6 +273,7 @@ struct Governor {
             return level != 0;
         }
         if (settle) {
+            headset_start = headset;
             if (--settle == 0) {
                 retry_frames = 8;
                 retrying_reduction = false;
@@ -234,6 +289,9 @@ struct Governor {
         if (++count != window)
             return false;
         const float avg = sum / count;
+        // One refresh in 16 without its new pair is as good as over the budget.
+        const bool headset_over = headset.OverBudgetSince(headset_start, window);
+        headset_start = headset;
         // The first window after a change: what the step between the two levels saves.
         const bool measured = before > 0 && before_avg > 0 &&
                               (before_level + 1 == level || level + 1 == before_level);
@@ -246,11 +304,13 @@ struct Governor {
         }
         before = before_avg = 0;
         unsigned next = level;
-        if (climbed && avg > budget && Percent(level + 1) < Percent(level)) {
+        if (climbed && (avg > budget || headset_over) && Percent(level + 1) < Percent(level)) {
             next++; // (back where it climbed from: see climbed)
             quiet = 0;
-            climb_need = std::min(climb_need * 2, 24u);
-        } else if (over >= window * 3 / 4 && level < 3 && Percent(level + 1) < Percent(level)) {
+            if (lasted < SettledMs)
+                hold_after = std::min(hold_after * 2, MaxHoldMs);
+        } else if ((over >= window * 3 / 4 || headset_over) && level < 3 &&
+                   Percent(level + 1) < Percent(level)) {
             next++;
             quiet = 0;
         } else if (level) {
@@ -263,8 +323,8 @@ struct Governor {
             // pixels' share inside 0.94, as before: never more than a step's real saving.
             const float headroom =
                 relief[level] > 0 ? .90f * relief[level] : .94f * ratio * ratio;
-            quiet = avg < budget * headroom ? quiet + 1 : 0;
-            if (quiet >= climb_need) {
+            quiet = avg < budget * headroom && !headset_over ? quiet + 1 : 0;
+            if (quiet >= ClimbWindows && hold <= 0) {
                 next--;
                 quiet = 0;
             }
@@ -272,16 +332,14 @@ struct Governor {
         sum = 0;
         over = count = 0;
         if (next == level) {
-            if (climbed && ++held >= 8)
-                climb_need = 3;
-            if (++still >= 32) {
-                still = 0;
-                climb_need = std::max(climb_need / 2, 3u);
-            }
+            if (lasted >= restore)
+                hold_after = HoldMs;
             return false;
         }
-        held = still = 0;
         climbed = next < level;
+        hold = climbed ? NextClimbMs : hold_after;
+        lasted = 0;
+        restore = hold + SettledMs;
         before = recent;
         before_avg = avg;
         before_level = level;

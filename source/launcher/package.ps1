@@ -79,7 +79,7 @@ $voiceRecordings = @(Copy-WeaponVoiceRecordings (Join-Path $repo 'assets/voice')
 # The startup shader build's lists, when the runtime has them:
 # shader_list (the game's) and shader_list_dlc (The Old Hunters', read only when the add-on is
 # installed), each records.bin and keys/<g|c>_0x<hash>.key, nothing else. They hold no game code;
-# check a new list with launcher/shader_list_scan.py before it ships.
+# check a new list for that before it ships.
 function Copy-ShaderList([string]$name) {
     $shaderList = Join-Path $runtime $name
     if (!(Test-Path -LiteralPath $shaderList -PathType Container)) { return $null }
@@ -123,7 +123,8 @@ foreach ($file in $upscalerFiles) {
 # Optional benchmark payload: only manifest-listed saves and the verified test runtime.
 if ($BenchmarkDirectory) {
     . (Join-Path $PSScriptRoot 'benchmark_package.ps1')
-    Copy-BenchmarkPackage -SourceDirectory $BenchmarkDirectory -DestinationDirectory (Join-Path $payload 'benchmark')
+    New-ReleaseBenchmarkPackage -SourceDirectory $BenchmarkDirectory -WorkDirectory $work `
+        -DestinationDirectory (Join-Path $payload 'benchmark')
 }
 # Upscaler files the runtime loads from its own folder, when the build has them: exactly these,
 # never the whole folder (it may hold binaries that must not ship). DLSS ships from 0.2.9 (its

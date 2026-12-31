@@ -32,6 +32,8 @@
 // makes the VR overlay draw its own vial at the controller instead.
 namespace VR::Bloodborne {
 
+class RenderPalm;
+
 // OnEbootLoaded (VR enabled): checks the sites. Logs one line either way.
 void InstallHeld(VAddr base, u64 size);
 [[nodiscard]] bool HeldVialReady();
@@ -65,7 +67,8 @@ void HeldSiteATick(u8* player);
 // the hand, its capsule in the view of camera record `record_id` (`rows`: the render camera's
 // right / up / forward rows, 4 floats each; `position`: its position) goes into that record for
 // the DIBR depth proxy (vr.ini vial_dibr_proxy).
-void HeldRenderTick(u64 record_id, const float* rows, const float* position);
+void HeldRenderTick(u64 record_id, const float* rows, const float* position,
+                    RenderPalm& render_palm);
 
 // The left weapon was hidden by the last update (the body's gun check skips it then).
 [[nodiscard]] bool HeldLeftHidden();

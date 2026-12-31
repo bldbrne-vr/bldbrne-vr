@@ -4,6 +4,7 @@
 // You may copy, modify and redistribute this file, in source or compiled form, ONLY under that licence:
 // keep every copyright notice, credit Bldbrne-VR, and publish your complete source under the same
 // licence. Any other use is copyright infringement and terminates your rights under it (AGPL-3.0 s. 8).
+#include "core/vr/s1_dynamic_resolution.h"
 #include "video_core/renderer_vulkan/vr_temporal_profile.h"
 #include "video_core/renderer_vulkan/vr_temporal_images.h"
 #include "video_core/host_shaders/vr_temporal_prepare_comp.h"
@@ -112,7 +113,7 @@ void VrTemporalImages::Release() {
     std::array<Eye, 2> empty;
     eyes = std::move(empty);
 }
-bool VrTemporalImages::Create(Surface &s, vk::Format format, uint32_t width, uint32_t height) {
+vk::Result VrTemporalImages::Create(Surface &s, vk::Format format, uint32_t width, uint32_t height) {
     const auto device = instance.GetDevice();
     s.image = VideoCore::UniqueImage(device, instance.GetAllocator());
     s.image.image_ci = {.imageType = vk::ImageType::e2D,
@@ -129,10 +130,11 @@ bool VrTemporalImages::Create(Surface &s, vk::Format format, uint32_t width, uin
                         .initialLayout = vk::ImageLayout::eUndefined};
     const VmaAllocationCreateInfo memory{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
     VkImage image{};
-    if (vmaCreateImage(instance.GetAllocator(),
-                       reinterpret_cast<const VkImageCreateInfo *>(&s.image.image_ci), &memory,
-                       &image, &s.image.allocation, nullptr) != VK_SUCCESS)
-        return false;
+    const auto result = vmaCreateImage(instance.GetAllocator(),
+                                       reinterpret_cast<const VkImageCreateInfo *>(&s.image.image_ci),
+                                       &memory, &image, &s.image.allocation, nullptr);
+    if (result != VK_SUCCESS)
+        return static_cast<vk::Result>(result);
     s.image.image = image;
     VideoCore::VramReport::Name(instance.GetAllocator(), s.image.allocation,
                                 fmt::format("vr temporal {} {}x{}", vk::to_string(format), width,
@@ -142,12 +144,12 @@ bool VrTemporalImages::Create(Surface &s, vk::Format format, uint32_t width, uin
                                               .format = format,
                                               .subresourceRange = Range});
     if (view.result != vk::Result::eSuccess)
-        return false;
+        return view.result;
     s.view = std::move(view.value);
     s.format = format;
     s.width = width;
     s.height = height;
-    return true;
+    return vk::Result::eSuccess;
 }
 // The provider's output. S1 (whole-frame reconstruction, the default with an upscaler) blits it
 // into the 8-bit composite twin (s1.color, R8G8B8A8Unorm), so DLSS writes it in that format
@@ -194,8 +196,8 @@ bool VrTemporalImages::Allocate(const VrTemporalPair::Plan &plan, vk::Format out
     for (uint32_t eye = 0; eye < plan.views; ++eye)
         for (uint32_t kind = 2; kind < 4; ++kind) {
             const auto &s = plan.eyes[eye];
-            if (!Create(eyes[eye][kind], formats[kind], kind == 3 ? s.output_width : s.input_width,
-                        kind == 3 ? s.output_height : s.input_height)) {
+            if (Create(eyes[eye][kind], formats[kind], kind == 3 ? s.output_width : s.input_width,
+                       kind == 3 ? s.output_height : s.input_height) != vk::Result::eSuccess) {
                 Release();
                 return false;
             }
@@ -208,8 +210,9 @@ bool VrTemporalImages::Allocate(const VrTemporalPair::Plan &plan, vk::Format out
                                                   VrTemporalPair::Fsr4VerifyInterleave)) != 0;
     const auto &twin = plan.eyes[dlss_twin ? VrTemporalPair::DlssTwinEye(plan.provider_flags) : 0];
     if (((fsr_twin || dlss_twin) &&
-         !Create(verify, formats[3], twin.output_width, twin.output_height)) ||
-        (dlss_twin && !Create(twin_motion, formats[2], twin.input_width, twin.input_height))) {
+         Create(verify, formats[3], twin.output_width, twin.output_height) != vk::Result::eSuccess) ||
+        (dlss_twin && Create(twin_motion, formats[2], twin.input_width, twin.input_height) !=
+                          vk::Result::eSuccess)) {
         Release();
         return false;
     }
@@ -227,19 +230,43 @@ bool VrTemporalImages::Allocate(const VrTemporalPair::Plan &plan, vk::Format out
     }
     return true;
 }
-bool VrTemporalImages::EnsureCopies(const VrTemporalPair::Plan &plan, uint32_t copy_color,
-                                    uint32_t copy_depth) {
+vk::Result VrTemporalImages::EnsureCopies(const VrTemporalPair::Plan &plan, uint32_t copy_color,
+                                          uint32_t copy_depth) {
     const std::array formats{allocated_color, vk::Format::eR32Sfloat};
     for (uint32_t eye = 0; eye < plan.views; ++eye)
         for (uint32_t kind = 0; kind < 2; ++kind) {
             const uint32_t copies = kind == 0 ? copy_color : copy_depth;
             auto &surface = eyes[eye][kind];
-            if (((copies >> eye) & 1u) && !surface.image &&
-                !Create(surface, formats[kind], plan.eyes[eye].input_width,
-                        plan.eyes[eye].input_height))
-                return false;
+            if (((copies >> eye) & 1u) && !surface.image) {
+                const auto result = Create(surface, formats[kind], plan.eyes[eye].input_width,
+                                           plan.eyes[eye].input_height);
+                if (result != vk::Result::eSuccess)
+                    return result;
+            }
         }
-    return true;
+    return vk::Result::eSuccess;
+}
+VrTemporalImages::Result VrTemporalImages::CopyFailure(vk::Result error) {
+    // S1 can need these copies for the first time when leaving foveated upscaling.
+    // Only memory exhaustion is retryable. Keep DIBR and non-S1 failures unchanged.
+    if ((error != vk::Result::eErrorOutOfDeviceMemory && error != vk::Result::eErrorOutOfHostMemory) ||
+        allocated.views != 2 || !VR::Graphics::S1Output().width) {
+        failed = true;
+        Release();
+        return Result::Failed;
+    }
+    // Prepare sets initialized when recording the first barrier. Nothing has
+    // referenced these new copies yet, even if only image-view creation failed.
+    // Older copies, motion and output may still be in flight.
+    for (auto& eye : eyes) {
+        for (auto* s : {&eye[0], &eye[1]}) {
+            if (!s->initialized && s->image) {
+                s->view.reset();
+                s->image.Destroy();
+            }
+        }
+    }
+    return Result::CopyPressure;
 }
 bool VrTemporalImages::InitInput8() {
     if (input8_attempted)
@@ -259,7 +286,9 @@ bool VrTemporalImages::InitInput8() {
     if (!module)
         return false;
     auto result = device.createComputePipelineUnique({},
-        {.stage = {.stage = vk::ShaderStageFlagBits::eCompute, .module = module, .pName = "main"},
+        {.flags = S1Drs::enabled ? vk::PipelineCreateFlagBits::eDispatchBase
+                                 : vk::PipelineCreateFlags{},
+         .stage = {.stage = vk::ShaderStageFlagBits::eCompute, .module = module, .pName = "main"},
          .layout = *layout});
     device.destroyShaderModule(module);
     if (result.result != vk::Result::eSuccess)
@@ -320,7 +349,9 @@ bool VrTemporalImages::Init() {
         return false;
     auto p = device.createComputePipelineUnique(
         {},
-        {.stage = {.stage = vk::ShaderStageFlagBits::eCompute, .module = module, .pName = "main"},
+        {.flags = S1Drs::enabled ? vk::PipelineCreateFlagBits::eDispatchBase
+                                 : vk::PipelineCreateFlags{},
+         .stage = {.stage = vk::ShaderStageFlagBits::eCompute, .module = module, .pName = "main"},
          .layout = *layout});
     device.destroyShaderModule(module);
     if (p.result != vk::Result::eSuccess)
@@ -385,20 +416,19 @@ bool VrTemporalImages::Merge(const std::array<vk::ImageView, 2>& scene) {
     });
     return true;
 }
-bool VrTemporalImages::Prepare(const VR::Graphics::Config &accepted, bool provider_ready,
-                               const VrTemporalPair::Plan &plan,
-                               const std::array<Source, 2> &sources, bool direct_request,
-                               uint32_t copies) {
+VrTemporalImages::Result VrTemporalImages::Prepare(
+    const VR::Graphics::Config &accepted, bool provider_ready, const VrTemporalPair::Plan &plan,
+    const std::array<Source, 2> &sources, bool direct_request, uint32_t copies,
+    unsigned render_drop, bool crop_from_scene) {
     ready = false;
     direct = false;
     copied_color = copied_depth = direct_color = direct_depth = 0;
     if (accepted.upscaler == VR::Graphics::Upscaler::Off || !provider_ready) {
         Release();
-        return false;
+        return Result::Failed;
     }
-    if (failed)
-        return false;
-    if (plan.views != 1 && plan.views != 2) return false;
+    if (failed || (plan.views != 1 && plan.views != 2))
+        return Result::Failed;
     const uint32_t active_mask = (1u << plan.views) - 1u;
     // Reject both eyes up front; no partial-eye allocation or GPU commands for bad inputs.
     for (uint32_t eye = 0; eye < plan.views; ++eye) {
@@ -408,24 +438,27 @@ bool VrTemporalImages::Prepare(const VR::Graphics::Config &accepted, bool provid
             s.input_width > s.output_width || s.input_height > s.output_height ||
             s.output_width > 16384 || s.output_height > 16384 || in.width != s.input_width ||
             in.height != s.input_height)
-            return false;
+            return Result::Failed;
     }
     if (plan.views == 2 && (sources[0].color == sources[1].color || sources[0].depth == sources[1].depth))
-        return false;
-    // Bit 46: the provider reads each eye's own layer of the source, only in formats whose
-    // values the copy kept exactly (RGBA16F colour, f32 depth aspect); otherwise copy as before.
-    if (direct_request) {
+        return Result::Failed;
+    // Both direct DLSS and the crop shader need valid per-eye scene views.
+    // Keep the old copy path for a missing handle, ambiguous layer or unsupported format.
+    crop_inputs = crop_from_scene && plan.views == 2 && !copies;
+    if (direct_request || crop_inputs) {
         for (uint32_t eye = 0; eye < plan.views; ++eye) {
             const auto &in = sources[eye];
-            direct_request = direct_request && in.color_image && in.depth_image &&
-                             in.layer == eye &&
-                             // S1's composite X is 8-bit UNORM: the copy stores its normalized
-                             // values exactly, as DLSS reads them in place.
-                             (in.color_format == vk::Format::eR16G16B16A16Sfloat ||
-                              in.color_format == vk::Format::eR8G8B8A8Unorm ||
-                              in.color_format == vk::Format::eB8G8R8A8Unorm) &&
-                             (in.depth_format == vk::Format::eD32Sfloat ||
-                              in.depth_format == vk::Format::eD32SfloatS8Uint);
+            const bool readable =
+                in.color_image && in.depth_image && in.layer == eye &&
+                (in.color_format == vk::Format::eR16G16B16A16Sfloat ||
+                 in.color_format == vk::Format::eR8G8B8A8Unorm ||
+                 in.color_format == vk::Format::eB8G8R8A8Unorm) &&
+                (in.depth_format == vk::Format::eD32Sfloat ||
+                 in.depth_format == vk::Format::eD32SfloatS8Uint);
+            if (!readable) {
+                direct_request = crop_inputs = false;
+                break;
+            }
         }
     }
     copies &= active_mask;
@@ -433,7 +466,12 @@ bool VrTemporalImages::Prepare(const VR::Graphics::Config &accepted, bool provid
     // (default: depth) is copied and read from its canonical image, since NGX reads it from
     // layer 0 (vr_dlss_direct.h); the eye's other input stays in place.
     uint32_t in_place_color = 0, in_place_depth = 0;
-    if (direct_request) {
+    if (crop_inputs) {
+        // The crop shader, unlike NGX, samples the selected layer of D32S8.
+        // Its R32F target remains the provider's only depth input for each eye.
+        in_place_color = in_place_depth = active_mask;
+        direct_request = true;
+    } else if (direct_request) {
         uint32_t layered = 0;
         for (uint32_t eye = 0; eye < plan.views; ++eye)
             if (sources[eye].layer != 0)
@@ -449,14 +487,19 @@ bool VrTemporalImages::Prepare(const VR::Graphics::Config &accepted, bool provid
     if (!pipeline && !Init()) {
         failed = true;
         Release();
-        return false;
+        return Result::Failed;
     }
     const auto color_format = InputColorFormat(accepted, plan, sources);
-    if (!Allocate(plan, OutputFormat(accepted, plan), color_format) ||
-        !EnsureCopies(plan, copy_color, copy_depth)) {
+    const bool need_copies = (copy_color | copy_depth) != 0;
+    if (!Allocate(plan, OutputFormat(accepted, plan), color_format)) {
         failed = true;
         Release();
-        return false;
+        return Result::Failed;
+    }
+    if (need_copies) {
+        const auto result = EnsureCopies(plan, copy_color, copy_depth);
+        if (result != vk::Result::eSuccess) [[unlikely]]
+            return CopyFailure(result);
     }
     scheduler.EndRendering();
     TemporalProfile::Scope prepare_profile(scheduler, TemporalProfile::Prepare,
@@ -465,10 +508,14 @@ bool VrTemporalImages::Prepare(const VR::Graphics::Config &accepted, bool provid
     std::array<vk::ImageMemoryBarrier2, 10> barriers{};
     uint32_t n = 0;
     std::array<Surface *, 10> surfaces{};
+    // On a direct crop, the whole-eye colour and depth copies may still exist
+    // from a previous scale. Leave their layouts alone until the next use,
+    // which synchronizes all previous reads and writes. Motion and output stay active.
+    const uint32_t first_surface = crop_inputs ? 2u : 0u;
     for (uint32_t eye = 0; eye < plan.views; ++eye)
-        for (auto &s : eyes[eye])
-            if (s.image) // a colour or depth copy no frame has needed yet does not exist
-                surfaces[n++] = &s;
+        for (uint32_t i = first_surface; i < eyes[eye].size(); ++i)
+            if (eyes[eye][i].image)
+                surfaces[n++] = &eyes[eye][i];
     if (verify.image) // FAST_UPSCALER_VERIFY/FAST_DLSS_DIRECT_VERIFY twin output
         surfaces[n++] = &verify;
     if (twin_motion.image) // FAST_DLSS_DIRECT_VERIFY twin motion vectors
@@ -493,18 +540,19 @@ bool VrTemporalImages::Prepare(const VR::Graphics::Config &accepted, bool provid
                              .subresourceRange = Range};
             s.initialized = true;
         }
-    // Bit 46: the provider reads the scene where the copy used to, so make the scene's writes
-    // visible to it from any stage (the copy's own barrier below covered compute reads only).
-    // The scene's transition to GENERAL already waits for those writes: no extra drain.
+    // Direct DLSS can read from any stage. For cropped inputs, only the motion
+    // and crop compute shaders read the original scene. Reuse this barrier for both.
     const vk::MemoryBarrier2 scene{.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
                                    .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
-                                   .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-                                   .dstAccessMask = vk::AccessFlagBits2::eMemoryRead};
+                                   .dstStageMask = crop_inputs ? vk::PipelineStageFlagBits2::eComputeShader
+                                                               : vk::PipelineStageFlagBits2::eAllCommands,
+                                   .dstAccessMask = crop_inputs ? vk::AccessFlagBits2::eShaderRead
+                                                                : vk::AccessFlagBits2::eMemoryRead};
     cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = direct_request ? 1u : 0u,
                                             .pMemoryBarriers = direct_request ? &scene : nullptr,
                                             .imageMemoryBarrierCount = n,
                                             .pImageMemoryBarriers = barriers.data()});
-    if (!(copy_color | copy_depth))
+    if (!need_copies)
         return;
     cmd.bindPipeline(vk::PipelineBindPoint::eCompute,
         allocated_color == vk::Format::eR8G8B8A8Unorm ? *input8_pipeline : *pipeline);
@@ -530,7 +578,15 @@ bool VrTemporalImages::Prepare(const VR::Graphics::Config &accepted, bool provid
         const std::array<uint32_t, 3> size{sources[eye].width, sources[eye].height, mask};
         cmd.pushConstants(*layout, vk::ShaderStageFlagBits::eCompute, 0,
                           uint32_t(sizeof(size)), size.data());
-        cmd.dispatch((size[0] + 7) / 8, (size[1] + 7) / 8, 1);
+        // The motion and crop passes only sample this frame's centered region.
+        // Keep absolute texel coordinates and the crop shader's edge replication.
+        if (render_drop && render_drop <= 30 && S1Drs::enabled && plan.views == 2) {
+            const auto x = S1Drs::DispatchGroups<8>(size[0], render_drop);
+            const auto y = S1Drs::DispatchGroups<16>(size[1], render_drop);
+            cmd.dispatchBase(x.first, y.first, 0, x.count, y.count, 1);
+        } else {
+            cmd.dispatch((size[0] + 7) / 8, (size[1] + 15) / 16, 1);
+        }
     }
     const vk::MemoryBarrier2 barrier{.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
                                      .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
@@ -546,7 +602,7 @@ bool VrTemporalImages::Prepare(const VR::Graphics::Config &accepted, bool provid
     direct_color = direct ? in_place_color : 0u;
     direct_depth = direct ? in_place_depth : 0u;
     ready = true;
-    return true;
+    return Result::Ready;
 }
 BbDlssImage VrTemporalImages::Canonical(const Surface &s) {
     return BbDlssImage{s.image.image, *s.view, VkImageSubresourceRange(Range), VkFormat(s.format),
@@ -764,7 +820,7 @@ std::array<BbDlssEvaluate, 2> VrTemporalImages::Images() const {
         if (depth_in_place)
             out[eye].depth = layer(s.depth_image, s.depth, vk::ImageAspectFlagBits::eDepth,
                                    s.depth_format);
-        if (!direct_logged[eye]) {
+        if (!crop_inputs && !direct_logged[eye]) {
             direct_logged[eye] = true;
             const auto& c = out[eye].color;
             const auto& d = out[eye].depth;

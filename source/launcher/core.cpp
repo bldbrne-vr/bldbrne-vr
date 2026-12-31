@@ -1339,17 +1339,23 @@ SystemInfo ReadSystem(bool probe_multiview) {
     Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
     if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
         Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
-        bool have_adapter = false;
+        bool have_adapter = false, saw_base = false, saw_other = false;
         for (UINT i = 0; SUCCEEDED(factory->EnumAdapters1(i, &adapter)); ++i) {
             DXGI_ADAPTER_DESC1 d{};
             if (FAILED(adapter->GetDesc1(&d)) || (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
                 continue;
             out.multiple_gpus |= have_adapter;
             have_adapter = true;
+            SystemInfo card;
+            card.gpu = Utf8(d.Description);
+            card.nvidia = d.VendorId == 0x10de;
+            if (BaseVrLighting(card)) saw_base = true;
+            else saw_other = true;
+            out.mixed_vr_lighting = saw_base && saw_other;
             if (d.DedicatedVideoMemory <= out.vram)
                 continue;
-            out.gpu = Utf8(d.Description);
-            out.nvidia = d.VendorId == 0x10de;
+            out.gpu = std::move(card.gpu);
+            out.nvidia = card.nvidia;
             out.amd = d.VendorId == 0x1002;
             out.auto_layers = VR::NativeViews::LayersByDefault(d.VendorId, d.DeviceId, out.gpu);
             out.auto_dibr = VR::NativeViews::DibrByDefault(d.VendorId, d.DeviceId, out.gpu);
@@ -1511,9 +1517,11 @@ bool RepairDesktopShortcut(const fs::path &folder) {
     return repaired;
 }
 LaunchPlan Prepare(const Profile &profile, const Paths &paths) {
-    return Prepare(profile, paths, profile.SelectedStereo(ReadSystem()));
+    const auto gpu = ReadSystem();
+    return Prepare(profile, paths, profile.SelectedStereo(gpu), false, &gpu);
 }
-LaunchPlan Prepare(const Profile &profile, const Paths &paths, StereoPreset preset, bool bypass_mods) {
+LaunchPlan Prepare(const Profile &profile, const Paths &paths, StereoPreset preset,
+                   bool bypass_mods, const SystemInfo* gpu) {
     ValidateSetup(profile);
     const auto game = GameExecutable(Path(profile.game));
     const auto runtime = Path(profile.runtime);
@@ -1606,6 +1614,8 @@ LaunchPlan Prepare(const Profile &profile, const Paths &paths, StereoPreset pres
     if (!save_backup.empty())
         entries.push_back(L"VR_SOFT_SAVE_LAUNCHER_BACKUP=" + ArgumentPath(save_backup));
     if (profile.free_camera) entries.emplace_back(L"VR_FREE_CAMERA=1");
+    if (!profile.flat_screen && gpu && BaseVrLighting(*gpu))
+        entries.emplace_back(L"VR_BASE_LIGHTING=1");
     // The flat screen has one view: with native stereo the game would draw every frame for two eyes
     // and show one of them (until 2026-12-24; half the frame rate at 4K).
     const bool native_stereo = preset == StereoPreset::Native && !profile.flat_screen;
@@ -1642,20 +1652,26 @@ HANDLE Launch(const LaunchPlan &plan) {
     return process.hProcess;
 }
 bool RuntimeRunning() {
+    return RunningRuntimePid() != 0;
+}
+DWORD RunningRuntimePid() {
     const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot == INVALID_HANDLE_VALUE)
         WinError("Cannot check running games");
     PROCESSENTRY32W entry{sizeof(entry)};
-    bool found = false;
+    DWORD pid = 0;
     for (BOOL next = Process32FirstW(snapshot, &entry); next;
          next = Process32NextW(snapshot, &entry)) {
         if (_wcsicmp(entry.szExeFile, L"shadps4.exe") == 0) {
-            found = true;
+            pid = entry.th32ProcessID;
             break;
         }
     }
+    const DWORD error = pid ? ERROR_SUCCESS : GetLastError();
     CloseHandle(snapshot);
-    return found;
+    if (!pid && error != ERROR_NO_MORE_FILES)
+        throw std::system_error(int(error), std::system_category(), "Cannot check running games");
+    return pid;
 }
 std::optional<fs::path> PickPath(HWND owner, bool folder, const wchar_t *title,
                                  const wchar_t *pattern) {

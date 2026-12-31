@@ -20,8 +20,8 @@
 // (core/vr/bloodborne_gun.cpp), the presenter (laser, haptics) and the unit tests
 // (tests/test_gun_aim.cpp).
 //
-// Where the gun points. Every left gun part has its barrel along the part's -Z (the FLVER muzzle
-// dummy 215 and barrel dummy 206 face (0, 0, -1) on every gun); the part hangs on L_Weapon at its
+// Where the gun points. The nominal barrel is the part's -Z. The posed Church Cannon bore tilts
+// away from it (see ShotInGrip). The part hangs on L_Weapon at its
 // attach dummy (c0000_skeleton.h DmyIdLeftGun*: 345, 347 or 348) with part +Z = the dummy's forward
 // (convention A, checked at runtime against the muzzle dummy). With the left arm on IK the
 // L_Weapon bone is the controller times DefaultGrip, so the barrel comes straight from the grip
@@ -84,6 +84,24 @@ inline const char* FamilyName(Family f) {
 // These weapons keep the game's L2 held for a stream, not one chambered shot.
 constexpr bool ContinuousFire(Family family) {
     return family == Family::Sprayer || family == Family::Gatling;
+}
+
+// The body and firing snapshots can straddle a weapon swap.
+constexpr bool MatchesStream(Family family, int weapon) {
+    return (family == Family::Gatling && weapon == 330) ||
+           (family == Family::Sprayer && (weapon == 180 || weapon == 181));
+}
+
+// These single shots have a deliberate wind-up. Keep the trigger event for reload and
+// haptics, but aim with the tracked wrist at emission when it is still in the same space.
+inline bool AimAtLaunch(Family family, const Body::HandsSample& hands, std::int64_t now,
+                        std::uint32_t pull_space) {
+    if (family != Family::Cannon && family != Family::ChurchCannon && family != Family::Piercing) {
+        return false;
+    }
+    const auto& left = hands.hand[Body::C0000::Left];
+    return hands.space_serial == pull_space && hands.steady_ns > 0 && now >= hands.steady_ns &&
+           now - hands.steady_ns <= 50'000'000 && left.orientation_tracked && Body::IsTracked(left);
 }
 
 struct GunInfo {
@@ -226,12 +244,11 @@ inline Vec3 UpInWeaponBone(std::int32_t attach) {
     return f ? Body::Normalize(f->up) : Vec3{};
 }
 
-// The barrel in OpenXR grip axes, through the body's left grip (the same DefaultGrip the left IK
+// A direction in OpenXR grip axes, through the body's left grip (the same DefaultGrip the left IK
 // target uses, core/vr/body_frame.h): P * Rotate(DefaultGrip(Left, ...), barrel) with P =
 // diag(1, 1, -1) (the controller frame is the P-conjugated grip). Zero when the attach is unknown.
-inline Vec3 BarrelInGrip(std::int32_t attach, float blade_pitch_deg, float yaw_deg = 0.0f,
-                         float pitch_deg = 0.0f, float roll_deg = 0.0f) {
-    const Vec3 barrel = BarrelInWeaponBone(attach);
+inline Vec3 WeaponDirectionInGrip(Vec3 barrel, float blade_pitch_deg, float yaw_deg,
+                                  float pitch_deg, float roll_deg) {
     if (Body::LengthSq(barrel) == 0.0f) {
         return {};
     }
@@ -239,6 +256,38 @@ inline Vec3 BarrelInGrip(std::int32_t attach, float blade_pitch_deg, float yaw_d
         Body::DefaultGrip(Body::C0000::Left, blade_pitch_deg, yaw_deg, pitch_deg, roll_deg);
     const Vec3 c = Body::Rotate(grip, barrel);
     return Body::Normalize(Vec3{c.x, c.y, -c.z});
+}
+
+inline Vec3 BarrelInGrip(std::int32_t attach, float blade_pitch_deg, float yaw_deg = 0.0f,
+                         float pitch_deg = 0.0f, float roll_deg = 0.0f) {
+    return WeaponDirectionInGrip(BarrelInWeaponBone(attach), blade_pitch_deg, yaw_deg, pitch_deg,
+                                 roll_deg);
+}
+
+// Only the shot and laser follow the bore. Keep the mount axis for recoil, reload and collisions.
+inline Vec3 ShotInGrip(std::int32_t attach, float blade_pitch_deg, float yaw_deg = 0.0f,
+                       float pitch_deg = 0.0f, float roll_deg = 0.0f) {
+    namespace C = Body::C0000;
+    if (attach != C::DmyIdLeftGun4) {
+        return BarrelInGrip(attach, blade_pitch_deg, yaw_deg, pitch_deg, roll_deg);
+    }
+    // Match UpdateChurchCannonMount: the tracked 350 part is drawn on the wrist's 348.
+    const auto* sk = C::Active();
+    if (!sk || sk->left_gun4.id != C::DmyIdLeftGun4 || sk->left_gun4.bone != C::L_Forearm ||
+        sk->left_gun3.id != C::DmyIdLeftGun3 || sk->left_gun3.bone != C::L_Weapon) {
+        return {};
+    }
+    const auto& mount = sk->left_gun3;
+    const Vec3 z{mount.forward[0], mount.forward[1], mount.forward[2]};
+    const Vec3 y{mount.up[0], mount.up[1], mount.up[2]};
+    const Vec3 x = Body::Cross(y, z);
+    if (Body::LengthSq(x) < 0.5f) {
+        return {};
+    }
+    // Outward normal of WP_A_1752's posed muzzle rings, in part axes. Dummy 215 locates
+    // the muzzle but its own forward axis is tilted well away from the bore.
+    const Vec3 bore = x * 0.0580f + y * 0.0531f - z * 0.9969f;
+    return WeaponDirectionInGrip(bore, blade_pitch_deg, yaw_deg, pitch_deg, roll_deg);
 }
 
 // The world ray (unit) of a grip-frame direction for a grip orientation in tracking space and the
@@ -445,12 +494,59 @@ inline Kick KickOf(Family f) {
     case Family::ChurchCannon: // slightly softer than the Cannon, still above the long guns
         return {16.0f, 0.07f, 25.0f, 100.0f};
     case Family::Gatling:
-        return {2.5f, 0.006f, 10.0f, 30.0f};
+        return {2.5f, 0.009f, 10.0f, 30.0f};
     case Family::Sprayer:
     case Family::None:
         break;
     }
     return {0.0f, 0.0f, 25.0f, 45.0f};
+}
+
+// A stream gets one ignition, then a small pressure ripple. Renew the last-emission
+// time, not the phase, on each particle. Times are steady-clock nanoseconds.
+inline constexpr std::int64_t SprayHoldNs = 100'000'000;
+inline constexpr std::int64_t SprayEndNs = 210'000'000;
+inline constexpr std::int64_t SprayRiseNs = 28'000'000;
+
+// A partially faded stream resumes at exactly its remaining pressure. The two
+// smoothsteps are symmetric, so no inverse curve or previous-frame pose is needed.
+inline std::int64_t SprayRiseStart(std::int64_t last, std::int64_t shot) {
+    const auto remaining = std::clamp(SprayEndNs - (shot - last), std::int64_t{0},
+                                      SprayEndNs - SprayHoldNs);
+    return shot - remaining * SprayRiseNs / (SprayEndNs - SprayHoldNs);
+}
+
+// Share one pressure rhythm between the visible wrist and the controller.
+// The eight flame samples span one 520 ms cycle. Rosmarinus swells more slowly.
+inline float SprayPressure(bool flame, std::int64_t elapsed_ns) {
+    const auto ns = std::max<std::int64_t>(elapsed_ns, 80'000'000) - 80'000'000;
+    if (flame) {
+        constexpr float knots[]{0.38f, 0.51f, 0.42f, 0.47f, 0.34f, 0.48f, 0.52f, 0.39f};
+        const auto i = (ns / 65'000'000) % 8;
+        const float t = Body::Smoothstep(0.0f, 65'000'000.0f, static_cast<float>(ns % 65'000'000));
+        return knots[i] + (knots[(i + 1) % 8] - knots[i]) * t;
+    }
+    const float phase = static_cast<float>(ns % 420'000'000) / 210'000'000.0f;
+    return 0.24f + 0.17f * Body::Smoothstep(0.0f, 1.0f, std::min(phase, 2.0f - phase));
+}
+
+inline Kick SprayKick(int weapon, std::int64_t start, std::int64_t rise,
+                      std::int64_t last, std::int64_t now) {
+    if ((weapon != 180 && weapon != 181) || start <= 0 || rise < start || last < rise || now < last ||
+        now - last >= SprayEndNs) {
+        return {};
+    }
+    const bool flame = weapon == 181;
+    const float ms = static_cast<float>(now - start) * 1e-6f;
+    const float pressure = Body::Smoothstep(0.0f, SprayRiseNs, static_cast<float>(now - rise)) *
+        (1.0f - Body::Smoothstep(SprayHoldNs, SprayEndNs, static_cast<float>(now - last)));
+    const float settle = Body::Smoothstep(28.0f, 105.0f, ms);
+    const float level = SprayPressure(flame, now - start);
+    const float wave = flame ? (level - 0.43f) / 0.09f : (level - 0.325f) / 0.085f;
+    const float push = flame ? 0.005f : 0.003f;
+    const float travel = flame ? 0.001f : 0.0005f;
+    return {pressure * settle * wave * (flame ? 0.25f : 0.12f),
+            pressure * (push - settle * travel * (2.0f - wave))};
 }
 
 // 0 .. 1: up linearly over attack_ms, then a critically damped return (1 + s/tau) e^(-s/tau).

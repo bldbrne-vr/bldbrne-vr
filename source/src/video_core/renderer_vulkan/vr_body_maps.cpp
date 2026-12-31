@@ -344,7 +344,9 @@ bool VrBodyMaps::Record(const RecorderProxy& cmd, uint64_t f, std::span<const La
                     .tag = tag,
                     .table_at = table_at};
     cmd.pushConstants(*layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
-    cmd.dispatch((triangles + 63) / 64, MaxMaps, 1);
+    // Lamps occupy consecutive slots. Keep both clears for diagnostics and only
+    // rasterize the active lamps. This dimension counts lights, never eyes.
+    cmd.dispatch((triangles + 63) / 64, used, 1);
     // The maps before the lamp draws read them; this frame's reads of the positions before the
     // next frame's shadow pass stores them again.
     const std::array<vk::BufferMemoryBarrier2, 2> after{{

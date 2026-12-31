@@ -84,6 +84,8 @@ std::vector<AppliedSetting> AppliedSettings(const Profile &before, const std::st
     const auto was = ParseGraphics(VR::Ini::ValueOf(before_ini, "graphics_config"));
     add("Upscaler", UpscalerText(now), UpscalerText(was));
     add("Output scale", std::to_string(100 + now[1]) + "%", std::to_string(100 + was[1]) + "%");
+    if (candidate.reduced_effects)
+        out.push_back({"Shadows, fog and lighting", "Game defaults", {}});
     const auto dlss5 = [](const GraphicsFields &f) { return f[2] == 1 && f[5]; };
     if (dlss5(now) || dlss5(was))
         add("DLSS 5", dlss5(now) ? "On" : "Off", dlss5(was) ? "On" : "Off");

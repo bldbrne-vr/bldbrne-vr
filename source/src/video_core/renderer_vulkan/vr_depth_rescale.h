@@ -58,11 +58,11 @@ public:
     // no memory traffic (the HUD twin's depth when only its masks are valid). `targets`:
     // a depth/stencil view per layer of dst, made here when empty (their owner destroys them
     // with dst). False: nothing recorded (an aspect whose pipeline failed then falls back to
-    // the buffer copy from the next Choose on).
+    // the buffer copy from the next Choose on). `src_size` texels are read, from `first` on.
     bool Draw(const RecorderProxy& cmd, VideoCore::Image& src, vk::Extent2D src_size,
               vk::Image dst, vk::Extent2D dst_size, uint32_t layers, vk::Format format,
               vk::ImageAspectFlags aspects, std::span<vk::UniqueImageView> targets,
-              vk::ImageAspectFlags keep);
+              vk::ImageAspectFlags keep, vk::Offset2D first = {});
 
 private:
     bool Init();

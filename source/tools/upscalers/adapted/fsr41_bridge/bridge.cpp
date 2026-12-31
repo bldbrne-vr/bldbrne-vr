@@ -383,8 +383,12 @@ void *Create(VkDevice device, VkPhysicalDevice physical, const wchar_t *, const 
     c->version_name = choice.name;
     return c.release();
 }
+bool DynamicResolutionEnabled() {
+    const char *drs = std::getenv("VR_S1_DRS");
+    return !drs || *drs != '0';
+}
 // AMD's context for the planned render size; on failure the FSR 3.1.5 bridge.
-bool Open(Context &c, uint32_t w, uint32_t h) {
+bool Open(Context &c, uint32_t w, uint32_t h, bool stereo) {
     auto &amd = AmdLoader();
     auto &up = c.create_desc;
     up = {};
@@ -394,6 +398,9 @@ bool Open(Context &c, uint32_t w, uint32_t h) {
     up.flags = FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
     if (c.desc.depth_inverted)
         up.flags |= FFX_UPSCALE_ENABLE_DEPTH_INVERTED;
+    // Native stereo renders smaller than maxRenderSize under load (core/vr/s1_dynamic_resolution.h).
+    if (stereo && DynamicResolutionEnabled())
+        up.flags |= FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION;
     if (Flag("VR_FSR41_DEBUG_CHECKING"))
         up.flags |= FFX_UPSCALE_ENABLE_DEBUG_CHECKING;
     up.maxRenderSize = {w, h};
@@ -489,7 +496,7 @@ int32_t PrepareViews(const VrFsr41PrepareView *views, uint32_t count) {
     if (!fallback) {
         for (uint32_t i = 0; i < count; ++i) {
             auto &c = *static_cast<Context *>(views[i].context);
-            if (!Open(c, views[i].width, views[i].height))
+            if (!Open(c, views[i].width, views[i].height, count > 1))
                 return 0;
             if (c.fsr31) {
                 fallback = true;
@@ -629,9 +636,16 @@ int32_t Evaluate(void *opaque, const VrFsr4Frame *frame) {
     d.commandList = reinterpret_cast<void *>(f.command);
     const auto input_state = c.input_barrier ? FFX_API_RESOURCE_STATE_COMPUTE_READ
                                              : FFX_API_RESOURCE_STATE_UNORDERED_ACCESS;
-    d.color = Resource(f.color, FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT, false, input_state);
-    d.depth = Resource(f.depth, FFX_API_SURFACE_FORMAT_R32_FLOAT, false, input_state);
-    d.motionVectors = Resource(f.motion, FFX_API_SURFACE_FORMAT_R16G16_FLOAT, false, input_state);
+    // Under dynamic resolution the frame names the view's size, in the corner of images that keep
+    // the prepared one: AMD is told both, each where it belongs (renderSize below).
+    const auto input = [&](VrFsr4Image image, uint32_t format) {
+        image.width = c.render_width;
+        image.height = c.render_height;
+        return Resource(image, format, false, input_state);
+    };
+    d.color = input(f.color, FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT);
+    d.depth = input(f.depth, FFX_API_SURFACE_FORMAT_R32_FLOAT);
+    d.motionVectors = input(f.motion, FFX_API_SURFACE_FORMAT_R16G16_FLOAT);
     d.output = Resource(f.output, FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT, true,
                         FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
     d.jitterOffset = {f.jitter_x, f.jitter_y};
@@ -708,6 +722,7 @@ thread_local std::string status_copy;
 #define FSR41_EXPORT extern "C"
 #endif
 FSR41_EXPORT const VrFsr4Api *VrFsr4GetStereoApi() { return &api; }
+FSR41_EXPORT uint32_t VrFsr41SupportsDynamicResolution() { return DynamicResolutionEnabled(); }
 FSR41_EXPORT int32_t VrFsr41PrepareViews(const VrFsr41PrepareView *views, uint32_t count) {
     return PrepareViews(views, count);
 }

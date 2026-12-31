@@ -26,6 +26,7 @@
 #include "common/logging/log.h"
 #include "common/thread.h"
 #include "core/cpu_patches.h"
+#include "core/vr/bb_weapons.h"
 #include "core/vr/bloodborne_gun.h"
 #include "core/vr/bloodborne_headshot.h"
 #include "core/vr/bloodborne_sever.h"
@@ -41,6 +42,10 @@
 #include "core/vr/body_settings.h"
 #include "core/vr/bow.h"
 #include "core/vr/call_beyond.h"
+#include "core/vr/boom_light.h"
+#include "core/vr/other_flames.h"
+#include "core/vr/flame_light.h"
+#include "core/vr/flame_spray.h"
 #include "core/vr/muzzle_flash.h"
 #include "core/vr/bloodborne_coop.h"
 #include "core/vr/fog_impulse.h"
@@ -281,6 +286,7 @@ constexpr s32 PartLineDummy = 20100;  // the left part's dummies 100 (behind) ..
 constexpr s32 FirstFlashSlot = 30100; // private effect slots (the vial uses 30000-30007)
 constexpr s32 FlashSlots = 4;
 constexpr s32 FirstBladeFlashSlot = 30110; // the gun-blades' flash: 30110-30113
+constexpr s32 FlameLightSlot = 30114;      // the Flamesprayer's light where ours is not drawn
 constexpr float DryCooldownS = 0.3f;
 // The palm (the game's start) sits 7-8 cm below the pistol's bore; a larger move means the muzzle
 // dummy is not where this hand's gun would have it.
@@ -505,12 +511,11 @@ s32 BulletCost(u8* chr, s32 fallback, s32 hand = HandLeft) {
 
 // ---- The barrel ray (shared by the emitter hook and the pose tick) ------------------------------
 
-// The grip-frame barrel of `attach` through the body's left grip (the global trims; the left hand
-// has no per-weapon grip).
-B::Vec3 BarrelInGripNow(s32 attach) {
-    const B::GripTrim trim = B::DefaultWeaponGrip();
-    return G::BarrelInGrip(attach, VR::GetSettings().blade_pitch_deg, trim.yaw_deg, trim.pitch_deg,
-                           trim.roll_deg);
+// Use the same global trims and applied gun angles as the left hand.
+B::Vec3 BarrelInGripAt(s32 attach, G::GunAngles angles) {
+    const B::GripTrim trim = B::GunWeaponGrip(angles);
+    return G::ShotInGrip(attach, VR::GetSettings().blade_pitch_deg, trim.yaw_deg, trim.pitch_deg,
+                         trim.roll_deg);
 }
 
 // What the shot's ray is made of: the pull's grip (direct, or the newest pull for the game's own
@@ -523,6 +528,7 @@ struct RaySource {
     s64 pull_ns{0};
     u32 serial{0};
     s64 hands_age_ns{-1};
+    G::GunAngles gun_angles{G::NoGunAngles};
 };
 
 // ---- The direct shot of this frame, for the emitter hook (both on the game's main thread) ------
@@ -535,6 +541,7 @@ struct DirectShot {
     B::Quat grip_q{};
     bool grip_valid{false};
     u32 space_serial{0};
+    G::GunAngles gun_angles{G::NoGunAngles};
 };
 
 std::mutex g_shot_mutex;
@@ -563,8 +570,24 @@ LastAim g_last{}; // under g_shot_mutex
 std::atomic<s64> g_kick_ns{0};
 std::atomic<u8> g_kick_family{0};
 std::atomic<s32> g_kick_attach{-1};
+std::atomic<s64> g_spray_start_ns{0};
+std::atomic<s64> g_spray_rise_ns{0};
+std::atomic<s32> g_spray_weapon{-1};
 
-void StoreKick(G::Family family, s32 attach, s64 ns) {
+void StoreKick(G::Family family, s32 attach, s64 ns, s32 bid = 0) {
+    if (family == G::Family::Sprayer) {
+        const s32 weapon = G::VariationOf(bid) / 10; // 1800 Rosmarinus, 1810 Flamesprayer
+        const s64 last = g_kick_ns.load(std::memory_order_relaxed);
+        if (g_spray_weapon.load(std::memory_order_relaxed) != weapon || ns < last ||
+            ns - last >= G::SprayEndNs ||
+            g_kick_family.load(std::memory_order_relaxed) != static_cast<u8>(family)) {
+            g_spray_weapon.store(weapon, std::memory_order_relaxed);
+            g_spray_start_ns.store(ns, std::memory_order_relaxed);
+            g_spray_rise_ns.store(ns, std::memory_order_relaxed);
+        } else if (ns - last > G::SprayHoldNs) {
+            g_spray_rise_ns.store(G::SprayRiseStart(last, ns), std::memory_order_relaxed);
+        }
+    }
     g_kick_family.store(static_cast<u8>(family), std::memory_order_relaxed);
     g_kick_attach.store(attach, std::memory_order_relaxed);
     g_kick_ns.store(ns, std::memory_order_release);
@@ -1328,6 +1351,18 @@ void NoteShot(const B::Vec3& start, const B::Vec3& ray) {
 
 void PublishFlatGunWake(s64 now, G::Family family, B::Vec3 start, B::Vec3 dir);
 
+// A flame of the hunter's left the nozzle: its light's clock (FlameLightTick below).
+void NoteFlame(s32 bullet, s64 now) {
+    const auto* const spray = VR::FlameSpray::SprayFrom(bullet);
+    const auto& usual = VR::FlameSpray::Sprays[0];
+    const auto flight = VR::FlameSpray::FlightOf(spray != nullptr ? *spray : usual,
+                                                 VR::FlameSpray::Tuned().flight);
+    VR::FlameLight::last_flame.Store(
+        {now, flight.from_ms, VR::FlameSpray::Gather(flight), VR::FlameLight::WholeM,
+         spray == nullptr || spray == &usual ? 1.0f : VR::FlameLight::AshFull});
+    VR::FlameLight::sprayed.store(true, std::memory_order_release);
+}
+
 void PS4_SYSV_ABI GunEmitterHook(u8* out, u8* /*saved_ymm*/, u8* launcher) {
     u8* const player = MainPlayer();
     const bool own = player != nullptr && out != nullptr && Plausible(launcher) &&
@@ -1369,14 +1404,14 @@ void PS4_SYSV_ABI GunEmitterHook(u8* out, u8* /*saved_ymm*/, u8* launcher) {
     B::Vec3 start{rows[3], rows[7], rows[11]};
     const B::Vec3 vanilla = G::FlightOfRows(rows);
 
-    // The grip: the direct pull of this frame, else the newest pull (the game's own shot, aimed
-    // when the trigger broke), else the newest hand sample.
+    // Keep the pull's identity even when a delayed shot uses the wrist at launch.
     RaySource src{};
     bool direct = false;
     {
         std::scoped_lock lock{g_shot_mutex};
         if (g_direct.bid == bid && g_direct.grip_valid && now - g_direct.ns <= DirectMaxAgeNs) {
-            src = {true, "pull", "", g_direct.grip_q, g_direct.pull_ns, g_direct.serial, -1};
+            src = {true, "pull", "", g_direct.grip_q, g_direct.pull_ns, g_direct.serial, -1,
+                   g_direct.gun_angles};
             direct = true;
         }
     }
@@ -1397,7 +1432,13 @@ void PS4_SYSV_ABI GunEmitterHook(u8* out, u8* /*saved_ymm*/, u8* launcher) {
         if (pull.serial != 0 && pull.grip_valid && now - pull.press_ns <= PullPoseMaxAgeNs &&
             (pull.serial != g_game_shot_serial || idx > 0) &&
             (!have_hands || hands.space_serial == pull.space_serial)) {
-            src = {true, "pull", "", pull.grip_q, pull.press_ns, pull.serial, -1};
+            if (have_hands && G::AimAtLaunch(info.family, hands, now, pull.space_serial)) {
+                src = {true, "live", "", hands.hand[B::C0000::Left].q, pull.press_ns, pull.serial,
+                       now - hands.steady_ns, G::NoGunAngles};
+            } else {
+                src = {true, "pull", "", pull.grip_q, pull.press_ns, pull.serial, -1,
+                       pull.AnglesFor(info.attach)};
+            }
             if (idx == 0) {
                 g_game_shot_serial = pull.serial;
             }
@@ -1422,7 +1463,9 @@ void PS4_SYSV_ABI GunEmitterHook(u8* out, u8* /*saved_ymm*/, u8* launcher) {
                            !body.driven || body.drawn_weight[B::C0000::Left] < 0.5f)) {
         why = "arm";
     }
-    const B::Vec3 barrel = BarrelInGripNow(info.attach);
+    // Live shots use the drawn hand's current pitch and yaw. Buffered shots keep their trims.
+    const auto angles = G::ShotAngles(src.gun_angles, body.gun_angles);
+    const B::Vec3 barrel = BarrelInGripAt(info.attach, angles);
     if (why == nullptr && B::LengthSq(barrel) == 0.0f) {
         why = "nobarrel";
     }
@@ -1434,6 +1477,9 @@ void PS4_SYSV_ABI GunEmitterHook(u8* out, u8* /*saved_ymm*/, u8* launcher) {
         counter.fetch_add(1, std::memory_order_relaxed);
         if (idx == 0) {
             NoteShot(start, vanilla);
+            if (G::VariationOf(bid) == VR::FlameLight::Variation) {
+                NoteFlame(bullet, now);
+            }
             // A shot at a Chalice lever along the game's own aim (lever_smack.h); a flame is no
             // shot.
             if (info.family != G::Family::Sprayer) {
@@ -1458,7 +1504,7 @@ void PS4_SYSV_ABI GunEmitterHook(u8* out, u8* /*saved_ymm*/, u8* launcher) {
         if (idx == 0 && !direct) {
             Combat::PushGunEvent({Combat::GunEventKind::GameShot, src.serial,
                                   static_cast<u8>(info.family), 0.0f, now, why});
-            StoreKick(info.family, info.attach, now);
+            StoreKick(info.family, info.attach, now, bid);
         }
         return;
     }
@@ -1477,9 +1523,11 @@ void PS4_SYSV_ABI GunEmitterHook(u8* out, u8* /*saved_ymm*/, u8* launcher) {
     B::Vec3 shift{};
     bool moved = false;
     B::Vec3 palm{};
-    // (The Church Cannon's muzzle is 206 like the Cannon's; it has no 215: that id found another
-    // part's dummy half a metre off its barrel, mock 2026-12-20.)
-    const s32 muzzle_id = info.attach == 348 || info.attach == 350 || info.family == G::Family::Sprayer
+    // (The Cannon's, the Gatling Gun's and the sprayers' muzzle is 206. The Church Cannon's is 215,
+    // at the front of its barrel; its 206 sits by the grip, 69 cm behind that and beside the
+    // barrel's line.)
+    const s32 muzzle_id = info.family != G::Family::ChurchCannon &&
+                                  (info.attach == 348 || info.family == G::Family::Sprayer)
                               ? 20206
                               : 20215;
     B::Vec3 muzzle{};
@@ -1507,7 +1555,7 @@ void PS4_SYSV_ABI GunEmitterHook(u8* out, u8* /*saved_ymm*/, u8* launcher) {
     if (idx == 0 && !direct) {
         Combat::PushGunEvent({Combat::GunEventKind::GameShot, src.serial,
                               static_cast<u8>(info.family), 1.0f, now, ""});
-        StoreKick(info.family, info.attach, now);
+        StoreKick(info.family, info.attach, now, bid);
     }
     u32 n = 0;
     static s64 last_shot_ns = 0; // the emitter's own (game thread)
@@ -1523,9 +1571,14 @@ void PS4_SYSV_ABI GunEmitterHook(u8* out, u8* /*saved_ymm*/, u8* launcher) {
             // flame is no shot.
             if (info.family != G::Family::Sprayer)
                 VR::Lever::Smack::Posted().PostShot({start, g_dry_aim ? vanilla : a.dir, now});
-            // The muzzle flash's light (muzzle_flash.h): at the muzzle, else the shot's start.
+            // The muzzle flash's light (muzzle_flash.h): at the muzzle, else the shot's start. The
+            // Flamesprayer's flame is a light of its own (flame_light.h).
             const B::Vec3 flash = have_muzzle ? muzzle : start;
-            MuzzleFlash::Publish(flash.x, flash.y, flash.z);
+            if (G::VariationOf(bid) == VR::FlameLight::Variation) {
+                NoteFlame(bullet, now);
+            } else {
+                MuzzleFlash::Publish(flash.x, flash.y, flash.z);
+            }
             if (info.family != G::Family::Sprayer && FogImpulse::combat.Ready(now)) {
                 const auto dir = g_dry_aim ? vanilla : a.dir;
                 const bool cannon = info.family == G::Family::Cannon || info.family == G::Family::ChurchCannon;
@@ -1572,7 +1625,7 @@ void PS4_SYSV_ABI GunEmitterHook(u8* out, u8* /*saved_ymm*/, u8* launcher) {
         Core,
         "VR gun: SHOT #{} {} bid={} bullet={} idx={} {}{} P={} vanilla{} ray{} out{} "
         "d_vanilla={:.1f} src={}{} locked={} lock_pt={} assist w={:.2f} err={:.1f} "
-        "moved={:.2f} deg origin {} armL={:.2f} hands={} ms view={} ms{}{}",
+        "moved={:.2f} deg origin {} armL={:.2f} hands={} ms view={} ms gun_angle={:g}{}{}",
         n, G::FamilyName(info.family), bid, bullet, idx, direct ? "DIRECT" : "game's own",
         since_ns >= 0
             ? fmt::format(" ({:.0f} ms after the last shot)", static_cast<double>(since_ns) * 1e-6)
@@ -1584,8 +1637,8 @@ void PS4_SYSV_ABI GunEmitterHook(u8* out, u8* /*saved_ymm*/, u8* launcher) {
         locked ? 1 : 0, have_target ? 1 : 0, a.weight, a.angle_deg, a.moved_deg,
         moved ? fmt::format("moved {:.1f} cm", B::Length(shift) * 100.0f) : std::string{"kept"},
         body.arm_weight[B::C0000::Left], src.hands_age_ns >= 0 ? src.hands_age_ns / Ms : -1,
-        (now - anchor.steady_ns) / Ms, written ? "" : " (NOT WRITTEN: dry run, the game's aim)",
-        barrel_text);
+        (now - anchor.steady_ns) / Ms, angles.pitch,
+        written ? "" : " (NOT WRITTEN: dry run, the game's aim)", barrel_text);
 }
 
 // ---- The pose tick (the body's pose-copy wrapper, the game's main thread) ----------------------
@@ -1766,7 +1819,8 @@ void Fire(u8* chr, TickState& t, s64 now) {
                     t.pull.press_ns,
                     t.pull.grip_q,
                     t.pull.grip_valid,
-                    t.pull.space_serial};
+                    t.pull.space_serial,
+                    t.pull.AnglesFor(t.info.attach)};
     }
     const s32 cost = BulletCost(chr, G::GunOfBehavior(bid).cost);
     u8 ok = 0;
@@ -2006,7 +2060,7 @@ void ScanTick(u8* chr, s64 now) {
 
 // VR_GUN_PARRY_PROBE: the due shot at the followed target's attack, as a direct pull whose grip
 // turns the barrel toward the target's chest (its W translation + 1 m) from the palm.
-void ProbePull(u8* chr, TickState& t, s64 now) {
+void ProbePull(u8* chr, TickState& t, s64 now, G::GunAngles angles) {
     auto& sc = g_scan;
     u8* const ctrl = Plausible(sc.target) ? Read<u8*>(sc.target + OffsetChrCtrl) : nullptr;
     B::Anchor anchor{};
@@ -2017,7 +2071,7 @@ void ProbePull(u8* chr, TickState& t, s64 now) {
     const u8* w = ctrl + OffsetCtrlWorld;
     const B::Vec3 chest{Read<float>(w + 0x0C), Read<float>(w + 0x1C) + 1.0f, Read<float>(w + 0x2C)};
     const B::Vec3 dir = B::Normalize(chest - palm);
-    const B::Vec3 barrel = BarrelInGripNow(t.info.attach);
+    const B::Vec3 barrel = BarrelInGripAt(t.info.attach, angles);
     if (B::LengthSq(dir) == 0.0f || B::LengthSq(barrel) == 0.0f) {
         return;
     }
@@ -2030,6 +2084,7 @@ void ProbePull(u8* chr, TickState& t, s64 now) {
     pull.press_ns = now;
     pull.grip_valid = true;
     pull.grip_q = B::FromTo(barrel, tracking);
+    pull.gun_angles = angles;
     pull.space_serial = hands.space_serial;
     t.pending = true;
     t.pull = pull;
@@ -2576,11 +2631,15 @@ void PS4_SYSV_ABI FlatGunFogHook(u8* out, u8* /*saved_ymm*/, u8* launcher) {
     if (index_f != 0.0f) {
         return; // a fan's later bullets: one wake a shot
     }
-    const G::GunInfo info = G::GunOfBehavior(Read<s32>(launcher + OffsetLauncherBid));
+    const s32 bid = Read<s32>(launcher + OffsetLauncherBid);
+    const G::GunInfo info = G::GunOfBehavior(bid);
+    const s64 now = NowNs();
+    if (G::VariationOf(bid) == VR::FlameLight::Variation) {
+        NoteFlame(Read<s32>(launcher + OffsetLauncherBullet), now);
+    }
     if (info.family == G::Family::None || info.family == G::Family::Sprayer) {
         return; // a flame is no shot
     }
-    const s64 now = NowNs();
     if (!FogImpulse::combat.Ready(now)) {
         return;
     }
@@ -2620,6 +2679,11 @@ void InstallFlatGunFog(VAddr base, u64 size) {
     if (size <= EmitSigRva + EmitSig.size() || !Matches(module, EmitSigRva, EmitSig)) {
         LOG_WARNING(Core, "VR fog (flat): the emitter window differs; gunshots leave the fog alone");
         return;
+    }
+    // (For the Flamesprayer's light, FlameLightsWithoutPose: where its nozzle is.)
+    if (size > DmyPolyRva + DmyPolySig.size() && Matches(module, DmyPolyRva, DmyPolySig)) {
+        g_base = module;
+        g_dmy_poly = reinterpret_cast<DmyPolyFn>(module + DmyPolyRva);
     }
     try {
         using namespace Xbyak::util;
@@ -2776,6 +2840,90 @@ void ShieldGuardTick() {
     }
 }
 
+// The Flamesprayer's light (core/vr/flame_light.h): it goes out with the stream from the nozzle,
+// wherever the hand turns it, and burns out with the last flames.
+void FlameLightTick(u8* chr, s64 now) {
+    namespace Flame = VR::FlameLight;
+    static Flame::Stream stream{};
+    static Flame::Vec nozzle{}, along{};
+    if (!Flame::sprayed.load(std::memory_order_acquire)) {
+        return; // (the usual case)
+    }
+    Flame::Flame last{};
+    Flame::last_flame.Load(last);
+    const auto out = [] {
+        Flame::sprayed.store(false, std::memory_order_relaxed);
+        Flame::lit.store(false, std::memory_order_release);
+    };
+    if (!stream.Lit() && now - last.ns >= Flame::HoldNs) {
+        return out();
+    }
+    // (The dummy's forward is the barrel: 0.0 degrees off the shots, measured. Without it, the gun
+    // just put away, the nozzle stays where it was seen last. The stream goes the way the gun's body
+    // points, as the barrel does while he sprays: folding, it would take the light with it.)
+    B::Vec3 at{}, body{};
+    std::array<float, 12> rows{}, ahead{};
+    if (DummyAt(chr, VR::FlameSpray::NozzleDummy, at, &rows)) {
+        const B::Vec3 bore = B::Normalize(B::Vec3{rows[2], rows[6], rows[10]});
+        const B::Vec3 mouth = at + bore * VR::FlameSpray::MouthM;
+        B::Vec3 way = bore;
+        if (DummyAt(chr, VR::FlameSpray::BodyDummy, body, &ahead)) {
+            way = B::Normalize(B::Vec3{ahead[2], ahead[6], ahead[10]});
+        }
+        last.forward = B::Dot(bore, way) >= VR::FlameSpray::ForwardCos;
+        nozzle = {mouth.x, mouth.y, mouth.z};
+        along = {way.x, way.y, way.z};
+    } else if (!stream.Lit()) {
+        return;
+    }
+    const auto look = Flame::Tuned();
+    stream.Step(now, last, nozzle, along,
+                [](const Flame::Vec& from, const Flame::Vec& to) {
+                    B::Vec3 normal{};
+                    float fraction = 1.0f;
+                    return SweepMapSphere({from[0], from[1], from[2]}, {to[0], to[1], to[2]}, 0.1f,
+                                          normal, fraction) == MapSweep::Hit
+                               ? fraction
+                               : 1.0f;
+                },
+                look);
+    if (!stream.Lit()) {
+        return out();
+    }
+    if (!Flame::drawn.load(std::memory_order_relaxed)) {
+        if (g_flash && !g_dry_run && Flame::ours.load(std::memory_order_relaxed)) {
+            const s32 dummy = VR::FlameSpray::NozzleDummy;
+            g_sfx_slot(chr + OffsetSfxCtl, FlameLightSlot, VR::BoomLight::Ffx, &dummy, 0);
+        }
+        return;
+    }
+    Flame::light.Store(stream.At(now, Flame::Flicker(static_cast<double>(now) * 1e-9), look));
+    Flame::lit.store(true, std::memory_order_release);
+}
+
+// The flamethrowers' lights, every update: his own and everyone else's.
+void FlameLights(u8* chr, s64 now) {
+    FlameLightTick(chr, now);
+    if (OtherFlames::tracker.Active()) {
+        B::Vec3 at{};
+        DummyAt(chr, PalmDummy, at);
+        OtherFlamesTick({at.x, at.y, at.z}, now);
+    }
+}
+std::atomic<s64> g_flame_pose_ns{0}; // the pose tick's last
+
+// From the player's update, which every way to play has: in third person no pose is ours to tick.
+void FlameLightsWithoutPose(u8* chr) {
+    ArmEnemyFlames();
+    if (!VR::FlameLight::sprayed.load(std::memory_order_acquire) &&
+        !OtherFlames::tracker.Active()) {
+        return;
+    }
+    if (const s64 now = NowNs(); g_base != nullptr && now - g_flame_pose_ns > 200'000'000) {
+        FlameLights(chr, now);
+    }
+}
+
 void GunPoseTick(u8* chr, const GunBody& body) {
     if (g_base == nullptr || chr == nullptr) {
         return;
@@ -2791,6 +2939,7 @@ void GunPoseTick(u8* chr, const GunBody& body) {
     if (chr != t.chr) {
         ++player_epoch;
         player_since_ns = now;
+        g_spray_weapon.store(-1, std::memory_order_relaxed);
         // A new character object (a load): nothing of the old one carries over.
         const u32 handled = t.handled;
         t = {};
@@ -2799,7 +2948,7 @@ void GunPoseTick(u8* chr, const GunBody& body) {
         t.last_ns = now;
     }
     t.cooldown_left = std::max(t.cooldown_left - dt, 0.0f);
-    // (Arcade mode: the shot's regen pause runs out twice as fast, half as long.)
+    // Arcade shortens the pause after a shot by 40%.
     t.regen_left = std::max(t.regen_left - dt * Assists::live.RegenRate(), 0.0f);
     if (t.flash_left > 0.0f) {
         t.flash_left -= dt;
@@ -2816,6 +2965,8 @@ void GunPoseTick(u8* chr, const GunBody& body) {
     }
     ScanTick(chr, now);
     SfxScanTick(chr, now);
+    FlameLights(chr, now);
+    g_flame_pose_ns = now;
     if (!g_fire) {
         LogStats(t, now);
         return;
@@ -2849,9 +3000,14 @@ void GunPoseTick(u8* chr, const GunBody& body) {
     Combat::GunStatus status{};
     status.ns = now;
     status.family = static_cast<u8>(t.info.family);
-    status.attach = t.info.attach;
+    // Keep the visual mount and its calibration on the same tick during a swap.
+    // The behaviour lookup above remains authoritative for firing and ammo.
+    status.attach = G::PresentationMount(gs.controller_aligned, body.gun_mount, t.info.attach);
     status.aim = g_aim;
-    status.in_hand = t.info.family != G::Family::None && !t.two_handed && !hidden;
+    const bool equipped = t.info.family != G::Family::None && !t.two_handed;
+    status.in_hand = equipped && !hidden;
+    status.hidden_gun = equipped && hidden && body.driven;
+    status.gun_angles = status.hidden_gun ? body.alignment : body.gun_angles;
     status.player_epoch = player_epoch;
     status.player_since_ns = player_since_ns;
     status.direct_ok = direct_ok;
@@ -2874,7 +3030,7 @@ void GunPoseTick(u8* chr, const GunBody& body) {
     // VR_GUN_PARRY_PROBE (tests): a due shot at the followed target's attack.
     if (g_scan.probe_at != 0 && now >= g_scan.probe_at && !t.pending && t.gun != nullptr) {
         g_scan.probe_at = 0;
-        ProbePull(chr, t, now);
+        ProbePull(chr, t, now, body.gun_angles);
     }
     // A new pull (one from before a load or a long stall is not one: it was never for this
     // moment).
@@ -3238,10 +3394,6 @@ std::array<bool, 5> g_bow_rows_made{};
 
 // The launch tail: an arrow of the hunter's Bowblade inside the window BowOverShot / BowOverTick
 // opened takes its private row.
-bool BowPierceArmedNow() {
-    return g_bow_row == BowRow::Pierce && NowNs() <= g_bow_row_until && !g_dry_run;
-}
-
 void BowOverLaunch(u8* p) {
     if (g_bow_row == BowRow::None || p == nullptr) {
         return;
@@ -4254,9 +4406,9 @@ void MoonWaveTail(u8* p) {
     }
 }
 
-void PS4_SYSV_ABI WeaponLaunch(u8* p, u8* saved_ymm) {
+bool PS4_SYSV_ABI WeaponLaunch(u8* p, u8* saved_ymm) {
     if (!p || !g_world_verified || g_dry_run) {
-        return;
+        return false;
     }
     // The parent records the slash orientation and the child inherits it, even when
     // quick-item throws and projectile deflection are disabled.
@@ -4264,11 +4416,11 @@ void PS4_SYSV_ABI WeaponLaunch(u8* p, u8* saved_ymm) {
     const s32 bullet = Read<s32>(p + OffsetPBullet);
     const bool wave = Tricks::IsMoonWaveCrescent(bullet);
     if (wave) {
-        if (!Tricks::GetTrickSettings().moon_wave) return;
+        if (!Tricks::GetTrickSettings().moon_wave) return false;
     } else if (!Bow::IsArrowProjectile(bullet) ||
                !Bow::IsBowbladeBehavior(Read<s32>(p + OffsetPBehavior)) ||
                !Bow::GetBowSettings().enabled) {
-        return;
+        return false;
     }
     const u32 owner = Read<u32>(p + OffsetPOwner);
     const u8* const player = MainPlayer();
@@ -4278,11 +4430,12 @@ void PS4_SYSV_ABI WeaponLaunch(u8* p, u8* saved_ymm) {
         const float life = wave ? Tricks::MoonWaveFlightLife(native_life)
                                 : Bow::ArrowFlightLife(native_life);
         std::memcpy(saved_ymm, &life, sizeof(life));
+        return !wave && life > native_life;
     }
+    return false;
 }
 
-void GunLaunchTail(u8* p, u8* saved_ymm) {
-    WeaponLaunch(p, saved_ymm);
+void GunLaunchTail(u8* p) {
     BowOverLaunch(p);
     // Almost always one atomic read. Only our short, owner-matched 410 -> 411
     // interval reads the projectile. Publish the real chain origin once per cast.
@@ -4361,7 +4514,7 @@ void GunLaunchTail(u8* p, u8* saved_ymm) {
     }
 }
 
-void GunKick(VR::Body::ModelTarget& left_target, s64 now_ns) {
+void GunKick(VR::Body::ModelTarget& left_target, s64 now_ns, s32 left_weapon_id) {
     const s64 at = g_kick_ns.load(std::memory_order_acquire);
     const float visual = G::GetGunSettings().recoil_visual;
     if (at == 0 || visual <= 0.0f || now_ns - at > HeavyKickNs || now_ns < at) {
@@ -4371,10 +4524,22 @@ void GunKick(VR::Body::ModelTarget& left_target, s64 now_ns) {
     if (family != G::Family::Cannon && family != G::Family::ChurchCannon && now_ns - at > KickNs) {
         return;
     }
-    if (HeldLeftHidden()) {
+    if (HeldLeftHidden() || (family == G::Family::Gatling &&
+                             !G::MatchesStream(family, B::Weapons::FamilyOf(left_weapon_id)))) {
         return;
     }
     const s32 attach = g_kick_attach.load(std::memory_order_relaxed);
+    if (family == G::Family::Sprayer) {
+        if (now_ns - at >= G::SprayEndNs || left_weapon_id < 0 || !VR::HasHeadset()) {
+            return;
+        }
+        const s32 weapon = g_spray_weapon.load(std::memory_order_relaxed);
+        if (weapon != B::Weapons::FamilyOf(left_weapon_id)) return;
+        const auto kick = G::SprayKick(weapon, g_spray_start_ns.load(std::memory_order_relaxed),
+                                       g_spray_rise_ns.load(std::memory_order_relaxed), at, now_ns);
+        if (kick.back_m > 0.0f) left_target = G::ApplyKick(left_target, attach, kick, visual);
+        return;
+    }
     const G::Kick kick = G::KickOf(family);
     const float e = G::KickEnvelope(kick, static_cast<float>(now_ns - at) * 1e-6f) * visual;
     left_target = G::ApplyKick(left_target, attach, kick, e);
@@ -4423,8 +4588,12 @@ const u8* GunWeaponParamRow(s32 weapon) {
     return Plausible(out.row, 2) ? out.row : nullptr;
 }
 
-bool GunBowPierceArmed() {
-    return BowPierceArmedNow();
+BowLaunchKind GunBowLaunchKind(s64 now) {
+    if ((g_bow_row == BowRow::Pierce || g_bow_row == BowRow::Volley) &&
+        !g_dry_run && now <= g_bow_row_until) {
+        return g_bow_row == BowRow::Pierce ? BowLaunchKind::Pierce : BowLaunchKind::Volley;
+    }
+    return BowLaunchKind::Ordinary;
 }
 
 } // namespace VR::Bloodborne

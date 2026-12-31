@@ -103,7 +103,7 @@ constexpr Word VrMetaLayoutRevision = 24u; // BufferResource::uniform_dwords; 23
 constexpr Word VrKeyLayoutRevisionIndexed = 9u;
 constexpr Word VrMetaLayoutRevisionIndexed = 23u; // BufferResource::uniform_dwords; 22: a permutation's own draw-time VR fields too (21: its own resources; 20: vr_bump_image)
 constexpr Word VrRevision = 9u;           // NonUniform on final per-eye image/atomic operands
-constexpr Word VrVertexRevision = 9u;     // discard position masks saved from a different permutation
+constexpr Word VrVertexRevision = 10u;    // signed validity for instanced motion
 constexpr Word VrFragmentRevision = 167u;  // the AO pass's lamp mask writer keyed by its tier (RuntimeInfo::VrAoLampLow / High; the lamp shadows switch live); 166: lamp shadow presets: Low sharp edges to 2 m, gone by 3, fewer march steps and no torch boost; Medium three lamps sharp to 4 m, gone by 5; High sharp to 5 m, gone by 6 (light_shadow.h EdgeTierInM, EdgeTierOutM, LowSteps); 165: Medium lamp shadows' sharp edges reach 4.5 m, was 4 (light_shadow.h EdgeTierOutM: the lamp programs hold the reach); 164: the lamp shadows' mask on by default (Low, its march noise 2) and High's hero lamps marching in the lamp programs (light_shadow.h High), which declare his body maps and the grid at both; 163: the fixture clearance 46 cm at a reach of 5 m, was 45 (light_shadow.h ClearFireM); 162: the bounce's 2x2 parity from the unscaled FragCoord; fragment shaders that can discard keep exact math; 161: the bounce's 2x2 split whenever it is on, each pixel's own normal, soft neighbour weights (bounce_light.h QuadGather); 160: the game's fragment math may fuse multiply-add where no depth is written (emit_spirv_floating_point.cpp); 159: a spawned grey or blue light's shadows in full from 0.5 (the cane men's lanterns); 158: the lamp glow's normal and inverse only where a light reaches, the scene copy's setup inside its branch, the block blend's ramp (157) (the lamp read blends between the mask's blocks (their size in its last word, the facing 6 bits a component) (156) (the fog grid branch joined with the flame vote within 0.18 m (155; 154 was the flame vote alone) (the fog grid holds the moonlit air too: no cells' march, no tent in the scene copy, with VR_FOG_GRID=1 only (153; without the switch every program is still byte for byte 151's) (the air pass's programs keyed for the fog grid, VR_FOG_GRID=1 (152; without the switch every program is byte for byte 151's) (the moon glow a bit more than a quarter outside the woods (151; 150 was a test) (the glow's knee, the moon glow's far keep 0.75 (149) (the lamps' plane test by the angle (148) (the mist brought to each pixel's distance, the haze in the apply (147) (the haze's own brightness, the ambient level (146) (the distance haze (145) (the moon glow LanternEngine's way: far surfaces keep 0.8, no dimming (144) (the mist high haze, coarse blocks take the mean jitter (143) (the glow's loop ends after the lights with a glow, votes in blocks (142) (thick mist, small lights' glow, the moon's rays behind VR_AIR_RAYS (141) (the air pass in the reflections pass (its half-size host), the mist, the moon aim (140) (the air pass: moon beams in half-size cells, the halos and their source votes in the scene copy, the colour probe, lit smoke by core (139) (foveated march steps (138) (near pixels march more steps; the GPU step dial (137) (raised bricks on the map's G-buffer programs only (136) (raised bricks: no parallax where a branch some pixels skip holds its reads (135) (close lamps (the held torch) march more steps (134) (the grid's block stamps off by default (133) (the grid's block stamps (VR_MARCH_OPT 128) (132) (the depth pyramid in the mask march (131) (the mask pass's exact speed-ups (VR_MARCH_OPT) (130) (the world-tied noise off again (129) (the mask march with the world-tied noise by default (128) (tests: the mask march smart steps (VR_SCENE_MARCH_SMART), world-tied noise (VR_SCENE_MARCH_NOISE) (127) (the mask word: half-float distance + octahedral facing, the lamp read weighs facing (126) (the mask march at half the steps, the grid cell halfway back read only behind a solid one (125) (the old march in the mask (MarchSteps shared), the grid fallback careful (own surface skipped, edge blend, two cells for a full hit) (124) (the screen splats back, each cube shadow checked against the view (a ghost in empty air left out) (123) (trace-first: the smart trace (growing steps, a crossing refined, no half hits), world-tied offsets, the outer view traced, no screen splats (122) (each slot's trace reach (the dial), the mask read's nearest-depth fallback, the grid splat counts this frame's stamps, no strongest-lamp tracking beside the full trace, tests VR_SCENE_EARLY (121) (120: the trace lift taken back (119: lifted; 118:  // the trace's blockers 30 cm thick (118) (117:  // every slot lamp traced by default, fresh ones too (117) (116:  // the mask read depth-aware (116) (115:  // the trace a function: per lamp (tests) or the top one; its footprint outside branches (115) (114:  // the mask with our AO off (114) (113:  // contact shadows on (113) (112:  // contact shadows hold still (112) (111:  // contact shadows at full rate, within 12 m (111) (110:  // contact shadows behind VR_SCENE_CONTACT (110) (109:  // uncapped slope bias, edge-on fade only at the end (109) (108:  // 16 cubes of 192, the mask bilinear (107:  // the AO pass foveated again, the shadow work over coarse blocks (106:  // edge-on light and the rim fade the mask's shadows (105:  // seamless cubes (105) (104:  // the cubes' normal offset (no acne) (103:  // splats that hold still: footprints, the grid's in-view test by depth, previous places (102:  // the shadow pass at full rate, grid out of view only, a smooth lookup (101:  // the mask's size written every frame (100:  // tests: the mask shown, the slope's share (99:  // enemies never in the grid; valid branches (98:  // loops' conditions before their merge (valid SPIR-V) (97:  // the GPU's slot match where the CPU saw no list (96:  // slope bias for the screen's entries too (95:  // enemies and NPCs out of view as capsules (94: held lights in the slots, lamp programs bind less (93: the lamp's slot from the CPU, a byte; 92: the shadow mask, world-axis cubes two deep (91: 24 map slots read in loops; 90: 16 slots; 89: maps only; 88: the grid into the scene maps, live keys (87: the grid into the scene maps (86: his shadow from up to three lamps; 85: one loop over a lamp shader's lights (84: scene shadow maps (VR_SCENE_MAPS) (83: merge: the lamp work (82: grouping off by default (81: the game's shadow lookups lit without an Identity (80: small lights within 20 cm grouped for shadows (79: blockers 40 cm thick (78: the game's shadowed lamps: ours for each, its maps lit; more steps at medium distance (77: the grid looked up only within its reach, the march ending beyond it (76: single lights cast nothing (light_shadow.h NoCastLights); tests behind VR_LIGHT_PROBE (75: tests; 74: bounce light: a sample at most luminance 2 (73: camera lights by place and reach; 72: matched in either view; 71: the camera fill light removable; 70: lights kept on the camera cast none; 69: live grid and thickness keys; 68: the blocker grid; 67: fixture clearance 12 to 72 cm, the air back to the old one; 66: both eyes' pictures; 65: fixture clearance 6 to 32 cm; 64: small lights all steps; 63: no flicker, full reach, more steps (62: a strength, a held torch casts, edge fade)) and the moon (81 on the other branch: the moon 1.8x the real one (was 3.6x; 77..80 left to the graphics folder's unpushed work) (76: single lights cast nothing (light_shadow.h NoCastLights); tests behind VR_LIGHT_PROBE (75: tests; 74: bounce light: a sample at most luminance 2 (73: camera lights by place and reach; 72: matched in either view; 71: the camera fill light removable; 70: lights kept on the camera cast none; 69: live grid and thickness keys; 68: the blocker grid; 67: fixture clearance 12 to 72 cm, the air back to the old one; 66: both eyes' pictures; 65: fixture clearance 6 to 32 cm; 64: small lights all steps; 63: no flicker, full reach, more steps (62: a strength, a held torch casts, edge fade)))))))))))))))))
 constexpr Word VrCutRevision = 3u;        // Monocular variant: the free eye keeps the pushed body cut
 
@@ -123,11 +123,16 @@ constexpr Word Encode(Word upstream, Word scoped, Word revision) {
     return (upstream & 0xFu) | ((scoped & 0xFFFFu) << 4) | ((revision & 0xFFu) << 20) | (Tag << 28);
 }
 
-// Fragment scope: revision in bits 0..9, lit smoke in bit 10, zero bounce in bit 11,
-// and the cut in bits 12..15.
+// Fragment scope: revision in bits 0..8, zero-falloff shadow skip in bit 9,
+// lit smoke in bit 10, zero bounce in bit 11 and the cut in bits 12..15.
 // A cut revision is never zero, keeping body cutaway permutations separate.
+constexpr Word LightFacingRevision = 12u; // Several carried lights, one march for all, a near one wraps (6: the normal in blocks without the pixel's own depth; 5: taper carried-light blockers near the source, the blade's own clearance back).
+constexpr Word LampMaskRevision = 1u;
+constexpr Word LitSmokeRevision = 1u; // Moon tint in the particle light header.
+constexpr Word FogShadowSkipBit = Word{1} << 9;
 constexpr Word LitSmokeBit = Word{1} << 10;
 constexpr Word ZeroBounceBit = Word{1} << 11;
+static_assert((FogShadowSkipBit & (LitSmokeBit | ZeroBounceBit)) == 0);
 static_assert((LitSmokeBit & ZeroBounceBit) == 0);
 constexpr Word CutScopedRevision() {
     return (VrCutRevision << 12) | VrFragmentRevision;
@@ -137,7 +142,8 @@ static_assert(Fits(VrKeyLayoutRevision, RevisionBits) && Fits(VrMetaLayoutRevisi
               Fits(VrKeyLayoutRevisionIndexed, RevisionBits) &&
               Fits(VrMetaLayoutRevisionIndexed, RevisionBits) && Fits(VrRevision, RevisionBits),
               "a revision past its field: widen the word (and retire the old one), never wrap");
-static_assert(Fits(VrVertexRevision, ScopedBits) && VrFragmentRevision < LitSmokeBit &&
+static_assert(Fits(VrVertexRevision, ScopedBits) &&
+                  VrFragmentRevision + LightFacingRevision + LampMaskRevision + LitSmokeRevision < FogShadowSkipBit &&
                   VrCutRevision > 0 && Fits(VrCutRevision, ScopedBits - 12u),
               "a scoped revision past its field: widen the word (and retire the old one), never wrap");
 
@@ -193,7 +199,8 @@ enum class LampBinary : Word {
 constexpr Word ShaderBinaryVersion(Scope scope, LampBinary lamp = LampBinary::None,
                                    bool fog_composite = false, bool unrolled_ao = false,
                                    bool moon_shadow = false, bool stable_bounce = false,
-                                   bool split_moon = false, bool lit_smoke = false) {
+                                   bool split_moon = false, bool lit_smoke = false,
+                                   bool lamp_mask_writer = false) {
     static_assert((Tag & 1u) == 0);
     // The surface composite reads the sign of the shared light's core as its shadow mode: its own
     // bit of the revision, above every lamp kind, so every kind with or without it has a word of
@@ -215,10 +222,14 @@ constexpr Word ShaderBinaryVersion(Scope scope, LampBinary lamp = LampBinary::No
          (fog_composite ? FogFillRevision : 0u) + (moon_shadow && split_moon ? 1u : 0u)) |
         (fog_composite ? FogCompositeBit : 0u) |
         (unrolled_ao ? UnrolledAoBit : 0u) | (moon_shadow ? MoonShadowBit : 0u);
-    // The lamp revision range is full. Use independent fragment bits for the zero
-    // receiver shortcut and the optional lit-smoke variant.
     const bool fragment = scope == Scope::Fragment || scope == Scope::FragmentCut;
-    const Word scoped = ScopedRevision(scope) | (stable_bounce ? ZeroBounceBit : 0u) |
+    // Only the AO pass writes the lamp mask. Its consumers still read the same format.
+    const bool light_facing = fragment && fog_composite;
+    const Word scoped = (ScopedRevision(scope) + (light_facing ? LightFacingRevision : 0u) +
+                         (fragment && lit_smoke ? LitSmokeRevision : 0u) +
+                         (fragment && lamp_mask_writer ? LampMaskRevision : 0u)) |
+                        (stable_bounce ? ZeroBounceBit : 0u) |
+                        (light_facing ? FogShadowSkipBit : 0u) |
                         (fragment && lit_smoke ? LitSmokeBit : 0u);
     return Encode(UpstreamShaderVersion, scoped, revision) |
            (lamp != LampBinary::None ? Word{1} << 28 : 0u);

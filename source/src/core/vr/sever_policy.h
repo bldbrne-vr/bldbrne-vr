@@ -8,7 +8,9 @@
 #include <span>
 #include <string_view>
 
+#include "core/vr/beast_claw.h"
 #include "core/vr/sever_mesh.h"
+#include "core/vr/moonlight.h"
 
 // Dismemberment rules. Pure: no guest
 // memory, no allocation. Which hit severs, which limb, and where its cut goes:
@@ -32,7 +34,7 @@
 //    limb's thickness the tilt never lets the cut reach a joint.
 namespace VR::Sever {
 
-inline constexpr std::int32_t BeastClawVariation = 900;
+inline constexpr std::int32_t BeastClawVariation = BeastClaw::Variation;
 inline constexpr std::int32_t BurialBladeVariation = 510;
 // Only the Chikage's quick draw from its scabbard can cut, in either form.
 inline constexpr std::int32_t ChikageVariation = 200;
@@ -44,8 +46,11 @@ inline constexpr std::int32_t HunterAxeVariation = 500;
 
 // The hit policy: the folded Burial Blade never cuts; the Chikage only with its quick draw; the
 // Hunter Axe in either form.
-constexpr bool CanSever(std::int32_t variation, bool form_b, bool chikage_draw = false) {
-    return variation == BeastClawVariation || (variation == BurialBladeVariation && form_b) ||
+constexpr bool CanSever(std::int32_t variation, bool form_b, bool chikage_draw = false,
+                       bool awakened = false) {
+    if (variation == Moonlight::Variation) return form_b && awakened;
+    return variation == BeastClawVariation ||
+           ((variation == BeastClaw::Embrace || variation == BurialBladeVariation) && form_b) ||
            (variation == ChikageVariation && chikage_draw) || variation == HunterAxeVariation;
 }
 
@@ -54,8 +59,9 @@ constexpr bool CanSever(std::int32_t variation, bool form_b, bool chikage_draw =
 // read its model from disk again and the game thread started a new thread at every unfold (the
 // review, 2026-11-16). Each hit still checks CanSever.
 constexpr bool CanWake(std::int32_t variation) {
-    return variation == BeastClawVariation || variation == BurialBladeVariation ||
-           variation == ChikageVariation || variation == HunterAxeVariation;
+    return BeastClaw::IsVariation(variation) || variation == BurialBladeVariation ||
+           variation == ChikageVariation || variation == HunterAxeVariation ||
+           variation == Moonlight::Variation;
 }
 inline constexpr float MaxTiltDeg = 30.0f;  // a long bone's (upper arm, forearm, thigh, calf)
 inline constexpr float NeckTiltDeg = 12.0f; // the neck: short and thick
@@ -397,6 +403,7 @@ struct Hit {
     bool charged{false};    // a genuine charged attack, not a light-judged wind-up
     bool chikage_draw{false}; // the Chikage's quick draw (CanSever, ChikageDrawChance)
     bool two_handed{false};   // the VR two-handed swing mark: grip on the handle, both hands moved (the Axe's odds)
+    bool awakened{}; // both hands on the transformed Moonlight Sword, trigger fully lit
 };
 
 // A heavy or charged kill cuts by chance, the stronger the swing the surer (the user,
@@ -478,6 +485,10 @@ inline float AxeChance(const Hit& h) {
 
 // This hit's chance: a heavy's or charged's, or (form B) a light's.
 inline float HitChance(const Hit& h) {
+    if (h.weapon_variation == Moonlight::Variation) {
+        if (!h.form_b || !h.awakened) return 0.f;
+        return LightHit(h) ? .15f : h.charged ? .75f : .45f;
+    }
     if (h.weapon_variation == ChikageVariation && h.chikage_draw) {
         return ChikageDrawChance;
     }
@@ -508,7 +519,7 @@ enum class Verdict : std::uint8_t {
 };
 
 inline Verdict Decide(const Hit& h) {
-    if (!CanSever(h.weapon_variation, h.form_b, h.chikage_draw)) {
+    if (!CanSever(h.weapon_variation, h.form_b, h.chikage_draw, h.awakened)) {
         return Verdict::NotWeapon;
     }
     if (!h.swing) {

@@ -17,7 +17,7 @@
 #include "core/vr/weapon_fit.h"
 
 namespace VR::Bow { struct NativeGeometry; }
-namespace VR::DualBlades { struct LeanHit; }
+namespace VR::DualBlades { struct LeanHit; struct Lines; }
 namespace VR::Solid { struct Shape; }
 
 // Bloodborne (v1.09 eboot): physical melee, the swing IS the attack (vr.ini melee=physical;
@@ -188,7 +188,10 @@ void MeleeSiteA(u8* player);
 
 // The final-damage detour (DamageStep), for every hit the main player deals (`damage` = the final
 // float damage, writable): true when it was a physical swing's hit (scaled and reported).
-bool MeleeDamage(u8* res, u8* target, float* damage, DualBlades::LeanHit& blade_hit);
+// Co-op: the steel of another player's Moonlight blade (form B), for the runes drawn on it. Empty until
+// it has settled and its model is made, and without VR. `chr` null: he put it away. Game:Main.
+DualBlades::Lines PartnerMoonSteel(u8* chr, std::size_t slot, s64 now);
+bool MeleeDamage(u8* res, u8* target, float* damage, DualBlades::LeanHit& blade_hit, s64& saif_swing_ns);
 
 // A right-hand hit (the final-damage detour's damage result), for the kill ragdoll's push
 // (core/vr/bloodborne_ragdoll.h): the physical swing it came from (its window, the move, the
@@ -209,6 +212,7 @@ struct MeleeHitInfo {
     bool heavy{false};        // its row a heavy or a charged one (whatever the verdict) ...
     bool judged_light{false}; // ... a wind-up the classifier judged light: the light's damage
     bool chikage_draw{false}; // the Chikage's quick draw (sever_policy.h ChikageDrawChance)
+    bool ludwig_scrape{false}; // Ludwig's scrape heavy, either form
     bool grind{false};        // Logarius' Wheel's grinding hit while it spins (no stroke of the hand)
     float tip_speed{0.0f};  // the presenter's tip speed for that window (m/s; 0 unknown)
     float tip_peak{0.0f};   // ... its peak while the window was open (m/s; 0 unknown)
@@ -280,6 +284,7 @@ s32 MeleePartLine(int hand, VR::Body::Vec3& base, VR::Body::Vec3& tip, bool& see
 
 // Game:Main, live right slot and style, including the frame of a weapon switch.
 [[nodiscard]] bool TransformedBeastClaw(const u8* chr);
+[[nodiscard]] float BeastClawStride(const u8* chr);
 [[nodiscard]] bool TransformedBurialBlade(const u8* chr);
 
 // Game:Main, owned left hand only: current transformed Beast Claw finger pose,

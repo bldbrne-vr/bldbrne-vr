@@ -20,7 +20,9 @@
 
 #include "common/logging/log.h"
 #include "core/vr/amygdalan_hook.h"
+#include "core/vr/amygdalan_hunger.h"
 #include "core/vr/bloodborne_corpse.h"
+#include "core/vr/bloodborne_enemy_bars.h"
 #include "core/vr/bloodborne_evasion.h"
 #include "core/vr/bloodborne_headshot.h"
 #include "core/vr/bloodborne_melee.h"
@@ -31,12 +33,16 @@
 #include "core/vr/bloodborne_stagger.h"
 #include "core/vr/bloodborne_tuning.h"
 #include "core/vr/body_channel.h"
+#include "core/vr/boss_target.h"
 #include "core/vr/combat_channel.h"
+#include "core/vr/coop_boss_table.h"
+#include "core/vr/game_area.h"
 #include "core/vr/hook_util.h"
 #include "core/vr/push_policy.h"
 #include "core/vr/ragdoll_getups.h"
 #include "core/vr/ragdoll_kill.h"
 #include "core/vr/sever_policy.h"
+#include "core/vr/moonlight.h"
 #include "core/vr/vr_session.h"
 
 namespace VR::Bloodborne {
@@ -227,6 +233,7 @@ struct Pending {
     R::Vec3 target_pos{};
     bool blade{false};
     R::Vec3 blade_vel{};
+    bool extra_impact{false}; // hammer, stake punch or Ludwig's scrape
     bool stake_blast{false}; // exact retail charged blast, frozen at the killing hit
     bool spear_shot{false};  // the Rifle Spear's shot into the pinned enemy's wound (a bullet)
     bool charged{false};     // a charged attack's kill (always limp, its own push), frozen there
@@ -246,6 +253,7 @@ struct Pending {
 };
 
 u8* g_base = nullptr;
+bool g_boss_layout = false; // the boss bars' handles read as expected (MoonBurstTarget)
 bool g_installed = false;
 bool g_log = false;     // VR_RAGDOLL_LOG: the armed / state lines too
 bool g_oneshot = false; // VR_RAGDOLL_ONESHOT (tests): a right-hand melee hit is lethal
@@ -460,8 +468,7 @@ bool NewestClip(u8* chr, s32& id, float& time) {
 
 // The game's own ForceAnimationPlayback on `chr` (OffsetEventModule): false when it is not ready
 // for one, as the event's handler leaves it then.
-bool RequestArmGetUp(u8* chr, s32 clip) {
-    if (!g_getup_sound_filter) return false; // use the ordinary recovery blend
+bool RequestClip(u8* chr, s32 clip) {
     u8* const events = Module(chr, OffsetEventModule);
     u8* const ready = Module(chr, OffsetAnimReadyModule);
     u8* const sticky = Plausible(chr) ? Read<u8*>(chr + OffsetChrSticky) : nullptr;
@@ -469,10 +476,17 @@ bool RequestArmGetUp(u8* chr, s32 clip) {
         Read<u8>(ready + OffsetAnimReady) == 0 || !Plausible(sticky)) {
         return false;
     }
-    g_getup_sound_owner.store(reinterpret_cast<u64>(chr), std::memory_order_release);
     std::memcpy(events + OffsetEventAnimRequest, &clip, sizeof(clip));
     std::memcpy(sticky + OffsetStickyAnim, &clip, sizeof(clip));
     return true;
+}
+
+bool RequestArmGetUp(u8* chr, s32 clip) {
+    if (!g_getup_sound_filter) return false; // use the ordinary recovery blend
+    g_getup_sound_owner.store(reinterpret_cast<u64>(chr), std::memory_order_release);
+    if (RequestClip(chr, clip)) return true;
+    g_getup_sound_owner.store(0, std::memory_order_release);
+    return false;
 }
 
 // The TimeAct ring's entries new since the last look, oldest first: the first death animation of
@@ -602,7 +616,8 @@ void Push(Pending& p, u8* rag) {
     // (Arcade mode: 10% stronger. The push's own momentum and caps, never its calming of the
     // body's own motion.)
     const R::PushConfig cfg = R::AttackPushConfig(
-        VR::GetSettings().melee_ragdoll_impulse * Assists::live.PushScale(), p.push_attack);
+        VR::GetSettings().melee_ragdoll_impulse * Assists::live.PushScale(), p.push_attack,
+        p.extra_impact);
     R::PushIn in{};
     in.hit = p.hit;
     in.hunter = p.hunter_pos;
@@ -810,6 +825,7 @@ bool KillUpdate(u8* ctrl) {
             CoopKill k{};
             k.blade = p.blade, k.stake_blast = p.stake_blast, k.spear_shot = p.spear_shot;
             k.charged = p.charged, k.swing = p.swing;
+            k.extra_impact = p.extra_impact;
             k.push = static_cast<int>(p.push_attack);
             const R::Vec3 hit = p.hit - p.target_pos, killer = p.hunter_pos - p.target_pos;
             k.hit[0] = hit.x, k.hit[1] = hit.y, k.hit[2] = hit.z;
@@ -1355,6 +1371,8 @@ void Arm(u8* res, u8* player, u8* target, bool spear_shot = false) {
         }
     }
     if (swing) {
+        p.extra_impact = R::ExtraImpact(info.weapon_variation, info.form_b, info.transform,
+                                        info.ludwig_scrape);
         if (R::HeavyTwoHandMomentum(info.weapon_variation, info.form_b,
                                    info.two_handed, info.transform) > 1.0f) {
             p.push_attack = R::PushAttack::HeavyTwoHand;
@@ -1680,6 +1698,22 @@ bool BeginArmHook(u8* target, const ArmHookInput& in, Body::Vec3 contact, float 
                                 free_fling ? LivingImpact::Lash : LivingImpact::Tether, budget);
 }
 
+bool ArmSlapStagger(u8* target, u64 bits) {
+    // The super-armour module as the game's own damage step takes from it (0x1A5D9F0).
+    constexpr u32 OffsetArmorModule = 0x48, OffsetArmorOwner = 0x08, OffsetArmorLeft = 0x10;
+    u8* const armor = Module(target, OffsetArmorModule);
+    if (armor == nullptr || Read<u8*>(armor + OffsetArmorOwner) != target) return false;
+    float left = Read<float>(armor + OffsetArmorLeft);
+    const auto stagger = ArmHunger::SlapStagger(left, bits);
+    if (stagger == ArmHunger::Stagger::None) return false;
+    std::memcpy(armor + OffsetArmorLeft, &left, sizeof(left));
+    s32 clip = -1;
+    float time = 0.f;
+    return R::CanFlinch(Read<s32>(target + OffsetChrId)) && NewestClip(target, clip, time) &&
+           R::FlinchFrom(clip) &&
+           RequestClip(target, stagger == ArmHunger::Stagger::Break ? R::StaggerClip : R::FlinchClip);
+}
+
 // A kill ragdoll is armed or at work on `target`: its body is the kill's (KillUpdate).
 bool RagdollKillPending(const u8* target) {
     std::scoped_lock lock{g_mutex};
@@ -1728,7 +1762,8 @@ bool TryHammerKnockdown(u8* player, u8* target, Body::Vec3 contact, Body::Vec3 d
                                          drive.x, drive.y, drive.z, 75.f);
     if (!dir.Valid()) return false;
     const float mobility = std::sqrt(weight);
-    const float pace = std::clamp(speed * .55f, 1.2f, 3.2f) * mobility;
+    // A little more horizontal carry only after the knockdown roll succeeds.
+    const float pace = std::clamp(speed * .55f, 1.2f, 3.2f) * mobility * R::ImpactBoost;
     const float vertical = std::clamp(drive.y / scale * .18f, -1.f, .65f) * mobility;
     const Body::Vec3 velocity{dir.x * pace, vertical, dir.z * pace};
     ArmHookInput in{};
@@ -1860,6 +1895,7 @@ bool CoopRemoteKill(u8* target, const CoopKill& k) {
     p.spear_shot = k.spear_shot;
     p.charged = k.charged;
     p.swing = k.swing;
+    p.extra_impact = k.swing && k.extra_impact;
     p.push_attack = static_cast<R::PushAttack>(std::clamp(k.push, 0, 4));
     p.ctrl = ctrl;
     p.ring_next = RingWrite(target);
@@ -2095,15 +2131,69 @@ float RagdollOnPlayerHit(u8* res, u8* player, float damage, bool spear_shot) {
     return out;
 }
 
+float MoonlightOnPlayerHit(u8* res, u8* player, float damage) {
+    namespace Ml = VR::Moonlight;
+    if (!Ml::lit.load(std::memory_order_relaxed) || res == nullptr || player == nullptr) {
+        return damage;
+    }
+    // Verified: damage dealt to a living enemy by a swing of the sword in its light.
+    u8* const target = Read<u8*>(res + ResTarget);
+    MeleeHitInfo info{};
+    if (!Plausible(target) || Read<u8*>(target) == Read<u8*>(player) || !std::isfinite(damage) ||
+        damage < 1.f || Hp(target) <= 0 || !MeleeHitInfoOf(res, info) ||
+        info.weapon_variation != Ml::Variation || !info.form_b || info.left || !info.swing ||
+        info.transform) {
+        return damage;
+    }
+    const s64 now = NowNs();
+    if (!Ml::Awakened(now)) {
+        return damage;
+    }
+    static Ml::Counter counter; // (the damage step alone)
+    const int n = counter.Hit(now, info.serial, Ml::equipped_since.load(std::memory_order_relaxed),
+                              {Read<float>(res + ResHitPosition), Read<float>(res + ResHitPosition + 4),
+                               Read<float>(res + ResHitPosition + 8)},
+                              Read<u32>(player + VR::GameArea::PlayerMapOffset), BossBarsShown() > 0);
+    if (n != 0) {
+        LOG_INFO(Core, "VR moonlight: hit {} of {} (#{}, {:.0f})", n, Ml::BurstHits, info.serial, damage);
+    }
+    return n == Ml::BurstHits ? damage * Ml::BurstDamage : damage;
+}
+
+// Check the game's three boss bars, plus shared-health actors, hidden phases and the known campaign
+// and Chalice boss rows. Only the burst's extra push and forced reaction are suppressed. The blade
+// hit is already final.
+bool MoonBurstTarget(const u8* enemy) {
+    if (!g_boss_layout) return false;
+    const s32 row = Read<s32>(enemy + OffsetNpcParam);
+    const u32 handle = Read<u32>(enemy + 0x08);
+    const auto* menu = Read<const u8*>(g_base + BossTarget::MenuRva);
+    if (row < 0 || BossTarget::SpecialBossRow(row) || BossTarget::Owner(row) || !Plausible(menu) ||
+        VR::Coop::Boss::Tuning::TurnsBoss(row)) {
+        return false;
+    }
+    for (size_t i = 0; i < 3; ++i) {
+        if (Read<u32>(menu + 0x165c + i * 0x14) == handle) return false;
+    }
+    return true;
+}
+
+bool BlastStagger(u8* target) {
+    s32 clip = -1;
+    float time = 0.f;
+    return R::CanFlinch(Read<s32>(target + OffsetChrId)) && NewestClip(target, clip, time) &&
+           R::FlinchFrom(clip) && RequestClip(target, R::StaggerClip);
+}
+
 void SeverOnPlayerHit(u8* res, u8* player, float damage) {
-    // No dismembering weapon in the hand: one test of a word per hit and nothing else.
-    if ((SeverAwake() & SeverAwakeWeapon) == 0) {
+    // The light can still pulse on a blade kill with dismemberment disabled.
+    const bool equipped = (SeverAwake() & SeverAwakeWeapon) != 0;
+    if (!equipped && !VR::Moonlight::lit.load(std::memory_order_relaxed)) {
         return;
     }
-    // Read once (thread-safe statics); both off, two tests of a bool per hit and nothing else.
     static const bool log = std::getenv("VR_SEVER_LOG") != nullptr;
     const bool cut = SeverEnabled();
-    if ((!log && !cut) || res == nullptr || player == nullptr) {
+    if (res == nullptr || player == nullptr) {
         return;
     }
     u8* const target = Read<u8*>(res + ResTarget);
@@ -2114,14 +2204,18 @@ void SeverOnPlayerHit(u8* res, u8* player, float damage) {
     if (!(MeleeHitInfoOf(res, info) || MeleeLeftHitInfoOf(res, info))) {
         return;
     }
+    const bool moon = info.weapon_variation == VR::Moonlight::Variation;
+    const bool awakened = moon && info.form_b && !info.left && info.swing && !info.transform &&
+                          VR::Moonlight::Awakened(NowNs());
+    if (moon ? !awakened : !equipped) return;
     // Any hit of a dismembering weapon, either form: its enemy's model read ahead of its kill
     // (once per enemy type: the cut then never waits for its files).
-    if (VR::Sever::CanWake(info.weapon_variation)) {
+    if (cut && VR::Sever::CanWake(info.weapon_variation)) {
         SeverPrefetch(target);
     }
     // The eligible right-hand swing, or the transformed Beast Claw's own left claw.
-    if (!VR::Sever::CanSever(info.weapon_variation, info.form_b, info.chikage_draw) ||
-        (info.left && info.weapon_variation != VR::Sever::BeastClawVariation)) {
+    if (!VR::Sever::CanSever(info.weapon_variation, info.form_b, info.chikage_draw, awakened) ||
+        (info.left && !VR::BeastClaw::IsVariation(info.weapon_variation))) {
         return;
     }
     R::BlowIn b{};
@@ -2151,9 +2245,11 @@ void SeverOnPlayerHit(u8* res, u8* player, float damage) {
     h.form_b = info.form_b;
     h.charged = info.charged;
     h.chikage_draw = info.chikage_draw;
+    h.awakened = awakened;
+    if (awakened && h.kill) VR::Moonlight::last_kill.store(NowNs(), std::memory_order_relaxed);
     h.two_handed = info.two_handed;
     // Only a kill matters (and, logged, a heavy too).
-    if (!h.kill && !(log && h.heavy)) {
+    if ((!cut && !log) || (!h.kill && !(log && h.heavy))) {
         return;
     }
     // Ordinary nonlethal hits need no random draw (or shared atomic update).
@@ -2214,7 +2310,8 @@ void SeverOnPlayerHit(u8* res, u8* player, float damage) {
              "{:.1f}{}): {}{}; contact ({:.2f}, {:.2f}, {:.2f}), tip {:.1f} m/s (peak {:.1f}), "
              "arc {:.0f} deg: chance {:.0f}%, rolled {:.0f}{}",
              Read<s32>(target + OffsetChrId), Read<s32>(target + OffsetNpcParam),
-             info.weapon_variation == VR::Sever::BurialBladeVariation ? "Burial Blade"
+             moon ? "Holy Moonlight Sword"
+             : info.weapon_variation == VR::Sever::BurialBladeVariation ? "Burial Blade"
              : info.weapon_variation == VR::Sever::ChikageVariation   ? "Chikage's quick draw"
              : info.weapon_variation == VR::Sever::HunterAxeVariation
                  ? (info.two_handed ? "Hunter Axe (two hands)" : "Hunter Axe")
@@ -2259,6 +2356,7 @@ void InstallRagdoll(VAddr base, u64 size) {
     }
     auto* const module = reinterpret_cast<u8*>(base);
     g_base = module;
+    g_boss_layout = BossTarget::Verified(module, size);
     g_log = std::getenv("VR_RAGDOLL_LOG") != nullptr;
     const char* const oneshot = std::getenv("VR_RAGDOLL_ONESHOT");
     g_oneshot = oneshot != nullptr;

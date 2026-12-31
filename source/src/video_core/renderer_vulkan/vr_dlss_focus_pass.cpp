@@ -4,15 +4,19 @@
 #include "video_core/native_stereo/push_state_memo.h"
 #include "video_core/renderer_vulkan/vr_dlss_focus_pass.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "common/logging/log.h"
+#include "core/vr/coop_moon.h"
 #include "core/vr/s1_dynamic_resolution.h"
 #include "video_core/host_shaders/vr_dlss_focus_comp.h"
 #include "video_core/host_shaders/vr_dlss_focus_crop_comp.h"
+#include "video_core/host_shaders/vr_temporal_motion_comp.h"
 #include "video_core/renderer_vulkan/vk_gpu_pass_profiler.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
@@ -41,6 +45,11 @@ struct FocusPush {
 static_assert(sizeof(CropPush) == 16 && sizeof(FocusPush) == 112);
 
 constexpr u32 Group = 8; // both shaders' local size
+// Pixels past a view smaller than its images that repeat its edge (vr_dlss_focus_crop.comp): FSR 4's
+// exposure pass reads whole tiles of 64.
+constexpr u32 EdgeRepeat = 64;
+// PrepareWhole's wait after too little memory, in frames: about ten seconds.
+constexpr u64 WholeRetryFrames = 900;
 constexpr vk::ImageSubresourceRange ColorRange{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
 // The blend band inside DLSS's rectangle, in eye pixels (VR_DLSS_FOCUS_BAND for tests).
 constexpr float DefaultBand = 48.0f;
@@ -108,6 +117,11 @@ bool EightBit(VkFormat format) {
     return format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_B8G8R8A8_UNORM;
 }
 
+// Keep preallocation and the eventual crop identical across scale changes.
+VkFormat CropColor(const BbDlssEvaluate& eye, bool fsr) {
+    return fsr ? VK_FORMAT_R16G16B16A16_SFLOAT : eye.color.format;
+}
+
 } // namespace
 
 VrDlssFocusPass::VrDlssFocusPass(const Instance& instance_, Scheduler& scheduler_)
@@ -120,7 +134,17 @@ VrDlssFocusPass::~VrDlssFocusPass() {
                               ks = std::move(compose_set_layout), cl = std::move(crop_layout),
                               kl = std::move(compose_layout), c8 = std::move(crop_rgba8),
                               c16 = std::move(crop_rgba16f), k8 = std::move(compose_rgba8),
-                              k16 = std::move(compose_rgba16f)]() mutable {
+                              k16 = std::move(compose_rgba16f), fl = std::move(fused_layout),
+                              f8 = std::move(fused_rgba8), f16 = std::move(fused_rgba16f),
+                              ss = std::move(scene_set_layout), sl = std::move(scene_layout),
+                              s8 = std::move(scene_rgba8), s16 = std::move(scene_rgba16f)]() mutable {
+        s8.reset();
+        s16.reset();
+        sl.reset();
+        ss.reset();
+        f8.reset();
+        f16.reset();
+        fl.reset();
         c8.reset();
         c16.reset();
         k8.reset();
@@ -155,6 +179,27 @@ void VrDlssFocusPass::Fail() {
     failed = true;
     Release(); // focus is off for the session: its images (about 100 MB) go
 }
+
+namespace {
+bool MakePipeline(vk::Device device, std::string_view code, vk::PipelineLayout layout,
+                  std::vector<std::string> defines, const char* name, vk::UniquePipeline& out) {
+    const vk::ShaderModule module =
+        TryCompile(code, vk::ShaderStageFlagBits::eCompute, device, std::move(defines));
+    if (!module)
+        return false;
+    auto [result, p] = device.createComputePipelineUnique(
+        {}, vk::ComputePipelineCreateInfo{
+                .stage{.stage = vk::ShaderStageFlagBits::eCompute, .module = module,
+                       .pName = "main"},
+                .layout = layout});
+    device.destroyShaderModule(module);
+    if (result != vk::Result::eSuccess)
+        return false;
+    out = std::move(p);
+    SetObjectName(device, *out, std::string_view{name});
+    return true;
+}
+} // namespace
 
 bool VrDlssFocusPass::Init() {
     tried = true;
@@ -220,34 +265,45 @@ bool VrDlssFocusPass::Init() {
     if (!pipeline_layout(*crop_set_layout, sizeof(CropPush), crop_layout) ||
         !pipeline_layout(*compose_set_layout, sizeof(FocusPush), compose_layout))
         return fail("pipeline layouts");
-    const auto make = [&](std::string_view code, vk::PipelineLayout layout,
-                          std::vector<std::string> defines, const char* name,
-                          vk::UniquePipeline& out) {
-        const vk::ShaderModule module =
-            Compile(code, vk::ShaderStageFlagBits::eCompute, device, std::move(defines));
-        if (!module)
-            return false;
-        auto [result, p] = device.createComputePipelineUnique(
-            {}, vk::ComputePipelineCreateInfo{
-                    .stage{.stage = vk::ShaderStageFlagBits::eCompute, .module = module,
-                           .pName = "main"},
-                    .layout = layout});
-        device.destroyShaderModule(module);
-        if (result != vk::Result::eSuccess)
-            return false;
-        out = std::move(p);
-        SetObjectName(device, *out, std::string_view{name});
-        return true;
-    };
-    if (!make(HostShaders::VR_DLSS_FOCUS_CROP_COMP, *crop_layout, {"CROP_RGBA8"},
-              "vr_dlss_focus_crop.comp (rgba8)", crop_rgba8) ||
-        !make(HostShaders::VR_DLSS_FOCUS_CROP_COMP, *crop_layout, {},
-              "vr_dlss_focus_crop.comp (rgba16f)", crop_rgba16f) ||
-        !make(HostShaders::VR_DLSS_FOCUS_COMP, *compose_layout, {"FOCUS_RGBA8"},
-              "vr_dlss_focus.comp (rgba8)", compose_rgba8) ||
-        !make(HostShaders::VR_DLSS_FOCUS_COMP, *compose_layout, {},
-              "vr_dlss_focus.comp (rgba16f)", compose_rgba16f))
-        return fail("pipelines");
+    if (!MakePipeline(device, HostShaders::VR_DLSS_FOCUS_CROP_COMP, *crop_layout, {"CROP_RGBA8"},
+                      "vr_dlss_focus_crop.comp (rgba8)", crop_rgba8) ||
+        !MakePipeline(device, HostShaders::VR_DLSS_FOCUS_CROP_COMP, *crop_layout, {},
+                      "vr_dlss_focus_crop.comp (rgba16f)", crop_rgba16f))
+        return fail("cut-out pipelines");
+    // Optional A/B test. The original layout and pipelines remain usable on failure.
+    const char* fuse = std::getenv("VR_S1_FUSE_MOTION");
+    if (fuse && std::string_view{fuse} == "1" &&
+        !pipeline_layout(*crop_set_layout, sizeof(VrMotionCamera::Constants), fused_layout))
+        LOG_WARNING(Render_Vulkan, "VR DRS: fused motion layout unavailable, using separate passes");
+    // The composition straight into the scene (InitCompose makes its pipelines). Optional.
+    if (!set_layout({T::eCombinedImageSampler, T::eStorageImage, T::eSampledImage,
+                     T::eCombinedImageSampler, T::eSampledImage, T::eStorageImage},
+                    scene_set_layout) ||
+        !pipeline_layout(*scene_set_layout, sizeof(FocusPush), scene_layout))
+        scene_layout.reset();
+    return true;
+}
+
+bool VrDlssFocusPass::InitCompose() {
+    compose_tried = true;
+    if (!MakePipeline(device, HostShaders::VR_DLSS_FOCUS_COMP, *compose_layout, {"FOCUS_RGBA8"},
+                      "vr_dlss_focus.comp (rgba8)", compose_rgba8) ||
+        !MakePipeline(device, HostShaders::VR_DLSS_FOCUS_COMP, *compose_layout, {},
+                      "vr_dlss_focus.comp (rgba16f)", compose_rgba16f)) {
+        LOG_ERROR(Render_Vulkan, "VR DLSS focus: pipelines failed; DLSS goes back to the whole eyes");
+        failed = true;
+        return false;
+    }
+    if (!scene_layout ||
+        !MakePipeline(device, HostShaders::VR_DLSS_FOCUS_COMP, *scene_layout,
+                      {"FOCUS_OUTPUT", "FOCUS_RGBA8"}, "vr_dlss_focus.comp (scene, rgba8)",
+                      scene_rgba8) ||
+        !MakePipeline(device, HostShaders::VR_DLSS_FOCUS_COMP, *scene_layout, {"FOCUS_OUTPUT"},
+                      "vr_dlss_focus.comp (scene, rgba16f)", scene_rgba16f)) {
+        LOG_WARNING(Render_Vulkan, "VR DLSS focus: the eyes are copied into the scene after it");
+        scene_rgba8.reset();
+        scene_rgba16f.reset();
+    }
     LOG_INFO(Render_Vulkan,
              "VR DLSS focus: ready (band {} eye px, jitter sign {}, TAA {:.2f}, soft {:.2f}, "
              "floor {:.1f})",
@@ -301,6 +357,42 @@ bool VrDlssFocusPass::Ensure(Target& t, vk::Format format, u32 width, u32 height
     return true;
 }
 
+bool VrDlssFocusPass::EnsureInputs(u32 eye, VkFormat color, u32 width, u32 height) {
+    auto& t = targets[eye];
+    const char* names[2][3] = {
+        {"vr_dlss_focus L colour", "vr_dlss_focus L depth", "vr_dlss_focus L motion"},
+        {"vr_dlss_focus R colour", "vr_dlss_focus R depth", "vr_dlss_focus R motion"}};
+    return Ensure(t.color,
+                  EightBit(color) ? vk::Format::eR8G8B8A8Unorm : vk::Format::eR16G16B16A16Sfloat,
+                  width, height, names[eye][0]) &&
+           Ensure(t.depth, vk::Format::eR32Sfloat, width, height, names[eye][1]) &&
+           Ensure(t.motion, vk::Format::eR16G16Sfloat, width, height, names[eye][2]);
+}
+
+bool VrDlssFocusPass::PrepareWhole(const std::array<BbDlssEvaluate, 2>& eyes, u32 width, u32 height,
+                                   u64 frame, bool fsr) {
+    if (failed || frame < whole_retry || (!tried && !Init()))
+        return false;
+    if (fused_layout && !fused_tried) {
+        fused_tried = true;
+        if (!MakePipeline(device, HostShaders::VR_TEMPORAL_MOTION_COMP, *fused_layout,
+                          {"CROP_MOTION", "CROP_RGBA8"}, "VR DRS motion + crop (rgba8)", fused_rgba8) ||
+            !MakePipeline(device, HostShaders::VR_TEMPORAL_MOTION_COMP, *fused_layout,
+                          {"CROP_MOTION"}, "VR DRS motion + crop (rgba16f)", fused_rgba16f)) {
+            fused_rgba8.reset();
+            LOG_WARNING(Render_Vulkan, "VR DRS: fused motion unavailable, using separate passes");
+        }
+    }
+    if (EnsureInputs(0, CropColor(eyes[0], fsr), width, height) &&
+        EnsureInputs(1, CropColor(eyes[1], fsr), width, height))
+        return true;
+    LOG_WARNING(Render_Vulkan, "VR dynamic resolution: no memory for the smaller eyes now; full "
+                               "resolution, trying again later");
+    Release();
+    whole_retry = frame + WholeRetryFrames;
+    return false;
+}
+
 BbDlssImage VrDlssFocusPass::Image(const Target& t) {
     return BbDlssImage{static_cast<vk::Image>(t.image),
                        *t.view,
@@ -310,10 +402,26 @@ BbDlssImage VrDlssFocusPass::Image(const Target& t) {
                        t.height};
 }
 
+bool VrDlssFocusPass::CanFuseMotion(const std::array<DlssFocus::DrsWindow, 2>& windows,
+                                    u32 width, u32 height) const {
+    if (!fused_rgba8 || !fused_rgba16f || failed)
+        return false;
+    // The shader derives the extent from symmetric insets. Never infer one
+    // eye's crop from the other or accept an off-centre subrectangle.
+    for (const auto& w : windows) {
+        if (!w.x.CenteredIn(width) || !w.y.CenteredIn(height))
+            return false;
+    }
+    return true;
+}
+
 bool VrDlssFocusPass::Crop(std::array<BbDlssEvaluate, 2>& eyes,
                            const std::array<DlssFocus::Rect, 2>& rects,
-                           const std::array<DlssFocus::DrsWindow, 2>& windows) {
-    if (failed || (!tried && !Init()))
+                           const std::array<DlssFocus::DrsWindow, 2>& windows, bool whole, bool fsr,
+                           const std::array<VrCameraMotion::Eye, 2>* motion) {
+    if (motion && (!whole || !fused_rgba8 || !fused_rgba16f))
+        return false;
+    if (failed || (!tried && !Init()) || (!whole && !compose_tried && !InitCompose()))
         return false;
     const auto refuse = [&](u32 eye, std::string_view why) {
         LOG_ERROR(Render_Vulkan, "VR DLSS focus: eye {} cannot be cut out ({})", eye, why);
@@ -323,10 +431,13 @@ bool VrDlssFocusPass::Crop(std::array<BbDlssEvaluate, 2>& eyes,
     for (u32 eye = 0; eye < 2; ++eye) {
         const auto& e = eyes[eye];
         const auto& r = rects[eye];
-        // The cut-out's source: the rectangle, or its part of the narrower view (its size).
-        const u64 x1 = u64(windows[eye].x.src) + r.in_w, y1 = u64(windows[eye].y.src) + r.in_h;
+        // The cut-out's source: the rectangle, or its part of the narrower view.
+        const auto& w = windows[eye];
+        const u64 x1 = u64(w.x.First()) + w.x.count, y1 = u64(w.y.First()) + w.y.count;
         if (!r.On() || !e.color.view || !e.depth.view || !e.motion.view || !e.output.image)
             return refuse(eye, "missing input");
+        if (!w.x.count || !w.y.count || w.x.count > r.in_w || w.y.count > r.in_h)
+            return refuse(eye, "rectangle larger than its images");
         if (x1 > e.color.width || y1 > e.color.height || x1 > e.depth.width ||
             y1 > e.depth.height || x1 > e.motion.width || y1 > e.motion.height ||
             r.out_x + r.out_w > e.output.width || r.out_y + r.out_h > e.output.height)
@@ -334,24 +445,16 @@ bool VrDlssFocusPass::Crop(std::array<BbDlssEvaluate, 2>& eyes,
         if (e.output.format != VK_FORMAT_R8G8B8A8_UNORM &&
             e.output.format != VK_FORMAT_R16G16B16A16_SFLOAT)
             return refuse(eye, "output format");
-        auto& t = targets[eye];
-        const char* names[2][4] = {
-            {"vr_dlss_focus L colour", "vr_dlss_focus L depth", "vr_dlss_focus L motion",
-             "vr_dlss_focus L output"},
-            {"vr_dlss_focus R colour", "vr_dlss_focus R depth", "vr_dlss_focus R motion",
-             "vr_dlss_focus R output"}};
-        if (!Ensure(t.color,
-                    EightBit(e.color.format) ? vk::Format::eR8G8B8A8Unorm
-                                             : vk::Format::eR16G16B16A16Sfloat,
-                    r.in_w, r.in_h, names[eye][0]) ||
-            !Ensure(t.depth, vk::Format::eR32Sfloat, r.in_w, r.in_h, names[eye][1]) ||
-            !Ensure(t.motion, vk::Format::eR16G16Sfloat, r.in_w, r.in_h, names[eye][2]) ||
-            !Ensure(t.output, static_cast<vk::Format>(e.output.format), r.out_w, r.out_h,
-                    names[eye][3]))
+        const char* name = eye ? "vr_dlss_focus R output" : "vr_dlss_focus L output";
+        if (!EnsureInputs(eye, CropColor(e, fsr), r.in_w, r.in_h) ||
+            (!whole && !Ensure(targets[eye].output, static_cast<vk::Format>(e.output.format),
+                               r.out_w, r.out_h, name)))
             return refuse(eye, "images");
     }
-    GpuPassProfiler::MarkAt(scheduler, 0x7E3B'0000'0321ull, GpuPassProfiler::Group::Temporal,
-                            "VR DLSS focus: the rectangles cut out for DLSS");
+    GpuPassProfiler::MarkAt(scheduler, motion ? 0x7E3B'0000'0323ull : 0x7E3B'0000'0321ull,
+                            GpuPassProfiler::Group::Temporal,
+                            motion ? "VR DRS: fused camera/object motion and crop"
+                                   : "VR DLSS focus: the rectangles cut out for DLSS");
     const auto cmd = scheduler.Commands();
     // The inputs' writes (the scene, the motion pass) before these reads, and the last frame's
     // reads of the cut-outs (DLSS) before these writes; new images into GENERAL.
@@ -382,17 +485,24 @@ bool VrDlssFocusPass::Crop(std::array<BbDlssEvaluate, 2>& eyes,
                                             .pMemoryBarriers = &before,
                                             .imageMemoryBarrierCount = n,
                                             .pImageMemoryBarriers = fresh.data()});
+    const auto layout = motion ? *fused_layout : *crop_layout;
     for (u32 eye = 0; eye < 2; ++eye) {
         auto& e = eyes[eye];
         const auto& r = rects[eye];
         auto& t = targets[eye];
-        cmd.bindPipeline(vk::PipelineBindPoint::eCompute,
-                         t.color.format == vk::Format::eR8G8B8A8Unorm ? *crop_rgba8
-                                                                       : *crop_rgba16f);
+        const bool eight = t.color.format == vk::Format::eR8G8B8A8Unorm;
+        const auto pipeline = motion ? (eight ? *fused_rgba8 : *fused_rgba16f)
+                                     : (eight ? *crop_rgba8 : *crop_rgba16f);
+        cmd.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+        vk::ImageView vectors{e.motion.view};
+        if (motion) {
+            const auto& m = (*motion)[eye];
+            vectors = m.object ? m.object : m.depth;
+        }
         const std::array<vk::DescriptorImageInfo, 6> infos{{
             {.imageView = vk::ImageView{e.color.view}, .imageLayout = vk::ImageLayout::eGeneral},
             {.imageView = vk::ImageView{e.depth.view}, .imageLayout = vk::ImageLayout::eGeneral},
-            {.imageView = vk::ImageView{e.motion.view}, .imageLayout = vk::ImageLayout::eGeneral},
+            {.imageView = vectors, .imageLayout = vk::ImageLayout::eGeneral},
             {.imageView = *t.color.view, .imageLayout = vk::ImageLayout::eGeneral},
             {.imageView = *t.depth.view, .imageLayout = vk::ImageLayout::eGeneral},
             {.imageView = *t.motion.view, .imageLayout = vk::ImageLayout::eGeneral},
@@ -404,12 +514,23 @@ bool VrDlssFocusPass::Crop(std::array<BbDlssEvaluate, 2>& eyes,
                          .descriptorType = i < 3 ? vk::DescriptorType::eSampledImage
                                                  : vk::DescriptorType::eStorageImage,
                          .pImageInfo = &infos[i]};
-        const CropPush push{
-            {s32(windows[eye].x.src), s32(windows[eye].y.src), s32(r.in_w), s32(r.in_h)}};
-        cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *crop_layout, 0, writes);
+        const auto& w = windows[eye];
+        cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes);
         ScratchPush::Invalidate();
-        cmd.pushConstants(*crop_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
-        cmd.dispatch((r.in_w + Group - 1) / Group, (r.in_h + Group - 1) / Group, 1);
+        if (motion) {
+            // Reprojection uses only the previous XY scales. Pack the source
+            // origin in the unused ZW so the block still fits in 128 bytes.
+            auto push = (*motion)[eye].camera;
+            push.previous_projection[2] = float(w.x.First());
+            push.previous_projection[3] = float(w.y.First());
+            cmd.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
+        } else {
+            const CropPush push{
+                {s32(w.x.First()), s32(w.y.First()), s32(w.x.count), s32(w.y.count)}};
+            cmd.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
+        }
+        cmd.dispatch((std::min(w.x.count + EdgeRepeat, r.in_w) + Group - 1) / Group,
+                     (std::min(w.y.count + EdgeRepeat, r.in_h) + Group - 1) / Group, 1);
     }
     // The cut-outs before DLSS reads them (from any stage: compute or its own).
     const vk::MemoryBarrier2 cut{
@@ -424,19 +545,27 @@ bool VrDlssFocusPass::Crop(std::array<BbDlssEvaluate, 2>& eyes,
         e.color = Image(t.color);
         e.depth = Image(t.depth);
         e.motion = Image(t.motion);
-        e.output = Image(t.output);
+        if (!whole)
+            e.output = Image(t.output);
     }
     return true;
 }
 
 bool VrDlssFocusPass::Compose(const std::array<Eye, 2>& eyes, u32 render_w, u32 render_h,
                               std::array<float, 2> jitter, bool reset, u64 frame,
-                              std::array<BbDlssImage, 2>& written, u32 drop) {
-    if (failed || !tried || !render_w || !render_h || drop > 30)
+                              std::array<BbDlssImage, 2>& written, u32 drop, SceneTarget* scene) {
+    if (failed || !compose_tried || !render_w || !render_h || drop > 30)
         return false;
+    const bool direct =
+        scene && scene_rgba8 && scene_rgba16f && scene->image && scene->views[0] &&
+        scene->views[1] && std::ranges::all_of(eyes, [&](const Eye& e) {
+            return e.output.width == scene->width && e.output.height == scene->height;
+        });
+    const auto layout = direct ? *scene_layout : *compose_layout;
     const auto pipeline_for = [&](VkFormat format) -> vk::Pipeline {
-        return format == VK_FORMAT_R8G8B8A8_UNORM        ? *compose_rgba8
-               : format == VK_FORMAT_R16G16B16A16_SFLOAT ? *compose_rgba16f
+        return format == VK_FORMAT_R8G8B8A8_UNORM ? (direct ? *scene_rgba8 : *compose_rgba8)
+               : format == VK_FORMAT_R16G16B16A16_SFLOAT
+                   ? (direct ? *scene_rgba16f : *compose_rgba16f)
                                                          : vk::Pipeline{};
     };
     // Under dynamic resolution each eye follows its upscaler's sub-rectangle (its window), which
@@ -465,7 +594,7 @@ bool VrDlssFocusPass::Compose(const std::array<Eye, 2>& eyes, u32 render_w, u32 
     // The TAA's turns: each eye's twin of its output (its size, 8 bits a channel whatever the
     // output's format: the render it enlarges is 8-bit; made again with the output's size, then
     // no history), the one written this frame the one not holding the last composed eye.
-    std::array<vk::ImageMemoryBarrier2, 2> fresh{};
+    std::array<vk::ImageMemoryBarrier2, 3> fresh{};
     u32 n = 0;
     std::array<BbDlssImage, 2> write{}, read{};
     std::array<bool, 2> history{};
@@ -501,8 +630,23 @@ bool VrDlssFocusPass::Compose(const std::array<Eye, 2>& eyes, u32 render_w, u32 
         history[eye] = !reset && frame != 0 && t.latest_frame + 1 == frame &&
                        (twin_next || t.latest == twin.image);
     }
-    GpuPassProfiler::MarkAt(scheduler, 0x7E3B'0000'0320ull, GpuPassProfiler::Group::Temporal,
-                            "VR DLSS focus: the eyes composed (DLSS inside, the render around)");
+    if (direct) {
+        // Every texel is replaced. After the UI and the copies of the frame before.
+        fresh[n++] = {.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                      .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+                      .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                      .dstAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+                      .oldLayout = vk::ImageLayout::eUndefined,
+                      .newLayout = vk::ImageLayout::eGeneral,
+                      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                      .image = scene->image,
+                      .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 2}};
+    }
+    GpuPassProfiler::MarkAt(scheduler, direct ? 0x7E3B'0000'0325ull : 0x7E3B'0000'0320ull,
+                            GpuPassProfiler::Group::Temporal,
+                            direct ? "VR DLSS focus: the eyes composed into the scene"
+                                   : "VR DLSS focus: the eyes composed (DLSS inside, the render around)");
     const auto cmd = scheduler.Commands();
     // DLSS's writes before these reads; the last composed eyes' writes before they are read as
     // history; the images' last readers (the S1 copy) before these writes; new twins into GENERAL.
@@ -520,7 +664,7 @@ bool VrDlssFocusPass::Compose(const std::array<Eye, 2>& eyes, u32 render_w, u32 
     for (u32 eye = 0; eye < 2; ++eye) {
         const auto& e = eyes[eye];
         cmd.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline_for(write[eye].format));
-        const std::array<vk::DescriptorImageInfo, 5> infos{{
+        const std::array<vk::DescriptorImageInfo, 6> infos{{
             {.sampler = *sampler, .imageView = e.render, .imageLayout = vk::ImageLayout::eGeneral},
             {.imageView = vk::ImageView{write[eye].view}, .imageLayout = vk::ImageLayout::eGeneral},
             {.imageView = vk::ImageView{e.dlss.view}, .imageLayout = vk::ImageLayout::eGeneral},
@@ -528,8 +672,10 @@ bool VrDlssFocusPass::Compose(const std::array<Eye, 2>& eyes, u32 render_w, u32 
              .imageView = vk::ImageView{read[eye].view},
              .imageLayout = vk::ImageLayout::eGeneral},
             {.imageView = e.motion, .imageLayout = vk::ImageLayout::eGeneral},
+            {.imageView = direct ? scene->views[eye] : vk::ImageView{},
+             .imageLayout = vk::ImageLayout::eGeneral},
         }};
-        const std::array<vk::WriteDescriptorSet, 5> writes{{
+        const std::array<vk::WriteDescriptorSet, 6> writes{{
             {.dstBinding = 0,
              .descriptorCount = 1,
              .descriptorType = vk::DescriptorType::eCombinedImageSampler,
@@ -550,6 +696,10 @@ bool VrDlssFocusPass::Compose(const std::array<Eye, 2>& eyes, u32 render_w, u32 
              .descriptorCount = 1,
              .descriptorType = vk::DescriptorType::eSampledImage,
              .pImageInfo = &infos[4]},
+            {.dstBinding = 5,
+             .descriptorCount = 1,
+             .descriptorType = vk::DescriptorType::eStorageImage,
+             .pImageInfo = &infos[5]},
         }};
         FocusPush push{};
         // A side on the eye's own edge has no seam to hide: far outside, so no band there.
@@ -590,7 +740,11 @@ bool VrDlssFocusPass::Compose(const std::array<Eye, 2>& eyes, u32 render_w, u32 
         }
         push.inv[0] = 1.0f / float(render_w);
         push.inv[1] = 1.0f / float(render_h);
-        push.inv[2] = Band();
+        // (While the Moonlight Sword's burst flashes, a seventh of the rectangle: the wider band is
+        // paid for that second alone.)
+        const float wide = std::max(.15f * float(std::min(e.rect.out_w, e.rect.out_h)) - Band(), 0.0f);
+        push.inv[2] = Band() + wide * VR::Moonlight::SeamOfAll(
+                                          std::chrono::steady_clock::now().time_since_epoch().count());
         push.inv[3] = history[eye] ? TaaWeight() : 1.0f;
         push.size[0] = s32(e.output.width);
         push.size[1] = s32(e.output.height);
@@ -604,9 +758,10 @@ bool VrDlssFocusPass::Compose(const std::array<Eye, 2>& eyes, u32 render_w, u32 
         push.origin[1] = s32(e.rect.out_y);
         push.origin[2] = s32(e.rect.out_w);
         push.origin[3] = s32(e.rect.out_h);
-        cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *compose_layout, 0, writes);
+        cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0,
+                                 {direct ? 6u : 5u, writes.data()});
         ScratchPush::Invalidate();
-        cmd.pushConstants(*compose_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push),
+        cmd.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push),
                           &push);
         cmd.dispatch((e.output.width + Group - 1) / Group, (e.output.height + Group - 1) / Group,
                      1);
@@ -622,6 +777,8 @@ bool VrDlssFocusPass::Compose(const std::array<Eye, 2>& eyes, u32 render_w, u32 
         .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
         .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite};
     cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &composed});
+    if (direct)
+        scene->written = true;
     return true;
 }
 

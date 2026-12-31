@@ -44,6 +44,13 @@ struct BladeSample {
     // The lever point (BladeLeverM).
     Vec3 lever{}, lever_velocity{}, lever_relative_velocity{};
     float lever_speed{};
+
+    // Both points translate together in a shove. Their velocity difference measures
+    // how fast the shaft is turning, independent of the grip position or head motion.
+    bool SteadyForShove() const {
+        constexpr float max_difference = 4.0f * (BladeTipM - BladeLeverM); // 4 rad/s
+        return valid && Body::LengthSq(velocity - lever_velocity) <= max_difference * max_difference;
+    }
 };
 
 // Differentiate the same final XR pose published to the body, at predicted display time.

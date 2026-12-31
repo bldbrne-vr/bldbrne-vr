@@ -494,7 +494,7 @@ void WriteQuickDefaults(std::ostream& out) {
         << "# the grip in the air opens the fan once squeezed this long (ms; 0 = at the squeeze; "
            "Y and X at once)\n"
         << "quick_grip_open_ms=" << d.grip_open_ms << "\n"
-        << "# the hunter tools stay in the hand after their use; 0 = they go away\n"
+        << "# keep hunter tools in hand after use, except the crushed Old Hunter Bone; 0 = put them away\n"
         << "quick_tool_keep=" << (d.tool_keep ? 1 : 0) << "\n"
         << "# the hunter tools' acts with the trigger: the Madaras Whistle at your mouth, the Old "
            "Hunter Bone crushed\n# (the grip hard; with the grip holding, the trigger hard), A "

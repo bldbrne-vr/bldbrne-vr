@@ -47,6 +47,11 @@ struct Status {
     std::int32_t blood_bullets{-1}; // Blood Bullets (goods 901), -1 when unread
     std::int32_t bullet_cap{20};   // the quicksilver tube's full scale
     bool ok{false};                // required readings for the active HUD mode succeeded
+    std::int32_t vials{-1};        // optional, from this player's same update
+    std::int32_t glove{-1};        // the arm and body armour worn (EquipParamProtector, -1 none)
+    std::int32_t coat{-1};
+    bool male{true};
+    std::uint8_t insight{0}; // 0 if unavailable, never used to decide HUD validity
 
     [[nodiscard]] constexpr bool HasBulletCounts() const {
         return qs_bullets >= 0 && blood_bullets >= 0;
@@ -181,6 +186,19 @@ constexpr Srgb ToneColor(Tone t) {
     return ColorBone;
 }
 
+constexpr Srgb WatchToneColor(Tone tone, bool bullets) {
+    switch (tone) {
+    case Tone::Bone:
+        return bullets ? Srgb{0xd5, 0xe6, 0xf4} : Srgb{0xf6, 0xe5, 0xc4};
+    case Tone::DarkRed:
+        return Srgb{0xff, 0x58, 0x50};
+    case Tone::Amber:
+        return Srgb{0xff, 0xbb, 0x60};
+    default:
+        return ToneColor(tone);
+    }
+}
+
 // ---- Change edges ---------------------------------------------------------------------------------
 enum ChangeBits : std::uint32_t {
     ChangeHit = 1u << 0,          // HP went down
@@ -277,6 +295,18 @@ inline float BeatEnvelope(float t, const BeatShape& shape = {}) {
         return std::exp(-(x - 0.025f) / 0.07f);
     };
     return std::max(bump(t), 0.7f * bump(t - shape.dub_at_s));
+}
+
+// The watch starts flashing at a quarter of actual HP, even if the controller
+// starts beating sooner. Respect a lower configured heartbeat threshold.
+constexpr bool ShowWatchBeat(const Status& s, float low) {
+    return s.hp > 0 && s.hp <= s.max_hp / 4 && s.hp < s.max_hp * low;
+}
+
+// Let the existing heartbeat catch the engraved face at critical health.
+// Fade in over the last 15% of HP. The glass, counters and haptics are independent.
+constexpr float WatchFacePulse(float hp, float pulse) {
+    return std::max(0.15f - hp, 0.0f) * 0.50f * pulse;
 }
 
 struct Heartbeat {
@@ -833,6 +863,10 @@ struct GlanceConfig {
     float hide_facing{0.20f};
     float hide_hold_s{0.25f};
 };
+
+// Watches are worn farther down the arm than the floating gauge.
+inline constexpr GlanceConfig WatchGlance{
+    .show_m = 0.75f, .show_hold_s = 0.08f, .hide_m = 0.85f, .hide_hold_s = 0.35f};
 
 struct GlanceState {
     bool on{false};

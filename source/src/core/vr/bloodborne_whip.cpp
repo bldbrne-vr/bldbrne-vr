@@ -123,6 +123,7 @@ constexpr s32 WhipPartSlot = 13;
 // is part 0 (B_Rarm_Bone_Chain_1-9 on the right hand).
 constexpr s32 KosVariation = 101;
 constexpr s32 KosFormAPartSlot = 11;
+constexpr s32 ArmClubPartSlot = 11; // the Amygdalan Arm in form A: the same four joints as its whip
 constexpr u64 WeaponPartVtableRva = 0x539D100;
 constexpr u32 OffsetPartMode = 0x138;
 constexpr u32 OffsetPartDummy = 0x13C;
@@ -219,6 +220,7 @@ struct Rig {
     std::array<s16, W::MaxPoints> chain{};
     bool drive{false}; // the pose tick wants the chain driven
     bool arm_release{false}; // form A, with every other Arm drive safety gate still satisfied
+    bool arm_club{false};    // the club's own part: only the reaches, never the whip's physics
     W::Frame grip{};
     s64 grip_ns{0}; // current body pose; zero means use the legacy attachment fallback
     B::Vec3 carry_position{};
@@ -266,6 +268,7 @@ struct ArmOut {
     bool casting{};
     unsigned stroke{};
     bool refused{};
+    bool automatic{};
 };
 SeqLock<ArmOut> g_arm_out;
 std::atomic<u64> g_hook_calls{0};
@@ -1668,6 +1671,20 @@ bool CoopKosHook(u8* node) {
     return false;
 }
 
+// Co-op: the other players pose their copy of the Arm with these (its three joints in `slot`).
+void PublishArmBones(s64 now, s32 variation, s32 slot, const std::array<B::QsTransform, 4>& pose) {
+    CoopOwnBones own{};
+    own.ns = now;
+    own.variation = variation;
+    own.first = 1;
+    own.n = 3;
+    own.part = slot - 11;
+    own.b[0] = pose[1];
+    own.b[1] = pose[2];
+    own.b[2] = pose[3];
+    g_coop_own_bones.Store(own);
+}
+
 void PS4_SYSV_ABI WhipHook(u8* node) {
     MeleeBowPartPose(node); // native bowstring shares this signature-checked pose tail
     g_hook_calls.fetch_add(1, std::memory_order_relaxed);
@@ -1725,12 +1742,14 @@ void PS4_SYSV_ABI WhipHook(u8* node) {
     static std::array<B::QsTransform, 3> arm_bones{}; // the lash stretches links 2 and 3 too
     static bool arm_cached = false, arm_hunter = false;
     static bool arm_was_pinned = false;
+    static ArmHunger::FoldBack arm_fold; // both forms: one is in the hand at a time
     static B::Vec3 arm_position{};
     static float arm_yaw{};
     static u8* arm_chr = nullptr;
     if (r.variation == 2500) {
         if (arm_node != node || arm_chr != r.chr) {
             arm.Clear(); // a new part or hunter: its neutral pose again
+            arm_fold = {};
             pressed_before = true;
             suppress_press = false;
             wag_start = 0;
@@ -1740,6 +1759,36 @@ void PS4_SYSV_ABI WhipHook(u8* node) {
             arm_cached = arm_hunter = false;
         }
         const bool closing = playing == AmygdalanArm::ClosingClip;
+        // Form A is its own part in its native idle clip. Only borrow its checked three
+        // links during a reach. Never advance form B physics or arm the hook here.
+        if (r.arm_release && idle && pose_grip && count == 4) {
+            namespace A = ArmHunger;
+            if (arm_stamp) {
+                arm.Pause();
+                arm_stamp = 0;
+                arm_cached = arm_hunter = false;
+                g_arm_out.Store({});
+            }
+            const auto player = reinterpret_cast<u64>(r.chr);
+            A::folded_rig.Store({r.grip_ns, player, grip.t});
+            A::ReachPose reach{};
+            AmygdalanArm::Pose folded{};
+            std::copy_n(loc.begin(), 4, folded.begin());
+            bool reaching = false;
+            if (A::pose.Load(reach) && reach.folded && reach.start && reach.player == player) {
+                const auto sample = W::LatestSwingInput(now, AmygdalanHook::MaxAgeNs);
+                const auto elapsed = now - reach.start;
+                reaching = sample.folded_arm_open && sample.arm_speed < A::ReachSpeed &&
+                           A::Animate(folded, W::ApplyInverse(grip, reach.point), elapsed, reach.curious);
+                if (reaching && !reach.curious && elapsed >= A::Strike && elapsed <= A::Return)
+                    A::contact.Store({reach.start, now, W::Apply(grip, AmygdalanArm::TipOf(folded))});
+            }
+            if (!arm_fold.Step(folded, reaching, now)) return;
+            for (int i = 1; i <= 3; ++i) B::ToHavok(folded[i], local[i]);
+            PublishArmBones(now, r.variation, ArmClubPartSlot, folded);
+            return;
+        }
+        if (r.arm_club) return;
         if ((!r.drive && !(r.arm_release && closing)) || !pose_grip || count != 4) {
             // A gap: the chain starts again after it, the neutral pose kept (Motion::Pause).
             if (arm_stamp != 0) {
@@ -1882,13 +1931,14 @@ void PS4_SYSV_ABI WhipHook(u8* node) {
             }
             namespace A = ArmHunger;
             if (idle && !closing && !arm.Out() && !recoil_frame && !wag_start &&
-                intent.arm_trigger == W::ArmTrigger::Open && intent.arm_speed < A::RestSpeed) {
+                intent.arm_trigger == W::ArmTrigger::Open && intent.arm_speed < A::ReachSpeed) {
                 A::ReachPose reach{};
                 A::Guard guard{};
-                const bool quick = A::reflex.Load(reach) && reach.start && now >= reach.start &&
+                const bool quick = intent.arm_speed < A::RestSpeed && A::reflex.Load(reach) &&
+                                   reach.start && now >= reach.start &&
                                    now - reach.start < A::ReflexEnd && A::guard.Load(guard) &&
                                    guard.player == reach.player && guard.since <= reach.start;
-                if ((quick || A::pose.Load(reach)) && reach.start &&
+                if ((quick || A::pose.Load(reach)) && reach.start && !reach.folded &&
                     reach.player == reinterpret_cast<u64>(r.chr)) {
                     automatic = A::Animate(out, W::ApplyInverse(grip, reach.point),
                                            now - reach.start, reach.curious, quick);
@@ -1900,19 +1950,11 @@ void PS4_SYSV_ABI WhipHook(u8* node) {
                         {reach.start, now, W::Apply(grip, AmygdalanArm::TipOf(out))});
                 }
             }
+            // A throw or a caught enemy takes the tentacle at once; else a broken reach folds in.
+            if (arm.Out() || on_enemy) arm_fold = {};
+            else automatic = arm_fold.Step(out, automatic, now);
             arm_bones = {out[1], out[2], out[3]};
-            {
-                CoopOwnBones own{}; // co-op: the other players pose their copy of the Arm with these
-                own.ns = now;
-                own.variation = r.variation;
-                own.first = 1;
-                own.n = 3;
-                own.part = WhipPartSlot - 11;
-                own.b[0] = out[1];
-                own.b[1] = out[2];
-                own.b[2] = out[3];
-                g_coop_own_bones.Store(own);
-            }
+            PublishArmBones(now, r.variation, WhipPartSlot, out);
             B::ToHavok(out[1], local[1]);
             B::ToHavok(out[2], local[2]);
             B::ToHavok(out[3], local[3]);
@@ -1934,7 +1976,7 @@ void PS4_SYSV_ABI WhipHook(u8* node) {
             g_arm_out.Store({now, arm.Out(), arm_fast_ns, arm.Out() && !on_enemy, grip.t,
                              arm.Sagging() && !on_enemy && !recoil_frame,
                              arm.Casting() && straight_press && !on_enemy && !closing,
-                             arm.Stroke(), suppress_press || cooling});
+                             arm.Stroke(), suppress_press || cooling, automatic});
         }
         g_out.Store(HookOut{}); // never inherit the previous whip's damage-window hold
         return;
@@ -3237,11 +3279,17 @@ void WhipPoseTick(u8* chr, const MeleeBody& body) {
     u8* state = nullptr;
     u8* node = nullptr;
     s32 playing = -1;
+    bool club = false;
     u8* const parts = Read<u8*>(chr + OffsetChrAsm);
     if (!Plausible(parts)) {
         why = "no ChrAsm";
     } else {
         part = Read<u8*>(parts + OffsetAsmParts + 8 * (kos_a ? KosFormAPartSlot : WhipPartSlot));
+        // The whip's part is there only transformed and through the closing clip.
+        if (variation == 2500 && Style(chr) == 1 && !Plausible(part)) {
+            part = Read<u8*>(parts + OffsetAsmParts + 8 * ArmClubPartSlot);
+            club = true;
+        }
         if (!Plausible(part) || Read<u8*>(part) != g_base + WeaponPartVtableRva) {
             why = kos_a ? "no Kos tendril part" : "no form-B part";
         } else {
@@ -3315,7 +3363,8 @@ void WhipPoseTick(u8* chr, const MeleeBody& body) {
     if (t.rig_ok) {
         t.rig.variation = variation;
         t.rig.drive = drive && g_hooked;
-        // Relax only the form-B requirement, and only for the Arm's closing clip
+        t.rig.arm_club = club;
+        // Allow the folded Arm only during its closing or idle clip
         // (checked again in the hook). Body/tracking/physics/attachment stops stay hard.
         t.rig.arm_release = arm && style == 1 && g_physical && g_hooked &&
             body.body && body.driven && Read<s32>(part + OffsetPartMode) == 2 &&
@@ -3540,7 +3589,7 @@ ArmLashState ArmLashNow(s64 now_ns) {
         !B::IsFinite(a.grip)) {
         return {};
     }
-    return {true, a.lashing, a.grip, a.casting, a.stroke, a.refused};
+    return {true, a.lashing, a.grip, a.casting, a.stroke, a.refused, a.automatic};
 }
 
 WhipChainState WhipChainNow(s64 now_ns) {

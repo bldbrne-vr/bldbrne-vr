@@ -66,11 +66,15 @@ void CoopEnemyTether(u32 handle, const CoopTether& tether);
 // the other games' copies. Positions from the enemy's place, the game's metres.
 struct CoopKill {
     bool blade{false}, stake_blast{false}, spear_shot{false}, charged{false}, swing{false};
+    bool extra_impact{false};
     int push{0}; // VR::Ragdoll::PushAttack
     float hit[3]{}, killer[3]{}, blade_vel[3]{};
     float hit_speed{0.0f}, tip_speed{0.0f};
 };
 void CoopEnemyKilled(u32 handle, const CoopKill& kill);
+// The Moonlight Sword's burst threw an enemy back (`dx`, `dz` the way) and staggered it on this game,
+// for the other games' copies.
+void CoopEnemyBurst(u32 handle, float dx, float dz, float metres);
 // Where an enemy stands after its living ragdoll on this game, for the other games' copies.
 void CoopEnemyPlace(u32 handle, float x, float y, float z);
 // The time one of our features runs an enemy at this update (a hold: 0, a visceral's slow motion),

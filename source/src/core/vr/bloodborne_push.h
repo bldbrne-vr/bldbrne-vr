@@ -38,9 +38,8 @@ bool PushChr(const u8* chr, float dir_x, float dir_z, float metres, float second
 // How much of a push `chr` takes for its size (push_policy.h SizeShare: 1 a person or smaller,
 // UnknownShare not known) and its hit capsule's radius (m; 0 not known). Any thread.
 float PushSizeOf(const u8* chr, float& radius);
-// The Beasthunter Saif's haste (core/vr/saif_haste.h): a kill with it, now, starts or extends the
-// hunter's faster walk and run. Game:Main (the damage detour).
-void StartSaifHaste();
+// A matched Saif swing against another character, after final damage scaling.
+void StartSaifHaste(s64 swing_ns, s32 hp, float damage);
 
 // ... one that yields to the game's own knock-back (core/vr/push_policy.h YieldOf): it first looks
 // at what the character does after the hit. It plays no hit reaction: the push as ordered. The

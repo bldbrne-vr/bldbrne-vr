@@ -66,6 +66,17 @@ inline u32 EncodedBytes(std::span<const vk::WriteDescriptorSet> writes, const Ri
     return base + rights.paired * u32{sizeof(u64)} + 8 + rights.cameras_used * u32{sizeof(Camera)};
 }
 
+// Borrowed only for one synchronous bind. Neither the writes nor the pairing
+// may change before Encode copies them into the recorder's own packet.
+struct PreparedWrite {
+    PreparedWrite(std::span<const vk::WriteDescriptorSet> source, const Rights& paired)
+        : writes{source}, rights{paired}, bytes{EncodedBytes(source, paired)} {}
+
+    const std::span<const vk::WriteDescriptorSet> writes;
+    const Rights& rights;
+    const u32 bytes;
+};
+
 /// Writes the encoding (EncodedBytes non-zero) to `dst`.
 inline void Encode(std::byte* dst, std::span<const vk::WriteDescriptorSet> writes,
                    const Rights& rights) {

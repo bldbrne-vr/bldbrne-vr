@@ -45,7 +45,7 @@ struct Forced {
 // (The lamp rest & travel page, lamp_travel, is the player's own in first person: the gamepad
 // drives VR pages, D-pad / left stick, Cross, Circle, L1 / R1; the tester, 2026-11-09. Third
 // person sets it off below.)
-inline constexpr std::array<Forced, 26> GamepadForced{{
+inline constexpr std::array<Forced, 27> GamepadForced{{
     {"controls", "classic"},           // buttons only: no swings, lean dodge, lean / duck i-frames
     {"visceral_pull", "0"},            // a visceral never waits ~20 s for a pull
     {"physical_summon_bell", "0"},     // the sign's press summons, no ring needed
@@ -57,6 +57,7 @@ inline constexpr std::array<Forced, 26> GamepadForced{{
     {"lean_dodge", "0"},
     {"shoulder_switch", "0"},
     {"arm_ik", "0"},                   // the arms are the game's animation
+    {"gun_controller_aligned", "0"},
     {"gun_aim", "0"},                  // the game's own aim
     {"tool_aim", "0"},
     {"hand_rig", "0"},

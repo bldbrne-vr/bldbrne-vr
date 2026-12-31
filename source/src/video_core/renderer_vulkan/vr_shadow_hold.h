@@ -3,6 +3,7 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <optional>
 
 #include "common/types.h"
@@ -38,12 +39,25 @@
 // the air and the fog grid read the atlas too.
 namespace Vulkan::ShadowHold {
 
-// The scene depth can share the atlas's square allocation after padding (2240x2288
-// rounds to 2304x2304). Never hold its clear or skip its draws as shadow cells.
-// Older command streams may omit the extent, leaving only the allocation to test.
+// The directional atlas occupies its entire allocation. The scene can itself be
+// square (Steam Frame, 2976x2976), or be padded to a square, even to an atlas size.
+// Legacy streams sometimes omit the logical extent.
 [[nodiscard]] inline bool IsAtlasSize(u32 pitch, u32 height, const AmdGpu::CbDbExtent& extent) {
-    return pitch >= 2048 && pitch <= 8192 && pitch == height &&
-           (!extent.Valid() || extent.width == extent.height);
+    return (pitch == 2048 || pitch == 4096 || pitch == 8192) && pitch == height &&
+           (!extent.Valid() || (extent.width == pitch && extent.height == height));
+}
+
+[[nodiscard]] inline bool WholeAtlas(u32 side, float x_scale) {
+    return 2.0f * std::abs(x_scale) >= 0.99f * float(side);
+}
+
+// A depth-tested caster fits one quadrant (allow the same 2% slack as CellDraw).
+// The whole-atlas marker has depth testing disabled. Keep that marker even when
+// the game supplies no casters, but never treat a full-size depth pass as one.
+[[nodiscard]] inline bool FitsAtlasViewport(u32 side, float x_scale, float y_scale, bool depth_test) {
+    const float limit = 0.25f * 1.02f * float(side);
+    return (std::abs(x_scale) <= limit && std::abs(y_scale) <= limit) ||
+           (!depth_test && WholeAtlas(side, x_scale));
 }
 
 /// On unless VR_SHADOW_HOLD is 0 or 1 (read once).

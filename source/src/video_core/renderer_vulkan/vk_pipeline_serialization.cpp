@@ -87,9 +87,10 @@ static u32 ShaderBinaryVersionOf(const Shader::RuntimeInfo& runtime_info) {
     // composite, so require the AO bit as well before treating it as a mask writer.
     constexpr u8 lamp_mask = Shader::RuntimeInfo::VrAmbientOcclusionBit |
                              Shader::RuntimeInfo::VrAoLampShadows;
+    const bool lamp_mask_writer =
+        fragment && (runtime_info.vr_ambient_occlusion & lamp_mask) == lamp_mask;
     const bool adaptive_lamp = fragment &&
-        (runtime_info.vr_light_shadows != 0 ||
-         (runtime_info.vr_ambient_occlusion & lamp_mask) == lamp_mask) &&
+        (runtime_info.vr_light_shadows != 0 || lamp_mask_writer) &&
         Shader::Optimization::LightShadow::SceneMaps::Edges();
     // VR_SHADOW_EDGE_PASS=0 (tests): the lamp shaders march their edges themselves, another
     // program with other buffers; kept apart from the edge pass's (the default's word unchanged:
@@ -117,12 +118,13 @@ static u32 ShaderBinaryVersionOf(const Shader::RuntimeInfo& runtime_info) {
                fog_composite, unrolled_ao, moon_shadow,
                fragment && (runtime_info.vr_composite_light & Shader::RuntimeInfo::VrCompositeBounce),
                moon_shadow && runtime_info.native_stereo && runtime_info.native_multiview &&
-                   Shader::Optimization::MoonShadow::SplitEyes()) ^
+                   Shader::Optimization::MoonShadow::SplitEyes(),
+               fragment && (runtime_info.vr_composite_light & Shader::RuntimeInfo::VrParticleAir),
+               lamp_mask_writer) ^
            (eye_spec ? 0x8000'0000u : 0u) ^ (edges_in_shader ? 0x2000'0000u : 0u) ^
            // (The flat screen's mask writers: another march, light_shadow.h FlatMask. Never set
            // with a headset: its words are unchanged.)
-           (adaptive_lamp && Shader::Optimization::LightShadow::SceneMaps::FlatMask() &&
-                    (runtime_info.vr_ambient_occlusion & lamp_mask) == lamp_mask
+           (adaptive_lamp && lamp_mask_writer && Shader::Optimization::LightShadow::SceneMaps::FlatMask()
                 ? 0x1000'0000u
                 : 0u) ^
            // Only map variants with the live detail branch need the new binary.

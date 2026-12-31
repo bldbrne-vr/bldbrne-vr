@@ -33,6 +33,10 @@
 // messages and banners are other clips. A signature mismatch leaves the bars as the game shows
 // them, logged. (The older FrpgMenuDlgFEEnemyGauge element code at 0x1654D80 is never run by
 // v1.09: measured, 0 updates with bars on screen.)
+// The co-op partners' tags (the 7 RemotePCTags: each other hunter's name and health bar over him)
+// are hidden the same way while vr.ini ui_partner_tags is 0 (the launcher's Online tab; read at
+// the start, so with it on, the default, the stub has no code for them at all). The VR build's
+// flat screen (the launcher's flat starts) runs the same stub.
 namespace VR::Bloodborne {
 
 // OnEbootLoaded (VR enabled). Installed whatever ui_enemy_hp_bars is at the start (the VR page

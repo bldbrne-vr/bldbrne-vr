@@ -4,14 +4,14 @@
 
 // VrShadowEdges (vr_shadow_edges.h; shader_recompiler/ir/passes/light_shadow.h SceneMaps::EdgePass):
 // the lamp shadows' edges marched once a frame at the lamp draws' own size, both eyes, before the
-// first lamp draw. A thread takes four pixels of a row (one output word). For each of the frame's
-// edge lamps (up to four, in slot order: a lamp shader's rank among them), where the lamp's four
+// first lamp draw. Each thread writes one word (two or four pixels). For each of the
+// edge lamps (up to five, in slot order: a lamp shader's rank among them), where the lamp's four
 // half-res mask neighbours differ by the edge range or more and the pixel is near enough, a short
 // ray from the pixel toward the lamp on this eye's depth picture says:
 //   1 a hit (something on the picture, thin enough to be the caster, between), 2 clear (every step
 //   on the picture and in front of what it shows; never for a lamp of his shadow), 0 neither.
 // The buffer (words): the host's parameters (ParamWords, below), the header (serial, width,
-// height, words a row), then a byte a pixel, four to a word, the left eye's rows, then the right's.
+// height, words a row), then the left eye's rows followed by the right's.
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(binding = 0) uniform sampler2D depth_left;
@@ -99,13 +99,12 @@ void main() {
     const vec4 f0 = Row(fb, 0u), f1 = Row(fb, 1u), f2 = Row(fb, 2u), f3 = Row(fb, 3u);
     const vec2 na = vec2(P(NdcAt), P(NdcAt + 2u)), nb = vec2(P(NdcAt + 1u), P(NdcAt + 3u));
     const uint steps = clamp(edges[StepsAt], 2u, 64u);
-    const float range = P(RangeAt), far_in = P(FarInAt), far_out = P(FarOutAt);
+    const float range = P(RangeAt), far_out = P(FarOutAt);
     const float contrast = P(ContrastAt);
     const bool noise = edges[NoiseAt] != 0u;
     const float start_m = P(TuneAt), max_m = P(TuneAt + 1u), bias_m = P(TuneAt + 2u);
     const float bias_eye = P(TuneAt + 3u), bias_per = P(TuneAt + 4u);
     const float thick_m = P(TuneAt + 5u), thick_per = P(TuneAt + 6u);
-    const ivec2 last = ivec2(int(width) - 1, int(height) - 1);
     uint word = 0u;
     for (uint p = 0u; p < per; ++p) {
         const uint x = qx * per + p;
@@ -130,36 +129,47 @@ void main() {
         const vec3 pv = p4.xyz / p4.w;
         const float own_w = dot(f3, vec4(pv, 1.0)); // its clip w (the forward projection's)
         const float own = length(pv);
-        const float nearness = clamp((far_out - own) / (far_out - far_in), 0.0, 1.0);
-        if (!(nearness > 0.0)) {
+        // The lamp shader applies the fade. Here only its positive part matters:
+        // EdgeFar guarantees the outer distance exceeds the inner distance.
+        if (!(own < far_out) || isinf(far_out)) {
             continue;
         }
-        // The four half-res mask pixels round this one's centre (the lamp shader's bilinear set).
-        const vec2 g = (vec2(x, y) + 0.5) * 0.5 - 0.5;
-        const ivec2 g0 = ivec2(floor(g));
-        uint first[4];
-        for (uint c = 0u; c < 4u; ++c) {
-            const ivec2 gc = clamp(g0 + ivec2(c & 1u, c >> 1u), ivec2(0), ivec2(int(mw) - 1, int(mh) - 1));
-            first[c] = MaskHeader + ((eye * mh + uint(gc.y)) * mw + uint(gc.x)) * MaskWords;
-        }
+        // The same four clamped half-resolution neighbours as the lamp's bilinear lookup.
+        // floor((x + 0.5) / 2 - 0.5) is floor((x - 1) / 2). Clamp before subtracting at zero.
+        const uint y0 = min((max(y, 1u) - 1u) >> 1u, mh - 1u);
+        const uint y1 = min((y + 1u) >> 1u, mh - 1u);
+        const uint b0 = MaskHeader + (eye * mh + y0) * mw * MaskWords;
+        const uint b1 = MaskHeader + (eye * mh + y1) * mw * MaskWords;
+        const uint x0 = min((max(x, 1u) - 1u) >> 1u, mw - 1u);
+        const uint x1 = min((x + 1u) >> 1u, mw - 1u);
+        const uvec4 first = uvec4(b0, b0, b1, b1) + uvec4(x0, x1, x0, x1) * MaskWords;
         const float seed = noise ? fract(52.9829189 * fract(dot(vec2(x, y) + 0.5, vec2(0.06711056, 0.00583715))))
                                  : 0.5;
         const float bias0 = (bias_m + own * bias_eye) * 1.5;
-        uint code = 0u;
+        // Collect the qualifying spreads first so neighbouring lanes can march different
+        // lamps together. Each lamp uses four bits (five lamps at most). EdgeRange is at
+        // least one, so zero always means there is no ray to trace for this lamp.
+        uint pending = 0u;
         for (uint i = 0u; i < lamps; ++i) {
             const uint la = LampAt + LampWords * i;
             const uint slot = edges[la + 9u];
             const uint wi = slot >> 3u, shift = (slot & 7u) * 4u;
-            float lo = 15.0, hi = 0.0;
-            for (uint c = 0u; c < 4u; ++c) {
-                const float v = float((mask[first[c] + wi] >> shift) & 15u);
-                lo = min(lo, v);
-                hi = max(hi, v);
-            }
-            const float spread = hi - lo;
-            if (spread < range) {
-                continue;
-            }
+            const uvec4 samples = uvec4(mask[first[0] + wi], mask[first[1] + wi],
+                                        mask[first[2] + wi], mask[first[3] + wi]);
+            const uvec4 v = (samples >> shift) & 15u;
+            const uint low = min(min(v.x, v.y), min(v.z, v.w));
+            const uint high = max(max(v.x, v.y), max(v.z, v.w));
+            const uint spread = high - low;
+            pending |= (float(spread) >= range ? spread : 0u) << (4u * i);
+        }
+
+        // Visit lamps in slot order and clear each field before any early exit.
+        uint code = 0u;
+        while (pending != 0u) {
+            const uint i = uint(findLSB(pending)) >> 2u;
+            const uint la = LampAt + LampWords * i;
+            const float spread = float((pending >> (4u * i)) & 15u);
+            pending &= ~(15u << (4u * i));
             const vec3 l = eye == 0u ? vec3(P(la), P(la + 1u), P(la + 2u)) : vec3(P(la + 3u), P(la + 4u), P(la + 5u));
             const vec3 to = l - pv;
             const float d2 = dot(to, to);
@@ -187,7 +197,7 @@ void main() {
                     unsure = true; // left the picture: it cannot say the ray is clear
                     break;
                 }
-                const ivec2 at = clamp(ivec2(qp), ivec2(0), last);
+                const ivec2 at = ivec2(qp); // The bounds above already guarantee a valid texel.
                 const float r2 = eye == 0u ? texelFetch(depth_left, at, 0).r : texelFetch(depth_right, at, 0).r;
                 const vec4 sh = vec4(qn, r2, 1.0);
                 const vec4 s4 = vec4(dot(i0, sh), dot(i1, sh), dot(i2, sh), dot(i3, sh));
@@ -198,13 +208,11 @@ void main() {
                 const float gap = length(q.xyz) - length(s4.xyz / s4.w);
                 const float bias = bias0 + t * bias_per * 1.5;
                 const float thick = thick_m + t * thick_per;
-                if (gap > bias) {
-                    if (gap < thick) {
-                        hit = true;
-                        break;
-                    }
-                    unsure = true; // behind something too thick to be the caster
+                if (gap > bias && gap < thick) {
+                    hit = true;
+                    break;
                 }
+                unsure = unsure || gap > bias; // Behind something too thick to be the caster.
             }
             const uint his = edges[la + 8u];
             const uint verdict = hit ? 1u : (!unsure && his == 0u ? 2u : 0u);

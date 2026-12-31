@@ -255,11 +255,9 @@ void UploadTextureData::Destroy() {
     const InitInfo& v = bd->init_info;
 
     if (v.wait_queue_only) {
-        // The OpenXR runtime has a queue of its own (InitInfo::wait_queue_only): vkDeviceWaitIdle
-        // would need its lock too, which cannot be taken under the graphics queue's (the VR frame
-        // thread holds it while it waits for the graphics queue's: a deadlock). The texture is
-        // used on the graphics queue only (RenderDrawData, the desktop present's command buffers),
-        // whose lock the caller holds: waiting for it alone is enough.
+        // SubmitLocked already owns graphics, the only queue that uses this texture.
+        // A device wait would also need the desktop lock (possibly stalled in present)
+        // and any separate XR lock (the frame thread can hold it while waiting for us).
         CheckVkErr(v.queue.waitIdle());
     } else {
         // vkDeviceWaitIdle needs every queue's lock: the present queue's too (the caller,

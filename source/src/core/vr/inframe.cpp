@@ -87,7 +87,8 @@ void Append(ItemList<Capacity>& out, const List& from, std::uint32_t limit) {
 
 } // Anonymous namespace
 
-void Submit(const List& list) {
+template <std::size_t Capacity>
+static void SubmitList(const ItemList<Capacity>& list) {
     auto& r = R();
     {
         std::scoped_lock lock{r.mutex};
@@ -101,10 +102,20 @@ void Submit(const List& list) {
         if (slot == r.next) {
             r.next = (r.next + 1) % RingSize;
         }
-        r.lists[slot] = list;
+        if constexpr (Capacity == MaxItems) {
+            r.lists[slot] = list;
+        } else {
+            // Only count entries are live. Reuse the normal ring and overwrite
+            // all metadata, even if a sever list previously occupied this slot.
+            r.lists[slot].CopyFrom(list);
+            r.lists[slot].world_view = list.world_view;
+        }
     }
     r.submitted.fetch_add(1, std::memory_order_relaxed);
 }
+
+void Submit(const List& list) { SubmitList(list); }
+void SubmitWatch(const WatchList& list) { SubmitList(list); }
 
 namespace {
 std::mutex g_hand_carry_mutex;

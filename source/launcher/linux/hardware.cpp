@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 BB-VR contributors
 // SPDX-License-Identifier: LicenseRef-GPTL-1.0
 #include "../core.h"
+#include "../benchmark_fsr4.h"
 #include "core/vr/native_views.h"
 #include "core/vr/vulkan_device_uuid.h"
 #include <vulkan/vulkan.h>
@@ -71,27 +72,8 @@ SystemInfo ReadSystem(std::string_view headset_gpu) {
         result.multiview_known = true;
         result.multiview_limited = !mv.multiview || !mv.multiviewGeometryShader || !mv.multiviewTessellationShader;
     }
-    if (p.apiVersion >= VK_API_VERSION_1_3) {
-        uint32_t n{};
-        if (vkEnumerateDeviceExtensionProperties(best, nullptr, &n, nullptr) != VK_SUCCESS) return result;
-        std::vector<VkExtensionProperties> extensions(n);
-        if (vkEnumerateDeviceExtensionProperties(best, nullptr, &n, extensions.data()) != VK_SUCCESS) return result;
-        const bool derivatives = std::any_of(extensions.begin(), extensions.end(), [](const auto& ext) {
-            const std::string_view name(ext.extensionName);
-            return name == "VK_KHR_compute_shader_derivatives" || name == "VK_NV_compute_shader_derivatives";
-        });
-        if (derivatives) {
-            VkPhysicalDeviceComputeShaderDerivativesFeaturesNV deriv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_NV};
-            VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,&deriv};
-            VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,&f13};
-            VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,&f12};
-            VkPhysicalDeviceFeatures2 f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,&f11};
-            vkGetPhysicalDeviceFeatures2(best,&f);
-            result.fsr4_supported = deriv.computeDerivativeGroupLinear && f.features.shaderInt16 &&
-                f.features.shaderStorageImageExtendedFormats && f11.storageBuffer16BitAccess &&
-                f12.storageBuffer8BitAccess && f12.shaderInt8 && f12.shaderFloat16 && f13.shaderIntegerDotProduct;
-        }
-    }
+    result.fsr4_supported = Benchmark::Fsr4Features(best, p.apiVersion,
+        vkEnumerateDeviceExtensionProperties, vkGetPhysicalDeviceFeatures2).value_or(false);
     return result;
 }
 } // namespace Launcher

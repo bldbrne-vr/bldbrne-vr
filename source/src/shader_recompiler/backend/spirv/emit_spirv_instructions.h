@@ -81,7 +81,7 @@ Id EmitVrAirCompute(EmitContext& ctx);
 Id EmitVrAirApply(EmitContext& ctx, u32 scene_image);
 Id EmitVrCinematic(EmitContext& ctx, Id colour);
 Id EmitVrFilmic(EmitContext& ctx, Id x, Id e);
-Id EmitVrParticleAir(EmitContext& ctx, Id e, Id rgb);
+Id EmitVrParticleAir(EmitContext& ctx, Id e, Id rgb, Id alpha);
 Id EmitVrExposure(EmitContext& ctx, Id x);
 Id EmitVrSpecularAa(EmitContext& ctx, Id gloss, Id normal, Id depth, u32 matrix);
 Id EmitVrBumpSeed(EmitContext& ctx, u32 handle, Id at);

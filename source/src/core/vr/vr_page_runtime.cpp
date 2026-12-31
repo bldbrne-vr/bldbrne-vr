@@ -128,6 +128,8 @@ std::string ValueIn(const Settings &s, const Body::BodySettings &b, const Quick:
         return FormatIni(s.tp_view_follows_pitch);
     if (key == "gun_wrist_reload")
         return Bool(Gun::GunSettings{}.wrist_reload);
+    if (key == "gun_angle_deg")
+        return FormatIni(Gun::GunSettings{}.angle_deg.Load());
     if (key == "color_contrast" || key == "color_saturation" || key == "color_gamma")
         return "0";
     if (key == "two_hand_guide")
@@ -390,6 +392,8 @@ public:
         }
         if (key == "gun_wrist_reload")
             return Bool(Gun::GetGunSettings().wrist_reload);
+        if (key == "gun_angle_deg")
+            return FormatIni(Gun::GetGunSettings().angle_deg.Load());
         const auto color = Color::Get();
         if (key == "color_contrast")
             return std::to_string(color.contrast);

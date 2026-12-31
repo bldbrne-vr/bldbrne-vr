@@ -10,6 +10,7 @@
 #include "core/libraries/libs.h"
 #include "core/libraries/pad/pad_errors.h"
 #include "core/user_settings.h"
+#include "core/vr/beast_howl.h"
 #include "core/vr/bloodborne_frame_rate.h"
 #include "core/vr/bloodborne_menu.h"
 #include "core/vr/coop_flat_assist.h"
@@ -694,6 +695,7 @@ int PS4_SYSV_ABI scePadRead(s32 handle, OrbisPadData* pData, s32 num) {
     }
     auto& controller = *it->second;
     std::array<Input::State, ORBIS_PAD_MAX_DATA_NUM> states;
+    const auto howl = VR::BeastClaw::howl_receipt.Pending();
     const int ret_num = controller.ReadStates(states.data(), num);
     const bool assist_pad = VR::FlatAssist::channel.WantsPad() &&
                             &controller == (*Common::Singleton<GameControllers>::Instance())[0];
@@ -701,7 +703,18 @@ int PS4_SYSV_ABI scePadRead(s32 handle, OrbisPadData* pData, s32 num) {
         &controller == (*Common::Singleton<GameControllers>::Instance())[0]) {
         ApplyFlatMouse(states[ret_num - 1]);
     }
-    return ProcessStates(pData, states.data(), ret_num, controller.Physical(), assist_pad);
+    const int result = ProcessStates(pData, states.data(), ret_num, controller.Physical(), assist_pad);
+    // Observe the actual primary-pad output after the menu and overlay filters.
+    // Never queue a synthetic L2 that could outlive a weapon change.
+    if (howl && result > 0 && (VR::PagePad::Injected() & VR::PagePad::Bit::L2) &&
+        &controller == (*Common::Singleton<GameControllers>::Instance())[0]) {
+        const auto& latest = pData[result - 1];
+        if (latest.connected && latest.analogButtons.l2 &&
+            (static_cast<u32>(latest.buttons) & VR::PagePad::Bit::L2)) {
+            VR::BeastClaw::howl_receipt.Delivered(howl);
+        }
+    }
+    return result;
 }
 
 int PS4_SYSV_ABI scePadReadBlasterForTracker() {

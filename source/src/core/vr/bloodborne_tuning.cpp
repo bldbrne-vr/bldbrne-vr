@@ -46,6 +46,7 @@
 #include "core/vr/hit_direction.h"
 #include "core/vr/hook_util.h"
 #include "core/vr/molotov_burst_damage.h"
+#include "core/vr/moonlight.h"
 #include "core/vr/vr_session.h"
 
 namespace VR::Bloodborne {
@@ -434,10 +435,10 @@ void PS4_SYSV_ABI OffhandDamageHook(u8* res, u8* saved_ymm, u8* attacker) {
             vs.hit_vignette_directional || vs.hit_haptics_directional) {
             NoteHitDirection(res, player, attacker);
         }
-        g_taken_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                             Clock::now().time_since_epoch())
-                             .count(),
-                         std::memory_order_relaxed);
+        const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             Clock::now().time_since_epoch()).count();
+        Moonlight::HunterHit(now, *damage);
+        g_taken_ns.store(now, std::memory_order_relaxed);
         g_taken.fetch_add(1, std::memory_order_release);
     }
     if (attacker != player) {
@@ -499,9 +500,11 @@ void PS4_SYSV_ABI OffhandDamageHook(u8* res, u8* saved_ymm, u8* attacker) {
     }
     const float raw = *damage;
     DualBlades::LeanHit blade_hit{};
-    const bool swing = MeleeDamage(res, target, damage, blade_hit);
+    s64 saif_swing_ns = 0;
+    const bool swing = MeleeDamage(res, target, damage, blade_hit, saif_swing_ns);
     // melee_kill_ragdoll (core/vr/bloodborne_ragdoll.h): a lethal right-hand weapon attack arms
     // its target's instant ragdoll.
+    if (!g_offhand_dry) *damage = MoonlightOnPlayerHit(res, player, *damage);
     *damage = RagdollOnPlayerHit(res, player, *damage, spear_shot);
     const float before = *damage;
     const s32 hand = Read<s32>(res + ResHand);
@@ -543,6 +546,7 @@ void PS4_SYSV_ABI OffhandDamageHook(u8* res, u8* saved_ymm, u8* attacker) {
     if (other) {
         // The native damage result truncates to whole HP. Corpses, scenery and zero-damage
         // contacts cannot earn the reward; a lethal cut against a living target can.
+        if (saif_swing_ns) StartSaifHaste(saif_swing_ns, ChrHp(target), *damage);
         if (blade_hit.swing_ns && std::isfinite(*damage) && *damage >= 1.0f && ChrHp(target) > 0) {
             DualBlades::lean_charge.Hit(blade_hit, VR::Body::SteadyNowNs() / 1'000'000);
         }

@@ -27,7 +27,12 @@ layout(location = 4) flat in vec2 in_anchor; // Shade::Model: the holding hand (
 
 layout(location = 0) out vec4 out_color;
 layout(location=6) flat in int in_gray;
+#ifdef VR_NO_ITEM_MASK
+// Private, write-only in native stereo. Leave every material's colour and discard logic intact.
+vec4 out_cover;
+#else
 layout(location = 1) out vec4 out_cover;
+#endif
 
 layout(set = 0, binding = 0) uniform sampler2D tex;
 // The scene's light: the scene colour box-filtered into a mip chain (VrInFrame::ProbeScenes); its
@@ -1816,6 +1821,20 @@ float GNoise(vec2 p) {
                mix(GHash(i + vec2(0.0, 1.0)), GHash(i + vec2(1.0, 1.0)), f.x), f.y);
 }
 
+// The same out of whole numbers, exact on both sides of a cell's edge anywhere in the world.
+float SmokeHash(ivec2 i) {
+    uint h = uint(i.x) * 0x8da6b343u ^ uint(i.y) * 0xd8163841u;
+    h = (h ^ (h >> 13)) * 0x5bd1e995u;
+    return float((h ^ (h >> 15)) & 0xffffu) / 65535.0;
+}
+float SmokeNoise(vec2 p) {
+    const ivec2 i = ivec2(floor(p));
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(SmokeHash(i), SmokeHash(i + ivec2(1, 0)), f.x),
+               mix(SmokeHash(i + ivec2(0, 1)), SmokeHash(i + ivec2(1, 1)), f.x), f.y);
+}
+
 float GFbm(vec2 p) {
     return 0.57 * GNoise(p) + 0.29 * GNoise(p * 2.03 + 7.1) + 0.14 * GNoise(p * 4.11 + 3.7);
 }
@@ -1902,21 +1921,150 @@ float GLuma(vec3 c) {
     return dot(c, vec3(0.2126, 0.7152, 0.0722));
 }
 
-vec4 ShadeBloodGauge(float exposure) {
+// BEGIN WRIST WATCH
+// The liquid in a watch's glass tube, up to its level: blood, or the stamina's spirit. How it looks
+// (depth, threads, bubbles, the glass) is painted beforehand (the strip at
+// 2016,512 of the sheet): one lookup here, slid along. `uv`: along the tube, across it. dd.emissive.x
+// and dd.uv.x: its surface's lean and the slide (bloodborne_vitals.cpp StepLiquids). What a blow took
+// and can still be won back clings to the glass.
+vec4 WatchLiquid(bool hp, vec2 uv, vec2 dx, vec2 dy, vec3 light, float liquid_light, float alpha) {
+    const float code = hp ? dd.emissive.x : floor(dd.uv.x);
+    const float steps = floor(code / 256.0);
+    const float lean = (code - 256.0 * steps) * (3.4 / 255.0) - 1.7;
+    const float slide = steps * (hp ? 1.0 / 4096.0 : 1.0 / 256.0);
+    const float f = hp ? dd.color.x : dd.color.z, end = hp ? dd.color.y : 0.0;
+    const float s = 2.0 * uv.y - 1.0;
+    const float sharp = 0.5 / max(0.65 * (abs(dx.x) + abs(dy.x)), 1e-4);
+    // Level with the ground, and a little up the glass at its sides; flat where it is full or empty.
+    const float open = clamp(30.0 * min(f, 1.0 - f), 0.0, 1.0);
+    const float from = uv.x - (f + 0.052 * open * s * (lean + 0.3 * s));
+    const bool film = from > 0.0 && end > f;
+    const float there = film ? clamp((end + 0.03 * s * s - uv.x) * sharp + 0.5, 0.0, 1.0)
+                      : f >= 1.0 || end > f ? 1.0
+                      : f <= 0.0 ? 0.0 : clamp(0.5 - from * sharp, 0.0, 1.0);
+    const float row = film ? 1.0 : hp ? 0.0 : dd.uv.z == 4.0 ? 3.0 : 2.0;
+    const vec2 at = vec2(2032.0 + 12.0 * s, 520.0 + 144.0 * row + 128.0 * fract(1.25 * uv.x + slide));
+    const vec4 paint = textureGrad(tex, at / 2048.0, vec2(24.0 * dx.y, 160.0 * dx.x) / 2048.0,
+                                   vec2(24.0 * dy.y, 160.0 * dy.x) / 2048.0);
+    vec3 c = mix(G_SOOT, paint.rgb, there);
+    if (hp) {
+        c += vec3(0.050, 0.0015, 0.0025) * ((1.0 + 2.5 * there) * dd.emissive.y); // the low beat
+    } else {
+        c = mix(c, G_FOG * 0.40, 0.24 * dd.emissive.z);
+    }
+    // The surface catches the light: a thin wet line.
+    const float skin = open * max(1.0 - abs(from + 0.004) / (0.009 + 0.5 / sharp), 0.0);
+    c += (hp ? vec3(0.34, 0.075, 0.060) : vec3(0.22, 0.28, 0.15)) * (skin * skin);
+    return vec4(c * liquid_light + light * (0.25 * paint.a), alpha);
+}
+
+// A watch (core/vr/wrist_watch.h) in one draw. in_uv.x = 16 x the material + the place on it:
+// -5 gold, -4 brass and -3 silver of a lid's iron engraving, -2 cut-corner plate, -1 dial,
+// 0 other sheet artwork, 1..14 tiled (256 pixels with 16 round it, seven per row from y 512 on
+// the 2048 sheet), 15 health, 16 stamina (along the tube, across it), 17 lit glass.
+// The normal's length is how open the corner is. The sheet: colour, metal in alpha; its relief
+// (xy) and roughness in model_surface.
+vec4 ShadeWatch(vec3 light, float liquid_light, vec3 v, vec3 L, float alpha) {
+    // Normal length stores baked exposure. Reuse its reciprocal for the direction.
+    const float len2 = dot(in_normal, in_normal);
+    const float inv_len = inversesqrt(max(len2, 1e-8));
+    vec3 n = in_normal * inv_len;
+    const float facing = dot(n, v);
+    if (facing < 0.0) {
+        n = -n;
+    }
+    const int kind = int(floor(in_uv.x / 16.0));
+    const vec2 uv = vec2(in_uv.x - 16.0 * float(kind), in_uv.y);
+    vec2 dx = dFdx(in_uv), dy = dFdy(in_uv);
+    const vec3 H = normalize(L + v);
+    if (kind == 15 || kind == 16) {
+        return WatchLiquid(kind == 15, uv, dx, dy, light, liquid_light, alpha);
+    }
+    vec2 at = uv;
+    if (kind >= 1 && kind <= 14) {
+        // Two rows of seven repeating materials, with a 16-texel gutter.
+        const vec2 tile = kind < 8 ? vec2(kind - 1, 0) : vec2(kind - 8, 1);
+        at = (vec2(16.0, 528.0) + 288.0 * tile + fract(uv) * 256.0) / 2048.0;
+        dx *= 0.125;
+        dy *= 0.125;
+    }
+    // (Half a level sharper than the pixels ask for: a dial is read from small lines.)
+    vec4 base = textureGrad(tex, at, dx * 0.7, dy * 0.7);
+    if (kind == 13) {
+        base.rgb *= vec3(dd.uv.yw, dd.emissive.w); // stained linen, tinted for this glove
+    } else if (kind <= -3) {
+        // Fitted to the engraving's own silver, brass and gold paintings.
+        const mat3 iron_to =
+            kind == -3 ? mat3(-0.096, -0.206, -0.228, 1.027, 0.654, 0.346, 3.093, 3.419, 3.771)
+            : kind == -4 ? mat3(0.174, 0.318, 0.191, 1.187, 0.962, 0.479, 2.242, 0.599, -0.110)
+                         : mat3(0.016, -0.056, -0.013, 1.989, 0.912, 0.351, 3.054, 1.804, 0.283);
+        base.rgb = max(iron_to * base.rgb, 0.0);
+    }
+    const vec3 surface = textureGrad(model_surface, at, dx, dy).xyz;
+    // The relief, turned by how the sheet lies on the surface here.
+    const vec3 px = dFdx(in_view), py = dFdy(in_view);
+    const vec3 qx = cross(py, n), qy = cross(n, px);
+    const vec3 T = qx * dx.x + qy * dy.x, B = qx * dx.y + qy * dy.y;
+    const float big = max(dot(T, T), dot(B, B));
+    const vec2 relief = surface.xy * 2.0 - 1.0;
+    if (big > 0.0) {
+        // px · (py × n) is the same handedness test as (px × py) · n.
+        const float scale = sign(dot(px, qx)) * inversesqrt(big);
+        n = normalize(n + (T * relief.x + B * relief.y) * scale);
+    }
+    const float open = clamp((len2 * inv_len - 0.25) / 0.75, 0.0, 1.0);
+    const float metal = base.a, rough = clamp(surface.z, 0.12, 1.0);
+    const float lit = max(dot(n, L), 0.0) * mix(0.45, 1.0, open);
+    const vec3 r = reflect(-v, n);
+    // A night street in the metal: the sky above, the ground below, softer the rougher.
+    const float up = smoothstep(-0.25 - 0.5 * rough, 0.65 + 0.5 * rough, r.y);
+    const float ambient = mix(1.25, 0.65, rough) * open * 1.15;
+    const vec3 around = mix(vec3(0.10, 0.09, 0.08), vec3(0.62, 0.68, 0.78), up) * ambient;
+    const float rough2 = rough * rough;
+    const float power = 2.0 / max(rough2 * rough2, 1e-3);
+    const float peak = pow(max(dot(n, H), 0.0), power) * min(0.06 * power + 0.15, 2.4);
+    const vec3 f0 = mix(vec3(0.04), base.rgb, metal);
+    vec3 c = base.rgb * ((1.0 - metal) * (0.42 * open + 0.80 * lit));
+    c += f0 * (around + peak * (0.35 + 0.65 * lit) + 0.35 * lit);
+    c *= light;
+    if (kind <= 0) {
+        // (More on the painted and engraved metal, a lid above all, than on the dial.)
+        c += base.rgb * ((kind == -1 || kind == -2 ? 0.10 : 0.32) * liquid_light);
+        if ((kind == -1 || kind == -2) && dd.color.w > 0.0) {
+            float beat = dd.color.w;
+            if (kind == -2) {
+                // The rectangular plate shares its perimeter vertices with the bevel.
+                // Fade the light out inside the painted frame, including its cut corners.
+                const vec2 d = abs(at * 2048.0 - vec2(320.0, 1696.0));
+                beat *= clamp(min((252.0 - d.x) / 40.0, (64.0 - d.y) / 16.0), 0.0, 1.0);
+            }
+            c += (vec3(0.22, 0.005, 0.009) + base.rgb * vec3(1.0, 0.20, 0.15)) * beat;
+        }
+    } else if (kind == 17) {
+        c += base.rgb * (0.40 * liquid_light);
+    }
+    return vec4(c, alpha);
+}
+// END WRIST WATCH
+
+vec4 ShadeBloodGauge(float exposure, float level, vec3 tint) {
     const int part = int(dd.uv.z + 0.5);
-    const float alpha_all = clamp(dd.uv.x, 0.0, 1.0);
-    float scene_luma;
-    const vec3 scene = SceneLight(scene_luma);
-    const float level = clamp(scene_luma * 4.0, 0.0, 1.0);
-    const vec3 tint = mix(vec3(1.0), clamp(scene / max(scene_luma, 1e-3), 0.6, 1.6), 0.5);
+    const float alpha_all = part >= 3 ? min(2.01 * fract(dd.uv.x), 1.0) : clamp(dd.uv.x, 0.0, 1.0);
     const vec3 IL = tint * mix(0.30, 1.0, level) * exposure; // the light on the brass
+    const vec3 v = normalize(-in_view);
+    const vec3 L = normalize(vec3(0.35, 0.80, -0.45));
+    if (part >= 3) { // wrist watch, either stamina pigment
+        // (Worn leather and rust are far darker than the gauge's brass: as bright as his clothes.
+        // Its liquids take the street's light too, with just enough of their own to be read in the
+        // dark: brighter, it looked like a lit screen.)
+        return ShadeWatch(IL * mix(2.1, 1.4, level), max(GLuma(IL), 0.24) * exposure, v, L,
+                          alpha_all);
+    }
     const float liquid_light = max(GLuma(IL), 0.55) * exposure; // the liquids' floor
     vec3 n = normalize(in_normal);
-    const vec3 v = normalize(-in_view);
     if (dot(n, v) < 0.0) {
         n = -n; // two-sided (no culling: the view space is left-handed)
     }
-    const vec3 L = normalize(vec3(0.35, 0.80, -0.45));
     const vec3 H = normalize(L + v);
     if (part == 1) {
         // A strap: leather round the arm, its ends fading where it reaches the sleeve's side (the
@@ -2472,8 +2620,9 @@ void ShadeItem() {
     // .. 1 the tip (< 0 none), the sheen's strength, the band's); color.xyz / emissive.xyz = the
     // blade's guard and tip in the model's frame (in_local's); color.w 1: tests
     // (VR_BLADE_SHINE_DEBUG), the whole model magenta. A wet glint on steel, never a glow round it.
-    if(shade==ShadeUnlit && dd.uv.x<=-2091.0 && dd.uv.x>=-2094.0) {
-        const bool clipped = dd.uv.x <= -2093.0;
+    if(shade==ShadeUnlit && dd.uv.x<=-2091.0 && dd.uv.x>=-2095.0) {
+        const bool moon = dd.uv.x == -2095.0;
+        const bool clipped = !moon && dd.uv.x <= -2093.0;
         if (clipped) {
             const int bits = floatBitsToInt(dd.color.z);
             const vec3 normal = vec3(bitfieldExtract(bits,0,10),bitfieldExtract(bits,10,10),
@@ -2501,6 +2650,45 @@ void ShadeItem() {
         const float spec=pow(nh,48.)*1.1+pow(nh,8.)*.12;
         const float rim=pow(1.-max(dot(n,v),0.),3.)*.22;
         const float steel=smoothstep(-.03,.06,u)*(1.-smoothstep(1.02,1.08,u));
+        // Moonlight: let the edge catch first, a pale crest travelling out along
+        // the steel. Low coverage keeps the engraved surface visible underneath.
+        if (moon) {
+            const float charge = clamp(dd.uv.y,0.,1.);
+            const float front = 1.35*charge-.12;
+            const float reach = 1.-smoothstep(front-.12,front+.18,u);
+            const float crest = 1.-smoothstep(.0,.14,abs(u-front));
+            const float edgeLight = (1.-clamp(nv,0.,1.));
+            const float edge2 = edgeLight*edgeLight;
+            // The guard ends 15 cm up this sword's 151 cm line: the hilt and the hands stay dark.
+            const float gain = steel*smoothstep(.10,.13,u)*dd.uv.z*clamp(dd.extra.y,.4,1.3);
+            // Edge on, it is the sword inside this blade, seen past its steel: a dashed line.
+            if (nv < .07) discard;
+            // The runes carry the light: the blade as the game drew it here (the probe's first
+            // level, half the frame's size) against the steel around it (16 pixels' average).
+            // What stands out glows, up to a cap; the steel between goes a little darker. An
+            // even veil hid them.
+            vec3 under = vec3(.02,.12,.09); // (no probe this frame)
+            float rune = .5;
+            if (dd.extra.w != 0.) {
+                const vec2 at = gl_FragCoord.xy*vec2(abs(dd.extra.z),dd.extra.w);
+                const vec3 weight = dd.extra.z < 0. ? vec3(.0722,.7152,.2126) : vec3(.2126,.7152,.0722);
+                under = pow(textureLod(probe, at, 0.).rgb, vec3(2.2));
+                const float own = dot(under, weight);
+                const float around = dot(pow(textureLod(probe, at, 3.).rgb, vec3(2.2)), weight);
+                rune = smoothstep(.9, 1.55, own/max(around, .004));
+                if (dd.extra.z < 0.) under = under.bgr;
+                under *= .20/max(own, .20); // (what is bright already gets no brighter than this)
+            }
+            const vec3 jade = vec3(.034,.32,.235)*(.03+.04*reach) +
+                              (under*vec3(.8,1.15,1.05)*.9+vec3(.01,.07,.055))*rune*(.3+.7*reach);
+            const vec3 silver = vec3(.40,.86,.78)*(.26*edge2+.26*crest+.10*spec);
+            const float cover = clamp(gain*(.04+.20*edge2),0.,.65);
+            const float shade_between = .42*(1.-rune)*(1.-edge2)*reach*clamp(gain,0.,1.);
+            if (cover < .002) discard;
+            out_color=vec4((jade+silver)*gain,clamp(cover*.45+shade_between,0.,.65));
+            out_cover=vec4(cover);
+            return;
+        }
         // uv.x -2092: the Chikage's scabbard left blood on it (core/vr/chikage.h BloodCoat, its
         // strength in uv.z): a wet, dark coat over the steel, in streaks along it, catching the
         // same light. A coat on the blade's own surface, never a glow.
@@ -2555,6 +2743,20 @@ void ShadeItem() {
         float edge=1.0-smoothstep(.3,1.0,dot(q,q));
         float curl=.65+.35*sin(q.x*9.0+sin(q.y*7.0+dd.uv.y*2.0)+dd.uv.z);
         float a=dd.color.a*edge*curl;
+        if(a<.003)discard;
+        out_color=vec4(dd.color.rgb*a*mix(.35,1.,scene_level)*exposure,a);
+        out_cover=vec4(0); return;
+    }
+    if(shade==ShadeUnlit && dd.uv.x==-9001.0) {
+        // The Flamesprayer's nozzle smoking (nozzle_smoke.h): soft puffs of one wisp, all cut out
+        // of the same drawn-out noise (uv.yzw: the puff's width and its place in it, m).
+        const vec2 q=in_local.xy*2.0;
+        const float edge=max(1.0-dot(q,q),0.0);
+        const vec2 p=(dd.uv.zw+q*vec2(.5,.65)*dd.uv.y)*vec2(70.0,28.0);
+        const float w=SmokeNoise(p*vec2(.6,1.0)+vec2(3.1,1.7));
+        const float f=.65*SmokeNoise(p+w*vec2(2.2,1.5)+vec2(0.0,7.0))
+                     +.35*SmokeNoise(p*vec2(2.3,2.1)+w*3.0+vec2(0.0,2.0));
+        const float a=dd.color.a*edge*edge*(.16+.94*smoothstep(.28,.72,f));
         if(a<.003)discard;
         out_color=vec4(dd.color.rgb*a*mix(.35,1.,scene_level)*exposure,a);
         out_cover=vec4(0); return;
@@ -2621,14 +2823,16 @@ void ShadeItem() {
         rgb = t.rgb * dd.color.rgb * mix(0.62, 1.0, scene_level) * exposure + dd.emissive.rgb;
     } else if (shade == ShadeText) {
         // The letters over a soft halo (emissive.rgb at opacity emissive.a): readable on any
-        // background without a hard outline or drop shadow.
+        // background without a hard outline or drop shadow. Opacity 2: painted on a thing (the
+        // watch's counters), as bright as the light on it.
         const vec2 t = Footprint(in_uv, false).rg;
         const float fill = t.r;
-        const float halo = t.g * dd.emissive.a;
+        const float halo = t.g * min(dd.emissive.a, 1.0);
         const float cover = fill + halo * (1.0 - fill);
         alpha *= cover;
         rgb = mix(dd.emissive.rgb, dd.color.rgb, cover > 0.0 ? fill / cover : 0.0);
-        rgb *= mix(0.75, 1.0, scene_level) * exposure;
+        rgb *= (dd.emissive.a > 1.5 ? tint * mix(0.20, 0.80, scene_level)
+                                    : vec3(mix(0.75, 1.0, scene_level))) * exposure;
     } else if (shade == ShadeModel) {
         const vec4 m = ShadeGameModel(exposure, false);
         rgb = m.rgb;
@@ -2638,7 +2842,7 @@ void ShadeItem() {
         rgb = c.rgb;
         alpha = c.a;
     } else if (shade == ShadeGauge) {
-        const vec4 g = ShadeBloodGauge(exposure);
+        const vec4 g = ShadeBloodGauge(exposure, scene_level, tint);
         rgb = g.rgb;
         alpha = g.a;
     } else if (shade == ShadeHoldRing) {

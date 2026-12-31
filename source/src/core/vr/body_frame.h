@@ -77,6 +77,15 @@ struct FingerCurl {
     float grip{0.0f};
 };
 
+// Fixed aim direction relative to the gun grip. Centidegrees fit in the hands
+// sample's four spare bytes. Missing is distinct from coincident aim and grip.
+struct ControllerAim {
+    std::int16_t pitch{-18000};
+    std::int16_t yaw{};
+    bool Valid() const { return pitch != -18000; }
+    bool operator==(const ControllerAim&) const = default;
+};
+
 // Published once per XR frame (seqlock, core/vr/body_channel.h).
 struct HandsSample {
     std::uint64_t seq{0};      // publications so far (1 = the first)
@@ -112,12 +121,14 @@ struct HandsSample {
     Vec3 music_box_contact{};
     Quat music_box_frame{};
     std::array<FingerCurl, 2> fingers{}; // C0000::Left = 0, C0000::Right = 1
+    ControllerAim gun_aim{};
 };
 
 // ---- Anchor (render-camera hook -> next frame's pose hook) --------------------------------------
 
 struct Anchor {
     bool valid{false};         // a driven first-person follow-camera frame
+    float facing_turn_yaw{};   // accumulated free turns in radians, independent of recenters
     std::int64_t steady_ns{0}; // steady clock of the render tick
     std::uint64_t record{0};   // its camera record
     std::int32_t eye{-1};      // stereo eye of that frame (-1 = mono)

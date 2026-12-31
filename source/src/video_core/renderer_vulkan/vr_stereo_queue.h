@@ -20,6 +20,7 @@
 // drawn: the picture keeps moving at the GPU's own pace during a backlog.
 
 #include <algorithm>
+#include <optional>
 #include <span>
 
 #include "common/types.h"
@@ -85,6 +86,103 @@ inline s32 ChooseAdopt(std::span<const Entry> queue) {
     }
     return -1;
 }
+
+// With a pair in reserve (Reserve below): the finished pair before the newest finished one, which
+// stays for the next refresh; the only finished one when there is no other. A longer backlog is
+// still dropped at once.
+inline s32 ChooseAdopt(std::span<const Entry> queue, bool reserve) {
+    const s32 newest = ChooseAdopt(queue);
+    return reserve && newest > 0 && queue[newest - 1].done ? newest - 1 : newest;
+}
+
+// The oldest waiting pair was handed over a whole refresh ago and the GPU has still not finished it.
+// One handed over a moment ago says nothing about the GPU: a game below the headset's rate (60 fps
+// on 72 Hz, or a slow CPU) meets the refresh with its frame still being drawn again and again, and
+// a lower resolution would not help it.
+constexpr bool GpuBehind(s64 since_publish_ns, s64 refresh_ns) {
+    return refresh_ns > 0 && since_publish_ns >= refresh_ns;
+}
+
+// A pair in reserve while the GPU keeps finishing pairs a little late (issue 64, 2026-12-30: the
+// game and Air Link share a GPU that is nearly full). The game made a frame for every refresh, but
+// whenever one finished after its refresh the old one was shown again, and by the next refresh two
+// were done: the newest went up and the other was dropped, so nothing was in hand for the next late
+// one (89 repeats and 89 drops in 5 s at a steady 72 fps in the mock). Kept, the second one covers
+// it: each frame is shown once, a refresh later than before.
+// Off until pairs come late often, and off again once the reserve has not been needed for a while.
+class Reserve {
+public:
+    static constexpr u32 Window = 128;    // refreshes with a new pair due (1.4-1.8 s)
+    static constexpr u32 LateToStart = 4; // late pairs in a window
+    static constexpr u32 NeededToKeep = 2;
+    static constexpr u32 IdleWindows = 8; // windows without that need before it ends
+
+    // Called only when a new pair is due, before the picked entries are erased.
+    // Return true for a GPU miss that should count towards dynamic resolution.
+    bool NoteRefresh(std::span<const Entry> queue, s32 pick, u32 capacity, s64 oldest_age_ns,
+                     s64 refresh_ns) {
+        const bool unfinished = pick < 0 && !queue.empty();
+        // At capacity the next publication replaces a waiting pair. The reserve may
+        // never form, so count full-refresh GPU misses even during its warm-up.
+        bool gpu_miss = unfinished && GpuBehind(oldest_age_ns, refresh_ns);
+        if (gpu_miss && !on) {
+            // One hitch can keep the same oldest pair waiting for the entire
+            // warm-up. Count it once, even if the producer replaces newer pairs.
+            gpu_miss = queue.size() == capacity && warmup_miss != queue.front().seq;
+            if (gpu_miss) {
+                warmup_miss = queue.front().seq;
+            }
+        }
+
+        // A producer can evict the reserved frame before the next refresh. Avoid
+        // extending the extra refresh of latency for a frame we never displayed.
+        if (in_hand && (pick != 0 || queue.empty() || queue.front().seq != reserved_seq)) {
+            in_hand = false;
+        }
+        const bool spare = pick >= 0 && static_cast<u32>(pick + 1) < queue.size() &&
+                           queue[pick + 1].done;
+        if (spare) {
+            reserved_seq = queue[pick + 1].seq;
+        }
+        Note(unfinished, spare);
+        return gpu_miss;
+    }
+
+    // A refresh with a new pair due. `late`: one was published and none had finished.
+    // `spare`: a newer one had finished too, so the reserve was not needed.
+    void Note(bool late, bool spare) {
+        late_count += late;
+        needed_count += late || (in_hand && !spare);
+        in_hand = spare;
+        if (!on && late_count >= LateToStart) {
+            on = true;
+            Restart();
+            idle = 0;
+            return;
+        }
+        if (++count < Window) {
+            return;
+        }
+        if (on) {
+            idle = needed_count < NeededToKeep ? idle + 1 : 0;
+            on = idle < IdleWindows;
+        }
+        Restart();
+    }
+    bool On() const {
+        return on;
+    }
+
+private:
+    void Restart() {
+        count = late_count = needed_count = 0;
+        warmup_miss.reset();
+    }
+    std::optional<u64> warmup_miss;
+    u64 reserved_seq{};
+    bool on{false}, in_hand{false}; // in_hand: the last pair up left a finished one waiting
+    u32 count{0}, late_count{0}, needed_count{0}, idle{0};
+};
 
 // The waiting pair a frame thread waits for a little before it submits (WaitForStereoGpu): none
 // when one is already done, else the oldest (the first to finish). -1: none.

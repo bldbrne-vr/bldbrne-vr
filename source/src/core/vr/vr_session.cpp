@@ -222,6 +222,7 @@ struct State {
     float orbit_pitch{0.0f};
     std::atomic_bool game_owns{true};
     float base_yaw{};
+    float facing_turn_yaw{}; // camera thread only, carried in the same snapshot as the view
     std::mutex roomscale_mutex;
     Roomscale::Controller roomscale_walk{}; // camera thread only
     Roomscale::Output roomscale_out{};      // under roomscale_mutex
@@ -925,6 +926,8 @@ void ParseSettingsLine(Settings& s, const std::string& key, const std::string& v
     } else if (key == "gpu_submit_ms") {
         const float v = f();
         s.gpu_submit_ms = v <= 0.0f ? 0.0f : std::clamp(v, 0.5f, 16.0f);
+    } else if (key == "gpu_batching") {
+        s.gpu_batching = value == "1" || value == "true" || value == "on";
     } else if (key == "perf_spec_memo") {
         s.perf_spec_memo = value == "1" || value == "true";
     } else if (key == "perf_rt_memo") {
@@ -1054,6 +1057,8 @@ void ParseSettingsLine(Settings& s, const std::string& key, const std::string& v
         s.ui_hud_blade_alpha = std::clamp(f(), 0.05f, 1.0f);
     } else if (key == "ui_hud_lower_alpha") {
         s.ui_hud_lower_alpha = std::clamp(f(), 0.0f, 1.0f);
+    } else if (key == "ui_look_down_hud") {
+        s.ui_look_down_hud = value == "1" || value == "true";
     } else if (key == "ui_counters") {
         if (value == "look_down" || value == "0") {
             s.ui_counters = 0;
@@ -1176,6 +1181,8 @@ void ParseSettingsLine(Settings& s, const std::string& key, const std::string& v
         s.ui_enemy_hp_bars = value == "1" || value == "true";
     } else if (key == "ui_boss_bar") {
         s.ui_boss_hp_bar = value == "1" || value == "true";
+    } else if (key == "ui_partner_tags") {
+        s.ui_partner_tags = Ini::PartnerTagsShown(value);
     } else if (key == "shadows_far") {
         s.shadows_far_reduced = value != "full" && value != "0";
     } else if (key == "water_reflections") {
@@ -1236,6 +1243,8 @@ void ParseSettingsLine(Settings& s, const std::string& key, const std::string& v
         s.ui_backdrop_keep = value == "keep";
     } else if (key == "ui_grey") {
         s.ui_grey = std::clamp(f(), 0.25f, 0.9f);
+    } else if (key == "ui_order") {
+        s.ui_order = value == "1" || value == "true";
     } else if (key == "ui_empty_snap") {
         s.ui_empty_snap = value == "1" || value == "true";
     } else if (key == "ui_fade_ms") {
@@ -2059,9 +2068,19 @@ namespace {
 std::atomic<bool> g_flat_graphics{false}, g_flat_first_person{false};
 }
 
+// The launcher can select base lighting for VR (GTX 1080 / Ti). This only
+// affects unset graphics options. Flat mode and VRAM sizing keep their defaults.
+static CardTier::Defaults LightingDefaults(u64 card_bytes, bool flat) {
+    const char* base = std::getenv("VR_BASE_LIGHTING");
+    if (!flat && base && std::string_view(base) == "1")
+        return CardTier::For(CardTier::Tier::Base);
+    return CardTier::For(CardTier::Of(card_bytes));
+}
+
 void ApplyCardDefaults(Settings& settings) {
+    const bool flat = g_flat_graphics.load(std::memory_order_relaxed);
     const u64 card_bytes = CardMemoryBytes();
-    const CardTier::Defaults by_card = CardTier::For(CardTier::Of(card_bytes));
+    const auto by_card = LightingDefaults(card_bytes, flat);
     settings.light_shadows = by_card.lamp_shadows;
     settings.light_shadow_tier = CardTier::LampShadowTier(card_bytes); // (Low, Medium from 13.5 GiB)
     settings.fog_banks = by_card.fog_banks;
@@ -2072,7 +2091,7 @@ void ApplyCardDefaults(Settings& settings) {
     settings.bounce_light = by_card.bounce_light;
     settings.ambient_occlusion = by_card.ambient_occlusion;
     settings.fog_light = by_card.lamp_glow;
-    if (g_flat_graphics.load(std::memory_order_relaxed)) {
+    if (flat) {
         // The flat screen has the whole card (one view, no second eye; the user, 2026-12-08: "in
         // flat shadows can always be high, and higher volumetric fog resolution... But users can
         // still turn those off"): lamp shadows on at High and the fog on, whatever the card's
@@ -2402,6 +2421,10 @@ void LoadSettings() {
                    "(the late\n# warp then never waits behind a whole frame); 0 = all at the "
                    "flip\n"
                 << "gpu_submit_ms=" << d.gpu_submit_ms << "\n"
+                << "# GPU batching: 1 = the graphics card gets fewer, larger batches of work (a "
+                   "little more\n# FPS, the same picture; only on processors with 12 or more "
+                   "threads), 0 = off; applies at\n# the next start\n"
+                << "gpu_batching=" << (d.gpu_batching ? 1 : 0) << "\n"
                 << "# command-processor shortcuts, the image is the same (1 = on, 0 = off): the "
                    "pipeline\n# cache remembers each program's permutation for the same inputs, "
                    "the render\n# targets' descriptions by their registers, each shader's "
@@ -2827,6 +2850,8 @@ void LoadSettings() {
                    "your hands, arms or body\n# (1 = they do not fade for them; the blade "
                    "and the gun still fade them)\n"
                 << "ui_hud_lower_alpha=" << d.ui_hud_lower_alpha << "\n"
+                << "# Show the HUD when looking down. Does not change the wrist gauge or always-visible HUD.\n"
+                << "ui_look_down_hud=" << (d.ui_look_down_hud ? 1 : 0) << "\n"
                 << "# echoes / insight counters in gameplay: look_down (shown while you look "
                    "down more than\n# ui_counters_pitch_deg below the horizon), always or "
                    "hidden (menus always show them)\n"
@@ -3092,7 +3117,7 @@ void LoadSettings() {
                 << "# extra max HP for the hunter in % (makes VR a little easier), 0 = vanilla\n"
                 << "player_hp_bonus_pct=" << d.player_hp_bonus_pct << "\n"
                 << "# 1 = Soulslike Experience, the game as it is; 0 = Arcade mode in first person "
-                   "with motion controls\n# (half the stamina regen pauses, one more swing per "
+                   "with motion controls\n# (40% shorter stamina regen pauses, one more swing per "
                    "weapon, attacks never cut a dodge short,\n# +1 dodge frame, +10% max HP, "
                    "10% stronger pushes). Set in the launcher; in co-op the host's mode wins\n"
                 << "truthful_soulslike=" << (d.truthful_soulslike ? 1 : 0) << "\n"
@@ -4090,7 +4115,8 @@ void LoadSettings() {
         // graphics' keys it knew. From 0.9.6 it is by the card (card_tier.h): the old line goes,
         // and a choice made after this stays.
         RemoveSetting("water_reflections");
-        loaded.water_reflections = CardTier::For(CardTier::Of(CardMemoryBytes())).water_reflections;
+        loaded.water_reflections = LightingDefaults(
+            CardMemoryBytes(), g_flat_graphics.load(std::memory_order_relaxed)).water_reflections;
         loaded.newgfx_096_seen = true;
         SaveSetting("newgfx_096_seen", "1");
     }
@@ -5491,6 +5517,7 @@ CameraOverride OnCameraTick(float game_pitch, float game_yaw, float game_vfov, b
         }
         const float pair_dt =
             std::clamp(static_cast<float>(now - st.pair_tick_ns) * 1e-9f, 0.0f, 0.1f);
+        const bool game_orbit = game_orbit_mode || (decoupled && lock_on);
         if (pair_first) {
             st.pair_tick_ns = now;
             // A recenter during a menu waits for the live head: the frozen menu sample is still
@@ -5520,8 +5547,13 @@ CameraOverride OnCameraTick(float game_pitch, float game_yaw, float game_vfov, b
                 turn += st.pending_turn.exchange(0.0f) + TakeSmoothTurn(now);
             }
             TestTurnTick(now, turn);
-            if (turn != 0.0f) {
+            if (turn != 0.0f && std::isfinite(turn)) {
                 st.base_yaw = WrapAngle(st.base_yaw + turn);
+                // Only actual free turns count. A tracking-space change can also move base_yaw
+                // on this tick, and a lock-on correction belongs to the game.
+                if (!game_orbit && !menu_hold) {
+                    st.facing_turn_yaw = WrapAngle(st.facing_turn_yaw + turn);
+                }
                 if (!takeover && !recentered && !menu_hold && !game_orbit_mode) {
                     result.hand_carry_turn = turn;
                 }
@@ -5532,7 +5564,6 @@ CameraOverride OnCameraTick(float game_pitch, float game_yaw, float game_vfov, b
         }
         // Lock-on: the game keeps steering the orbit toward the target and the view
         // follows it; the head still looks around freely on top.
-        const bool game_orbit = game_orbit_mode || (decoupled && lock_on);
         const bool first_person_lock = lock_on && !game_orbit_mode && IsFirstPerson();
         if (!pair_first) {
             // Second eye: same heading and orbit as the first.
@@ -6022,6 +6053,7 @@ CameraOverride OnCameraTick(float game_pitch, float game_yaw, float game_vfov, b
         result.eye_offset = record.eye_offset;
         result.head_position = head.head.position;
         result.base_yaw = st.base_yaw;
+        result.facing_turn_yaw = st.facing_turn_yaw;
         result.world_scale = s.world_scale;
         result.eye = eye;
         result.aer = aer;
@@ -6049,8 +6081,10 @@ CameraOverride OnCameraTick(float game_pitch, float game_yaw, float game_vfov, b
         record.ipd = ipd;
         // The eye FOVs of this head sample (seen from the head with a canted display).
         std::array<Fov, 2> located = head.eye_fov;
+        record.reused_eye_geometry = head.reused_eye_geometry || !head.valid;
         if (KeepEyeFov()) {
-            EyeFov::Update(st.last_valid_eye_fov, head.eye_fov);
+            if (!EyeFov::Update(st.last_valid_eye_fov, head.eye_fov))
+                record.reused_eye_geometry = true;
             located = st.last_valid_eye_fov;
         }
         SetRecordEyes(record, located,
@@ -6902,7 +6936,7 @@ void LatchNextDrawResolution() {
         producer_native_resolution = config.upscaler == Graphics::Upscaler::Off;
         const bool native_ready = S1Drs::native_ready.load(std::memory_order_acquire);
         if ((producer_native_resolution && native_ready) ||
-            (!native_ready && config.upscaler == Graphics::Upscaler::Dlss && !Graphics::Neural(config)))
+            (!native_ready && !producer_native_resolution && !Graphics::Neural(config)))
             producer_resolution_drop = static_cast<u8>(100 - S1Drs::Percent(level));
     }
 }
@@ -7120,6 +7154,9 @@ bool ApplySetting(const std::string& key, const std::string& value) {
         // memory with nothing locking them, and a later save would write them to vr.ini.
         LOG_INFO(Core, "VR: play_style changes at the next start (the launcher); unchanged");
         return false;
+    }
+    if (Ini::Trim(key) == "ui_look_down_hud") {
+        return false; // Launcher only, read at startup.
     }
     if (Ini::Trim(key) == "truthful_soulslike") {
         // The launcher's only (the user, 2026-12-21: "within in-game VR settings there should be no

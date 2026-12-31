@@ -51,8 +51,8 @@
 #include "video_core/renderer_vulkan/vk_gpu_crash.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
-#include "video_core/renderer_vulkan/vk_submit_lock_trace.h"
 #include "video_core/renderer_vulkan/vr_inframe.h"
+#include "video_core/renderer_vulkan/vr_mirror_handoff.h"
 #include "video_core/renderer_vulkan/vr_xr_size.h"
 #include "video_core/host_shaders/vr_mirror_wide_comp.h"
 #include "video_core/texture_cache/image.h"
@@ -541,6 +541,8 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
         auto fence = Check<"create present done fence">(
             device.createFence({.flags = vk::FenceCreateFlagBits::eSignaled}));
         frame.present_done = fence;
+        frame.desktop_acquire = Check<"create frame acquire semaphore">(device.createSemaphore({}));
+        SetObjectName(device, frame.desktop_acquire, "Desktop acquire {}", i);
         free_queue.push(&frame);
     }
 
@@ -560,6 +562,15 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
                 LOG_ERROR(Render_Vulkan, "OpenXR presenter could not start; VR is off");
                 openxr_presenter.reset();
             } else {
+                if (VR::GetSettings().desktop_mirror > 0) {
+                    swapchain.StartMirrorWorker();
+#ifdef _WIN32
+                    if (instance.CrossGpuDesktop()) {
+                        RENDER_DIAGNOSTIC_ONCE("VR desktop mirror on another GPU's screen: {}",
+                            swapchain.FetchesAhead() ? "window images fetched ahead" : "standard");
+                    }
+#endif
+                }
                 VR::SetXrPresenterActive(true); // a VR run (gnmdriver.cpp: frame overlap)
                 // DIBR stereo (stereo_mode 2): captured in the draw stream, warped at the flip.
                 vr_warp = std::make_unique<VrStereoWarp>(instance, draw_scheduler);
@@ -574,7 +585,7 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
                                             openxr_presenter->LateSlotsWanted());
                 }
                 rasterizer->SetVrStereoWarp(vr_warp.get());
-                VrInFrame::Prewarm();
+                VrInFrame::Prewarm(instance);
                 LOG_INFO(Render_Vulkan, "VR dibr: warp pipelines created");
                 // The game's UI on its own layer: shadowed in the draw stream, resolved at the
                 // flip.
@@ -595,7 +606,36 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
     ImGui::InvitationPrompt::Register();
 }
 
+static VrSourceReports source_reports;
+
+// The emulator normally uses quick_exit, which skips the presenter destructor.
+// This callback only reads a copy from the flip producer. It never references
+// a presenter, frame or GPU resource during teardown.
+void FlushVrSourceReport(bool closing) noexcept {
+    try {
+        VrSourceStats s;
+        if (!source_reports.Take(closing, s)) return;
+        const char* event = closing ? "exit" : "threshold";
+        Common::RenderDiagnostic::Write(fmt::format(
+            "VR native gameplay after reconstruction: upscaled={} fallback={} longest_run={} "
+            "resolved_unused={} ui_incomplete={} held_menu={} held_other={} menu_fallback={} "
+            "unconfirmed={} last_ui_failure={} last_reason={} focus_requested={} "
+            "focus_last={} focus_switches={} gameplay_pairs={} history_resets={} "
+            "resets(provider={} gap={} scale={} effect={} cut={} other={}) "
+            "focus_crop_pct={} focus_preset_switches={} drs_last_pct={} drs_min_pct={} "
+            "drs_changes={} event={}",
+            s.upscaled, s.fallback, s.longest, s.unused, s.incomplete, s.held_menu,
+            s.held_other, s.menu_fallback, s.unconfirmed, s.last_incomplete, s.reason,
+            VrFocusSetting(s.requested_focus),
+            s.LastModeName(), s.focus_switches, s.gameplay_pairs, s.history_resets,
+            s.provider, s.gap, s.scale, s.effect, s.cut, s.other,
+            s.focus_percent, s.preset_switches, s.render_percent,
+            s.gameplay_pairs ? s.min_percent : 0, s.scale_changes, event));
+    } catch (...) { /* Diagnostics must not interrupt rendering or exit. */ }
+}
+
 Presenter::~Presenter() {
+    swapchain.StopMirrorWorker();
     ImGui::InvitationPrompt::Unregister();
     ImGui::ShadNetNotify::Unregister();
     ImGui::Friends::Unregister();
@@ -619,6 +659,7 @@ Presenter::~Presenter() {
     for (auto& frame : present_frames) {
         vmaDestroyImage(instance.GetAllocator(), frame.image, frame.allocation);
         device.destroyImageView(frame.image_view);
+        device.destroySemaphore(frame.desktop_acquire);
         device.destroyFence(frame.present_done);
     }
 }
@@ -699,7 +740,8 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
 }
 
 Frame* Presenter::PrepareLastFrame() {
-    if (last_submit_frame == nullptr) {
+    // A redraw is optional too. Skip before changing the old frame's layout or ready tick.
+    if (last_submit_frame == nullptr || swapchain.MirrorBusy()) {
         return nullptr;
     }
 
@@ -803,6 +845,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     frame->vr_stereo = false;
     frame->vr_eye_typed = false;
     frame->vr_published = false;
+    frame->vr_xr_only = false;
     frame->vr_ui = {};
     frame->vr_scene_image = vk::Image{};
     frame->vr_desktop_eye = false;
@@ -951,12 +994,26 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         RecordVrUi(cmdbuf, *frame, image_size);
         bool used_layer_scene = false;
         if (NativeStereo::Enabled()) {
-            used_layer_scene = RecordNativeStereo(cmdbuf, *frame, image, image_size, view_info.format);
+            used_layer_scene = RecordNativeStereo(cmdbuf, *frame, image, image_size,
+                                                   view_info.format, mirror_eye);
             if (S1Drs::enabled && frame->vr_tag.immersive &&
                 rasterizer->DrsFrame().ShouldHold(used_layer_scene)) {
                 // The present-thread fallback also honours hold. Let XR retain its last
                 // complete pair until a normally projected fallback or reconstruction arrives.
                 frame->vr_tag.hold = true;
+            }
+            if (vr_tag.immersive && image.native_stereo) {
+                const auto& ui = rasterizer->VrUiFrame();
+                vr_source_stats.NoteProvider(ui.temporal, !frame->vr_tag.hold && vr_tag.ui_class == 0);
+                const bool fallback_report = vr_source_stats.Observe(
+                    frame->vr_tag.hold, frame->vr_published, vr_tag.ui_class != 0, used_layer_scene, ui);
+                if (vr_source_stats.SnapshotDue(fallback_report)) {
+                    vr_source_stats.requested_focus =
+                        VR::Graphics::upscale_focus.load(std::memory_order_relaxed);
+                    source_reports.Publish(vr_source_stats);
+                }
+            } else {
+                vr_source_stats.run = 0;
             }
         } else {
             GpuPassProfiler::MarkAt(draw_scheduler, 0xF11F'0000'0005ull,
@@ -967,12 +1024,13 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
             RecordVrUiEyes(cmdbuf, *frame, image_size);
         }
         if (mirror_eye) {
-            if (frame->vr_published && frame->vr_stereo && frame->vr_eye_image[mirror_index] &&
-                frame->vr_eye_extent[mirror_index].width != 0 &&
-                frame->vr_eye_extent[mirror_index].height != 0) {
-                // Its image is never drawn: from the attachment layout of the barrier above to
-                // the one Present takes it in (its contents undefined; Present shows the eye).
-                frame->vr_desktop_eye = true;
+            if (frame->vr_xr_only ||
+                (frame->vr_published && frame->vr_stereo && frame->vr_eye_image[mirror_index] &&
+                 frame->vr_eye_extent[mirror_index].width != 0 &&
+                 frame->vr_eye_extent[mirror_index].height != 0)) {
+                // Present either shows a retained eye or skips the window entirely.
+                // Keep the frame image in the layout both paths expect.
+                frame->vr_desktop_eye = !frame->vr_xr_only;
                 frame->vr_desktop_eye_index = static_cast<u8>(mirror_index);
                 // desktop_mirror_view=wide: the left eye's outer strip too (RecordMirrorEye).
                 frame->vr_desktop_wide = mirror_view == VR::DesktopMirror::View::Wide &&
@@ -1018,7 +1076,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
 
     // No allocations/formatting on unchanged frames; settings are sampled every
     // 120 immersive flips and changes must survive two polls (at most eight lines).
-    static Common::RenderDiagnostic::SettingsSnapshot<std::array<int, 16>> settings_snapshot;
+    static Common::RenderDiagnostic::SettingsSnapshot<std::array<int, 18>> settings_snapshot;
     if (settings_snapshot.Poll(vr_tag.immersive)) {
         const auto& settings = VR::GetSettings();
         const auto graphics = VR::Graphics::Accepted();
@@ -1027,13 +1085,14 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         const bool restart_needed = VR::Graphics::ResolutionRestartRequired();
         const bool shadows_busy = settings.shadows_busy.Load();
         const bool skip_hidden = settings.skip_hidden.Load();
-        const std::array<int, 16> values{
+        const int focus = VR::Graphics::upscale_focus.load(std::memory_order_relaxed);
+        const std::array<int, 18> values{
             settings.lod_bias, settings.water_reflections, settings.shadows_far_reduced,
             shadows_busy, ffr, graphics.scale_percent, int(graphics.upscaler),
             int(VR::Graphics::EffectiveProfile(graphics)), graphics.dlss5,
             stereo.stereo ? stereo.mode : -1, NativeStereo::Enabled(),
             NativeStereo::LayerDrawsMode(), restart_needed, settings.canted_eyes,
-            settings.camera_roll, skip_hidden};
+            settings.camera_roll, skip_hidden, focus, static_cast<int>(vr_source_stats.last_mode)};
         if (settings_snapshot.Observe(values)) {
             try {
                 const char* detail = settings.lod_bias == 0 ? "Performance" :
@@ -1047,7 +1106,9 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
                     "far_shadows_reduced={} busy_shadows={} ffr_config={} ffr_available={} "
                     "ffr_env_override={} scale_accepted={}% upscaler_accepted={} preset={} neural={} "
                     "resolution_restart_needed={} stereo_mode={} native={} native_views={} "
-                    "angled_screens={} camera_roll={} skip_hidden={}",
+                    "angled_screens={} camera_roll={} skip_hidden={} dynamic_resolution_enabled={} "
+                    "focus_requested={} focus_last={} focus_switches={} history_resets={} "
+                    "focus_preset_switches={}",
                     Common::g_scm_desc[0] ? Common::g_scm_desc : "unknown",
                     detail, settings.lod_bias, settings.water_reflections,
                     settings.shadows_far_reduced, shadows_busy,
@@ -1060,7 +1121,10 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
                     !stereo.stereo ? "Mono" : stereo.mode == 2 ? "DIBR" :
                         stereo.mode == 1 ? "PerEye" : "ClipShift",
                     NativeStereo::Enabled(), NativeStereo::LayerDrawsMode() ? "Layers" : "Multiview",
-                    settings.canted_eyes, settings.camera_roll, skip_hidden));
+                    settings.canted_eyes, settings.camera_roll, skip_hidden, S1Drs::enabled,
+                    VrFocusSetting(focus), vr_source_stats.LastModeName(),
+                    vr_source_stats.focus_switches, vr_source_stats.history_resets,
+                    vr_source_stats.preset_switches));
             } catch (...) { /* Diagnostics must not interrupt rendering. */ }
         }
     }
@@ -1078,14 +1142,16 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
                 "first VR transition immersive_flip={}/120 saw_flat={} immersive={} valid={} hold={} "
                 "native={} layered={} source={}x{} format={} hdr={} warp={} xr={} "
                 "stereo={} copy_recorded={} L_present={} L={}x{} R_present={} R={}x{} "
-                "ui_valid={} mirror_requested={} mirror_eye_active={} graphics_status={}",
-                sample, first_transition.saw_flat, vr_tag.immersive, vr_tag.valid, vr_tag.hold,
+                "ui_valid={} mirror_requested={} mirror_eye_active={} direct_layers={} graphics_status={}{}",
+                sample, first_transition.saw_flat, vr_tag.immersive, vr_tag.valid, frame->vr_tag.hold,
                 NativeStereo::Enabled(), image.native_stereo, image_size.width, image_size.height,
                 static_cast<int>(view_info.format), frame->is_hdr, bool(vr_warp), bool(openxr_presenter),
-                current, frame->vr_published, current && bool(frame->vr_eye_image[0]),
-                left.width, left.height, current && bool(frame->vr_eye_image[1]),
+                current, frame->vr_published, current && (frame->vr_xr_only || frame->vr_eye_image[0]),
+                left.width, left.height, current && (frame->vr_xr_only || frame->vr_eye_image[1]),
                 right.width, right.height, frame->vr_ui.valid, static_cast<int>(mirror_view),
-                frame->vr_desktop_eye, VR::Graphics::run_status.load(std::memory_order_relaxed)));
+                frame->vr_desktop_eye, frame->vr_xr_only,
+                VR::Graphics::run_status.load(std::memory_order_relaxed),
+                draw_scheduler.TakeFoveationStartupNote()));
         } catch (...) { /* Diagnostic formatting must not interrupt rendering. */ }
     }
 
@@ -1125,6 +1191,7 @@ Frame* Presenter::PrepareBlankFrame(bool present_thread) {
     frame->vr_stereo = false;
     frame->vr_eye_typed = false;
     frame->vr_published = false;
+    frame->vr_xr_only = false;
     frame->vr_ui = {};
     frame->vr_scene_image = vk::Image{};
     frame->vr_desktop_eye = false;
@@ -1212,20 +1279,20 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
     // Free the frame for reuse
     const auto free_frame = [&] {
         if (!is_reusing_frame) {
-            last_submit_frame = frame;
+            // A direct XR frame has no desktop pixels to redraw. Keep the
+            // window's last picture until a frame with desktop content arrives.
+            last_submit_frame = frame->vr_xr_only ? nullptr : frame;
             std::scoped_lock fl{free_mutex};
             free_queue.push(frame);
             free_cv.notify_one();
         }
     };
 
-    // vr.ini desktop_mirror (core/vr/desktop_mirror.h): of the frames that went to the headset
-    // only every Nth is presented on the desktop. The others end here, freed exactly as after a
-    // present (present_done signalled once the frame's GPU work is done, its image left in
-    // eShaderReadOnlyOptimal as below: PrepareLastFrame expects that), and the window keeps its
-    // last image. A pending screenshot is never skipped. Neither the swapchain nor the present
-    // queue is touched.
-    if (openxr_presenter && frame->vr_published && !is_reusing_frame) {
+    // Only the desktop copy is optional. Never drop a frame still needed by OpenXR,
+    // a flat game, or a redraw of the last frame.
+    const bool mirror_only = openxr_presenter && frame->vr_published && !is_reusing_frame;
+    const auto mode = mirror_only ? Swapchain::AcquireMode::Poll : Swapchain::AcquireMode::Wait;
+    if (mirror_only) {
         const s32 every = static_cast<s32>(std::lround(VR::Tune::Get(
             "mirror.every", static_cast<float>(VR::GetSettings().desktop_mirror))));
         ++mirror_published;
@@ -1235,11 +1302,19 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
                      "(desktop_mirror {}), {} shown as an eye",
                      mirror_published, mirror_skipped, every, mirror_eye_shown);
         }
-        const s64 mirror_now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                      std::chrono::steady_clock::now().time_since_epoch())
-                                      .count();
-        if (!VR::DesktopMirror::PresentsAt(every, mirror_now_ns, mirror_last_shown_ns) &&
-            VideoCore::PeekWithOverlaysScreenshotRequests() == 0) {
+        const auto now = std::chrono::steady_clock::now();
+        const s64 mirror_now_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+        // A screenshot requested after the draw handoff stays queued. The
+        // next draw sees the request and produces both retained eyes.
+        const bool due = !frame->vr_xr_only &&
+            ((VR::DesktopMirror::PresentsAt(every, mirror_now_ns, mirror_last_shown_ns) &&
+              swapchain.MirrorReady(now)) ||
+             VideoCore::PeekWithOverlaysScreenshotRequests() != 0);
+        if (!due || !swapchain.AcquireNextImage(mode)) {
+            // A busy window follows the normal mirror-skip path. Keep any screenshot queued
+            // until acquisition succeeds. PrepareLastFrame still needs a readable image and
+            // GetRenderFrame must wait for the producer before recycling it.
             const auto reset = instance.GetDevice().resetFences(frame->present_done);
             ASSERT_MSG(reset == vk::Result::eSuccess,
                        "Unexpected error resetting present done fence: {}", vk::to_string(reset));
@@ -1272,23 +1347,12 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
             DebugState.IncFlipFrameNum();
             return;
         }
-        mirror_last_shown_ns = mirror_now_ns; // this one is shown: the next waits its interval
-    }
-
-    // Recreate the swapchain if the window was resized.
-    const auto size = window.GetPixelSize();
-    if (size.width != swapchain.GetWidth() || size.height != swapchain.GetHeight()) {
-        swapchain.Recreate();
-    }
-
-    if (!swapchain.AcquireNextImage()) {
-        swapchain.Recreate();
-        if (!swapchain.AcquireNextImage()) {
-            // User resizes the window too fast and GPU can't keep up. Skip this frame.
-            LOG_WARNING(Render_Vulkan, "Skipping frame!");
-            free_frame();
-            return;
-        }
+        mirror_last_shown_ns = mirror_now_ns;
+    } else if (!swapchain.AcquireNextImage(mode)) {
+        // The window changed again during recreation.
+        LOG_WARNING(Render_Vulkan, "Skipping frame!");
+        free_frame();
+        return;
     }
 
     // Reset fence for queue submission. Do it here instead of GetRenderFrame() because we may
@@ -1622,7 +1686,9 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
     }
 
     SubmitInfo info{};
-    info.AddWait(swapchain.GetImageAcquiredSemaphore());
+    // GetRenderFrame (or PrepareLastFrame for a redraw) already waited for this
+    // frame's previous present_done. Only now give its spent semaphore back.
+    info.AddWait(swapchain.TakeImageAcquiredSemaphore(frame->desktop_acquire));
     info.AddWait(frame->ready_semaphore, frame->ready_tick);
     info.AddSignal(swapchain.GetPresentReadySemaphore());
     info.AddSignal(frame->present_done);
@@ -1632,39 +1698,9 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
         openxr_presenter->ReleaseFrame(scheduler.GetMasterSemaphore(), present_tick);
     }
 
-    // Present to swapchain.
-    bool presented = false;
-    if (instance.HasOwnPresentQueue()) {
-        // The present queue is its own (VR): only its lock. The driver may block here for a vblank
-        // or more (up to 30 ms measured); the game's submits and the headset's frames on the
-        // graphics queue no longer wait behind it. Its wait semaphore was signalled by the submit
-        // above on the graphics queue (same family: no ownership transfer).
-        const auto start = LockTrace::Now(); // VR_LOCK_TRACE only: no clock read without it
-        {
-            std::scoped_lock present_lock{instance.GetPresentQueueMutex()};
-            presented = swapchain.Present();
-        }
-        if (LockTrace::Enabled()) {
-            const double ms =
-                std::chrono::duration<double, std::milli>(LockTrace::Now() - start).count();
-            if (ms >= 2.0) {
-                LOG_INFO(Render_Vulkan,
-                         "VR lock: desktop present on its own queue {:.2f} ms (submit_mutex not "
-                         "held)",
-                         ms);
-            }
-        }
-    } else {
-        const Common::Log::DeferScope log_defer; // its log lines: once the lock is released
-        const LockTrace::Start lock_start;
-        std::scoped_lock submit_lock{Scheduler::submit_mutex};
-        LockTrace::Hold trace{"desktop present", lock_start}; // VR_LOCK_TRACE only
-        LockTrace::Phase phase{"vkQueuePresentKHR"};
-        presented = swapchain.Present();
-    }
-    if (!presented) {
-        swapchain.Recreate();
-    }
+    // The worker needs only the swapchain image and present-ready semaphore. The existing
+    // present_done fence still covers every GPU read of this frame and both eyes.
+    swapchain.Present(mode);
 
     free_frame();
     if (!is_reusing_frame) {

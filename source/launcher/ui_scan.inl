@@ -56,7 +56,7 @@
                 ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysAutoResize,
                 ImGuiWindowFlags_NoBackground)) {
             if (!benchmark_report) {
-                Hint("Finds smooth settings in 3-6 minutes. Nothing changes until you press Apply.");
+                Hint("Quick Scan takes up to 6 min 25 sec. Nothing changes until you press Apply.");
                 ImGui::Separator();
             }
             ScanBody();

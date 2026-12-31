@@ -474,6 +474,17 @@ inline const HandleProfile* ProfileOf(std::int32_t family) {
 // the air beside his head (2026-11-06).
 inline constexpr Vec3 WheelOtherHandle{0.83f, 0.0f, 0.0f};
 
+// The greatsword hilts (Kirkhammer, Ludwig's, Moonlight): one hilt, on the same attachment, known
+// from the model. Never from the game's animation: its left hand is on the hilt while he stands,
+// but caught on the move it is 6-7 cm beside it, and the hunter's hand then floated there for the
+// whole hold (the user, 2026-12-29: "floating next to the hilt not on it"; their own log says
+// 6.2-6.7 cm at every grab). Standing, the game's grip is DefaultGrip's 14 cm down it.
+constexpr bool GreatswordHilt(std::int32_t family) {
+    return family == 80 || family == 81 || family == 260;
+}
+
+// `attachment`: what the two-handed form hangs on (dummy 322); none in the one-handed form, whose
+// own handle runs straight down R_Weapon.
 inline GameGrip OnHandle(std::int32_t family, GameGrip native,
                          const Body::C0000::DummyPoly* attachment = nullptr) {
     if (!native.valid) return native;
@@ -486,12 +497,12 @@ inline GameGrip OnHandle(std::int32_t family, GameGrip native,
         native.rail_lo = p->lo;
         native.rail_hi = p->hi;
         // These three weapons share the native greatsword grasp and transformed
-        // attachment 322. Its shaft is tilted relative to R_Weapon; projecting the
-        // left bone onto R_Weapon +Y loses the palm contact (about 4 cm on retail data).
+        // attachment 322. Its shaft is tilted relative to R_Weapon and passes beside its
+        // origin; the left bone goes on the shaft itself (`shaft`: its nearest point).
         // Other reviewed contacts, including the user's preferred Axe placement, stay
         // on their existing rail. Do not apply one lateral correction to every weapon.
-        const bool native_contact = family == 80 || family == 81 || family == 260;
-        if (native_contact && attachment &&
+        Vec3 shaft{};
+        if (GreatswordHilt(family) && attachment &&
             attachment->id == Body::C0000::DmyIdRightTwoHandBig &&
             attachment->bone == Body::C0000::R_Weapon) {
             const auto vec = [](const auto& a) { return Vec3{a[0], a[1], a[2]}; };
@@ -506,14 +517,14 @@ inline GameGrip OnHandle(std::int32_t family, GameGrip native,
                 const float along_origin = Body::Dot(origin, native.rail_axis);
                 native.rail_lo += along_origin;
                 native.rail_hi += along_origin;
+                shaft = origin - native.rail_axis * along_origin;
             }
         }
         const float native_along = Body::Dot(native.t, native.rail_axis);
-        const Vec3 contact = native_contact ? native.t - native.rail_axis * native_along : Vec3{};
         float along = std::clamp(native_along, native.rail_lo, native.rail_hi);
         // A native off-axis/guard-side pose cannot put the support fist on the right fist.
         if (std::abs(along) < AxisFullM) along = std::min(0.14f, p->hi);
-        native.t = contact + native.rail_axis * along;
+        native.t = shaft + native.rail_axis * along;
     }
     return native;
 }
@@ -826,6 +837,11 @@ public:
     static constexpr float LeadDwellS = 0.08f;
     static constexpr float LeadBlendS = 0.14f;
     static constexpr float RollMaxRad = 25.0f * Body::Deg;
+    // The support controller this far over (165 .. 140 degrees off the handle) no longer says how
+    // the fist is turned about it (FistOn).
+    static constexpr float FistOverCos = -0.966f;
+    static constexpr float FistSureCos = -0.766f;
+    static constexpr float FistOverTauS = 0.03f;
 
     bool Update(const Settings& s, const Input& in, float dt) {
         if (family_ != in.family) {
@@ -958,6 +974,8 @@ public:
                 lead_turn_ok_ = roll_right_ok_ = pressed_ = false;
                 if (!carry_hold) lead_frame_ = {};
                 grip_ = in.target;
+                round_ = rail.reviewed && !rail.fixed_support;
+                if (!carry_hold) fist_new_ = true;
                 scale_ = in.scale;
                 range_ = RailOf(rail);
                 // The weapon's own length (model metres), not the player's scale of it.
@@ -1313,12 +1331,12 @@ public:
         const Vec3 correction = Body::Rotate(q, anchor_local_) * Weight();
         a.right.p = a.right.p + correction;
         a.left.p = a.left.p + correction;
-        // Restore the controller-following wrist used before the reviewed-handle change.
+        // The wrist is the controller's, the fist closed round the handle (FistOn).
         // Keep the calibrated bone contact while rotating: a grip trim must not translate
         // the fist as the controller turns. Cache the relative orientation for occlusion.
         if (tracking_ok_ && Body::IsFinite(left.q)) {
             const Vec3 bone = BoneOrigin(a.left, l);
-            a.left.q = Body::Normalize(left.q);
+            a.left.q = FistOn(Body::Normalize(left.q), Body::Rotate(a.right.q, axis_), l);
             a.left.p = bone - Body::Rotate(a.left.q, l.offset);
             if (Weight() > 0.0f) {
                 grip_.q = Body::Normalize(Body::Conjugate(r.grip) *
@@ -1388,6 +1406,30 @@ public:
     Vec3 WeaponShift() const { return bone_axis_ * (-right_slide_ * scale_ * Weight()); }
     Vec3 WeaponShiftGrip() const { return axis_ * (-right_slide_ * Weight()); }
 private:
+    // The support fist closed round the handle (the user, 2026-12-29: "the back hand is not actually
+    // grabbing the hilt"). It copied its controller's angle, which in the user's own recordings is
+    // 30-60 degrees off the handle, so it lay across the grip. Now the handle runs through it as it
+    // does through the right fist (the two mirror each other), and of the controller's angle the
+    // turn about the handle is left: whichever side your wrist comes from, his does too. `handle`:
+    // its direction as drawn (tracking). The thumb stays toward the right hand however far over the
+    // controller is; near upside down it says nothing about that turn, and the fist keeps its own.
+    Quat FistOn(const Quat& left, Vec3 handle, const BoneOnGrip& l) {
+        if (!round_) return left; // no known round handle here
+        const Vec3 in_hand = Body::Normalize(BoneToGripLocal(l, bone_axis_, 1.0f) - l.offset);
+        const Vec3 fist = Body::Rotate(left, in_hand);
+        Quat drawn = Body::Normalize(Body::FromTo(fist, handle) * left);
+        const float sure = Body::Smoothstep(FistOverCos, FistSureCos, Body::Dot(fist, handle));
+        if (sure < 1.0f && !fist_new_ && Body::IsFinite(fist_drawn_)) {
+            const Quat kept = Body::Normalize(
+                Body::FromTo(Body::Rotate(fist_drawn_, in_hand), handle) * fist_drawn_);
+            const float rate = sure / (1.0f - sure) / FistOverTauS;
+            drawn = Body::Slerp(kept, drawn, 1.0f - std::exp(-apply_dt_ * rate));
+        }
+        fist_drawn_ = drawn;
+        fist_new_ = false;
+        const Quat turn = Body::Normalize(Body::Conjugate(left) * drawn);
+        return Body::Normalize(left * Body::ScaleRotation(turn, Weight()));
+    }
     // The hands' places on the weapon (from the game's grip point along axis_): the right one at
     // `right_on`, the left one `spacing` from it, against the walls. The right hand at a wall stops
     // sliding and carries the weapon on (the spacing, so the left hand's place, follows the real
@@ -1544,7 +1586,9 @@ private:
     RailRange range_{};
     GameGrip grip_{DefaultGrip};
     Vec3 bone_axis_{0, 1, 0}, axis_{0, 0, 1}, lateral_{};
-    Vec3 contact_offset_{}; // native off-axis contact, retained while either hand slides
+    Vec3 contact_offset_{}; // the handle's line off R_Weapon's origin, kept while either hand slides
+    Quat fist_drawn_{};       // the support fist as last closed on the handle (FistOn)
+    bool round_{false}, fist_new_{true};
     Quat turn_{};       // the hands' line (steering), in the weapon frame
     Quat steer_base_{}; // the turn the grab started from
     float rear_max_say_{0.55f};

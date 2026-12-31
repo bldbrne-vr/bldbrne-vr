@@ -7,6 +7,8 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -164,8 +166,16 @@ class FlatMap {
 public:
     FlatMap() : slots(64) {}
 
-    Value& operator[](const Key& key) {
-        return Insert(key).first->value;
+    // A lookup can be reused across tables of different sizes. Each table still
+    // applies its own mask and compares the complete key on every occupied slot.
+    struct Lookup {
+        const Key key;
+        const size_t start;
+        Lookup(const Key& k) : key{k}, start{Start(k)} {}
+    };
+
+    Value& operator[](const Lookup& lookup) {
+        return Insert(lookup).first->value;
     }
     /// Inserts `value` when `key` is absent (like std::unordered_map::emplace).
     void emplace(const Key& key, const Value& value) {
@@ -174,14 +184,14 @@ public:
             slot->value = value;
         }
     }
-    const Value* find(const Key& key) const {
+    Value* find(const Lookup& lookup) {
         const size_t mask = slots.size() - 1;
-        for (size_t i = Start(key) & mask;; i = (i + 1) & mask) {
-            const Slot& slot = slots[i];
+        for (size_t i = lookup.start & mask;; i = (i + 1) & mask) {
+            Slot& slot = slots[i];
             if (slot.generation != generation) {
                 return nullptr;
             }
-            if (slot.key == key) {
+            if (slot.key == lookup.key) {
                 return &slot.value;
             }
         }
@@ -211,19 +221,19 @@ private:
         const uint64_t h = uint64_t(Hash{}(key)) * 0x9e3779b97f4a7c15ULL;
         return size_t(h ^ (h >> 29));
     }
-    std::pair<Slot*, bool> Insert(const Key& key) {
+    std::pair<Slot*, bool> Insert(const Lookup& lookup) {
         if ((size + 1) * 2 > slots.size()) {
             Grow();
         }
         const size_t mask = slots.size() - 1;
-        for (size_t i = Start(key) & mask;; i = (i + 1) & mask) {
+        for (size_t i = lookup.start & mask;; i = (i + 1) & mask) {
             Slot& slot = slots[i];
             if (slot.generation != generation) {
-                slot = {key, Value{}, generation};
+                slot = {lookup.key, Value{}, generation};
                 ++size;
                 return {&slot, true};
             }
-            if (slot.key == key) {
+            if (slot.key == lookup.key) {
                 return {&slot, false};
             }
         }
@@ -252,6 +262,23 @@ inline uint32_t JitterPhases(uint32_t render_width, uint32_t output_width) {
     }
     const double ratio = double(output_width) / render_width;
     return uint32_t(std::clamp(std::ceil(8.0 * ratio * ratio), 8.0, 256.0));
+}
+
+// World translation from the draw packet, never a guest pointer. A missing model
+// transform cannot match a known one. The vertex shader still computes the actual
+// per-vertex motion, including skinning, in each eye.
+struct Origin {
+    float x{}, y{}, z{};
+    bool known{};
+};
+
+inline Origin ModelOrigin(std::span<const float, 12> m) {
+    for (unsigned row = 0; row < 12; row += 4) {
+        const float norm = m[row] * m[row] + m[row + 1] * m[row + 1] +
+                           m[row + 2] * m[row + 2];
+        if (!(norm > .04f && norm < 25.f) || !std::isfinite(m[row + 3])) return {};
+    }
+    return {m[3], m[7], m[11], true};
 }
 
 struct Draw {
@@ -296,7 +323,9 @@ public:
     void NextFrame() {
         previous.swap(current);
         current.clear();
-        occurrences.clear();
+        prior.swap(now);
+        overflow[frame & 1].Clear();
+        now.clear();
         gate_previous.swap(gate_current);
         gate_current.clear();
         gate_occurrences.clear();
@@ -304,21 +333,19 @@ public:
         used = 0;
     }
 
-    Allocation Prepare(const Draw& draw) {
+    Allocation Prepare(const Draw& draw, Origin origin = {}) {
         ++stats.draws;
-        Key key{draw, 0};
-        key.occurrence = occurrences[key]++;
         const uint64_t count = uint64_t(draw.vertices.count) * draw.instances;
         if (!count || uint64_t(draw.vertices.first) + draw.vertices.count - 1 > INT32_MAX ||
             uint64_t(draw.first_instance) + draw.instances > UINT32_MAX) {
             ++stats.invalid;
             return {};
         }
-        const auto* prev = previous.find(key);
-        Allocation result{0, 0, draw.vertices.count, draw.instances,
+        const GroupMap::Lookup key{Key{draw, origin.known}};
+        const Track* match = Match(key, origin);
+        Allocation result{0, match ? match->store : 0, draw.vertices.count, draw.instances,
                           draw.vertices.first, draw.first_instance};
-        if (prev) {
-            result.load = *prev;
+        if (result.load) {
             ++stats.loaded;
         } else {
             ++stats.unmatched;
@@ -326,7 +353,24 @@ public:
         if (count <= capacity - used) {
             result.store = 1 + uint32_t(frame & 1) * capacity + used;
             used += uint32_t(count);
-            current.emplace(key, result.store);
+            auto& group = current[key];
+            Track item{origin.x, origin.y, origin.z, result.store};
+            if (match && origin.known) {
+                item.dx = origin.x - match->x;
+                item.dy = origin.y - match->y;
+                item.dz = origin.z - match->z;
+            }
+            now.push_back(item);
+            const auto at = static_cast<uint32_t>(now.size());
+            if (group.last) {
+                now[group.last - 1].next = at;
+                if (++group.followers >= MaxCandidates && origin.known) [[unlikely]] {
+                    overflow[(frame + 1) & 1].Add(key.start, origin);
+                }
+            } else {
+                group.first = at;
+            }
+            group.last = at;
             ++stats.stored;
         } else {
             ++stats.exhausted;
@@ -337,25 +381,130 @@ public:
     uint32_t Used() const { return used; }
 
 private:
+    // Keep every draw field in the equality check. Form the same pairs used by
+    // the hash once, without storing padding or repeating the shifts on growth.
     struct Key {
-        Draw draw;
-        uint32_t occurrence;
+        uint64_t shader, geometry, indices, topology, counts, range, start;
+        Key() = default;
+        Key(const Draw& d, bool located)
+            : shader{d.shader}, geometry{d.geometry}, indices{d.indices}, topology{d.topology},
+              counts{(uint64_t(d.index_count) << 32) | d.instances},
+              range{(uint64_t(d.vertices.first) << 32) | d.vertices.count},
+              start{(uint64_t(d.first_instance) << 1) | uint64_t(located)} {}
         bool operator==(const Key&) const = default;
     };
     struct Hash {
-        size_t operator()(const Key& key) const {
-            uint64_t h = 0;
-            const auto mix = [&](uint64_t v) { h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2); };
-            const auto& d = key.draw;
-            mix(d.shader); mix(d.geometry); mix(d.indices); mix(d.topology);
-            mix(d.index_count); mix(d.instances); mix(d.first_instance);
-            mix(d.vertices.first); mix(d.vertices.count); mix(key.occurrence);
-            return size_t(h);
+        size_t operator()(const Key& k) const {
+            return size_t((k.shader * 0x9e3779b185ebca87ULL + k.geometry) ^
+                          (k.indices * 0xc2b2ae3d27d4eb4fULL + k.topology) ^
+                          (k.counts * 0x165667b19e3779f9ULL + k.range) ^
+                          (k.start * 0x85ebca77c2b2ae63ULL));
         }
     };
     uint32_t capacity{}, used{};
     uint64_t frame{};
-    FlatMap<Key, uint32_t, Hash> previous, current, occurrences;
+    // One-based links survive vector growth. The two tables are recycled on NextFrame.
+    struct Group {
+        uint32_t first{}, last{};
+        uint32_t followers{};
+    };
+    struct Track {
+        // Every member of the group shares the key's located bit.
+        float x{}, y{}, z{};
+        uint32_t store{};
+        float dx{}, dy{}, dz{};
+        uint32_t next{};
+    };
+    using GroupMap = FlatMap<Key, Group, Hash>;
+    GroupMap previous, current;
+    std::vector<Track> prior, now;
+
+    static constexpr unsigned MaxCandidates = 32;
+    // A stationary copy can reorder from outside the search window. Remember
+    // only positions beyond it, as we append tracks. This bounds searches even
+    // when thousands of identical draws move together.
+    // A fingerprint can only veto an uncertain match, never select a track.
+    // Bucket conflicts replace older hints (ordinary matching still applies).
+    struct Overflow {
+        std::array<uint32_t, 512> tags{};
+        bool used{};
+
+        static uint64_t HashPosition(size_t key, Origin o) {
+            const auto part = [](float x) { return x == 0.f ? 0u : std::bit_cast<uint32_t>(x); };
+            return key ^ (uint64_t(part(o.x)) * 0x9e3779b185ebca87ULL) ^
+                   (uint64_t(part(o.y)) * 0xc2b2ae3d27d4eb4fULL) ^
+                   (uint64_t(part(o.z)) * 0x165667b19e3779f9ULL);
+        }
+        static uint32_t Tag(uint64_t hash) {
+            return uint32_t(hash >> 23) | 1u; // zero is empty
+        }
+        void Add(size_t key, Origin o) {
+            const auto h = HashPosition(key, o);
+            tags[h >> 55] = Tag(h);
+            used = true;
+        }
+        bool MayContain(size_t key, Origin o) const {
+            const auto h = HashPosition(key, o);
+            return tags[h >> 55] == Tag(h);
+        }
+        void Clear() {
+            if (!used) return;
+            tags.fill(0);
+            used = false;
+        }
+    };
+    Overflow overflow[2]; // frame & 1 for prior, the other for now
+
+    const Track* Match(const GroupMap::Lookup& key, Origin origin) {
+        auto* group = previous.find(key);
+        if (!group || !group->first) return nullptr;
+        auto* chosen = &group->first;
+        if (origin.known && !prior[group->first - 1].next) {
+            // A lone weapon can reverse instantly. Only check the distance travelled.
+            const auto& last = prior[group->first - 1];
+            const float x = origin.x - last.x, y = origin.y - last.y, z = origin.z - last.z;
+            if (x * x + y * y + z * z > 1.f) return nullptr;
+        } else if (origin.known) {
+            // Identical draws may reorder. Compare predicted positions for competing
+            // copies. Never claim a tie or a distant replacement.
+            float best = std::numeric_limits<float>::infinity();
+            chosen = nullptr;
+            // Bound the search even for large repeated scenery groups. Removing
+            // each match advances the window for the rest of the draw sequence.
+            unsigned remaining = MaxCandidates;
+            auto* link = &group->first;
+            for (; *link && remaining; --remaining) {
+                auto& item = prior[*link - 1];
+                float x = origin.x - item.x;
+                float y = origin.y - item.y;
+                float z = origin.z - item.z;
+                if (x * x + y * y + z * z <= 1.f) {
+                    x -= item.dx;
+                    y -= item.dy;
+                    z -= item.dz;
+                    const float distance = x * x + y * y + z * z;
+                    if (distance < best) {
+                        best = distance;
+                        chosen = link;
+                    } else if (distance == best) {
+                        chosen = nullptr;
+                    }
+                }
+                link = &item.next;
+            }
+            if (!chosen) return nullptr;
+            if (*link && best > 0.f) [[unlikely]] {
+                const auto& candidate = prior[*chosen - 1];
+                if ((candidate.x != origin.x || candidate.y != origin.y || candidate.z != origin.z) &&
+                    overflow[frame & 1].MayContain(key.start, origin)) return nullptr;
+            }
+        }
+        // Without an origin keep occurrence order. Remove the match either way so
+        // two current draws can never read the same previous pose.
+        const Track& item = prior[*chosen - 1];
+        *chosen = item.next;
+        return &item;
+    }
     struct GateHash {
         size_t operator()(const GateKey& key) const {
             uint64_t h = 0;

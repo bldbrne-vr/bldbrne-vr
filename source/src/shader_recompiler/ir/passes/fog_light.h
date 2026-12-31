@@ -43,12 +43,17 @@ inline bool Enabled(bool vr, bool setting, const char* override_value) {
 inline constexpr u32 MaxLights = 24;
 inline constexpr u32 HeaderDwords = 4;
 inline constexpr u32 LightDwords = 8;
-// Then the muzzle flash's MuzzleDwords (below, MuzzleDword on): its view position xyz, its reach
+// Then the muzzle flash's CarriedDwords (below, MuzzleDword on): its view position xyz, its reach
 // (1 / radius^2), its colour rgb (times its envelope), and its signed soft core in m^2.
-// Zero is off. Positive cores cast shadows (gun, torch); negative cores skip them (Tonitrus).
-inline constexpr u32 MuzzleDwords = 8;
+// Zero is off. Positive cores cast shadows (gun, torch, Moonlight Sword); negative cores skip them (Tonitrus).
+// One such block for each of up to CarriedLights lights, the first the one of the hand (a flash, the
+// torch, the sword, the Flamesprayer's stream); the list ends at the first with a zero core.
+inline constexpr u32 CarriedLights = 6;
+// A light with a negative reach close to a body: how far round its cosine goes past the edge.
+inline constexpr float WrapShare = 0.6f;
+inline constexpr u32 CarriedDwords = 8;
 inline constexpr u32 MuzzleDword = HeaderDwords + MaxLights * LightDwords;
-inline constexpr u32 BufferDwords = HeaderDwords + MaxLights * LightDwords + MuzzleDwords;
+inline constexpr u32 BufferDwords = MuzzleDword + CarriedLights * CarriedDwords;
 // (2026-11-11: 0.006, was 0.003: a soft halo round the lamp posts and the candle walls; 0.010
 // made balls of light. Then 0.005, the user in the headset: "tone down light in the air a tiny
 // bit". A buffer value: no shader changes with it.)
@@ -579,6 +584,16 @@ inline constexpr float TorchMatchM = 0.75f;
 inline constexpr float TorchFreshS = 0.25f;
 inline constexpr std::array<float, 3> MuzzleColour{1.0f, 0.78f, 0.5f};
 inline constexpr u32 MuzzleSteps = 16;
+// A core up to this (the Moonlight Sword's alone: 1.5; the torch's is 2, a flash's 9.7): the light
+// is a whole blade, 1.5 m long, and nothing within BladeClearM of its middle shadows it. The taper
+// below is not enough there: the tip, 75 cm from the light, left a dark smudge on the wall behind.
+inline constexpr float BladeCoreM2 = 1.75f;
+inline constexpr float BladeClearM = 0.85f;
+// Limit the apparent thickness of a blade, torch head or barrel near its own light.
+// These fractions of remaining ray length bound the limit from grazing to head-on.
+inline constexpr float CarriedTaperMin = 0.25f;
+inline constexpr float CarriedTaperMax = 0.75f;
+static_assert(0.f < CarriedTaperMin && CarriedTaperMin <= CarriedTaperMax && CarriedTaperMax < 1.f);
 
 // Shadowed air (2026-11-11: the visible next-gen items, "volumetric fog" part 2): a
 // lamp's glow in the air is cut by what stands between it and the air (railings, pillars,

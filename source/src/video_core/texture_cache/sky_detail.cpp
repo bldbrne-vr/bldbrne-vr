@@ -234,30 +234,8 @@ u32 AddWeaponImages() {
     return count;
 }
 
-void Scan() {
-    Common::SetCurrentThreadName("VR sky detail");
+void ScanSkies() {
     auto& cat = Cat();
-    // Your images or the game's own textures, never a filtered copy (2026-10-30).
-    const bool skies = HasImages(ReplacementFolder());
-    const bool weapons = HasImages(WeaponFolder());
-    if (!skies && !weapons) {
-        LOG_INFO(Render_Vulkan, "VR sky detail: no images in {} or {} (the launcher's Sharper "
-                                "skies and Sharper weapons make them): the game's own textures",
-                 ReplacementFolder().string(), WeaponFolder().string());
-        cat.ready.store(true, std::memory_order_release);
-        return;
-    }
-    if (!skies) {
-        AddWeaponImages();
-        for (const auto& [key, entry] : cat.entries) {
-            const std::pair<u32, u32> size{entry.width, entry.height};
-            if (std::ranges::find(cat.sizes, size) == cat.sizes.end()) {
-                cat.sizes.push_back(size);
-            }
-        }
-        cat.ready.store(true, std::memory_order_release);
-        return;
-    }
     const auto start = std::chrono::steady_clock::now();
     auto* mnt = Common::Singleton<Core::FileSys::MntPoints>::Instance();
     // Every folder the game's files can come from: the base game, its update and a mods folder
@@ -275,8 +253,7 @@ void Scan() {
     }
     u32 lists = 0, read = 0, skipped = 0;
     if (roots.empty()) {
-        LOG_WARNING(Render_Vulkan, "VR sky detail: no map folder in the game; off");
-        cat.ready.store(true, std::memory_order_release);
+        LOG_WARNING(Render_Vulkan, "VR sky detail: no map folder, skipping skies");
         return;
     }
     for (const auto& root : roots) {
@@ -328,15 +305,6 @@ void Scan() {
     const u32 images = FindImages();
     // Only the textures with an image get a copy; the rest stay the game's own.
     std::erase_if(cat.entries, [](const auto& e) { return e.second.image.empty(); });
-    if (weapons) {
-        AddWeaponImages();
-    }
-    for (const auto& [key, entry] : cat.entries) {
-        const std::pair<u32, u32> size{entry.width, entry.height};
-        if (std::ranges::find(cat.sizes, size) == cat.sizes.end()) {
-            cat.sizes.push_back(size);
-        }
-    }
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - start)
                         .count();
@@ -345,6 +313,24 @@ void Scan() {
              "texture lists of the game ({} folders), {} of them with your own images (the rest "
              "stay the game's), {} ms",
              textures, read, skipped, lists, roots.size(), images, ms);
+}
+
+void Scan(bool use_skies) {
+    Common::SetCurrentThreadName("VR sky detail");
+    if (use_skies && HasImages(ReplacementFolder())) {
+        ScanSkies();
+    }
+    // Weapon files carry their own keys and need neither sky images nor a mounted map.
+    if (HasImages(WeaponFolder())) {
+        AddWeaponImages();
+    }
+    auto& cat = Cat();
+    for (const auto& [key, entry] : cat.entries) {
+        const std::pair<u32, u32> size{entry.width, entry.height};
+        if (std::ranges::find(cat.sizes, size) == cat.sizes.end()) {
+            cat.sizes.push_back(size);
+        }
+    }
     cat.ready.store(true, std::memory_order_release);
 }
 
@@ -490,11 +476,11 @@ void WritePng(const std::string& name, const u8* blocks, u32 w, u32 h) {
 } // namespace
 
 void StartCatalog() {
-    if (!VR::GetSettings().sky_detail) {
-        return;
-    }
     auto& cat = Cat();
-    std::call_once(cat.once, [&cat] { cat.thread = std::jthread([] { Scan(); }); });
+    std::call_once(cat.once, [&cat] {
+        // Snapshot on the caller. The worker always checks the independent weapon folder.
+        cat.thread = std::jthread(Scan, VR::GetSettings().sky_detail != 0);
+    });
 }
 
 Twin::Twin(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_)
@@ -640,12 +626,15 @@ bool Builder::Init() {
 }
 
 bool Builder::AfterUpload(Image& image) {
-    if (!VR::GetSettings().sky_detail || failed) {
+    if (failed) {
         return false;
     }
     // From the first upload on: the game's folders are mounted by then, and its first sky is
     // seconds away (a save loading).
-    StartCatalog();
+    if (!catalog_started) {
+        StartCatalog();
+        catalog_started = true;
+    }
     const Entry* entry = Find(image, not_ready);
     if (not_ready == 1) {
         ++not_ready; // logged once

@@ -19,6 +19,7 @@
 
 #include "common/logging/log.h"
 #include "core/vr/bb_weapons.h"
+#include "core/vr/beast_breath.h"
 #include "core/vr/bloodborne_assets.h"
 #include "core/vr/bloodborne_body.h"
 #include "core/vr/bloodborne_gun.h"
@@ -26,6 +27,7 @@
 #include "core/vr/boom_light.h"
 #include "core/vr/bloodborne_heal.h"
 #include "core/vr/bloodborne_held.h"
+#include "core/vr/render_palm.h"
 #include "core/vr/blood_draw_channel.h"
 #include "core/vr/bloodborne_quickitems.h"
 #include "core/vr/coop_vial.h"
@@ -166,7 +168,7 @@ constexpr u32 OffsetItemUseState = 0x490; // PlayerIns: a quick item is being us
 constexpr s32 VialFfx = 173;     // the Blood Bullet clip's vial (model s10002, infinite)
 constexpr s32 VialModel = 10002; // FFX 173's model: our drained vial draws it (vial_inject_drain)
 constexpr s64 OursFreshNs = 150 * 1'000'000; // the renderer trusts an "ours" this recent
-constexpr s32 VialDummy = 3;     // L_Hand, the palm
+constexpr s32 VialDummy = RenderPalm::Dummy; // L_Hand, the palm
 constexpr u32 MaxHops = 256;     // effect list walk
 constexpr u32 PendingLimit = 10; // updates without a live effect: this arm falls back
 constexpr u32 ArmFailLimit = 3;  // arms in a row that fell back: the session does
@@ -412,21 +414,26 @@ constexpr u32 OffsetEffectId = 0x40;
 constexpr u32 OffsetEffectNext = 0x58;
 constexpr u32 EffectSkipMask = 0x800C0003;
 
-VR::TonitrusCharge::Observation ObserveCharge(const u8* chr) {
+// `beasthood`: set when an effect with the beasthood's sound is on (core/vr/beast_breath.h).
+VR::TonitrusCharge::Observation ObserveCharge(const u8* chr, bool& beasthood) {
     using VR::TonitrusCharge::Observation;
+    bool charged = false;
     u8* const list = Read<u8*>(chr + OffsetSpEffects);
     if (!Plausible(list)) {
         return Observation::Unknown;
     }
     u8* node = Read<u8*>(list + OffsetEffectHead);
     for (u32 i = 0; i < 512 && Plausible(node); ++i) {
-        if ((Read<u32>(node + OffsetEffectFlags) & EffectSkipMask) == 0 &&
-            Read<s32>(node + OffsetEffectId) == VR::TonitrusCharge::ChargeEffect) {
-            return Observation::Present;
+        if ((Read<u32>(node + OffsetEffectFlags) & EffectSkipMask) == 0) {
+            const s32 id = Read<s32>(node + OffsetEffectId);
+            charged |= id == VR::TonitrusCharge::ChargeEffect;
+            beasthood |= VR::BeastBreath::Carries(id);
         }
         node = Read<u8*>(node + OffsetEffectNext);
     }
-    return node == nullptr ? Observation::Absent : Observation::Unknown;
+    return charged           ? Observation::Present
+           : node == nullptr ? Observation::Absent
+                             : Observation::Unknown;
 }
 
 // Tonitrus' charge (core/vr/tonitrus_charge.h): the game's SpEffect 6032 on the hunter, however it
@@ -482,7 +489,11 @@ void TonitrusTick(u8* chr, s64 now, const HeldGate& gate) {
     if (g_torch_sfx == nullptr || !Plausible(chr)) {
         return; // the effect sites did not match (and the idle crackle is kept: PrepareHeldEffects)
     }
-    const auto effect = ObserveCharge(chr);
+    bool beasthood = false;
+    const auto effect = ObserveCharge(chr, beasthood);
+    if (beasthood) {
+        VR::BeastBreath::on_ns.store(now, std::memory_order_relaxed);
+    }
     const bool absent = effect == T::Observation::Absent;
     const bool was = g_tonitrus.state.active;
     if (g_tonitrus.Step(effect, now)) {
@@ -1447,7 +1458,8 @@ bool TonitrusEffectsReady() {
     return g_torch_sfx != nullptr;
 }
 
-void HeldRenderTick(u64 record_id, const float* rows, const float* position) {
+void HeldRenderTick(u64 record_id, const float* rows, const float* position,
+                    RenderPalm& render_palm) {
     u8* const chr = g_proxy_chr.load(std::memory_order_relaxed);
     if (chr == nullptr || g_dmy_poly == nullptr || rows == nullptr || position == nullptr ||
         !VR::GetSettings().vial_dibr_proxy) {
@@ -1458,11 +1470,11 @@ void HeldRenderTick(u64 record_id, const float* rows, const float* position) {
     if (!Plausible(world) || Read<u8*>(world + OffsetMainPlayer) != chr) {
         return;
     }
-    alignas(16) std::array<float, 8 * 12> m{};
-    const s32 id = VialDummy;
-    if (g_dmy_poly(chr, m.data(), &id, 1) < 1) {
+    const auto* palm_matrix = render_palm.Sample(chr, g_dmy_poly);
+    if (!palm_matrix) {
         return;
     }
+    const auto& m = *palm_matrix;
     // Dummy frame -> world (the columns are its axes) -> the render camera's view (its rows:
     // right, up, forward; position p).
     const auto view = [&](const std::array<float, 3>& l) {

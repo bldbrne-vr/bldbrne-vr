@@ -399,8 +399,19 @@ vec4 KeyAreaName(vec4 px) {
 #if MODE == 1 || MODE == 8
 // A pixel of the lock-on marker's own pair holds some of it (anything but the clear values).
 bool MarkerPixel(vec3 k, vec3 w) {
-    return any(greaterThan(BlendDomain(k), vec3(1.5 / 255.0))) ||
-           any(lessThan(Transmittance(k, w), vec3(1.0 - 1.5 / 255.0)));
+    vec3 emission = k;
+    vec3 back = w;
+    if ((pc.flags & FLAG_SRGB_RT) != 0u) {
+        emission = SrgbToLinear(k);
+        back = SrgbToLinear(w);
+    }
+    // A clipped channel needs no glow correction for this test. If emission exceeds
+    // the threshold we already have a marker. Otherwise a clipped W (>= 254.5/255)
+    // is above 0.995 even after sRGB decoding. With grey <= 0.9 (VrUiLayer), T
+    // already clamps to 1. Keep the full Transmittance correction for composition.
+    const vec3 t = clamp((back - emission) / pc.grey, 0.0, 1.0);
+    return any(greaterThan(emission, vec3(1.5 / 255.0))) ||
+           any(lessThan(t, vec3(1.0 - 1.5 / 255.0)));
 }
 #endif
 
@@ -417,11 +428,12 @@ float MarkerAlpha() {
 // transmittance 1 - a * (1 - Tm)) and put over the rest of the UI (k raw, t): Km + Tm * K,
 // Tm * T (FLAG_MARKER_OVER: nothing was drawn after it, as the game draws it), else under it:
 // K + T * Km, T * Tm, in the domain the game blended in. VR::Ui::LockMarker mirrors this.
-void MarkerCompose(ivec2 p, inout vec3 k, inout vec3 t) {
+// Returns true inside the scaled sampling footprint, even if the underlying UI was empty.
+bool MarkerCompose(ivec2 p, inout vec3 k, inout vec3 t) {
     const uvec4 b = uvec4(stats.words[W_MARK_BOX], stats.words[W_MARK_BOX + 1u],
                           stats.words[W_MARK_BOX + 2u], stats.words[W_MARK_BOX + 3u]);
     if (b.z < b.x || b.w < b.y || b.x == 0xFFFFFFFFu) {
-        return; // no marker pixel in this frame
+        return false; // no marker pixel in this frame
     }
     const float s = MarkerScale();
     const vec2 c = 0.5 * vec2(float(b.x + b.z + 1u), float(b.y + b.w + 1u));
@@ -435,7 +447,7 @@ void MarkerCompose(ivec2 p, inout vec3 k, inout vec3 t) {
     const vec2 lo = floor(at + s * (vec2(b.xy) - c)) - 1.0;
     const vec2 hi = ceil(at + s * (vec2(b.zw + 1u) - c));
     if (float(p.x) < lo.x || float(p.y) < lo.y || float(p.x) > hi.x || float(p.y) > hi.y) {
-        return;
+        return false;
     }
     const vec2 src = c + (vec2(p) + 0.5 - at) / s - 0.5; // pixel centres at integers
     const ivec2 i0 = ivec2(floor(src));
@@ -467,6 +479,7 @@ void MarkerCompose(ivec2 p, inout vec3 k, inout vec3 t) {
         k = RawDomain(BlendDomain(k) + t * km);
     }
     t = t * tm;
+    return true;
 }
 #endif
 
@@ -494,7 +507,7 @@ ivec2 StripTexel(int p, int y0) {
 // Mode 0 reads VEIL_AHEAD of a thread's strip pixels before it uses the first (one workgroup does
 // the whole estimate: one fetch at a time left the GPU waiting on each). Every sum still takes its
 // pixels in the order modes 10 and 11 (the original loops) take them, so the words are the same.
-const int VEIL_AHEAD = 8;
+const int VEIL_AHEAD = 6;
 
 void main() {
     const uint i = gl_LocalInvocationIndex;
@@ -509,15 +522,20 @@ void main() {
     // 1. Every strip pixel's transmittance into the histogram (and the full spread, for the stats).
     float mn = 1e9;
     float mx = -1e9;
-    uint n = 0u;
 #if MODE == 0
+    // Clear strips and uniform fades usually hit one bin. Flush a lane's run
+    // on a bin change or at the end, before the existing histogram barrier.
+    uint pending = 0u;
+    int last_bin = 0;
+    // A stride of 256 samples advances eight rows of the 32-pixel strip.
     for (int base = int(i); base < total; base += 256 * VEIL_AHEAD) {
+        const ivec2 start = StripTexel(base, y0);
         vec3 ks[VEIL_AHEAD];
         vec3 ws[VEIL_AHEAD];
         for (int u = 0; u < VEIL_AHEAD; ++u) {
             const int p = base + u * 256;
             if (p < total) {
-                const ivec2 q = StripTexel(p, y0);
+                const ivec2 q = start + ivec2(0, u * (256 / 32));
                 ks[u] = texelFetch(k_tex, q, 0).rgb;
                 ws[u] = texelFetch(w_tex, q, 0).rgb;
             }
@@ -527,12 +545,23 @@ void main() {
                 const float tl = Luma(Transmittance(ks[u], ws[u]));
                 mn = min(mn, tl);
                 mx = max(mx, tl);
-                atomicAdd(s_hist[clamp(int(tl * 64.0), 0, 63)], 1u);
-                ++n;
+                const int bin = clamp(int(tl * 64.0), 0, 63);
+                if (bin != last_bin) {
+                    if (pending != 0u) {
+                        atomicAdd(s_hist[last_bin], pending);
+                    }
+                    last_bin = bin;
+                    pending = 0u;
+                }
+                ++pending;
             }
         }
     }
+    if (pending != 0u) {
+        atomicAdd(s_hist[last_bin], pending);
+    }
 #else
+    uint n = 0u;
     for (int p = int(i); p < total; p += 256) {
         const ivec2 q = StripTexel(p, y0);
         const float tl =
@@ -545,15 +574,35 @@ void main() {
 #endif
     s_min[i] = mn;
     s_max[i] = mx;
+#if MODE != 0
     s_n[i] = n;
+#endif
     barrier();
     if (i == 0u) {
         uint best = 0u;
+#if MODE == 0
+        // Keep the winning count in a register. Strict comparison preserves
+        // the lowest-index winner when bins tie.
+        uint most = s_hist[0];
+        for (uint b = 1u; b < 64u; ++b) {
+            const uint hits = s_hist[b];
+            best = hits > most ? b : best;
+            most = max(most, hits);
+        }
+#else
         for (uint b = 1u; b < 64u; ++b) {
             best = s_hist[b] > s_hist[best] ? b : best;
         }
+#endif
         s_ref = (float(best) + 0.5) / 64.0;
     }
+#if MODE == 0
+    // Each strip pixel was counted exactly once. Only the winning bin is
+    // needed for pass two, so reduce the spread with the final sums below.
+    barrier();
+    const float ref = s_ref;
+    const uint count = uint(total);
+#else
     for (uint stride = 128u; stride > 0u; stride >>= 1) {
         if (i < stride) {
             s_min[i] = min(s_min[i], s_min[i + stride]);
@@ -566,6 +615,7 @@ void main() {
     const uint count = s_n[0];
     const float ref = s_ref;
     barrier();
+#endif
     // 2. The pixels that agree with the dim (within 0.03 of the fullest bin). With S1 the UI is
     // scaled into the output-size band and a few edge pixels stray; a strict min/max test then
     // missed the dim and it stayed in the menu as a dark rectangle (the Doll's list, 2026-10-29).
@@ -576,12 +626,13 @@ void main() {
     uint agree = 0u;
 #if MODE == 0
     for (int base = int(i); base < total; base += 256 * VEIL_AHEAD) {
+        const ivec2 start = StripTexel(base, y0);
         vec3 ks[VEIL_AHEAD];
         vec3 ws[VEIL_AHEAD];
         for (int u = 0; u < VEIL_AHEAD; ++u) {
             const int p = base + u * 256;
             if (p < total) {
-                const ivec2 q = StripTexel(p, y0);
+                const ivec2 q = start + ivec2(0, u * (256 / 32));
                 ks[u] = texelFetch(k_tex, q, 0).rgb;
                 ws[u] = texelFetch(w_tex, q, 0).rgb;
             }
@@ -624,6 +675,10 @@ void main() {
     barrier();
     for (uint stride = 128u; stride > 0u; stride >>= 1) {
         if (i < stride) {
+#if MODE == 0
+            s_min[i] = min(s_min[i], s_min[i + stride]);
+            s_max[i] = max(s_max[i], s_max[i + stride]);
+#endif
             s_sum[i] += s_sum[i + stride];
             s_ksum[i] += s_ksum[i + stride];
             s_kmin[i] = min(s_kmin[i], s_kmin[i + stride]);
@@ -653,6 +708,9 @@ void main() {
     }
 #endif
     if (i == 0u) {
+#if MODE == 0
+        const float spread = s_max[0] - s_min[0];
+#endif
         const uint agreeing = s_n[0];
         const float in_count = max(float(agreeing), 1.0);
         const vec3 t_mean = s_sum[0] / in_count;
@@ -703,13 +761,16 @@ void main() {
 
 #elif MODE == 1
 
+bool InRect(ivec2 p, ivec4 r) {
+    return all(greaterThanEqual(p, r.xy)) && all(lessThan(p, r.zw));
+}
+
 // The build-up meter's cut (FLAG_CONDITIONS): cut 3.
 bool InConditions(ivec2 p) {
     if ((pc.flags & FLAG_CONDITIONS) == 0u || pc.cut_count < 4u) {
         return false;
     }
-    const ivec4 r = pc.cut[3];
-    return p.x >= r.x && p.y >= r.y && p.x < r.z && p.y < r.w;
+    return InRect(p, pc.cut[3]);
 }
 
 // The strip's first row: at least 8 rows below the bottom half, on a multiple of 8
@@ -747,6 +808,39 @@ void StripClear(ivec2 p) {
         return;
     }
     imageStore(atlas_img, ivec2(p.x, top + p.y), vec4(0.0));
+}
+
+// False for a snapped clear pixel with no overlay. K = 0 and T = 1 give transparent
+// black in the RGBA8 atlas and contribute no counts, boxes or mask bits. Always clear
+// the previous frame's pixels, including the conditions strip.
+bool PrepareAtlasPixel(ivec2 p, out vec3 k, out vec3 t, out bool saturated) {
+    const ivec2 q = pc.band.xy + p;
+    const vec3 w = texelFetch(w_tex, q, 0).rgb;
+    k = texelFetch(k_tex, q, 0).rgb;
+    // As in ReadKT, branch on the original samples before composing the marker.
+    if (!EmptyPixel(k, w)) {
+        t = Transmittance(k, w, saturated);
+        if ((pc.flags & FLAG_MARKER) != 0u) {
+            MarkerCompose(p, k, t);
+        }
+        return true;
+    }
+    k = vec3(0.0);
+    t = vec3(1.0);
+    saturated = false;
+    if ((pc.flags & FLAG_MARKER) != 0u && MarkerCompose(p, k, t)) {
+        return true;
+    }
+    if (stats.words[W_VEIL_ON] != 0u) {
+        return true;
+    }
+    imageStore(atlas_img, p, vec4(0.0));
+    imageStore(atlas_img, ivec2(p.x, p.y + pc.band.w), vec4(0.0));
+    if (InConditions(p)) {
+        imageStore(atlas_img, ivec2(p.x - pc.cut[3].x, StripTop() + p.y - pc.cut[3].y), vec4(0.0));
+    }
+    StripClear(p);
+    return false;
 }
 
 shared uint s_count[10];
@@ -787,15 +881,10 @@ void main() {
     const int group_x0 = int(gl_WorkGroupID.x) * 16;
     const int word0 = dyn >= 0 ? (group_x0 - dr.x) >> 5 : 0;
     const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    if (p.x < pc.band.z && p.y < pc.band.w) {
-        const ivec2 q = pc.band.xy + p;
-        const vec3 w = texelFetch(w_tex, q, 0).rgb;
-        vec3 k = texelFetch(k_tex, q, 0).rgb;
-        bool saturated;
-        vec3 t = ReadKT(k, w, saturated);
-        if ((pc.flags & FLAG_MARKER) != 0u) {
-            MarkerCompose(p, k, t);
-        }
+    vec3 k, t;
+    bool saturated;
+    // Every invocation still reaches the workgroup barrier below.
+    if (p.x < pc.band.z && p.y < pc.band.w && PrepareAtlasPixel(p, k, t, saturated)) {
         vec4 px = UiPixelKT(k, t, true);
         // An area name's corner without its dark backing (not while another lower-group box with
         // its own backing is up). The split's rows still see the name as drawn (it is found by
@@ -815,12 +904,10 @@ void main() {
         StripClear(p);
         bool cut = false;
         bool status = false;
-        for (uint c = 0u; c < pc.cut_count && c < 4u; ++c) {
-            if (cond && c != 3u) {
-                continue; // its pixels belong to the meter's cut alone (first match)
-            }
+        for (uint c = 0u; c < min(pc.cut_count, 4u); ++c) {
             const ivec4 r = pc.cut[c];
-            if (p.x >= r.x && p.y >= r.y && p.x < r.z && p.y < r.w) {
+            // A conditions pixel belongs only to cut 3, even where rectangles overlap.
+            if (InRect(p, r) && (!cond || c == 3u)) {
                 // The dynamic region is split later (mode 5); outside gameplay it stays whole.
                 if (int(c) != DynamicCut()) {
                     cut = true;
@@ -840,6 +927,9 @@ void main() {
             }
         }
         imageStore(atlas_img, ivec2(p.x, p.y + pc.band.w), cut ? vec4(0.0) : px);
+        if (saturated) {
+            atomicAdd(s_count[8], 1u);
+        }
         if (alpha > 4.0 / 255.0) {
             atomicAdd(s_count[0], 1u);
             if (!cut) {
@@ -848,36 +938,32 @@ void main() {
             if (p.x < 8 || p.y < 8 || p.x >= pc.band.z - 8 || p.y >= pc.band.w - 8) {
                 atomicAdd(s_count[2], 1u);
             }
-        }
-        if (alpha > 250.0 / 255.0) {
-            atomicAdd(s_count[7], 1u);
-        }
-        if (saturated) {
-            atomicAdd(s_count[8], 1u);
-        }
-        if ((pc.flags & FLAG_FOOTPRINT) != 0u && status && alpha > 4.0 / 255.0) {
-            atomicOr(s_foot, 1u);
-        }
-        // A dialog's box leaves the status clusters out; a full menu's only the gameplay HUD's
-        // footprint in them (its own title or tabs there count).
-        const bool left_out =
-            (pc.flags & FLAG_MENU_BOX) != 0u ? status && s_foot_seen != 0u : status;
-        if (alpha > 0.25 && !left_out && p.x >= pc.box.x && p.y >= pc.box.y && p.x < pc.box.z &&
-            p.y < pc.box.w) {
-            atomicMin(s_box[0], uint(p.x));
-            atomicMin(s_box[1], uint(p.y));
-            atomicMax(s_box[2], uint(p.x));
-            atomicMax(s_box[3], uint(p.y));
-            // The opaque UI alone (a page such as Status, not a dim over the menu).
-            if (alpha > 250.0 / 255.0) {
-                atomicMin(s_obox[0], uint(p.x));
-                atomicMin(s_obox[1], uint(p.y));
-                atomicMax(s_obox[2], uint(p.x));
-                atomicMax(s_obox[3], uint(p.y));
+            const bool opaque = alpha > 250.0 / 255.0;
+            if (opaque) {
+                atomicAdd(s_count[7], 1u);
+            }
+            if ((pc.flags & FLAG_FOOTPRINT) != 0u && status) {
+                atomicOr(s_foot, 1u);
+            }
+            // A dialog's box leaves the status clusters out; a full menu's only the gameplay HUD's
+            // footprint in them (its own title or tabs there count).
+            const bool left_out =
+                (pc.flags & FLAG_MENU_BOX) != 0u ? status && s_foot_seen != 0u : status;
+            if (alpha > 0.25 && !left_out && InRect(p, pc.box)) {
+                atomicMin(s_box[0], uint(p.x));
+                atomicMin(s_box[1], uint(p.y));
+                atomicMax(s_box[2], uint(p.x));
+                atomicMax(s_box[3], uint(p.y));
+                // The opaque UI alone (a page such as Status, not a dim over the menu).
+                if (opaque) {
+                    atomicMin(s_obox[0], uint(p.x));
+                    atomicMin(s_obox[1], uint(p.y));
+                    atomicMax(s_obox[2], uint(p.x));
+                    atomicMax(s_obox[3], uint(p.y));
+                }
             }
         }
-        if (dyn >= 0 && split_alpha > 16.0 / 255.0 && p.x >= dr.x && p.y >= dr.y && p.x < dr.z &&
-            p.y < dr.w) {
+        if (dyn >= 0 && split_alpha > 16.0 / 255.0 && InRect(p, dr)) {
             const int bit = p.x - dr.x;
             atomicOr(s_mask[gl_LocalInvocationID.y][(bit >> 5) - word0], 1u << (bit & 31));
         }
@@ -1004,11 +1090,13 @@ struct RowRuns {
 void RowWord(inout RowRuns s, uint wi, uint bits, uint gap, uint min_width) {
     while (bits != 0u) {
         const uint x = wi * 32u + uint(findLSB(bits));
-        uint end = x;
-        if (bits == 0xFFFFFFFFu) {
-            end = wi * 32u + 31u; // a full word in one step
+        // If even the total number of holes fits the allowed gap, every set bit
+        // belongs to the same run. Otherwise consume just the first bit as before.
+        uint end = wi * 32u + uint(findMSB(bits));
+        if (end - x + 1u - uint(bitCount(bits)) <= gap) {
             bits = 0u;
         } else {
+            end = x;
             bits &= bits - 1u;
         }
         if (s.open && x <= s.last + gap + 1u) {
@@ -1113,11 +1201,15 @@ void main() {
         if (r < rows) {
             const int a = max(int(r) - dilate, 0);
             const int b = min(int(r) + dilate, int(rows) - 1);
-            for (int j = a; j <= b; ++j) {
-                if (s_l[j] <= s_r[j]) {
-                    lo = min(lo, s_l[j]);
-                    hi = max(hi, s_r[j]);
-                }
+            // Empty rows hold (UINT_MAX, 0), the identities for min and max.
+            int j = a;
+            for (; j + 3 <= b; j += 4) {
+                lo = min(lo, min(min(s_l[j], s_l[j + 1]), min(s_l[j + 2], s_l[j + 3])));
+                hi = max(hi, max(max(s_r[j], s_r[j + 1]), max(s_r[j + 2], s_r[j + 3])));
+            }
+            for (; j <= b; ++j) {
+                lo = min(lo, s_l[j]);
+                hi = max(hi, s_r[j]);
             }
             if (s_l[r] <= s_r[r]) {
                 ++found;

@@ -365,7 +365,7 @@ struct Input {
 // requires release before another catch; holding through a transform cannot grab.
 class Catch {
 public:
-    bool Step(const Input& in) {
+    bool Step(const Input& in, bool automatic = false) {
         released_ = NoTarget;
         searching_ = false;
         const bool fresh = in.sample > 0 && in.now >= in.sample && in.now - in.sample <= MaxAgeNs;
@@ -395,7 +395,10 @@ public:
         if (in.sample == last_)
             return false; // stereo duplicate: no second sweep
         const float dt = last_ ? static_cast<float>(in.sample - last_) * 1e-9f : 0.0f;
-        continuous_ = last_ != 0;
+        // Keep the squeeze armed, but never sweep from or to an autonomous pose.
+        // On return the current lash can still catch at its actual position.
+        continuous_ = last_ != 0 && !automatic && !previous_auto_;
+        previous_auto_ = automatic;
         previous_ = continuous_ ? tip_ : in.tip;
         tip_ = in.tip;
         const float grip_limit = std::max(.5f, 12.f * dt);
@@ -415,7 +418,7 @@ public:
         }
         if (armed_ && in.trigger >= .55f)
             held_ = true;
-        searching_ = armed_ && held_ && target_ == NoTarget;
+        searching_ = armed_ && held_ && target_ == NoTarget && !automatic;
         return searching_;
     }
 
@@ -445,7 +448,7 @@ private:
     std::uint32_t space_{}, target_{NoTarget}, released_{NoTarget};
     std::int64_t last_{};
     Vec3 previous_{}, tip_{}, grip_{};
-    bool armed_{}, held_{}, searching_{}, continuous_{};
+    bool armed_{}, held_{}, searching_{}, continuous_{}, previous_auto_{};
 };
 
 struct Pull {

@@ -28,7 +28,7 @@ OPCODE(VrAirApply,                                          F32x4,          U32,
 OPCODE(VrCinematic, F32x4, F32x3, )
 OPCODE(VrFilmic,                                            F32x4,          F32x3,          F32x3,                                                          )
 OPCODE(VrExposure,                                          F32,            F32x3,                                                                          )
-OPCODE(VrParticleAir,                                       F32x4,          F32x3,          F32x3,                                                          )
+OPCODE(VrParticleAir,                                       F32x4,          F32x3,          F32x3,          F32,                                            )
 OPCODE(VrSpecularAa,                                        F32,            F32,            F32x4,          F32,            U32,                            )
 OPCODE(VrBumpSeed,                                          F32x2,          U32,            F32x2,                                                          )
 OPCODE(VrBumpDepth,                                         F32,            F32,                                                                            )

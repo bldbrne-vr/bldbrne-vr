@@ -5,6 +5,7 @@
 #pragma once
 
 #include <algorithm>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -92,6 +93,12 @@ public:
     bool HasOwnPresentQueue() const {
         return own_present_queue;
     }
+
+#ifdef _WIN32
+    bool CrossGpuDesktop() const {
+        return cross_gpu_desktop;
+    }
+#endif
 
     /// Guards GetPresentQueue while it is a queue of its own (vkQueuePresentKHR). vkDeviceWaitIdle
     /// needs every queue's lock, so its callers take this one too, inside any other lock they hold
@@ -611,6 +618,11 @@ private:
     vk::UniqueInstance instance;
     vk::PhysicalDevice physical_device;
     vk::UniqueDevice device;
+    // Initialized once at VR startup. The worker must finish before the cache
+    // and its owning device are destroyed, including on early shutdown.
+    friend class VrInFrame;
+    vk::UniquePipelineCache item_pipeline_cache;
+    std::future<void> item_prewarm;
     vk::PhysicalDeviceProperties properties;
     vk::PhysicalDeviceMemoryProperties memory_properties;
     vk::PhysicalDeviceVulkan11Properties vk11_props;
@@ -634,6 +646,9 @@ private:
     vk::Queue present_queue;
     vk::Queue graphics_queue;
     bool own_present_queue{false};
+#ifdef _WIN32
+    bool cross_gpu_desktop{false};
+#endif
     mutable std::mutex present_queue_mutex;
     vk::Queue xr_queue;
     u32 xr_queue_index{0};

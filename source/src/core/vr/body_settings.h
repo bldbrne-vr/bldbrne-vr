@@ -13,6 +13,7 @@
 #include <string>
 
 #include "common/types.h"
+#include "core/vr/gun_settings.h"
 
 // VR body (tracked hunter arms) settings in vr.ini. Parsed by VR::LoadSettings, which hands every
 // key it does not know to ParseBodySetting, and written with the other defaults when vr.ini is
@@ -265,6 +266,8 @@ struct DrawnParts {
 
 // The grip of the global weapon_grip_pitch_deg / _yaw_deg / _roll_deg keys (no offset).
 [[nodiscard]] GripTrim DefaultWeaponGrip();
+// Use the angle that accompanied the pose or trigger pull, never the menu target.
+[[nodiscard]] GripTrim GunWeaponGrip(Gun::GunAngles angles);
 // The grip of a weapon family (core/vr/bb_weapons.h: EquipParamWeapon id / 100000): its
 // weapon_grip_<weapon> line, else DefaultWeaponGrip(). `custom` (optional) says which. Any thread.
 [[nodiscard]] GripTrim WeaponGrip(s32 family, bool* custom = nullptr);

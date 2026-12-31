@@ -269,8 +269,8 @@ struct QuickSettings {
     // The grip in the air opens the fan once squeezed this long (the tester's 2026-11-01 pick: a
     // hand closing on its own opens nothing); 0 = at the squeeze. Y and X open it at once.
     float grip_open_ms{80.0f};
-    // The hunter tools stay in the hand after their use (out of sight while the game's own use
-    // animation plays), ready for the next one. 0 = they go away after a use.
+    // Keep reusable tools in hand after use, except the crushed Old Hunter Bone.
+    // The game's own use animation temporarily hides a kept tool.
     bool tool_keep{true};
     // The hunter tools' acts, with the trigger: the Madaras Whistle at your mouth, the Old Hunter
     // Bone crushed (the grip hard; with grip_hold the trigger hard), A Call Beyond gathered with
@@ -396,7 +396,7 @@ struct QuickSettings {
     // frame with the game's camera and depth (before the DIBR capture), 0 = not drawn at all.
     bool inframe{true};
     float inframe_exposure{1.0f}; // brightness of the in-frame items
-    // What sits on the hunter's hand or arm (the held item, the Blood Gauge, the vial's drain) is
+    // What sits on the hunter's hand (the held item, the vial's drain) is
     // carried with your play space from the update his pose was placed for (the VR body places
     // it for the previous update's view anchor) to the frame's own: it moves with his hand while
     // you walk, strafe or turn instead of trailing one game frame behind (your head's own motion

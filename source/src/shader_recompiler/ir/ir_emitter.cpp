@@ -476,8 +476,8 @@ Value IREmitter::VrFilmic(const Value& x, const Value& e) {
     return Inst(Opcode::VrFilmic, x, e);
 }
 
-Value IREmitter::VrParticleAir(const Value& e, const Value& rgb) {
-    return Inst(Opcode::VrParticleAir, e, rgb);
+Value IREmitter::VrParticleAir(const Value& e, const Value& rgb, const F32& alpha) {
+    return Inst(Opcode::VrParticleAir, e, rgb, alpha);
 }
 
 F32 IREmitter::VrExposure(const Value& x) {

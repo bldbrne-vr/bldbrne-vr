@@ -22,12 +22,13 @@ void SetCurrentThreadRealtime(std::chrono::nanoseconds period_ns);
 
 void SetCurrentThreadPriority(ThreadPriority new_priority);
 
-/// Windows: asks that this process never be power-throttled (EcoQoS). Windows 11 throttles a
-/// process whose window is not in the foreground, which in VR is always the case, and on hybrid
-/// Intel CPUs (12th generation and later) that moves its threads to the efficiency cores. Also
-/// keeps its timer resolution requests. Elsewhere, and on Windows versions without it, nothing.
-/// Returns what Windows accepted: 2 speed and timers, 1 speed only, 0 nothing.
-int DisableProcessPowerThrottling();
+// Keep the Win32 failure codes from the actual requests. Speed alone is retried
+// only if Windows rejected the combined speed and timer request.
+struct ProcessPowerResult {
+    bool speed{}, timers{};
+    u32 combined_error{}, speed_error{};
+};
+ProcessPowerResult DisableProcessPowerThrottling();
 
 enum class RenderWorker { Other, StageB, CommandProcessor, Recorder };
 
@@ -39,6 +40,9 @@ enum class RenderWorker { Other, StageB, CommandProcessor, Recorder };
 /// Returns how many cores the thread now prefers, 0 when nothing changed.
 int PreferPerformanceCores(RenderWorker worker = RenderWorker::Other);
 #ifdef _WIN32
+// Once on the startup thread after renderer initialization, before guest execution.
+void ReportWindowsStartup(ProcessPowerResult power) noexcept;
+
 // True when the three-worker placement is on (split L3, or forced) with a usable CPU layout.
 bool RenderL3Enabled();
 #endif

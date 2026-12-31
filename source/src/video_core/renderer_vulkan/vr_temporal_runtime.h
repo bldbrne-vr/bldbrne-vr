@@ -23,6 +23,9 @@ public:
                                  const VrTemporalPair::Plan& plan);
     VrTemporalPair::Result Resolve(uint64_t frame_id, const VrTemporalPair::Frame& frame);
     bool Preparing() const { return initialization.valid(); }
+    VrTemporalSample Evaluation() const {
+        return initialization.valid() ? VrTemporalSample{} : pair.Evaluation();
+    }
     bool CanProduceMotion() const { return !initialization.valid() && pair.CanProduceMotion(); }
     uint64_t Epoch() const { return epoch; }
     void ResetHistory() { if (!initialization.valid()) pair.ResetHistory(); }
@@ -41,6 +44,7 @@ public:
     // FSR 4.1: what its bridge runs (VrFsr4Runtime::BridgeStatus); empty for other providers
     // and while the initialization worker owns the provider.
     std::string FsrBridgeStatus() const;
+    bool FsrDynamicResolution() const;
     const std::string& Problem() const { return problem; }
 private:
     const Instance& instance;

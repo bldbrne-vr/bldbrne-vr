@@ -158,7 +158,7 @@ public:
     [[nodiscard]] Value VrFilmic(const Value& x, const Value& e);
     // Lit smoke (ir/passes/particle_air.h): the light the frame's lights give a soft particle's
     // fragment, `e` the vector from it to the camera in world axes, `rgb` its colour.
-    [[nodiscard]] Value VrParticleAir(const Value& e, const Value& rgb);
+    [[nodiscard]] Value VrParticleAir(const Value& e, const Value& rgb, const F32& alpha);
     // Eye adaptation (ir/passes/cinematic_look.h): the tone map's exposure factor this frame;
     // `x` the pixel's scene light (its share of the frame's brightness is counted).
     [[nodiscard]] F32 VrExposure(const Value& x);

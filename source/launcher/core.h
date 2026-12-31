@@ -365,6 +365,9 @@ struct SystemInfo {
 #endif
     bool multiple_gpus{};
     std::string gpu_uuid;
+    // DXGI estimate only. A mix of GTX 1080-class and other adapters needs
+    // OpenXR confirmation before applying the lighter VR defaults.
+    bool mixed_vr_lighting{};
 
     bool IsRtx() const { return nvidia && gpu.find("RTX") != std::string::npos; }
 };
@@ -392,6 +395,8 @@ struct StartupUpscale {
 StartupUpscale StartupUpscaler(const SystemInfo &system);
 // graphics_config for a new player: the game's defaults with StartupUpscaler's choice.
 GraphicsFields StartupGraphics(const SystemInfo &system);
+// Use the base lighting tier for unset VR settings only, independently of VRAM.
+bool BaseVrLighting(const SystemInfo& system);
 // A new player's foveation (2026-11-04, the user: a powerful card starts on Light, a wider sharp
 // centre): the cards StartupUpscaler starts on Quality or Ultra Quality get 3 (Light); every
 // other card keeps -1 (Auto: On where the card supports it).
@@ -446,9 +451,12 @@ struct LaunchPlan {
 };
 void ValidateSetup(const Profile &profile);
 LaunchPlan Prepare(const Profile &profile, const Paths &paths);
-LaunchPlan Prepare(const Profile &profile, const Paths &paths, StereoPreset preset, bool bypass_mods = false);
+LaunchPlan Prepare(const Profile &profile, const Paths &paths, StereoPreset preset,
+                   bool bypass_mods = false, const SystemInfo* gpu = nullptr);
 bool RuntimeRunning();
 #ifdef _WIN32
+// A snapshot for blocking launches and explaining why. Never use it to stop a process.
+DWORD RunningRuntimePid();
 HANDLE Launch(const LaunchPlan &plan);
 std::optional<fs::path> PickPath(HWND owner, bool folder, const wchar_t *title,
                                  const wchar_t *pattern = L"*.*");

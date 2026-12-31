@@ -136,6 +136,7 @@ struct Pages {
         bool stabilize = state.at("options").value("mirror_stabilization", false);
         if (MirrorStabilizationOption(stabilize, mirror))
             Send("profile", {{"mirror_stabilization", stabilize}});
+        if (NoMirrorOption(mirror)) Send("profile", {{"mirror", mirror}});
         Hint(state.value("inspection",std::string{}).c_str());
         const auto& dlc=state.at("options").at("dlc").get_ref<const std::string&>();
         if(!dlc.empty()) Hint(dlc.c_str());
@@ -159,7 +160,10 @@ struct Pages {
 #include "../ui_extras.inl"
 #include "../ui_online.inl"
     void DetectBenchmarkHeadset() { Send("detect"); }
-    void StartScan() { Send("scan",{{"hz",benchmark_auto_hz?"Auto":std::to_string(benchmark_hz)},{"thorough",benchmark_thorough}}); }
+    void StartScan(bool reduced_effects=false) {
+        Send("scan",{{"hz",benchmark_auto_hz?"Auto":std::to_string(benchmark_hz)},
+                     {"thorough",benchmark_thorough},{"reduced_effects",reduced_effects}});
+    }
     std::optional<Benchmark::Report> benchmark_report;
     std::string report_error;
     bool picked_controller{};
@@ -190,6 +194,7 @@ struct Pages {
         report.target_hz=data.at("hz"); report.cancelled=data.at("cancelled"); report.folder=data.at("folder").get<std::string>();
         report.picture=data.at("picture").get<Benchmark::PictureLines>(); report.time_limited=data.value("time_limited",false);
         report.frame_hooks=data.value("frame_hooks",true);
+        report.lighting_vram=data.value("lighting_vram",uint64_t{});
         report.intel_sfx_workaround=data.value("sfx",true);
         const auto views=data.value("views",std::string("auto"));
         report.native_views=views=="layers"?NativeViews::Layers:views=="multiview"?NativeViews::Multiview:NativeViews::Auto;
@@ -200,6 +205,7 @@ struct Pages {
             c.stereo=item.value("stereo",std::string{})=="dibr"?StereoPreset::Dibr:StereoPreset::Native;
             c.upscale_focus=item.value("upscale_focus",0);
             c.light_foveation=item.value("light_foveation",false);
+            c.reduced_effects=item.value("reduced_effects",false);
             r.fps=item.value("fps",0.0); r.gpu_ms=item.value("gpu_ms",0.0);
             r.target_hz=report.target_hz;
             r.near_target=item.value("near_target",false);
@@ -240,7 +246,9 @@ struct Pages {
             if(Button("Detect headset again")) DetectBenchmarkHeadset();
             ImGui::EndDisabled();
             if(benchmark_task.active) {
-                const int elapsed=state.value("elapsed",0),limit=benchmark_thorough?1800:360;
+                const int elapsed=state.value("elapsed",0);
+                const int limit=benchmark_thorough ? Benchmark::LongScanBudgetSeconds
+                                                   : Benchmark::QuickScanHardSeconds;
                 const auto label=std::to_string(std::min(99,elapsed*100/limit))+"% of time budget";
                 ImGui::ProgressBar(std::clamp(float(elapsed)/limit,0.f,.99f),{-1,S(20)},label.c_str());
                 ImGui::Text("Elapsed: %d:%02d",elapsed/60,elapsed%60);

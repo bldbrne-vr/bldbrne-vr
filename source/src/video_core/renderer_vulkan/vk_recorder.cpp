@@ -1392,26 +1392,28 @@ bool RecorderProxy::writeDescriptorSetCompact(DescriptorHeap& heap,
                                               vk::DescriptorSetLayout set_layout,
                                               vk::PipelineBindPoint bind_point,
                                               vk::PipelineLayout layout, u32 set,
-                                              std::span<const vk::WriteDescriptorSet> writes,
-                                              const StereoSetCodec::Rights& rights,
+                                              const StereoSetCodec::PreparedWrite& compact,
                                               u64 check) const {
     FastRender::BProfile::Scope b_profile{FastRender::BProfile::RecDescriptors};
-    return recorder.WriteDescriptorSetCompact(heap, set_layout, bind_point, layout, set, writes,
-                                              rights, check);
+    return recorder.WriteDescriptorSetCompact(heap, set_layout, bind_point, layout, set, compact,
+                                              check);
 }
 bool CommandRecorder::WriteDescriptorSetCompact(DescriptorHeap& heap,
                                                 vk::DescriptorSetLayout set_layout,
                                                 vk::PipelineBindPoint bind_point,
                                                 vk::PipelineLayout layout, u32 set,
-                                                std::span<const vk::WriteDescriptorSet> writes,
-                                                const StereoSetCodec::Rights& rights, u64 check) {
+                                                const StereoSetCodec::PreparedWrite& compact,
+                                                u64 check) {
     if (!Enabled()) {
         return false;
     }
-    const u32 encoded = StereoSetCodec::EncodedBytes(writes, rights);
+    const auto& [writes, rights, encoded] = compact;
     if (encoded == 0) {
         return false;
     }
+#ifndef NDEBUG
+    ASSERT(encoded == StereoSetCodec::EncodedBytes(writes, rights));
+#endif
     if (bind_filter)
         NoteDescriptorLayout(layout); // as bindDescriptorSets
     constexpr u32 head_at = Aligned(sizeof(DescriptorPacket));

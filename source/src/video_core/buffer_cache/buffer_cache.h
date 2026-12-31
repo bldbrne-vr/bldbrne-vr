@@ -319,6 +319,9 @@ public:
     /// The same for an image whose bytes are not the guest's own (texture_cache/bump_height.h: a
     /// bump map with a height made for its blue): `size` bytes of `data` through the staging pool.
     [[nodiscard]] ImageUploadBuffer ObtainBufferForBytes(const u8* data, u32 size);
+    [[nodiscard]] auto TryAppendTransfer(u64 size) {
+        return staging_pool.TryAppendTransfer(size);
+    }
 
     /// Return true when a region is registered on the cache
     [[nodiscard]] bool IsRegionRegistered(VAddr addr, size_t size);

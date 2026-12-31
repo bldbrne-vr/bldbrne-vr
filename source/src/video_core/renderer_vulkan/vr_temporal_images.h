@@ -37,13 +37,18 @@ class VrTemporalImages {
     // `copies` (bit e = eye e, for the FAST_DLSS_DIRECT_VERIFY twin) get canonical colour/depth,
     // plus the layer-1 inputs FAST_DLSS_DIRECT_LAYER_COPY names (default: the right eye's depth,
     // which NGX does not read from its layer), which the provider then reads from the copies.
-    // Otherwise, or when a source cannot be read in place, both eyes are copied as before.
-    bool Prepare(const VR::Graphics::Config &accepted, bool provider_ready,
-                 const VrTemporalPair::Plan &plan, const std::array<Source, 2> &sources,
-                 bool direct, uint32_t copies);
+    // A nonzero render_drop is only for a cropped S1 pair: pixels outside the
+    // drawn region can be stale. Whole-eye consumers and captures must pass zero.
+    // crop_from_scene requires a subsequent crop into single-layer provider inputs.
+    using Result = VrTemporalPair::Result;
+    [[nodiscard]] Result Prepare(const VR::Graphics::Config &accepted, bool provider_ready,
+                                 const VrTemporalPair::Plan &plan, const std::array<Source, 2> &sources,
+                                 bool direct, uint32_t copies, unsigned render_drop = 0,
+                                 bool crop_from_scene = false);
     // Whether some of the prepared frame's colour/depth are the sources themselves, and the
     // copy traffic not issued per input pixel (colour 16, depth 8 bytes per eye not copied).
     bool Direct() const { return ready && direct; }
+    bool CropInputs() const { return ready && crop_inputs; }
     uint32_t UncopiedBytesPerPixel() const {
         if (!ready || !direct)
             return 0u;
@@ -85,8 +90,9 @@ class VrTemporalImages {
     bool Allocate(const VrTemporalPair::Plan &plan, vk::Format output_format,
                   vk::Format color_format);
     // The colour (bit e per eye) and depth copies this frame writes, made on first need.
-    bool EnsureCopies(const VrTemporalPair::Plan &plan, uint32_t copy_color, uint32_t copy_depth);
-    bool Create(Surface &surface, vk::Format format, uint32_t width, uint32_t height);
+    vk::Result EnsureCopies(const VrTemporalPair::Plan &plan, uint32_t copy_color, uint32_t copy_depth);
+    Result CopyFailure(vk::Result error);
+    vk::Result Create(Surface &surface, vk::Format format, uint32_t width, uint32_t height);
     static BbDlssImage Canonical(const Surface &surface);
     void CompareVerify();
     void ReleaseVerify();
@@ -108,13 +114,13 @@ class VrTemporalImages {
     vk::UniquePipeline pipeline, merge_pipeline, input8_pipeline;
     bool input8_attempted{};
     vk::Format allocated_color{};
-    // Bit 46: this frame's sources when the provider reads them in place.
+    // This frame's sources when DLSS or the crop pass reads them in place.
     std::array<Source, 2> direct_sources;
     // Eyes whose colour/depth were copied into canonical images this frame (bit e = eye e), and
     // eyes whose colour/depth the provider reads in place (bit 46; a copied input of the
     // verify twin's eye may still be read in place by the eye itself).
     uint32_t copied_color{}, copied_depth{}, direct_color{}, direct_depth{};
     mutable std::array<bool, 2> direct_logged{}; // bit 46: each eye's inputs logged once
-    bool failed{}, ready{}, direct{};
+    bool failed{}, ready{}, direct{}, crop_inputs{};
 };
 } // namespace Vulkan

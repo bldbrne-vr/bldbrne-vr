@@ -28,7 +28,7 @@ namespace EyeOverlap {
 struct Check;
 }
 namespace StereoSetCodec {
-struct Rights;
+struct PreparedWrite;
 }
 
 static constexpr auto AllGraphicsStageBits =
@@ -156,7 +156,7 @@ protected:
                      std::span<const vk::DescriptorBufferInfo> bulk_buffers,
                      std::span<const vk::DescriptorImageInfo> bulk_images, bool bulk,
                      const Shader::PushData& push_data, const Shader::VrPushData& vr_push,
-                     const StereoSetCodec::Rights* compact = nullptr,
+                     const StereoSetCodec::PreparedWrite* compact = nullptr,
                      u64 compact_check = 0) const;
     // VR_COMPACT_SETS (vk_stereo_set_codec.h): BindResources for a native stereo draw whose set
     // pairs without side effects, its set written unpaired with the right eye's handles. False,

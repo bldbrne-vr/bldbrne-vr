@@ -7,6 +7,7 @@
 #pragma once
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <span>
 #include <tsl/robin_map.h>
 #include "video_core/renderer_vulkan/vr_depth_rescale.h"
@@ -45,6 +46,10 @@ struct VrTemporalCapture {
     };
     std::array<CachedViews,2> views; // colour, depth
     VideoCore::ImageId depth_id{}, color_id{};
+    // Jitter hint only. Never use last frame's depth for a resolve or motion capture.
+    VideoCore::ImageId prepass_depth_id{};
+    // Only the current frame's recognised depth-only mesh passes populate this.
+    std::optional<uint64_t> jittered_prepass_uid;
     uint64_t depth_uid{}, color_uid{}, frame{UINT64_MAX}, accepted_key{};
     uint32_t dlss_preset{}; // the Plan's DLSS model at the last frame start (vr_dlss_preset.h)
     uint32_t width{}, height{}, input_width{}, input_height{}, draws{}, motion_draws{}, refused{}, reduced_draws{};
@@ -75,6 +80,8 @@ struct VrTemporalCapture {
         VideoCore::UniqueImage encode;
         vk::Format color_format{}, depth_format{}, srgb_format{}, encode_format{};
         vk::ImageLayout color_layout{vk::ImageLayout::eUndefined};
+        std::array<vk::UniqueImageView, 2> storage; // optional direct composition
+        bool storage_tried{};
         std::array<vk::UniqueImageView, 2> srgb; // per layer, the in-frame items' targets
         VideoCore::ImageId x_id{};
         uint64_t x_uid{};
@@ -115,6 +122,7 @@ struct VrTemporalCapture {
                             bool shared_view_only, bool copy);
     bool S1Color(const VideoCore::Image& x);
     bool S1Depth(const VideoCore::Image& depth);
+    bool S1StorageViews();
     bool S1SrgbViews(vk::Format srgb);
     // Layer `layer` of `depth` as a depth/stencil attachment, every aspect of its format (the
     // in-frame items draw straight into it); made on first use and kept in depth_targets, the

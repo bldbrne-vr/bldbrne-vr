@@ -26,11 +26,15 @@ layout(push_constant) uniform CropPush {
     ivec4 rect; // the rectangle in the eye's inputs: x, y, width, height
 } pc;
 
+// Under dynamic resolution the rectangle is smaller than the images and lies in their corner. Its
+// last row and column repeat past it (the dispatch's margin), so an upscaler's filter at that edge
+// never reads what an earlier, larger frame left there.
+
 void main() {
     const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    if (p.x >= pc.rect.z || p.y >= pc.rect.w)
+    if (any(greaterThanEqual(p, imageSize(color_out))))
         return;
-    const ivec2 src = p + pc.rect.xy;
+    const ivec2 src = pc.rect.xy + min(p, pc.rect.zw - 1);
     imageStore(color_out, p, texelFetch(color_in, src, 0));
     imageStore(depth_out, p, vec4(texelFetch(depth_in, src, 0).r, 0.0, 0.0, 0.0));
     imageStore(motion_out, p, vec4(texelFetch(motion_in, src, 0).rg, 0.0, 0.0));

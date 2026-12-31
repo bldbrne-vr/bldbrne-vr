@@ -186,6 +186,39 @@ inline ArmParams HunterArmParams(bool natural = false) {
     return p;
 }
 
+// Both hands on one weapon (the user, 2026-12-29: "make sure the wrist doesn't bend fully terrible
+// ... elbow should get some of the angle pressure off when two handing"). The fists' angles are
+// the weapon's, so the wrists took nearly all of it: up to 100 degrees, 10 in the game's own pose.
+// The elbows swing most of the way to where the wrists are straight (HoldSwing of it, at most
+// HoldSwingMax; 0.3 with a hand free) ...
+inline constexpr float HoldSwing = 0.9f;
+inline constexpr float HoldSwingMax = 75.0f * Deg;
+// ... and what is still over FistBend the support fist gives by turning round the handle, up to
+// FistTurnMax: a round grip, the same hold.
+inline constexpr float FistBend = 25.0f * Deg;
+inline constexpr float FistTurnMax = 70.0f * Deg;
+inline constexpr float FistTurnTau = 0.08f;                // s
+inline constexpr float FistTurnRate = 360.0f * Deg;        // rad/s
+
+// How far (radians) the support fist wants to turn about `handle`: `relaxed` is where its forearm
+// would run with the wrist straight, `forearm` where it runs. Unit vectors, any one space. `now`:
+// how far it is turned already; near half a turn off, where either way round is as long, it goes
+// on the way it went.
+inline float FistTurn(Vec3 relaxed, Vec3 forearm, Vec3 handle, float now = 0.0f) {
+    const Vec3 from = Perp(relaxed, handle), to = Perp(forearm, handle);
+    const float a = Length(from), b = Length(to);
+    if (!(a > 0.2f) || !(b > 0.2f)) {
+        return 0.0f; // along the handle: no way round it helps
+    }
+    float bend = SignedAngle(from * (1.0f / a), to * (1.0f / b), handle);
+    if (std::abs(bend) > 130.0f * Deg && bend * now < 0.0f) {
+        bend = -bend;
+    }
+    const float give = std::min(SoftExcess(std::abs(bend), FistBend, 10.0f * Deg), FistTurnMax) *
+                       Smoothstep(0.2f, 0.5f, a) * Smoothstep(0.2f, 0.5f, b);
+    return std::copysign(give, bend);
+}
+
 // ---- Hiding ----------------------------------------------------------------------------------
 
 enum class HideMode : unsigned char {
@@ -357,6 +390,7 @@ struct BodyInput {
     std::array<std::optional<ModelTarget>, 2> target{}; // C0000::Left, C0000::Right
     std::array<float, 2> arm_weight{};
     float two_hand{0.0f}; // left target follows the actually solved right weapon
+    std::optional<Vec3> handle{}; // the round grip the left fist may turn about (R_Weapon's frame)
     std::optional<QsTransform> right_weapon_local{}; // visual hand contact; weapon target unchanged
     bool hide{false};
     // The camera's own smoothing of his root's height (model units, + = the camera above where
@@ -778,6 +812,9 @@ public:
         }
         const bool coupled = in.two_hand > 0.0f && in.target[C::Right] && in.target[C::Left] &&
                              in.arm_weight[C::Right] > 0.0f;
+        if (!coupled) {
+            fist_turn = 0.0f;
+        }
         for (int pass = 0; pass < 2; ++pass) {
             const int side = coupled ? 1 - pass : pass; // weapon first, then its support hand
             const auto i = static_cast<std::size_t>(side);
@@ -813,6 +850,18 @@ public:
                     const float hold = std::clamp(in.two_hand, 0.0f, 1.0f);
                     target.p = Lerp(target.p, actual->t + Rotate(turn, target.p - requested.p), hold);
                     target.q = Slerp(target.q, Normalize(turn * target.q), hold);
+                    if (in.handle && support_fore_ok) {
+                        const Vec3 handle = Normalize(Rotate(Normalize(actual->q), *in.handle));
+                        const Quat hand = Normalize(target.q * Conjugate(pose[rig.effector].q));
+                        const Vec3 relaxed = Rotate(Normalize(hand * Conjugate(rig.handNeutral)),
+                                                    Normalize(pose[rig.hand].t));
+                        const float want = FistTurn(relaxed, support_fore, handle, fist_turn);
+                        const float most = FistTurnRate * std::max(dt, 0.0f);
+                        fist_turn += std::clamp(
+                            (want - fist_turn) * (1.0f - std::exp(-std::max(dt, 0.0f) / FistTurnTau)),
+                            -most, most);
+                        target.q = Normalize(AxisAngle(handle, fist_turn * hold) * target.q);
+                    }
                 }
             }
             out.pole[i] =
@@ -837,12 +886,21 @@ public:
                 params.limits.maxStretch += p.rise_stretch;
             }
             params.clavicleCatchUp = std::max(p.shoulder_reach, 0.0f);
+            if (coupled) {
+                const float hold = std::clamp(in.two_hand, 0.0f, 1.0f);
+                params.swingToPole += (HoldSwing - params.swingToPole) * hold;
+                params.maxSwingTurn = Pi + (HoldSwingMax - Pi) * hold;
+            }
             const auto native_effector = pose[rig.effector];
             const bool contact_override = side == C::Right && in.right_weapon_local.has_value();
             if (contact_override) pose[rig.effector] = *in.right_weapon_local;
             out.arm[i] = SolveArm(pose, parents, C::BoneCount, rig, {target.p, target.q, 1.0f},
                                   params, arms[i], dt);
             const ArmResult& r = out.arm[i];
+            if (side == C::Left) {
+                support_fore = Normalize(r.wrist - r.elbow);
+                support_fore_ok = r.status == ArmStatus::Solved && LengthSq(support_fore) > 0.5f;
+            }
             if (contact_override) {
                 if (r.status == ArmStatus::Solved) out.written.set(rig.effector);
                 else pose[rig.effector] = native_effector;
@@ -939,6 +997,8 @@ public:
         have_previous_pose = false;
         returning = {};
         previous_weight = {};
+        fist_turn = 0.0f;
+        support_fore_ok = false;
         torso = {};
         shift = {};
         shift_valid = false;
@@ -952,6 +1012,9 @@ public:
 
     bool have_previous_pose{false};
     std::array<float, 2> previous_weight{}, return_start{};
+    float fist_turn{0.0f};       // the support fist's turn about the handle (FistTurn), eased
+    Vec3 support_fore{};         // the left forearm's direction as last solved (model space)
+    bool support_fore_ok{false};
     std::array<bool, 2> returning{};
     std::array<QsTransform, C0000::BoneCount> previous_pose{};
     std::array<std::array<QsTransform, C0000::BoneCount>, 2> return_pose{};

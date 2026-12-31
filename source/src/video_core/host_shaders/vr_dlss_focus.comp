@@ -29,6 +29,24 @@ layout(set = 0, binding = 2) uniform texture2D dlss_tex;    // the upscaler's re
 layout(set = 0, binding = 3) uniform sampler2D history_tex; // the last composed eye (linear)
 layout(set = 0, binding = 4) uniform texture2D motion_tex;  // render pixels, current to previous
 
+#ifdef FOCUS_OUTPUT
+// The scene the UI is drawn on, written with the eye (no copy after it). eye_img stays without the
+// UI: it is the next frame's history.
+layout(set = 0, binding = 5, rgba8) uniform writeonly image2D scene_img;
+
+void StoreEye(ivec2 p, vec3 color) {
+    imageStore(eye_img, p, vec4(color, 1.0));
+#ifndef FOCUS_RGBA8
+    // Through half precision first, as the copy out of the RGBA16F eye was.
+    color.rg = unpackHalf2x16(packHalf2x16(color.rg));
+    color.b = unpackHalf2x16(packHalf2x16(vec2(color.b, 0.0))).x;
+#endif
+    imageStore(scene_img, p, vec4(color, 1.0));
+}
+#else
+#define StoreEye(p, color) imageStore(eye_img, p, vec4(color, 1.0))
+#endif
+
 layout(push_constant) uniform FocusPush {
     ivec4 rect;   // the upscaler's rectangle in the eye: x0, y0, x1, y1 (exclusive), for the band
                   // only: a side on the eye's own edge is pushed far outside, so no band softens
@@ -151,6 +169,14 @@ vec3 FromYCoCg(vec3 c) {
     return vec3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z);
 }
 
+void AccumulateYCoCg(vec3 rgb, inout vec3 mean, inout vec3 square, inout vec3 lo, inout vec3 hi) {
+    const vec3 s = ToYCoCg(rgb);
+    mean += s;
+    square += s * s;
+    lo = min(lo, s);
+    hi = max(hi, s);
+}
+
 // The render enlarged at render position `pos` for eye pixel `p`, steadied by the TAA (20 taps):
 //  - this frame's sample: Catmull-Rom on the render, clamped to the 2x2 its centre covers (taken
 //    from the 3x3 below) against ringing;
@@ -166,25 +192,39 @@ vec3 Enlarged(vec2 pos, ivec2 p) {
     if (base >= 1.0)
         return Fxaa(pos, CatmullRom(render_tex, pos, pc.inv.xy));
     const ivec2 texel = clamp(ivec2(floor(pos)), pc.bounds.xy, pc.bounds.zw);
-    // The 2x2 the Catmull-Rom's centre covers, as offsets in the 3x3: (o.x or o.x + 1, ...).
+    // Expose all nine independent reads to the compiler. Clamp the neighbours
+    // around the already clamped texel so jitter cannot sample outside the view.
+    const ivec2 first = max(texel - 1, pc.bounds.xy);
+    const ivec2 last = min(texel + 1, pc.bounds.zw);
+    const vec3 tl = texelFetch(render_tex, first, 0).rgb;
+    const vec3 tc = texelFetch(render_tex, ivec2(texel.x, first.y), 0).rgb;
+    const vec3 tr = texelFetch(render_tex, ivec2(last.x, first.y), 0).rgb;
+    const vec3 ml = texelFetch(render_tex, ivec2(first.x, texel.y), 0).rgb;
+    const vec3 mc = texelFetch(render_tex, texel, 0).rgb;
+    const vec3 mr = texelFetch(render_tex, ivec2(last.x, texel.y), 0).rgb;
+    const vec3 bl = texelFetch(render_tex, ivec2(first.x, last.y), 0).rgb;
+    const vec3 bc = texelFetch(render_tex, ivec2(texel.x, last.y), 0).rgb;
+    const vec3 br = texelFetch(render_tex, last, 0).rgb;
+
+    // The Catmull-Rom centre covers a 2x2 starting at offset -1 or 0 on each
+    // axis. Choose it from the original position, even at a clamped view edge.
     const ivec2 o = ivec2(floor(pos - 0.5)) - ivec2(floor(pos));
-    vec3 near_lo = vec3(1e9), near_hi = vec3(-1e9);
+    const bool left = o.x < 0;
+    const bool top = o.y < 0;
+    // The centre always participates, along with one neighbour on each axis
+    // and the corner they share. Only the extrema matter here.
+    const vec3 horizontal = left ? ml : mr;
+    const vec3 vertical = top ? tc : bc;
+    const vec3 corner = top ? (left ? tl : tr) : (left ? bl : br);
+    const vec3 near_lo = min(vec3(1e9), min(min(mc, horizontal), min(vertical, corner)));
+    const vec3 near_hi = max(vec3(-1e9), max(max(mc, horizontal), max(vertical, corner)));
+
+    // Keep the 3x3 statistics in the original row-major summation order.
     vec3 mean = vec3(0.0), square = vec3(0.0), lo = vec3(1e9), hi = vec3(-1e9);
-    for (int y = -1; y <= 1; ++y) {
-        for (int x = -1; x <= 1; ++x) {
-            const vec3 rgb =
-                texelFetch(render_tex, clamp(texel + ivec2(x, y), pc.bounds.xy, pc.bounds.zw), 0).rgb;
-            // Only offsets 0 and 1 belong to the 2x2. Negative offsets cast above 1.
-            if (uint(x - o.x) < 2u && uint(y - o.y) < 2u) {
-                near_lo = min(near_lo, rgb);
-                near_hi = max(near_hi, rgb);
-            }
-            const vec3 s = ToYCoCg(rgb);
-            mean += s;
-            square += s * s;
-            lo = min(lo, s);
-            hi = max(hi, s);
-        }
+    for (int i = 0; i < 3; ++i) {
+        AccumulateYCoCg(i == 0 ? tl : i == 1 ? ml : bl, mean, square, lo, hi);
+        AccumulateYCoCg(i == 0 ? tc : i == 1 ? mc : bc, mean, square, lo, hi);
+        AccumulateYCoCg(i == 0 ? tr : i == 1 ? mr : br, mean, square, lo, hi);
     }
     mean *= 1.0 / 9.0;
     // Outside the upscaler the lenses blur anyway: part of this frame's sample is its 3x3's mean,
@@ -232,7 +272,7 @@ void main() {
     const ivec2 q = p - pc.origin.xy; // this pixel in the upscaler's image
     const bool in_dlss = all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, pc.origin.zw));
     if (in_dlss && float(inside) >= band) {
-        imageStore(eye_img, p, vec4(texelFetch(dlss_tex, q, 0).rgb, 1.0)); // the upscaler's own
+        StoreEye(p, texelFetch(dlss_tex, q, 0).rgb); // the upscaler's own
         return;
     }
     const vec3 enlarged = Enlarged((vec2(p) + 0.5) * pc.map.xy + pc.map.zw, p);
@@ -247,5 +287,5 @@ void main() {
     // average right. Under half a step, below what an 8-bit eye shows.
     c += Dither(p) * (1.0 / 255.0);
 #endif
-    imageStore(eye_img, p, vec4(c, 1.0));
+    StoreEye(p, c);
 }

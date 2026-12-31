@@ -9,9 +9,8 @@
 //    the vector from the fragment to the camera in world axes;
 //  - render target 0's last colour writes, all four in one block.
 // After those writes, the vector is built again from fresh reads (chans 0, 1 and 2: the fog sits
-// inside a branch, its own values would not dominate the writes), VrParticleAir gives the light
-// the smoke takes, and render target 0's red, green and blue are written again with it added
-// (times the alpha for a premultiplied blend, RuntimeInfo::VrParticleAirPremul). Anything else is
+// inside a branch, its own values would not dominate the writes). VrParticleAir handles the
+// blend convention and returns the signed RGB change for render target 0. Anything else is
 // left as it is, with a log line. Every permutation of these programs declares the lights' buffer
 // (they share one Info and so one descriptor layout).
 
@@ -247,14 +246,11 @@ void ParticleAirPass(IR::Program& program, const RuntimeInfo& runtime_info) {
     const IR::F32 g{writes[1]->Arg(1)};
     const IR::F32 b{writes[2]->Arg(1)};
     const IR::F32 alpha{writes[3]->Arg(1)};
-    const IR::Value air = ir.VrParticleAir(e, ir.CompositeConstruct(r, g, b));
+    const IR::Value air = ir.VrParticleAir(e, ir.CompositeConstruct(r, g, b), alpha);
     const bool premul = (runtime_info.vr_composite_light & RuntimeInfo::VrParticleAirPremul) != 0;
     const std::array<IR::F32, 3> colour{r, g, b};
     for (u32 c = 0; c < 3; ++c) {
-        IR::F32 add{ir.CompositeExtract(air, c)};
-        if (premul) {
-            add = IR::F32{ir.FPMul(add, IR::F32{ir.FPSaturate(alpha)})};
-        }
+        const IR::F32 add{ir.CompositeExtract(air, c)};
         ir.SetAttribute(IR::Attribute::RenderTarget0, IR::F32{ir.FPAdd(colour[c], add)}, c);
     }
     LOG_INFO(Render_Recompiler,

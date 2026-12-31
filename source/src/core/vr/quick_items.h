@@ -2839,8 +2839,8 @@ constexpr bool StabAnimAgrees(std::int32_t use_anim) {
 
 // The user's 2026-10-30 request: a tap of the trigger on a card only picks the item up; the
 // trigger held on from that pick (tap_use_s) or pressed again uses it, so a tool can be aimed or
-// brought where its use belongs first. The hunter tools are not spent: after their use they stay
-// in the hand (ToolKeepOf) for the next one, and some wait for a natural act with the trigger
+// brought where its use belongs first. Most hunter tools stay in the hand for the next use
+// (ToolKeepOf), and some wait for a natural act with the trigger
 // (ToolGestureOf, from the goods params' goodsUseAnim: 18 the Choir Bell, 19 Beast Roar, 20 Old
 // Hunter Bone, 21 the Augur, 22 A Call Beyond, 23 Tiny Tonitrus, 24 Executioner's Gloves, 6
 // Messenger's Gift, 30 Blacksky Eye, 31 Accursed Brew, 32 Madaras Whistle). Their use is still
@@ -2852,7 +2852,6 @@ constexpr bool ToolKeepOf(std::int32_t goods) {
     case 2010: // A Call Beyond
     case 2020: // Beast Roar
     case 2050: // Choir Bell
-    case 2060: // Old Hunter Bone
     case 2070: // Tiny Tonitrus
     case 2080: // Executioner's Gloves
     case 2110: // Messenger's Gift
@@ -2863,12 +2862,10 @@ constexpr bool ToolKeepOf(std::int32_t goods) {
         return false;
     }
 }
-// A hunter tool (the kept ones and the Shaman Bone Blade): quick_tap_pick never uses one by the
-// pull that picked it, even kept down (2026-10-30: a tool is picked, aimed or brought
-// where it belongs, and then used by a pull of its own; the items to use at once go on from the
-// pick).
+// Picking a tool never activates it, even if the trigger stays down. This also applies
+// to the Old Hunter Bone and Shaman Bone Blade, which leave the hand after use.
 constexpr bool HunterToolOf(std::int32_t goods) {
-    return ToolKeepOf(goods) || goods == 2090; // (the Shaman Bone Blade)
+    return ToolKeepOf(goods) || goods == OldHunterBone::Goods || goods == ShamanBlade::Goods;
 }
 //  - Mouth: the Madaras Whistle is blown: at the mouth (MouthGate) with the trigger.
 //  - Crush: the Old Hunter Bone is crushed in the fist, as a coldblood (CrushGate: the grip hard
@@ -4535,6 +4532,7 @@ struct Config {
     // On completion the game's UseGoods, with the sound playing out: the snake comes up 0.4 s
     // later (its bullet 480's life; the tester's 2026-10-30 "delay the snake like 0.4s").
     float whistle_s{0.0f};
+    bool vials_only{false}; // transformed Beast Claw: retain physical healing in either scheme
 };
 
 struct Input {
@@ -4895,12 +4893,24 @@ public:
         } else glove_release_.Reset();
         const bool y_press = in.y && !y_down_;
         y_down_ = in.y;
+        if (c.vials_only) {
+            // Consume held inputs and old stack/throw intents across a transformation.
+            if (phase_ != Phase::Idle) {
+                Reset(out, "beast claws");
+                l2_fresh_needed_ = l2_fresh_needed_ || in.trigger_latch;
+            }
+            grip_open_t_ = -1.0;
+            regrab_slot_ = -1;
+            regrab_l2_wait_ = y_square_ = false;
+            cold_one_hand_take_ = {};
+            cold_one_hand_take_seen_ = in.cold_one_hand_take;
+        }
         // quick_arc_l3: a tap of the left stick click is a Y press for the arc wherever the arc
         // can answer one (an open needs the hunter's hand and the slots, as Y's does); elsewhere
         // it is not taken and the caller sends L3 to the game. Never Square.
         const bool tap = in.arc_tap && in.gameplay && c.enabled &&
                          (phase_ != Phase::Idle || (in.body && in.snapshot_fresh));
-        out.tap_taken = tap;
+        out.tap_taken = tap || (c.vials_only && in.arc_tap);
         out.tap_outside = in.arc_tap && !in.gameplay;
         const bool x_tap = in.x_fan && in.gameplay && c.enabled &&
                            (phase_ != Phase::Idle || (in.body && in.snapshot_fresh));
@@ -5057,7 +5067,6 @@ public:
             if (vial_trigger_pending_) HoldTriggerBack();
             vial_trigger_pending_ = vial_fist_wait_ = false;
             if (phase_ == Phase::Open) Close(out, "bare hand gripping a corpse");
-            out.tap_taken = tap;
             out.block_l2 = l2_fresh_needed_;
             Publish(out);
             return;
@@ -5095,8 +5104,11 @@ public:
             in.snapshot_fresh && in.snapshot.alive && pocket_free && !in.two_hand &&
             !in.weapon_grab && in.arm_weight >= c.arm_min && !y_edge && !in.y &&
             !(c.belt_vial && in.at_hip) && (phase_ == Phase::Idle || phase_ == Phase::Open);
+        // Reject item reservations here as well as the final draw. Otherwise a squeeze
+        // just outside a pocket can finish after the claws retract without a new press.
         const bool holster_can_assist =
             holster_context && in.holster_targets_fresh &&
+            (!c.vials_only || vial_pocket) &&
             (vial_pocket ? vial_pose : in.hand_valid) &&
             (vial_pocket || (!in.combat && !trigger_aims));
         // At a vial, a grip already closing uses the arc's existing bounded fist decision.
@@ -5137,8 +5149,12 @@ public:
         }
         Holsters::GrabTiming::Result assisted{};
         if (holster_can_assist) {
+            // A pocket visited before transformation can still be in the late-grab
+            // window. Only allow the vial's own history to claim this squeeze.
+            const auto late_mask = c.vials_only ? in.holster_late_mask & (1u << 1)
+                                                : in.holster_late_mask;
             assisted = holster_timing_.Update(in.t, grip_edge, grip_on_, in.holster_assignment,
-                                              in.holster_near_assignment, in.holster_late_mask);
+                                              in.holster_near_assignment, late_mask);
         } else if (holster_context && vial_pocket && vial_pending &&
                    (!vial_pose || !in.holster_targets_fresh)) {
             assisted = holster_timing_.Update(in.t, false, grip_on_, 0, 0, 0, false);
@@ -5211,7 +5227,7 @@ public:
         // always; without the hunter's hand (body off, third person) or without the slots: as
         // before. Outside gameplay (a cinematic, Menu held) Y does nothing, so a reflex press
         // after a visceral never uses an item. (An L3 tap is never Square.)
-        if (y_press) {
+        if (y_press && !c.vials_only) {
             y_square_ = !c.enabled || in.l3;
             if (!y_square_ && in.gameplay && phase_ == Phase::Idle &&
                 (!in.body || !in.snapshot_fresh)) {
@@ -5265,6 +5281,14 @@ public:
         }
         const int holster_pick = assisted.assignment ? assisted.assignment
                                 : grip_edge ? in.holster_assignment : 0;
+        if (c.vials_only && (!c.holster_mode || holster_pick != 1)) {
+            // The legacy belt draw has already run. Only the normal pouch/shoulder
+            // vial path may continue. Never turn a blocked tap into a Square press.
+            out.disarm_vial = in.vial_armed && y_edge;
+            out.block_l2 = l2_fresh_needed_;
+            Publish(out);
+            return;
+        }
         if (c.holster_mode && holster_pick > 0 && free_hand) {
             grip_edge = false; // an empty/unavailable case never opens the menu
             grip_open_t_ = -1.0;
@@ -5457,6 +5481,9 @@ public:
         Publish(out);
     }
 
+    [[nodiscard]] bool VialGripClaimed() const {
+        return vial_grip_claimed_ || vial_trigger_pending_;
+    }
     [[nodiscard]] Phase GetPhase() const {
         return phase_;
     }
@@ -7374,7 +7401,8 @@ private:
                 return;
             }
             if (r.outcome == Outcome::Used || r.outcome == Outcome::Thrown) {
-                if (c.stack) {
+                // A crushed bone must be drawn again. A squeeze in empty space is free.
+                if (c.stack && held_goods_ != OldHunterBone::Goods) {
                     // The next one with a new squeeze (a throw's release was the grip's last).
                     regrab_slot_ = held_slot_;
                     regrab_goods_ = held_goods_;
@@ -8462,7 +8490,7 @@ private:
         return c.tool_direct && ToolUseOf(held_goods_).clip >= 0;
     }
     // The game's UseGoods at once with the tool's clip's dummy (Request::tool); the answer comes
-    // back in Waiting (Settle2: it stays in the hand). The next use waits for its pace. `voiced`:
+    // back in Waiting. The next use waits for the tool's pace. `voiced`:
     // its sound already played (the whistle's call); `aim`: where its launch goes (Request::aim).
     // `dmy` >= 0: launched from that dummy instead of the clip's (the Blacksky Eye pointed: the
     // hand's).
@@ -8478,7 +8506,8 @@ private:
         r.aim = static_cast<std::uint8_t>(aim);
         tool_direct_use_ = true;
         tool_ready_t_ = in.t + u.rate_ms * 0.001;
-        ready_glow_ = true;
+        // The bone leaves the hand. Its cooldown must not light up the next tool.
+        ready_glow_ = held_goods_ != OldHunterBone::Goods;
         Enter(Phase::Waiting);
         wait_t_ = in.t;
         char text[160];

@@ -9,6 +9,7 @@
 #pragma once
 
 #include "common/types.h"
+#include "core/vr/arm_ik.h"
 #include "core/vr/grab_camera.h"
 #include "core/vr/vr_session.h"
 
@@ -68,5 +69,11 @@ void BodyRenderTick(const VR::CameraOverride* result, const float* position, boo
 // copy that the arms' solve did not predict (a step on stairs) is taken back out of his render, so
 // his hands and weapons stay where you hold them against the view (undone before the next copy).
 void BodyLateRootFix(const VR::CameraOverride& result, const float* position);
+
+// Render-camera hook, after BodyLateRootFix: the left forearm this frame draws (world), from the
+// pose itself. The game's dummies (GetDmyPolyMtx) still stand on the pose before it here: what is
+// placed from them is a frame behind his arm. `near_elbow`, `side`: arm_ik.h LeftForearmOf.
+[[nodiscard]] bool DrawnLeftForearm(const u8* chr, VR::Body::Vec3 near_elbow, VR::Body::Vec3 side,
+                                    VR::Body::Forearm& out);
 
 } // namespace VR::Bloodborne

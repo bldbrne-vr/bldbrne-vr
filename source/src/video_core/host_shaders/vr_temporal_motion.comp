@@ -11,6 +11,20 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
+#ifdef CROP_MOTION
+// Whole-eye dynamic resolution only. Match vr_dlss_focus_crop.comp's set, with
+// the object vectors replacing the intermediate motion texture at binding 2.
+layout(binding = 0) uniform texture2D color_in;
+layout(binding = 1) uniform texture2D depth_tex;
+layout(binding = 2) uniform texture2D object_tex;
+#ifdef CROP_RGBA8
+layout(binding = 3, rgba8) uniform writeonly image2D color_out;
+#else
+layout(binding = 3, rgba16f) uniform writeonly image2D color_out;
+#endif
+layout(binding = 4, r32f) uniform writeonly image2D depth_out;
+layout(binding = 5, rg16f) uniform writeonly image2D motion_img;
+#else
 layout(binding = 0) uniform texture2D depth_tex; // D32, depth 0..1 (D3D projection)
 #ifdef DEBUG_OVERLAY
 layout(binding = 1, rgba8) uniform image2D color_img;
@@ -21,24 +35,39 @@ layout(binding = 1, rg16f) uniform writeonly image2D motion_img; // pixels, prev
 // Object motion from the G-buffer: rg pixels, b = valid, a = written depth.
 layout(binding = 2) uniform texture2D object_tex;
 #endif
+#endif
 
 layout(push_constant) uniform Constants {
     vec4 reproject[3]; // previous view * inverse current view, rows (3x4)
     vec4 proj;         // current: x scale, y scale, z scale, z offset
-    vec4 prev_proj;    // previous: x scale, y scale, z scale, z offset
+    vec4 prev_proj;    // previous xy scale. CROP_MOTION uses the unused zw for the inset.
     vec4 projection_offsets; // current xy, previous xy; NDC with viewport Y sign applied
     vec2 size;         // pixels
     vec2 jitter;       // current viewport shift in render pixels (x right, y down)
     vec2 previous_jitter;
-    uint mode;         // motion: 1 = object motion vectors available; debug: 0 motion, 1 raw
+    uint mode;         // motion: 1 = object motion vectors available, 2 = and dynamic resolution
+                       // stepped since the last frame (below); debug: 0 motion, 1 raw
                        // depth, 2 view z / 50, 3 reprojected previous frame, 4 |difference|
+    uint object_shift; // mode 2: what the last frame drew at render pixel p would be at
+                       // previous_jitter * p + unpackSnorm2x16(object_shift) * 2048 now
+                       // (vr_motion_camera.h Step, ObjectShiftRange)
 };
 
 void main() {
+#ifdef CROP_MOTION
+    ivec2 dst = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(dst, imageSize(color_out))))
+        return;
+    // Repeat the edges for the provider. Reproject at the original scene texel,
+    // including the inset, so jitter and object motion keep their full-eye units.
+    ivec2 inset = ivec2(prev_proj.zw);
+    ivec2 pixel = inset + min(dst, ivec2(size) - 2 * inset - 1);
+#else
     const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
     if (pixel.x >= int(size.x) || pixel.y >= int(size.y)) {
         return;
     }
+#endif
     const float depth = texelFetch(depth_tex, pixel, 0).r;
     const vec2 uv = (vec2(pixel) + 0.5) / size;
     // Depth was rasterised through a shifted viewport. Reconstruct its unjittered
@@ -95,19 +124,42 @@ void main() {
     imageStore(color_img, pixel, vec4(mix(current.rgb, mv_color, 0.75), current.a));
 #else
     vec2 result = motion;
-    if (mode == 1) {
+    if (mode >= 1) {
         const vec4 object_motion = texelFetch(object_tex, pixel, 0);
         // A later ordinary draw may have covered this pixel without touching the motion
         // target. Its final depth then differs from the depth stored with the vector.
         // Both depths are full precision. Do not accept an old foreground vector merely
         // because perspective depth compresses distant surfaces into a small interval.
         float depth_threshold = max(2e-7, (proj.z - depth) * 0.01);
-        if (object_motion.b > 0.99 && abs(object_motion.a - depth) < depth_threshold &&
+        if (abs(object_motion.b) > 0.99 && abs(object_motion.a - depth) < depth_threshold &&
             !any(isnan(object_motion.rg)) &&
             !any(isinf(object_motion.rg))) {
             result = object_motion.rg;
+            if (mode == 2) {
+                // Made between the two scales: from this pixel's place to where the object was in
+                // the last frame's pixels, then to where that is in this frame's.
+                const vec2 here = scene_uv * size;
+                result = previous_jitter * (here + result) +
+                         unpackSnorm2x16(object_shift) * 2048.0 - here;
+            }
+            // A batch can change order without changing count. Reject a slot jump only
+            // if the previous ray misses a one-unit box around the current world point.
+            // Compare after the resolution step, with the previous camera's projection.
+            // The near field and individual draws (including weapon swings) are exempt.
+            if (object_motion.b < 0.0 && prev_view.z > 1.0) {
+                vec2 delta = (result - motion) * 2.0;
+                vec2 projected = (prev_ndc - projection_offsets.zw) * size + delta;
+                vec2 reach = abs(prev_proj.xy * size) + abs(projected);
+                if (any(greaterThan(abs(delta) * prev_view.z, reach))) result = motion;
+            }
         }
     }
+#ifdef CROP_MOTION
+    imageStore(color_out, dst, texelFetch(color_in, pixel, 0));
+    imageStore(depth_out, dst, vec4(depth, 0.0, 0.0, 0.0));
+    imageStore(motion_img, dst, vec4(result, 0.0, 0.0));
+#else
     imageStore(motion_img, pixel, vec4(result, 0.0, 0.0));
+#endif
 #endif
 }

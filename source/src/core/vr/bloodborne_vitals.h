@@ -15,10 +15,10 @@
 //    pool, stamina and the bullets (ChrDataModule, the inventory through the game's own
 //    FindItemIndex, signature-checked) and publishes them (core/vr/vitals_channel.h);
 //  - the render-camera hook builds the Blood Gauge on the hunter's left wrist: placed on his
-//    forearm from the game's final pose (GetDmyPolyMtx dummies 3 and 344 on L_Hand, 153 on
-//    L_Forearm), fitted to whatever he wears from the game's own depth around it (an in-frame
-//    depth probe, VitalsFit), drawn into the game's frame with the game's camera, light and
-//    depth (core/vr/inframe.h, its own list: Producer::Vitals).
+//    forearm as this frame draws it (bloodborne_body.h DrawnLeftForearm), fitted to whatever he
+//    wears from the game's own depth around it (an in-frame depth probe, VitalsFit), drawn into
+//    the game's frame with the game's camera, light and depth (core/vr/inframe.h, its own list:
+//    Producer::Vitals).
 namespace VR::Bloodborne {
 
 // Site A: the main player's update. `module` = the eboot base.

@@ -13,9 +13,14 @@
 
 namespace Vulkan {
 
+// SPIR-V 1.5 separates ShaderLayer from ShaderViewportIndex. The default stays
+// unchanged for existing shaders, shader caches and precompiled pipelines.
+enum class HostSpirv { V1_3, V1_5 };
+
 /// Compiles host GLSL into device-independent words using the same options as Compile().
 std::vector<u32> CompileGlsl(std::string_view code, vk::ShaderStageFlagBits stage,
-                             std::vector<std::string> defines = {});
+                             std::vector<std::string> defines = {},
+                             HostSpirv version = HostSpirv::V1_3);
 
 /**
  * @brief Creates a vulkan shader module from GLSL by converting it to SPIR-V using glslang.
@@ -28,7 +33,8 @@ vk::ShaderModule Compile(std::string_view code, vk::ShaderStageFlagBits stage, v
 
 /// Optional GLSL pass with a fallback. Returns a null handle if compilation or creation fails.
 vk::ShaderModule TryCompile(std::string_view code, vk::ShaderStageFlagBits stage, vk::Device device,
-                            std::vector<std::string> defines = {});
+                            std::vector<std::string> defines = {},
+                            HostSpirv version = HostSpirv::V1_3);
 
 /**
  * @brief Creates a vulkan shader module from SPIR-V bytecode.

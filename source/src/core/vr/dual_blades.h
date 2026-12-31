@@ -156,6 +156,7 @@ struct Lines {
     std::array<std::int32_t, 2> model{};
     std::array<std::array<float, 3>, 2> base{};
     std::array<std::array<float, 3>, 2> tip{};
+    std::int64_t moon_ready_ns{}; // Zero on Chikage. Never mix the blood coat and Moonlight.
 };
 
 inline SeqLock<Lines>& LinesChannel() {

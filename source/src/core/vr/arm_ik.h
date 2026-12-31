@@ -663,6 +663,27 @@ inline Quat HandNeutralOf(const C0000::Skeleton& sk, int hand) {
     const auto& q = sk.local[static_cast<std::size_t>(hand)].q;
     return {q[0], q[1], q[2], q[3]};
 }
+// The left forearm of a pose, in the space of the pose's root.
+struct Forearm {
+    Vec3 wrist{}; // the joint
+    Vec3 elbow{}; // `near_elbow`
+    Vec3 side{};  // out of the sleeve at the wrist
+};
+// `local`: a bone's QsTransform against its parent. `near_elbow`: a point in L_Forearm's frame.
+// `side`: a direction in L_Hand's frame with the arm at rest; it stays on the skin of the forearm's
+// twist bone, which rolls with the hand but does not bend with it.
+template <class Local>
+Forearm LeftForearmOf(Local&& local, const C0000::Skeleton& sk, Vec3 near_elbow, Vec3 side) {
+    constexpr int Twist = C0000::Support_L_ForeArmTwist;
+    QsTransform fore = local(C0000::L_Forearm);
+    for (int p = C0000::Parents[C0000::L_Forearm]; p >= 0; p = C0000::Parents[p]) {
+        fore = Compose(local(p), fore);
+    }
+    const Quat sleeve = Normalize(fore.q * local(Twist).q * Conjugate(HandNeutralOf(sk, Twist)) *
+                                  HandNeutralOf(sk, C0000::L_Hand));
+    return {Compose(fore, local(C0000::L_Hand)).t, fore.t + Rotate(fore.q, near_elbow),
+            Rotate(sleeve, side)};
+}
 inline ArmRig HunterRightArm(const C0000::Skeleton& sk = C0000::Ref()) {
     ArmRig r;
     r.clavicle = 79;
@@ -796,6 +817,9 @@ struct ArmParams {
     // hands held together in front (praying, a two-handed hold) bend the wrists back rather than
     // pull the elbows in under them. 1 = as the turn out.
     float swingTuckScale = 1.0f;
+    // The swing term's limit (radians), for a strong swingToPole: the elbow goes a long way for the
+    // wrist, but never whips round as the term fades out (see phi below). Pi = none, as before.
+    float maxSwingTurn = Pi;
     // Twist helpers followed from frame to frame (ArmState::twist): continuous through 180
     // degrees (no fade toward 0 there, which made the wrist skin snap), clamped at maxWristTwist.
     // false: HelperTwist (fades out toward 180).
@@ -1124,7 +1148,12 @@ inline ArmResult SolveArm(QsTransform* pose, const Index* parents, int count, co
             if (ideal_len > 1e-4f) {
                 const Vec3 rolled = RotateAbout(base, axis, turn);
                 const float phi = SignedAngle(rolled, ideal * (1.0f / ideal_len), axis);
-                if (params.swingTuckScale != 1.0f && phi * params.swingToPole * rig.side < 0.0f) {
+                if (params.maxSwingTurn < Pi) {
+                    turn += std::clamp(phi * params.swingToPole, -params.maxSwingTurn,
+                                       params.maxSwingTurn) *
+                            Smoothstep(0.15f, 0.5f, ideal_len) *
+                            (1.0f - Smoothstep(0.5f * Pi, 0.85f * Pi, std::abs(phi)));
+                } else if (params.swingTuckScale != 1.0f && phi * params.swingToPole * rig.side < 0.0f) {
                     // Tucking the elbow in.
                     turn += phi * params.swingToPole * Smoothstep(0.15f, 0.5f, ideal_len) *
                             (1.0f - Smoothstep(0.5f * Pi, 0.85f * Pi, std::abs(phi))) *

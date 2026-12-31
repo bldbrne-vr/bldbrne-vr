@@ -16,7 +16,11 @@
 //    eye and this cell's far face sends to the eye" and "how much of what is behind gets through".
 //    A cell's own part is exact for a slab of even air (light * (1 - exp(-e L)) / e).
 // Out: the buffer the scene's copy reads (fog_grid.h: a header, then two words a cell).
+#ifdef WORLD_VOLUME
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 2) in;
+#else
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+#endif
 
 const int MAX_PATCHES = 32; // fog_grid.h MaxPatches
 const int GROUND_CELLS = 32; // core/vr/mist_ground.h Cells
@@ -105,7 +109,7 @@ layout(binding = 3) uniform sampler3D last_lit;
 layout(binding = 4, LIT_FORMAT) uniform writeonly restrict image3D lit_out;
 // The world-fixed volume (fog_grid.h World): the taken-over banks' fog at fixed places of the
 // world, x and z across the picture, y its depth: r the fog there, g its plain-light weight.
-// Written by this shader built with WORLD_VOLUME (one thread a column of cubes), read by the grid.
+// Written by this shader built with WORLD_VOLUME (two threads per column), read by the grid.
 #ifdef WORLD_VOLUME
 layout(binding = 5, WORLD_FORMAT) uniform writeonly restrict image3D world_out;
 layout(binding = 6) uniform sampler2D stir_tex; // this frame's stir field (fog_grid.h Stir)
@@ -349,6 +353,15 @@ float LampWall(uint i, vec3 d) {
     return 1.0 / max(dot(w, w) * t * t, 1e-4);
 }
 
+// The wall can only shorten the lamp's reach. Outside its unoccluded radius we can
+// skip the world transform, both directional bounds and the box intersection.
+float LampReach(uint i, vec3 d, float attenuation, float cutoff) {
+    if (attenuation <= cutoff) {
+        return 0.0;
+    }
+    return max(attenuation - max(cutoff, LampWall(i, d)), 0.0);
+}
+
 // How much further lamp `i`'s light gets at a place `away` from it (fog_grid.h Lamps::Far*): the
 // metres past the even distance, times the share the contrast gives (the lamp's own light at the
 // even distance, lamp_free's w, by 1 / the fog's own light here).
@@ -462,7 +475,8 @@ vec2 VolumeAt(vec3 p, uint mask, vec3 patch_drift, int wakes, vec3 stir) {
 }
 
 #ifdef WORLD_VOLUME
-// The volume's build: a thread a column of cubes.
+// Two threads per column, one for even heights and one for odd. The samples
+// are independent, so each thread can walk half the column without a barrier.
 void main() {
     const ivec2 col = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(col, WORLD_SIZE.xy))) {
@@ -494,6 +508,22 @@ void main() {
             y_hi = max(y_hi, mid + reach);
         }
     }
+    const int first = int(gl_LocalInvocationID.z);
+    const int stride = int(gl_WorkGroupSize.z);
+    // Clear columns outside the banks four stores at a time. Never leave
+    // stale fog in the reused volume. Fall through for non-divisible sizes.
+    const float bottom = corner.y + 0.5 * WORLD_CUBE.z;
+    const float top = corner.y + (float(WORLD_SIZE.z) - 0.5) * WORLD_CUBE.z;
+    if (WORLD_SIZE.z % (4 * stride) == 0 && (mask == 0u || bottom >= y_hi || top <= y_lo)) {
+        // Each thread owns 24 of the 48 heights.
+        for (int y = first; y < WORLD_SIZE.z; y += 4 * stride) {
+            imageStore(world_out, ivec3(col, y), vec4(0.0));
+            imageStore(world_out, ivec3(col, y + stride), vec4(0.0));
+            imageStore(world_out, ivec3(col, y + 2 * stride), vec4(0.0));
+            imageStore(world_out, ivec3(col, y + 3 * stride), vec4(0.0));
+        }
+        return;
+    }
     const vec3 drift = par.mist2.xyz * par.mist0.x;
     const vec3 patch_drift = drift * par.patches1.z + vec3(0.0, par.mist0.x * par.patches1.w, 0.0);
     const int wakes = clamp(int(par.wake0.x), 0, 8);
@@ -524,7 +554,7 @@ void main() {
         const int test = int(par.stir0.w);
         stir = vec3((test & 4) != 0 ? vec2(0.0) : swirl - flung, (test & 1) != 0 ? 1.0 : min(stays, 1.6));
     }
-    for (int y = 0; y < WORLD_SIZE.z; ++y) {
+    for (int y = first; y < WORLD_SIZE.z; y += stride) {
         vec2 held = vec2(0.0);
         const float py = corner.y + (float(y) + 0.5) * WORLD_CUBE.z;
         if (mask != 0u && py > y_lo && py < y_hi) {
@@ -1317,7 +1347,7 @@ void main() {
                         const vec3 d = p - a.xyz;
                         const float d2 = dot(d, d);
                         // (No further than the wall that way: the falloff ends at the shorter reach.)
-                        const float reaches = max(1.0 / (d2 + b.w + soft) - max(a.w, LampWall(w & 255u, d)), 0.0);
+                        const float reaches = LampReach(w & 255u, d, 1.0 / (d2 + b.w + soft), a.w);
                         if (reaches <= 0.0) {
                             continue;
                         }
@@ -1345,7 +1375,7 @@ void main() {
                         const vec4 a = par.lamp[2 * i], b = par.lamp[2 * i + 1];
                         const vec3 d = p - a.xyz;
                         const float d2 = dot(d, d);
-                        const float reaches = max(1.0 / (d2 + b.w + soft) - max(a.w, LampWall(uint(i), d)), 0.0);
+                        const float reaches = LampReach(uint(i), d, 1.0 / (d2 + b.w + soft), a.w);
                         if (reaches <= 0.0) {
                             continue;
                         }

@@ -77,7 +77,8 @@
             return;
         }
         std::vector<std::optional<std::string>> values, effective, defaults;
-        const auto vram = CardBytes();
+        // Use the same lighting defaults as the runtime. Never change the reported VRAM.
+        const auto vram = !profile.flat_screen && BaseVrLighting(GraphicsSystem()) ? 0 : CardBytes();
         bool any = false, defaults_known = true, by_card = false;
         for (const auto &key : row.keys) {
             values.push_back(ChoiceOverride(key, Value(key)));
@@ -226,6 +227,7 @@
             Edit("coop_seamless", std::nullopt);
             Edit("friends_glyphs", std::nullopt);
             Edit("friends_port_mapping", std::nullopt);
+            Edit("ui_partner_tags", std::nullopt); // (shown)
             Edit("friends_coop", std::nullopt); // (on; the password stays)
         }
         if (name == "Graphics") {

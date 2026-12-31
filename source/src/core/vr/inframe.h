@@ -26,6 +26,10 @@
 // per frame.
 namespace VR::InFrame {
 
+// Fail back to the original procedural gauge if either eye cannot allocate the watch's textures.
+// One-way for the process so a failed texture never retries on every frame.
+inline std::atomic_bool watch_unavailable{false};
+
 // Meshes of the in-frame library (renderer_vulkan/vr_inframe.cpp builds them; metres).
 enum class MeshId : std::uint16_t {
     Plate,   // the card: a dark rounded disc facing +Z, radius 0.5, front face at z = +0.06
@@ -115,6 +119,9 @@ enum class Shade : std::uint8_t {
              // emissive = (glow, pulse, fog, bubbles), uv = (alpha, quicksilver tick step,
              // part: 0 plate / 1 strap, shake mm); a strap's uv = (alpha, the side drawn: +1 the
              // ring's a >= 0, -1 a <= 0, 0 both, 1, where it fades out: its a in radians, 0 = 0.95)
+             // The watch (core/vr/wrist_watch.h; MeshId::Model): uv = (alpha, linen R, part, linen G).
+             // Part 3 uses the original yellow-green stamina and part 4 emerald.
+             // emissive.w carries linen B and color.w the dial heartbeat, independent of the glance glow.
     HoldRing, // quick_hold_use's progress ring on a Quad facing the eye (vr_inframe.frag
               // ShadeHoldRing): a thin band of radius uv.z, half width uv.w (of the quad), a dim
               // track (color, a = opacity) filled clockwise from the top with emissive.rgb (at
@@ -169,6 +176,7 @@ struct Item {
     std::uint32_t group{0};
     bool upload_only{false}; // staged sever group: prepare models, never draw or write depth
     bool reveal_first{false}; // acknowledge the complete first draw, even if offscreen
+    bool watch_part{false}; // omit the entire watch if its textures are unavailable
     std::uint32_t tex_key{0}; // Icon: the EquipParamGoods iconId; Label: index into labels;
                               // Model (mesh and texture): the model id
     std::array<float, 4> color{1.0f, 1.0f, 1.0f, 1.0f}; // linear rgb, a = opacity
@@ -177,6 +185,8 @@ struct Item {
     // Sized to a label (the builder does not know how wide a text renders): the renderer
     // multiplies the X column of `mv` by (that label's width / height + fit_pad). -1 = as is.
     std::int8_t fit_label{-1};
+    // Signed trailing lid index count. Positive draws the cover, negative the remaining case.
+    std::int16_t watch_lid{};
     float fit_pad{0.0f};
     // Drawn only where the scene is IN FRONT of it (the game's depth test reversed, no depth
     // write), after the other items: the part of the hovered card the hunter's own fist hides,
@@ -218,6 +228,18 @@ struct Item {
     // Not finite: not known.
     std::array<float, 3> body{NAN, NAN, NAN};
 };
+
+// Only adjacent halves of the same watch may split a model's index buffer.
+// A missing cover or a stale range must never draw part of the next outfit.
+inline bool ValidWatchSplit(const Item& body, const Item& cover, std::uint32_t total) {
+    return body.watch_lid < 0 && cover.watch_lid == -body.watch_lid &&
+           body.watch_part && cover.watch_part && body.mesh == MeshId::Model &&
+           cover.mesh == MeshId::Model && body.tex_key == cover.tex_key &&
+           !body.group && !cover.group && !body.upload_only && !cover.upload_only &&
+           body.hide_from_monocular_eye == cover.hide_from_monocular_eye &&
+           cover.watch_lid % 3 == 0 && total % 3 == 0 &&
+           static_cast<std::uint32_t>(cover.watch_lid) < total;
+}
 
 // Negative bolt width identifies the small arcs attached to the charged tool;
 // the positive-width ground bridge is already positioned in carried world space.
@@ -376,15 +398,19 @@ struct ItemList {
         count = std::min({from.count, static_cast<std::uint32_t>(Capacity),
                           static_cast<std::uint32_t>(Other)});
         std::copy_n(from.items.begin(), count, items.begin());
-        label_count = from.label_count;
-        labels = from.labels;
+        // Only the active prefixes are read. In particular, a watch normally
+        // has two labels and no depth probe, even in a reused ring slot.
+        label_count = std::min(from.label_count, MaxLabels);
+        std::copy_n(from.labels.begin(), label_count, labels.begin());
         exposure = from.exposure;
         world_gray = from.world_gray;
         world_bright = from.world_bright;
         world_flash = from.world_flash;
         world_storm = from.world_storm;
         producer = from.producer;
-        probe = from.probe;
+        probe.id = from.probe.id;
+        probe.count = std::min(from.probe.count, MaxProbe);
+        std::copy_n(from.probe.points.begin(), probe.count, probe.points.begin());
     }
     // A label's index (or -1 when the table is full).
     int AddLabel(const char* utf8, std::uint8_t px = 48) {
@@ -401,6 +427,8 @@ struct ItemList {
         return static_cast<int>(label_count++);
     }
 };
+// Case, moving cover, vials and both bullet counts during a roll.
+using WatchList = ItemList<5>;
 using List = ItemList<MaxItems>;
 using RenderList = ItemList<MaxRenderItems>;
 
@@ -428,6 +456,7 @@ inline std::uint32_t CullInvisible(ItemList<Capacity>& list, float vfov, float a
 // Render-camera hook: the list for camera record `list.record` (replaces an older one of it from
 // the same producer).
 void Submit(const List& list);
+void SubmitWatch(const WatchList& list);
 // Your play space in the game world as a camera update placed it (core/vr/body_frame.h's
 // mapping: world = eye_world + TrackingToWorld(t - head, base_yaw, scale)).
 struct PlayFrame {
@@ -573,20 +602,31 @@ bool GetHandCarry(std::uint64_t record, HandCarry& out);
 // record's view space), with the depth probe of a list that is all hand items (the wrist
 // gauge). Returns the number of items moved.
 std::uint32_t Carry(std::uint64_t record, const ReView& rv);
+inline void ReViewItem(Item& item, const ReView& rv) {
+    item.mv = rv.Mv(item.mv);
+    if (item.cull_sphere[3] > 0.0f) {
+        const auto p = rv.Point({item.cull_sphere[0], item.cull_sphere[1], item.cull_sphere[2]});
+        item.cull_sphere = {p[0], p[1], p[2], item.cull_sphere[3]};
+    }
+}
+inline Item ReViewed(const Item& item, const ReView& rv) {
+    Item out = item;
+    ReViewItem(out, rv);
+    return out;
+}
+inline void ReViewWholeList(List& list, const ReView& rv) {
+    for (std::uint32_t i = 0; i < list.count; ++i) {
+        ReViewItem(list.items[i], rv);
+    }
+    for (std::uint32_t i = 0; i < list.probe.count && i < MaxProbe; ++i) {
+        list.probe.points[i] = rv.Point(list.probe.points[i]);
+    }
+}
 // Pure (unit tests): `from`'s hand items moved by `rv` as `to_record`'s list (Carry: `to` is
 // `from` itself). A list that is all hand items is moved whole, with its labels and depth probe;
 // a mixed one (the arc folding as an item is taken) keeps `to`'s other items and labels and gets
 // `from`'s unlabelled hand items. False: nothing to do (no hand items, or a mixed list with no
 // `to`).
-inline Item ReViewed(const Item& item, const ReView& rv) {
-    Item out = item;
-    out.mv = rv.Mv(item.mv);
-    if (item.cull_sphere[3] > 0.0f) {
-        const auto p = rv.Point({item.cull_sphere[0], item.cull_sphere[1], item.cull_sphere[2]});
-        out.cull_sphere = {p[0], p[1], p[2], item.cull_sphere[3]};
-    }
-    return out;
-}
 inline bool RebaseList(const List& from, const List* to, const ReView& rv,
                        std::uint64_t to_record, List& out) {
     std::uint32_t hand = 0;
@@ -600,12 +640,7 @@ inline bool RebaseList(const List& from, const List* to, const ReView& rv,
         // All on his hand (the gauge, an item in his fist): the whole list, labels and probe.
         out = from;
         out.record = to_record;
-        for (std::uint32_t i = 0; i < out.count; ++i) {
-            out.items[i] = ReViewed(from.items[i], rv);
-        }
-        for (std::uint32_t i = 0; i < out.probe.count && i < MaxProbe; ++i) {
-            out.probe.points[i] = rv.Point(from.probe.points[i]);
-        }
+        ReViewWholeList(out, rv);
         return true;
     }
     if (to == nullptr) {

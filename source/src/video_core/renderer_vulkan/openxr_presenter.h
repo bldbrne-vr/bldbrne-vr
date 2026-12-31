@@ -51,9 +51,25 @@ public:
     static void SetRequested(bool requested);
     [[nodiscard]] static bool IsRequested();
     [[nodiscard]] static bool IsRuntimeAvailable();
-    enum class BootHeadset { Waiting, SettleMeta, Ready, Failed };
+    enum class BootHeadset : u8 { Waiting, SettleMeta, Ready, Failed };
+    enum class HeadsetStep : u8 {
+        Idle, Create, System, Properties, Views, InvalidViews, RuntimeSetup, VulkanSetup, Unsupported
+    };
+    // Publish the state and its reason together from the startup worker.
+    struct HeadsetStatus {
+        BootHeadset state;
+        HeadsetStep step{};
+        s32 result{};
+        bool operator==(const HeadsetStatus&) const = default;
+    };
+    struct HeadsetMessage {
+        const char* title;
+        const char* hint;
+        std::string detail;
+    };
+    [[nodiscard]] static HeadsetMessage DescribeHeadset(HeadsetStatus status);
     // Startup only. Link hands its confirmed instance to Vulkan; other runtimes initialize there.
-    [[nodiscard]] static BootHeadset PollBootHeadset(bool settle_meta = false);
+    [[nodiscard]] static HeadsetStatus PollBootHeadset(bool settle_meta = false);
     struct HeadsetInfo {
         std::string name;
         std::string gpu_uuid;
@@ -68,7 +84,7 @@ public:
         float refresh_hz{};
     };
     // Launcher scan: temporary graphics session for the active rate, no game/settings or rate change.
-    [[nodiscard]] static bool ProbeHeadset(HeadsetInfo& info);
+    [[nodiscard]] static bool ProbeHeadset(HeadsetInfo& info, HeadsetStatus& failure);
 
 
     // These methods initialize the OpenXR instance on demand and expose the
@@ -126,6 +142,9 @@ public:
         std::array<EyeCrop, 2> crop{};       // where each image belongs in the render
         float eye_offset_m{};                // eye poses: head -/+ right * this (the warp's baseline)
         bool native{false}; // the game drew both eyes (vr_native_stereo): true depth, no DIBR warp
+        // RecordStereoCopy only. Both handles name the same full-size scene,
+        // with eye i in layer i. Never retained by a queued frame.
+        bool native_layers{false};
         // The low-HP edges are in these eye images already (the native eyes' own pass,
         // core/vr/vitals.h EdgeDraw): the frame thread draws none over this pair.
         bool edges_baked{false};

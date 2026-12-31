@@ -224,6 +224,23 @@ bool FullObjectMotion() {
     }();
     return full;
 }
+// As for IsPlayerMotion, only inspect a complete transform captured with this
+// draw. A batch has no single model origin. Never read a live guest address.
+Motion::Origin MotionOrigin(const Shader::Info& vs, u32 instances) {
+    if (instances != 1) return {};
+    for (const auto& resource : vs.buffers) {
+        if (resource.IsSpecial() || resource.is_written) continue;
+        const auto buffer = resource.GetSharp(vs);
+        if (!buffer.Valid() || buffer.GetSize() != 416 || !buffer.base_address) continue;
+        const auto* original = reinterpret_cast<const void*>(buffer.base_address);
+        float m[12];
+        const auto* source = ScratchDraw::MemorySource(original, sizeof(m));
+        if (source == original) continue;
+        std::memcpy(m, source, sizeof(m));
+        if (const auto origin = Motion::ModelOrigin(m); origin.known) return origin;
+    }
+    return {};
+}
 bool HasCharacterSkeleton(const GraphicsPipeline* pipeline) {
     const auto& vs = pipeline->GetStage(Shader::LogicalStage::Vertex);
     for (const auto& resource : vs.buffers) {
@@ -565,11 +582,12 @@ void S1RetryIdle(VrTemporalCapture& t, const VR::Graphics::Config& off,
 // Foveated upscaling's rectangles for these sizes (vr.ini upscale_focus, read for the stereo pair;
 // VR_DLSS_FOCUS=<fraction> for tests; vr_dlss_focus.h): based on each lens axis and its distance
 // to the top and bottom (centred until the headset's angles are known), then kept while
-// the sizes stay, so the Plan (the pair's key) does not change from frame to frame. Both eyes'
+// sizes and axes are stable, so tracking noise never changes the provider plan. Both eyes'
 // or none; none after a failure turned focus off (DlssFocus::Off). Each change and the turning
 // off go to the render diagnostics too (play builds and headset trials keep them). Recording
 // thread only (the frame's first scene draw).
-std::array<DlssFocus::Rect,2> DlssFocusRects(u32 in_w, u32 in_h, u32 out_w, u32 out_h) {
+std::array<DlssFocus::Rect, 2> DlssFocusRects(Scheduler& scheduler, u32 in_w, u32 in_h,
+                                              u32 out_w, u32 out_h) {
     static const float override_fraction = DlssFocus::Fraction(std::getenv("VR_DLSS_FOCUS"));
     const float fraction = override_fraction != 0.0f ? override_fraction :
         DlssFocus::LevelFraction(VR::Graphics::upscale_focus.load(std::memory_order_relaxed));
@@ -587,23 +605,25 @@ std::array<DlssFocus::Rect,2> DlssFocusRects(u32 in_w, u32 in_h, u32 out_w, u32 
     }
     static DlssFocus::CropKey sizes{};
     static std::array<DlssFocus::Rect,2> rects{};
-    static bool from_fov{}, planned{};
+    static EyeAxes previous{};
+    static bool planned{};
     const DlssFocus::CropKey now{in_w, in_h, out_w, out_h, fraction};
-    if (planned && now == sizes && from_fov) return rects;
-    // The head state's lock only until the headset's angles are known (or the sizes change).
-    std::array<float,2> cx{}, cy{};
-    const bool fov = EyeAxes(VR::GetHead(), cx, cy);
-    if (planned && now == sizes && fov == from_fov) return rects;
+    const auto& axes = scheduler.FoveationAxes();
+    if (planned && now == sizes && previous == axes) return rects;
     std::array<DlssFocus::Rect,2> next{};
     for (unsigned eye = 0; eye < 2; ++eye)
-        next[eye] = DlssFocus::Plan(in_w, in_h, out_w, out_h, cx[eye], cy[eye], fraction);
+        next[eye] = DlssFocus::Plan(in_w, in_h, out_w, out_h, axes.x[eye], axes.y[eye], fraction);
     if (!next[0].On() || !next[1].On()) next = {};
     const bool changed = !planned || next != rects;
     rects = next;
     sizes = now;
-    from_fov = fov;
+    previous = axes;
     planned = true;
     if (!changed) return rects;
+    // Keep rapid preset changes from exhausting the shared diagnostic budget.
+    static unsigned crop_reports{};
+    if (crop_reports >= 4) return rects;
+    ++crop_reports;
     const std::string line = fmt::format(
         "VR DLSS focus: {:.2f} of each side, {}x{} -> {}x{}: L {}x{} at ({}, {}) -> {}x{} at ({}, {}), "
         "R {}x{} at ({}, {}) -> {}x{} at ({}, {}){}", fraction, in_w, in_h, out_w, out_h,
@@ -611,8 +631,8 @@ std::array<DlssFocus::Rect,2> DlssFocusRects(u32 in_w, u32 in_h, u32 out_w, u32 
         rects[0].out_x, rects[0].out_y, rects[1].in_w, rects[1].in_h, rects[1].in_x, rects[1].in_y,
         rects[1].out_w, rects[1].out_h, rects[1].out_x, rects[1].out_y,
         !rects[0].On() ? " (none fit)"
-        : fov          ? ""
-                       : " (image centres until the headset's angles are known)");
+        : axes.tracked  ? ""
+                        : " (image centres until the headset's angles are known)");
     LOG_INFO(Render_Vulkan, "{}", line);
     Common::RenderDiagnostic::Write(line);
     return rects;
@@ -626,11 +646,13 @@ void VrTemporalCapture::RetireS1() {
     if (!s.color && !s.depth && !s.encode && !s.ui_ds) return;
     scheduler.DeferOperation([color = std::move(s.color), depth = std::move(s.depth),
                               encode = std::move(s.encode), views = std::move(s.srgb),
+                              storage = std::move(s.storage),
                               download = s.verify_download, ui_ds = std::move(s.ui_ds),
                               ui_ds_view = std::move(s.ui_ds_view),
                               depth_targets = std::move(s.depth_targets),
                               ui_ds_targets = std::move(s.ui_ds_targets)]() mutable {
         for (auto& view : views) view.reset();
+        for (auto& view : storage) view.reset();
         for (auto& view : depth_targets) view.reset();
         ui_ds_targets.clear();
         ui_ds_view.reset();
@@ -647,6 +669,8 @@ void VrTemporalCapture::RetireS1() {
     s.ui_ds_failed = false;
     s.ui_ds_prepared = false;
     s.srgb = {};
+    s.storage = {};
+    s.storage_tried = false;
     s.color_format = s.depth_format = s.srgb_format = s.encode_format = vk::Format::eUndefined;
     s.color_layout = vk::ImageLayout::eUndefined;
 }
@@ -967,11 +991,11 @@ bool VrTemporalCapture::S1ScaleDepth(const RecorderProxy& cmd, VrDepthRescale::M
     if (mode == VrDepthRescale::Mode::None) {
         return false;
     }
+    // Only the real scene depth accompanies the reconstructed colour. The HUD's
+    // separate depth/stencil surface has its own original coordinate system.
+    const int x=S1Drs::Margin(src_size.width,drop);
+    const int y=S1Drs::Margin(src_size.height,drop);
     if (mode == VrDepthRescale::Mode::Blit) {
-        // Only the real scene depth accompanies the reconstructed colour. The HUD's
-        // separate depth/stencil surface has its own original coordinate system.
-        const int x=S1Drs::Margin(src_size.width,drop);
-        const int y=S1Drs::Margin(src_size.height,drop);
         const vk::ImageBlit region{
             .srcSubresource = {aspects, 0, 0, layers},
             .srcOffsets = std::array<vk::Offset3D, 2>{vk::Offset3D{x,y,0},
@@ -989,11 +1013,38 @@ bool VrTemporalCapture::S1ScaleDepth(const RecorderProxy& cmd, VrDepthRescale::M
         depth_rescale = std::make_unique<VrDepthRescale>(instance, scheduler);
     }
     if (mode == VrDepthRescale::Mode::Draw) {
-        return depth_rescale->Draw(cmd, src_image, src_size, dst, dst_size, layers, format,
-                                   aspects, targets, keep);
+        return depth_rescale->Draw(cmd, src_image,
+                                   {src_size.width - 2 * x, src_size.height - 2 * y}, dst, dst_size,
+                                   layers, format, aspects, targets, keep, {x, y});
     }
+    if (drop) return false; // (never asked for: VrS1Reconstruct's sample_candidate)
     return depth_rescale->Record(cmd, src, src_size, dst, dst_size, layers, format, aspects);
 }
+// Reuse only an existing storage-capable composite. Never change image creation
+// flags or retry a failed view allocation each frame.
+bool VrTemporalCapture::S1StorageViews() {
+    auto& s = s1;
+    if (s.storage_tried)
+        return s.storage[0] && s.storage[1];
+    s.storage_tried = true;
+    if (!s.color || s.color_format != vk::Format::eR8G8B8A8Unorm ||
+        !(s.color->image_ci.usage & vk::ImageUsageFlagBits::eStorage))
+        return false;
+    std::array<vk::UniqueImageView, 2> views;
+    for (u32 eye = 0; eye < 2; ++eye) {
+        auto result = instance.GetDevice().createImageViewUnique({
+            .image = s.color->image,
+            .viewType = vk::ImageViewType::e2D,
+            .format = s.color_format,
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, eye, 1}});
+        if (result.result != vk::Result::eSuccess)
+            return false;
+        views[eye] = std::move(result.value);
+    }
+    s.storage = std::move(views);
+    return true;
+}
+
 bool VrTemporalCapture::S1SrgbViews(vk::Format srgb) {
     auto& s = s1;
     if (!s.color) return false;
@@ -1331,6 +1382,13 @@ void Rasterizer::VrTemporalBeforeDraw(const GraphicsPipeline* pipeline, bool ind
             const auto& depth=texture_cache.GetImage(db_desc.first);
             t.width=depth.info.size.width; t.height=depth.info.size.height;
         }
+        // Before the first G-buffer draw the scene has no confirmed depth yet. Only
+        // remember a consecutive, successfully resolved S1 image. Revalidate its UID
+        // against the live binding before using the hint (cache slots are recycled).
+        const bool reuse_depth = t.s1.on && t.reconstructed && t.frame + 1 == vr_temporal_frame &&
+                                 t.depth_uid == t.views[1].uid;
+        t.prepass_depth_id = reuse_depth ? t.depth_id : VideoCore::ImageId{};
+        t.jittered_prepass_uid.reset();
         t.frame=vr_temporal_frame;
         if (S1Drs::enabled) {
             const auto camera = VR::DrawFrameRecord();
@@ -1373,7 +1431,8 @@ void Rasterizer::VrTemporalBeforeDraw(const GraphicsPipeline* pipeline, bool ind
             t.input_width == t.width && t.input_height == t.height &&
             !(plan.provider_flags & (VrTemporalPair::DlssVerifyTwin | VrTemporalPair::Fsr4VerifyTwin |
                                      VrTemporalPair::Fsr4VerifyInterleave)))
-            plan.focus = DlssFocusRects(t.input_width,t.input_height,output_width,output_height);
+            plan.focus = DlssFocusRects(scheduler, t.input_width, t.input_height,
+                                        output_width, output_height);
         // FAST_GPU_S1_ASYM: S1's provider latched by incomplete frames waits, configured and
         // idle, until its retry frame; then it runs again and ProbeFailures more incomplete
         // frames in a row latch it again (vr_temporal_failure.h).
@@ -1611,9 +1670,11 @@ uint32_t Rasterizer::VrTemporalPrepareDraw(const GraphicsPipeline* pipeline, uin
         }
     }
     if(!range.count) return refuse("empty or invalid index range");
-    const auto index=objects->Prepare({.shader=pipeline->GetStage(Shader::LogicalStage::Vertex).pgm_hash,
+    const auto& vs = pipeline->GetStage(Shader::LogicalStage::Vertex);
+    const auto index=objects->Prepare({.shader=vs.pgm_hash,
         .geometry=geometry,.indices=index_address,.topology=topology,.index_count=regs.num_indices,
-        .instances=regs.num_instances.NumInstances(),.first_instance=first_instance,.vertices=range});
+        .instances=regs.num_instances.NumInstances(),.first_instance=first_instance,.vertices=range},
+        MotionOrigin(vs, regs.num_instances.NumInstances()));
     if(!index) return refuse("position history allocation");
     ++t.motion_draws;
     return index;
@@ -1741,10 +1802,12 @@ u32 Rasterizer::VrDibrMotionPrepareDraw(const GraphicsPipeline* pipeline, u64 ge
         }
     }
     if (!range.count) return 0;
-    const auto index = objects->Prepare({.shader = pipeline->GetStage(Shader::LogicalStage::Vertex).pgm_hash,
+    const auto& vs = pipeline->GetStage(Shader::LogicalStage::Vertex);
+    const auto index = objects->Prepare({.shader = vs.pgm_hash,
         .geometry = geometry, .indices = index_address, .topology = topology,
         .index_count = regs.num_indices, .instances = regs.num_instances.NumInstances(),
-        .first_instance = first_instance, .vertices = range});
+        .first_instance = first_instance, .vertices = range},
+        MotionOrigin(vs, regs.num_instances.NumInstances()));
     d.motion_draws += index != 0;
     return index;
 }
@@ -1821,6 +1884,7 @@ void Rasterizer::VrTemporalDispatch(uint64_t shader) {
              result==VrTemporalPair::Result::Failed || result==VrTemporalPair::Result::Unavailable);
         return;
     }
+    vr_ui.temporal = t.scene.Evaluation();
     t.incomplete_frames = 0;
     // Bloodborne stores postprocessing data in scene alpha. Preserve it exactly as bbport
     // does, instead of copying undefined/provider-owned alpha over the game's data.
@@ -1865,7 +1929,7 @@ void Rasterizer::VrS1Reconstruct() {
     s.pending=false;
     s.valid=false;
     ++s.frames;
-    const auto fail=[&](const char* why, bool persistent = false) {
+    const auto fail=[&](const char* why, bool persistent = false, bool copy_pressure = false) {
         if (S1Drs::enabled) {
             drs_governor.Suspend(drs.drop != 0);
             S1Drs::timing_wanted.store(false,std::memory_order_relaxed);
@@ -1873,7 +1937,9 @@ void Rasterizer::VrS1Reconstruct() {
         // FAST_GPU_S1_ASYM: a streak of incomplete frames (not a provider failure) idles the
         // provider until a retry instead of turning it off for the session.
         const bool retry = g_s1_retry && !persistent;
-        persistent = TemporalFailure(t.incomplete_frames, persistent, t.draws != 0);
+        // Back off immediately after a failed allocation instead of repeating
+        // it on eight consecutive frames. A probe resets history and jitter.
+        persistent = copy_pressure || TemporalFailure(t.incomplete_frames, persistent, t.draws != 0);
         if(persistent) {
             if(retry) S1RetryLatch(t,why);
             else s.retry.Reset();
@@ -1954,69 +2020,97 @@ void Rasterizer::VrS1Reconstruct() {
         std::clamp(std::chrono::duration<float,std::milli>(now-t.last_resolve).count(),1.f,1000.f):11.111f;
     t.last_resolve=now;
     t.scene.SetFlashLevel(FrameFlashLevel(vr_dibr.first_draw_record));
-    const auto result=t.scene.Resolve(sources,frame_ms,drs.drop);
+    // Check eligibility before the scene reserves whole-eye crop images. The depth
+    // buffer-copy fallback cannot scale the items' view of the scene (S1ScaleDepth).
+    bool allow_dynamic_region = false;
+    if (S1Drs::enabled && !neural && drs.parallel_eyes && vr_ui_layer &&
+        VR::UiLayerFrameMode() == 1 && NativeStereo::AsymmetricProjection()) {
+        const auto& settings = VR::GetSettings();
+        if (S1Drs::ProjectionSettingsAllow(settings.late_warp, settings.xr_depth, settings.ui_layer)) {
+            const auto mode = VrDepthRescale::Choose(instance, *depth, vk::ImageAspectFlagBits::eDepth);
+            allow_dynamic_region = mode == VrDepthRescale::Mode::Blit || mode == VrDepthRescale::Mode::Draw;
+        }
+    }
+    // Foveated upscaling writes the eyes straight into the scene when it can (Compose), without the
+    // copy below. VR_FOCUS_OUTPUT=0: always the copy (tests).
+    static const bool focus_output = [] {
+        const char* v = std::getenv("VR_FOCUS_OUTPUT");
+        return v == nullptr || v[0] != '0';
+    }();
+    VrDlssFocusPass::SceneTarget target{};
+    if (!neural && focus_output && t.scene.FocusActive() && t.S1StorageViews()) {
+        target = {s.color->image, {*s.storage[0], *s.storage[1]}, s.width, s.height};
+    }
+    const auto result = t.scene.Resolve(sources, frame_ms, drs.drop, allow_dynamic_region,
+                                        target.image ? &target : nullptr);
     const auto output=t.scene.Output();
     if(result!=VrTemporalPair::Result::Ready || !output) {
         fail(t.scene.Problem().empty()?"temporal resolve refused or provider failed":t.scene.Problem().c_str(),
-             result==VrTemporalPair::Result::Failed || result==VrTemporalPair::Result::Unavailable);
+             result==VrTemporalPair::Result::Failed || result==VrTemporalPair::Result::Unavailable,
+             result==VrTemporalPair::Result::CopyPressure);
         return;
     }
+    vr_ui.temporal = t.scene.Evaluation();
     t.incomplete_frames=0;
     if(s.retry.Success()) { // FAST_GPU_S1_ASYM: a retry that reconstructs; the wait starts over
         ++s.recovered;
         LOG_INFO(Render_Vulkan,"VR temporal S1: frame {} reconstructed again (FAST_GPU_S1_ASYM, retry {})",
                  t.frame,s.retries);
     }
-    // The provider's eyes (RGBA8 by default in S1, else RGBA16F; GENERAL) into the twin's
-    // layers: same size, a format conversion at most. Alpha is the provider's; the eyes'
-    // projection layers ignore it.
-    GpuPassProfiler::MarkAt(scheduler, 0x7E3B'0000'0310ull, GpuPassProfiler::Group::Temporal,
-                            "VR S1 output copy (provider eyes into the output-size scene)");
-    const auto cmd=scheduler.Commands();
-    const vk::MemoryBarrier2 provider_done{
-        .srcStageMask=vk::PipelineStageFlagBits2::eAllCommands,
-        .srcAccessMask=vk::AccessFlagBits2::eMemoryWrite,
-        .dstStageMask=vk::PipelineStageFlagBits2::eTransfer,
-        .dstAccessMask=vk::AccessFlagBits2::eTransferRead};
-    cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount=1,.pMemoryBarriers=&provider_done});
-    s.color_layout=vk::ImageLayout::eUndefined; // every texel is replaced
-    t.S1ColorTo(vk::ImageLayout::eTransferDstOptimal,vk::PipelineStageFlagBits2::eTransfer,
-                vk::AccessFlagBits2::eTransferWrite);
-    // DLSS 5: blit (encode) into the sRGB twin, then copy its bytes into the output scene.
-    const vk::Image blit_target=neural ? s.encode.image : s.color->image;
-    const auto encode_to=[&](vk::ImageLayout from, vk::ImageLayout to, vk::AccessFlags2 src,
-                             vk::AccessFlags2 dst) {
-        const vk::ImageMemoryBarrier2 barrier{
-            .srcStageMask=vk::PipelineStageFlagBits2::eTransfer,.srcAccessMask=src,
-            .dstStageMask=vk::PipelineStageFlagBits2::eTransfer,.dstAccessMask=dst,
-            .oldLayout=from,.newLayout=to,
-            .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
-            .image=s.encode.image,.subresourceRange={vk::ImageAspectFlagBits::eColor,0,1,0,2}};
-        cmd.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount=1,.pImageMemoryBarriers=&barrier});
-    };
-    if(neural) // every texel is replaced; the previous frame's copy out of it was a transfer read
-        encode_to(vk::ImageLayout::eUndefined,vk::ImageLayout::eTransferDstOptimal,{},
-                  vk::AccessFlagBits2::eTransferWrite);
-    for(uint32_t eye=0;eye<2;++eye) {
-        const auto& o=(*output)[eye];
-        const vk::ImageBlit region{
-            .srcSubresource={vk::ImageAspectFlagBits::eColor,0,0,1},
-            .srcOffsets=std::array<vk::Offset3D,2>{vk::Offset3D{0,0,0},
-                vk::Offset3D{static_cast<int32_t>(o.width),static_cast<int32_t>(o.height),1}},
-            .dstSubresource={vk::ImageAspectFlagBits::eColor,0,eye,1},
-            .dstOffsets=std::array<vk::Offset3D,2>{vk::Offset3D{0,0,0},
-                vk::Offset3D{static_cast<int32_t>(s.width),static_cast<int32_t>(s.height),1}}};
-        cmd.blitImage(vk::Image{o.image},vk::ImageLayout::eGeneral,blit_target,
-                      vk::ImageLayout::eTransferDstOptimal,region,vk::Filter::eNearest);
-    }
-    if(neural) {
-        encode_to(vk::ImageLayout::eTransferDstOptimal,vk::ImageLayout::eTransferSrcOptimal,
-                  vk::AccessFlagBits2::eTransferWrite,vk::AccessFlagBits2::eTransferRead);
-        const vk::ImageCopy copy{.srcSubresource={vk::ImageAspectFlagBits::eColor,0,0,2},
-                                 .dstSubresource={vk::ImageAspectFlagBits::eColor,0,0,2},
-                                 .extent={s.width,s.height,1}};
-        cmd.copyImage(s.encode.image,vk::ImageLayout::eTransferSrcOptimal,s.color->image,
-                      vk::ImageLayout::eTransferDstOptimal,copy);
+    if (target.written) {
+        s.color_layout = vk::ImageLayout::eGeneral;
+    } else {
+        // The provider's eyes (RGBA8 by default in S1, else RGBA16F; GENERAL) into the twin's
+        // layers: same size, a format conversion at most. Alpha is the provider's; the eyes'
+        // projection layers ignore it.
+        GpuPassProfiler::MarkAt(scheduler, 0x7E3B'0000'0310ull, GpuPassProfiler::Group::Temporal,
+                                "VR S1 output copy (provider eyes into the output-size scene)");
+        const auto cmd=scheduler.Commands();
+        const vk::MemoryBarrier2 provider_done{
+            .srcStageMask=vk::PipelineStageFlagBits2::eAllCommands,
+            .srcAccessMask=vk::AccessFlagBits2::eMemoryWrite,
+            .dstStageMask=vk::PipelineStageFlagBits2::eTransfer,
+            .dstAccessMask=vk::AccessFlagBits2::eTransferRead};
+        cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount=1,.pMemoryBarriers=&provider_done});
+        s.color_layout=vk::ImageLayout::eUndefined; // every texel is replaced
+        t.S1ColorTo(vk::ImageLayout::eTransferDstOptimal,vk::PipelineStageFlagBits2::eTransfer,
+                    vk::AccessFlagBits2::eTransferWrite);
+        // DLSS 5: blit (encode) into the sRGB twin, then copy its bytes into the output scene.
+        const vk::Image blit_target=neural ? s.encode.image : s.color->image;
+        const auto encode_to=[&](vk::ImageLayout from, vk::ImageLayout to, vk::AccessFlags2 src,
+                                 vk::AccessFlags2 dst) {
+            const vk::ImageMemoryBarrier2 barrier{
+                .srcStageMask=vk::PipelineStageFlagBits2::eTransfer,.srcAccessMask=src,
+                .dstStageMask=vk::PipelineStageFlagBits2::eTransfer,.dstAccessMask=dst,
+                .oldLayout=from,.newLayout=to,
+                .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
+                .image=s.encode.image,.subresourceRange={vk::ImageAspectFlagBits::eColor,0,1,0,2}};
+            cmd.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount=1,.pImageMemoryBarriers=&barrier});
+        };
+        if(neural) // every texel is replaced; the previous frame's copy out of it was a transfer read
+            encode_to(vk::ImageLayout::eUndefined,vk::ImageLayout::eTransferDstOptimal,{},
+                      vk::AccessFlagBits2::eTransferWrite);
+        for(uint32_t eye=0;eye<2;++eye) {
+            const auto& o=(*output)[eye];
+            const vk::ImageBlit region{
+                .srcSubresource={vk::ImageAspectFlagBits::eColor,0,0,1},
+                .srcOffsets=std::array<vk::Offset3D,2>{vk::Offset3D{0,0,0},
+                    vk::Offset3D{static_cast<int32_t>(o.width),static_cast<int32_t>(o.height),1}},
+                .dstSubresource={vk::ImageAspectFlagBits::eColor,0,eye,1},
+                .dstOffsets=std::array<vk::Offset3D,2>{vk::Offset3D{0,0,0},
+                    vk::Offset3D{static_cast<int32_t>(s.width),static_cast<int32_t>(s.height),1}}};
+            cmd.blitImage(vk::Image{o.image},vk::ImageLayout::eGeneral,blit_target,
+                          vk::ImageLayout::eTransferDstOptimal,region,vk::Filter::eNearest);
+        }
+        if(neural) {
+            encode_to(vk::ImageLayout::eTransferDstOptimal,vk::ImageLayout::eTransferSrcOptimal,
+                      vk::AccessFlagBits2::eTransferWrite,vk::AccessFlagBits2::eTransferRead);
+            const vk::ImageCopy copy{.srcSubresource={vk::ImageAspectFlagBits::eColor,0,0,2},
+                                     .dstSubresource={vk::ImageAspectFlagBits::eColor,0,0,2},
+                                     .extent={s.width,s.height,1}};
+            cmd.copyImage(s.encode.image,vk::ImageLayout::eTransferSrcOptimal,s.color->image,
+                          vk::ImageLayout::eTransferDstOptimal,copy);
+        }
     }
     t.S1Verify(*x,s.reconstructed); // FAST_S1_VERIFY=N only
     // Between two game draws (not dispatches, as the old resolve point): the next draw sets its
@@ -2026,12 +2120,8 @@ void Rasterizer::VrS1Reconstruct() {
     s.x_id=x_id;
     s.x_uid=x->image_uid;
     ++s.reconstructed;
-    if (S1Drs::enabled) {
-        drs.sample_candidate=t.scene.DynamicRegionSupported() && NativeStereo::AsymmetricProjection() &&
-            VR::Graphics::Unpack(t.accepted_key).upscaler == VR::Graphics::Upscaler::Dlss && !neural &&
-            vr_ui_layer && VR::UiLayerFrameMode()==1 &&
-            VrDepthRescale::Choose(instance,*depth,vk::ImageAspectFlagBits::eDepth)==VrDepthRescale::Mode::Blit;
-    }
+    if (S1Drs::enabled)
+        drs.sample_candidate = t.scene.DynamicRegionSupported();
     t.reconstructed=true;
     UpscalerFastNote(g_upscaler_fast.resolved);
     VR::Graphics::PublishStatus(VR::Graphics::Unpack(t.accepted_key), VR::Graphics::RunState::Active,
@@ -2062,7 +2152,8 @@ void Rasterizer::VrTemporalEndFrame(bool used_layer_scene) {
                           S1Drs::pinned_level;
             } else {
                 changed = drs_governor.Sample(sample, ms, hz > 0 ? 1000.f / hz : 0.f,
-                    S1Drs::player_transition.load(std::memory_order_relaxed), drs.gameplay);
+                    S1Drs::player_transition.load(std::memory_order_relaxed), drs.gameplay,
+                    S1Drs::headset_timing.load(std::memory_order_relaxed));
             }
             if (S1Drs::trace && (changed || vr_temporal_frame % 120 == 0))
                 LOG_WARNING(Render_Vulkan,"DRS frame {} tag {} active_pct {} requested_level {} clipped {} gpu {} hz {}",

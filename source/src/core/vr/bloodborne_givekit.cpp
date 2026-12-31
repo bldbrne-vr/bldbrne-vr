@@ -1103,7 +1103,7 @@ static bool SharedGrant(u8* module, u64 module_size, u8* player, u8* inventory,
         return false;
     GoodsRowOut row{};
     reinterpret_cast<GoodsRowFn>(module + GoodsRowRva)(&row, goods);
-    // Same goods restrictions as tools/coop_pickups/generate.py. Reject modified rows.
+    // Same goods restrictions as the catalog (coop_pickup_catalog.h). Reject modified rows.
     const auto* g = row.row;
     if (row.id != static_cast<s32>(goods) || !Plausible(g, 1) || Read<s16>(g + 54) != capacity)
         return false;

@@ -144,14 +144,14 @@ public:
                             vk::PipelineBindPoint bind_point, vk::PipelineLayout layout, u32 set,
                             std::span<vk::WriteDescriptorSet> writes) const;
     // VR_COMPACT_SETS (vk_stereo_set_codec.h): writeDescriptorSet of the writes NativeStereo's
-    // pairing would make from `writes` and `rights`, the replay expanding them. False, having
+    // pairing would make from the prepared write, the replay expanding it. False, having
     // recorded nothing, when the recorder is off or a write cannot be carried: the caller pairs
     // and writes as before. `check` (VR_COMPACT_SETS=v): StereoSetCodec::FieldHash of the
     // pairing's writes, compared by the replay with the expanded ones' (0: no check).
     bool writeDescriptorSetCompact(DescriptorHeap& heap, vk::DescriptorSetLayout set_layout,
                                    vk::PipelineBindPoint bind_point, vk::PipelineLayout layout,
-                                   u32 set, std::span<const vk::WriteDescriptorSet> writes,
-                                   const StereoSetCodec::Rights& rights, u64 check) const;
+                                   u32 set, const StereoSetCodec::PreparedWrite& compact,
+                                   u64 check) const;
     void pipelineBarrier2(const vk::DependencyInfo& info) const;
     void pipelineBarrier(vk::PipelineStageFlags src, vk::PipelineStageFlags dst,
                          vk::DependencyFlags flags,
@@ -329,8 +329,7 @@ public:
     // VR_COMPACT_SETS (RecorderProxy::writeDescriptorSetCompact).
     bool WriteDescriptorSetCompact(DescriptorHeap& heap, vk::DescriptorSetLayout set_layout,
                                    vk::PipelineBindPoint bind_point, vk::PipelineLayout layout,
-                                   u32 set, std::span<const vk::WriteDescriptorSet> writes,
-                                   const StereoSetCodec::Rights& rights, u64 check);
+                                   u32 set, const StereoSetCodec::PreparedWrite& compact, u64 check);
 
 private:
     // FAST_CPU_DRIVER_CALLS: the replay of WriteDescriptorSet's packet.

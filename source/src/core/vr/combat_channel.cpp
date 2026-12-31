@@ -180,12 +180,17 @@ bool LatestMeleeWindowLeft(MeleeWindow& out) {
     return g_melee_window_left.Load(out);
 }
 
+static bool WindowIdle(const SeqLock<MeleeWindow>& channel, std::int64_t now, std::int64_t max_age) {
+    MeleeWindow w{};
+    return channel.Load(w) ? !w.open || now - w.ns > max_age : channel.Count() == 0;
+}
+
+bool MeleeRightIdle(std::int64_t now, std::int64_t max_age) {
+    return WindowIdle(g_melee_window, now, max_age);
+}
+
 bool MeleeHandsIdle(std::int64_t now, std::int64_t max_age) {
-    const auto idle = [&](const SeqLock<MeleeWindow>& channel) {
-        MeleeWindow w{};
-        return channel.Load(w) ? !w.open || now - w.ns > max_age : channel.Count() == 0;
-    };
-    return idle(g_melee_window) && idle(g_melee_window_left);
+    return MeleeRightIdle(now, max_age) && WindowIdle(g_melee_window_left, now, max_age);
 }
 
 void PublishMeleeTelegraph(const MeleeTelegraph& telegraph) {

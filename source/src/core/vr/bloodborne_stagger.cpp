@@ -354,7 +354,14 @@ void PS4_SYSV_ABI StaggerHook(u8* chr, u8* saved_ymm) {
         ladder.rate != 1.0f && in.anim_id >= 0 && C::IsLadderClimb(C::ClassifyLadderClip(in.anim_id))
             ? ladder.rate
             : 1.0f;
-    const float rate = g_shortener.Step(in) * hold * climb;
+    float rate = g_shortener.Step(in) * hold * climb;
+    // Only the shooter's wind-up. All shot events stay on the game's animation clock.
+    const float draw = S::CannonDrawRate(in);
+    if (draw != 1.0f && rate == 1.0f && VR::HasHeadset() && VR::IsFirstPerson() &&
+        VR::CurrentPlayStyle() == VR::PlayStyle::Style::Motion && !VR::CinematicFlat() &&
+        VR::GetDisplayMode() == VR::DisplayMode::Auto) {
+        rate = draw;
+    }
     const s64 now = NowNs();
     if (const auto end = g_shortener.TakeEnded(); end != S::Shortener::End::None) {
         (end == S::Shortener::End::Gained   ? g_ended_gained
@@ -416,7 +423,9 @@ void InstallStagger(VAddr base, u64 size, bool receive_only) {
                         VR::GetSettings().cinematic_ladder_skip_speed > 1.0f;
     const bool living_ragdoll = AmygdalanHook::Enabled() ||
                                 (MeleePhysicalWanted() && RagdollUpdateHooked());
-    if (!receive_only && !(shorten > 0.0f) && !pull && !ladder && !living_ragdoll &&
+    // A motion player can still fire a cannon with every other speed adjustment off.
+    const bool cannon = VR::CurrentPlayStyle() == VR::PlayStyle::Style::Motion;
+    if (!receive_only && !cannon && !(shorten > 0.0f) && !pull && !ladder && !living_ragdoll &&
         !MeleePhysicalWanted()) {
         // (Nothing of our own rides on it: installed for the other players' holds alone.)
         LOG_INFO(Core, "VR stagger: stagger_shorten_ms=0, the game's staggers");

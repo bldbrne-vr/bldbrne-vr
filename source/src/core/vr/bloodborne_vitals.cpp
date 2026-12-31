@@ -9,6 +9,7 @@
 #include "core/vr/messenger_gift.h"
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +19,7 @@
 #include "common/logging/log.h"
 #include "core/vr/arm_ik.h"
 #include "core/vr/blood_draw_channel.h"
+#include "core/vr/bloodborne_body.h"
 #include "core/vr/bloodborne_heal.h"
 #include "core/vr/bloodborne_quickitems.h"
 #include "core/vr/bloodborne_vitals.h"
@@ -27,8 +29,11 @@
 #include "core/vr/hook_util.h"
 #include "core/vr/inframe.h"
 #include "core/vr/live_tune.h"
+#include "core/vr/trick_weapons.h"
+#include "core/vr/bloodborne_watch.h"
 #include "core/vr/vitals.h"
 #include "core/vr/vitals_channel.h"
+#include "core/vr/watch_audio.h"
 #include "core/vr/vr_session.h"
 
 namespace VR::Bloodborne {
@@ -48,12 +53,6 @@ constexpr u64 FindItemRva = 0x14D9F60;
 constexpr std::array<u8, 32> FindItemSig = {
     0x8B, 0x06, 0x83, 0xF8, 0xFF, 0x0F, 0x84, 0xA6, 0x00, 0x00, 0x00, 0x89, 0xC1, 0x48, 0x69, 0xC9,
     0x15, 0x3F, 0xEF, 0x03, 0x48, 0xC1, 0xE9, 0x20, 0x89, 0xC2, 0x29, 0xCA, 0xD1, 0xEA, 0x01, 0xCA,
-};
-// ChrIns::GetDmyPolyMtx, `s32(ChrIns*, Mtx34* out, const s32* id, u32 max)`: world 3x4 rows.
-constexpr u64 DmyPolyRva = 0x18C3BF0;
-constexpr std::array<u8, 32> DmyPolySig = {
-    0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xEC,
-    0x28, 0x41, 0x89, 0xCF, 0x48, 0x89, 0xD3, 0x48, 0x89, 0x75, 0xB0, 0x4C, 0x8B, 0x35, 0xCE, 0xFF,
 };
 
 constexpr u32 OffsetMainPlayer = 0x60;  // WorldChrMan -> the main PlayerIns
@@ -77,19 +76,15 @@ constexpr u32 OffsetInvNormalList = 0x48;
 constexpr u32 OffsetInvKeyList = 0x58;
 constexpr u32 OffsetInvHighest = 0x88;
 constexpr u32 GoodsCategory = 0x40000000u;
+constexpr u32 OffsetEquip = 0x1D0;            // PlayerGameData: EquipGameData
+constexpr u32 OffsetInsight = 0x84;          // 1.09 PlayerGameData: s32, 0..99
+constexpr u32 OffsetIsMale = 0xCA;            // ... "Gender" (bloodborne_quickitems.cpp)
+constexpr u32 OffsetCoat = 0xD4 + 4 * 9;      // EquipGameData: the armour worn on the body
+constexpr u32 OffsetGlove = 0xD4 + 4 * 10;    // ... and the arms
 constexpr s32 QuicksilverBullets = 900;
 constexpr s32 BloodBullets = 901;
 
-// The hunter's dummies the gauge is placed from (c0000.flver): the palm (L_Hand; its +Z out of
-// the palm, +Y out on the thumb's side, as the held items use it), the wrist (L_Hand, its frame
-// in L_Hand's: the skeleton read at runtime, core/vr/c0000_skeleton.h Skeleton::left_hand) and
-// near the elbow (L_Forearm, 37 mm from the joint).
-constexpr s32 PalmDummy = 3;
-constexpr s32 WristDummy = VR::Body::C0000::DmyIdLeftHand;
-constexpr s32 ElbowDummy = 153;
-
 using FindItemFn = s32(PS4_SYSV_ABI*)(u8* inventory, const u32* item);
-using DmyPolyFn = s32(PS4_SYSV_ABI*)(u8* chr, float* out, const s32* id, u32 max);
 
 // Blood bullets by hand (core/vr/blood_draw.h): the effect the game's blood bullets clip (a00
 // 100141) applies with its TAE event 401 at 0.87 s, SpEffect 2012 (changeHpRate 30: 30% of max HP,
@@ -124,7 +119,6 @@ s64 NowNs() {
 struct Site {
     bool checked{false};
     FindItemFn find{nullptr};
-    DmyPolyFn dmy{nullptr};
     AddSpEffectFn add{nullptr};
     u32 bullets_done{0}; // the last blood bullets ask answered
     // The last ask sent to the game's D-pad up (Answer::Unavailable): its Blood Bullets are
@@ -179,18 +173,15 @@ void Check(u8* module) {
     g.checked = true;
     g.base = module;
     const bool find_ok = std::memcmp(module + FindItemRva, FindItemSig.data(), FindItemSig.size()) == 0;
-    const bool dmy_ok = std::memcmp(module + DmyPolyRva, DmyPolySig.data(), DmyPolySig.size()) == 0;
     const bool add_ok =
         std::memcmp(module + AddSpEffectRva, AddSpEffectSig.data(), AddSpEffectSig.size()) == 0;
     g.find = find_ok ? reinterpret_cast<FindItemFn>(module + FindItemRva) : nullptr;
-    g.dmy = dmy_ok ? reinterpret_cast<DmyPolyFn>(module + DmyPolyRva) : nullptr;
     g.add = add_ok ? reinterpret_cast<AddSpEffectFn>(module + AddSpEffectRva) : nullptr;
     LOG_INFO(Core,
-             "VR vitals: installed (hud_vitals={}): FindItemIndex {}, GetDmyPolyMtx {}{}; blood "
-             "bullets by hand: AddSpEffect {}",
+             "VR vitals: installed (hud_vitals={}): FindItemIndex {}{}; blood bullets by "
+             "hand: AddSpEffect {}",
              VR::GetSettings().hud_vitals == 0 ? "classic" : "wrist", find_ok ? "ok" : "MISMATCH",
-             dmy_ok ? "ok" : "MISMATCH",
-             find_ok && dmy_ok ? "" : ": the wrist gauge falls back to the classic HUD",
+             find_ok ? "" : ": the wrist gauge falls back to the classic HUD",
              add_ok && find_ok ? "ok" : "MISMATCH (the game's own D-pad up instead)");
 }
 
@@ -330,6 +321,19 @@ void VitalsSiteA(u8* module, u8* player) {
         s.max_stamina = Read<s32>(data + OffsetMaxStamina);
         s.rally_hp = V::RallyEnd(s.hp, s.max_hp, pool);
         if (wrist) {
+            // The heal hook just sampled this player. Without holsters or injection there is no
+            // cached count, so use the same validated lookup as the bullets.
+            s.vials = CarriedBloodVials();
+            if (s.vials < 0) {
+                s.vials = GoodsCount(player, 1000); // Blood Vial
+            }
+            if (u8* const pgd = Read<u8*>(player + OffsetPlayerGameData); Plausible(pgd)) {
+                const auto insight = Read<u32>(pgd + OffsetInsight);
+                s.insight = insight <= 99 ? static_cast<u8>(insight) : 0;
+                s.glove = WristWatch::WornGlove(Read<s32>(pgd + OffsetEquip + OffsetGlove));
+                s.coat = Read<s32>(pgd + OffsetEquip + OffsetCoat);
+                s.male = Read<u8>(pgd + OffsetIsMale) != 0;
+            }
             s.qs_bullets = GoodsCount(player, QuicksilverBullets);
             s.blood_bullets = GoodsCount(player, BloodBullets);
             g.seen_max_bullets = std::max(g.seen_max_bullets, s.qs_bullets);
@@ -382,7 +386,9 @@ void VitalsSiteA(u8* module, u8* player) {
     const bool changed = s.ok != o.ok || s.hp != o.hp || s.max_hp != o.max_hp ||
                          s.rally_hp != o.rally_hp || s.stamina != o.stamina ||
                          s.max_stamina != o.max_stamina || s.qs_bullets != o.qs_bullets ||
-                         s.blood_bullets != o.blood_bullets || s.bullet_cap != o.bullet_cap;
+                         s.blood_bullets != o.blood_bullets || s.bullet_cap != o.bullet_cap ||
+                         s.vials != o.vials || s.glove != o.glove || s.coat != o.coat ||
+                         s.male != o.male || s.insight != o.insight;
     if (changed) {
         ++g.serial;
     }
@@ -433,6 +439,8 @@ struct Render {
     std::array<V::StrapFilter, V::StrapLines> straps{};
     std::array<float, V::StrapLines> strap_exits{};
     V::GlanceState glance{};
+    WristWatch::LidState lid{};
+    u32 lid_space{}, lid_turn{};
     s64 last_ns{0};
     u32 probe_id{0};
     u32 result_id{0};
@@ -447,19 +455,14 @@ struct Render {
     float radius_sum{0.0f};
     bool placed_logged{false};
     bool anchor_logged{false};
+    // The watch's liquids: what they take as down (world) swings after the hand; how far each
+    // has crept along its tube (loops of its picture).
+    Vec3 down{0.0f, -1.0f, 0.0f}, down_v{}, hand{}, hand_v{};
+    std::array<float, 2> crept{};
     u32 fit_logs{0};
     u64 fit_seen{0};
 };
 Render g_r{};
-
-Vec3 Col(const std::array<float, 12>& m, int c) {
-    return {m[static_cast<size_t>(c)], m[static_cast<size_t>(4 + c)],
-            m[static_cast<size_t>(8 + c)]};
-}
-
-Vec3 Pos(const std::array<float, 12>& m) {
-    return {m[3], m[7], m[11]};
-}
 
 // The camera record's view (rows and position, as the quick items' Mapping).
 struct View {
@@ -505,45 +508,30 @@ struct ArmFrame {
     Vec3 dorsal{}; // unit, out of the back of the wrist
     Vec3 thumb{};  // unit, round the arm toward the thumb
     float forearm_m{};
-    float palm_m{};
 };
 
-// `dmy`: dummy 344 in L_Hand's frame (position, forward, up): the wrist joint (L_Hand's origin)
-// from it.
-bool FrameOf(const std::array<float, 12>& palm, const std::array<float, 12>& wrist,
-             const std::array<float, 12>& elbow, const VR::Body::C0000::DummyPoly& dmy,
-             ArmFrame& out) {
+// What the watches were fitted to: along the line from the wrist to the game's dummy
+// near the elbow (153, in L_Forearm's frame: 37 mm from the joint), round this direction out of the
+// sleeve (in L_Hand's frame with the arm at rest: square to the forearm, against the hand's Y).
+constexpr Vec3 NearElbow{0.0368f, 0.0069f, 0.0054f};
+constexpr Vec3 WatchSide{-0.124f, -0.970f, 0.208f};
+
+// It rolls with the cloth it is strapped to. (Not by the palm: that points along the fingers, which
+// only a bent wrist takes off the forearm's line.)
+bool FrameOf(const VR::Body::Forearm& arm, ArmFrame& out) {
     namespace B = VR::Body;
-    // L_Hand's rotation from dummy 344's forward (column 2) and up (column 1), then its origin.
-    const Vec3 fw = B::Normalize(Col(wrist, 2));
-    const Vec3 uw = B::Normalize(B::Perp(Col(wrist, 1), fw));
-    const Vec3 fl = B::Normalize(Vec3{dmy.forward[0], dmy.forward[1], dmy.forward[2]});
-    const Vec3 ul = B::Normalize(B::Perp(Vec3{dmy.up[0], dmy.up[1], dmy.up[2]}, fl));
-    const Vec3 sw = B::Cross(fw, uw);
-    const Vec3 sl = B::Cross(fl, ul);
-    if (B::LengthSq(fw) < 0.5f || B::LengthSq(uw) < 0.5f) {
-        return false;
-    }
-    // R = [fw uw sw] [fl ul sl]^T.
-    const auto rotate = [&](Vec3 v) {
-        return fw * B::Dot(fl, v) + uw * B::Dot(ul, v) + sw * B::Dot(sl, v);
-    };
-    out.wrist = Pos(wrist) - rotate(Vec3{dmy.position[0], dmy.position[1], dmy.position[2]});
-    const Vec3 to_elbow = Pos(elbow) - out.wrist;
+    out.wrist = arm.wrist;
+    const Vec3 to_elbow = arm.elbow - arm.wrist;
     out.forearm_m = B::Length(to_elbow);
-    out.palm_m = B::Length(Pos(palm) - out.wrist);
-    if (out.forearm_m < 0.12f || out.forearm_m > 0.40f || out.palm_m > 0.15f) {
+    if (!(out.forearm_m > 0.12f && out.forearm_m < 0.40f)) {
         return false;
     }
     out.axis = to_elbow * (1.0f / out.forearm_m);
-    const Vec3 volar = B::Normalize(Col(palm, 2));
-    out.dorsal = B::Normalize(B::Perp(volar * -1.0f, out.axis));
+    out.dorsal = B::Normalize(B::Perp(arm.side, out.axis));
     if (B::LengthSq(out.dorsal) < 0.5f) {
         return false;
     }
-    Vec3 thumb = B::Perp(B::Perp(B::Normalize(Col(palm, 1)), out.axis), out.dorsal);
-    thumb = B::Normalize(thumb, B::Cross(out.axis, out.dorsal));
-    out.thumb = thumb;
+    out.thumb = B::Cross(out.dorsal, out.axis);
     return true;
 }
 
@@ -552,14 +540,245 @@ std::array<float, 4> LinearOf(V::Srgb c, float a = 1.0f) {
     return {l[0], l[1], l[2], a};
 }
 
+// Both the fitted watch and the fallback gauge use the same visual threshold.
+float WatchPulse(const V::Status& st, float low, s64 now) {
+    V::Beat beat{};
+    return V::ShowWatchBeat(st, low) && V::LatestBeat(beat) ? beat.WatchPulse(now) : 0.0f;
+}
+
+// The watch's liquids, packed for its shader (vr_inframe.frag WatchLiquid): each one's lean and
+// how far its picture has moved. All a frame costs is this: a short pendulum hung from the hand.
+struct Liquids {
+    float blood{}, spirit{};
+};
+Liquids StepLiquids(Render& r, const ArmFrame& arm, const std::array<WristWatch::Tube, 2>& tube,
+                    const V::GaugeLook& look, float dt) {
+    if (dt > 1e-4f) {
+        const Vec3 hand_v = (arm.wrist - r.hand) * (1.0f / dt);
+        Vec3 pull = (hand_v - r.hand_v) * (-0.45f / dt);
+        const float hard = VR::Body::Length(pull);
+        pull = hard > 14.0f ? pull * (14.0f / hard) : pull;
+        const Vec3 felt = VR::Body::Normalize(Vec3{0.0f, -9.81f, 0.0f} + pull);
+        constexpr float Swing = 15.0f; // 2.4 a second, gone in about half a second
+        const float step = std::min(dt, 1.0f / 30.0f);
+        r.down_v = r.down_v +
+                   ((felt - r.down) * (Swing * Swing) - r.down_v * (0.36f * Swing)) * step;
+        r.down = r.down + r.down_v * step;
+        r.hand = arm.wrist;
+        r.hand_v = hand_v;
+        if (!(VR::Body::Length(r.down) < 3.0f) || hard > 900.0f) { // (a warp)
+            r.down = {0.0f, -1.0f, 0.0f};
+            r.down_v = r.hand_v = {};
+        }
+    }
+    const auto model = [&](Vec3 v) {
+        return WristWatch::V3{-VR::Body::Dot(v, arm.axis), VR::Body::Dot(v, arm.dorsal),
+                              -VR::Body::Dot(v, arm.thumb)};
+    };
+    const WristWatch::V3 down = model(VR::Body::Normalize(r.down));
+    const WristWatch::V3 still = model({0.0f, -1.0f, 0.0f});
+    const auto pack = [&](std::size_t i, float level, float a_second, float steps) {
+        // Its bubbles rise; what swings drags its threads along.
+        const WristWatch::V3 middle = tube[i].along[WristWatch::Tube::Steps / 2];
+        const float fall = WristWatch::Dot(middle, still);
+        r.crept[i] += a_second * (fall + 0.2f) * dt;
+        r.crept[i] -= std::floor(r.crept[i]);
+        const float moved = r.crept[i] - 0.05f * (WristWatch::Dot(middle, down) - fall);
+        const float lean = std::floor((tube[i].Lean(level, down) / 3.4f + 0.5f) * 255.0f + 0.5f);
+        return lean + 256.0f * std::floor((moved - std::floor(moved)) * (steps - 1.0f));
+    };
+    return {pack(0, look.hp, 0.05f, 4096.0f), pack(1, look.stamina, 0.14f, 256.0f)};
+}
+
+// The watch for what he wears (core/vr/wrist_watch.h): one model shaped to that sleeve, strapped to
+// it, and its two numbers. Nothing is measured from the picture.
+void DrawWatch(u64 record_id, const VR::CameraRecord& rec, const View& view, const ArmFrame& arm,
+               const V::Status& st, V::GaugeState& state, s64 now, float dt) {
+    auto& r = g_r;
+    const auto& settings = VR::GetSettings();
+    const u32 changes = r.changes.Step(st);
+    const auto watch = WatchModel::For(st.glove, st.coat, st.male);
+    if (!watch) {
+        V::PublishGauge(state); // built within a moment of the first look
+        return;
+    }
+    const Vec3 wrist = view.Point(arm.wrist);
+    // The model's axes: to the fingers, the gauge's side, the palm (wrist_watch.h).
+    const Vec3 ax = view.Dir(arm.axis * -1.0f), ay = view.Dir(arm.dorsal);
+    const Vec3 az = view.Dir(arm.thumb * -1.0f);
+    const auto dir = [&](WristWatch::V3 v) { return ax * v.x + ay * v.y + az * v.z; };
+    const auto point = [&](WristWatch::V3 v) { return wrist + dir(v) * 1e-3f; };
+    const Vec3 face = point(watch->face), normal = dir(watch->n);
+    state.radius_m = watch->radius_m;
+    // A watch beside the ear is normally outside the view. Sample it before culling.
+    if (watch->glove == st.glove) {
+        state.ear_level = VR::WatchAudio::EarLevel(face.x, face.y, face.z, rec.world_scale,
+                                                  rec.eye, rec.ipd);
+    }
+    const bool glanced = V::StepGlance(r.glance, {face.x, face.y, face.z},
+                                       {normal.x, normal.y, normal.z}, {0.0f, 0.0f, 0.0f},
+                                       {0.0f, 0.0f, 1.0f}, dt, V::WatchGlance);
+    if (watch->lid_indices) {
+        auto& lid = r.lid;
+        if (lid.Begin(watch->model, rec.eye == 1 || rec.shift_eye == 1, now)) {
+            if (rec.space_serial != r.lid_space || rec.turn_serial != r.lid_turn) {
+                r.lid_space = rec.space_serial;
+                r.lid_turn = rec.turn_serial;
+                lid.tap = {};
+            }
+            if (lid.Closed()) {
+                VR::Body::BodyStatus hands{};
+                if (VR::Body::LatestBodyStatus(hands) && hands.driven &&
+                    now - hands.steady_ns < 150'000'000 && hands.weapon_family >= 0 &&
+                    hands.weapon_family != VR::Tricks::FistFamily) {
+                    lid.Open(now);
+                }
+            }
+            const bool reading = glanced && watch->glove == st.glove && st.hp > 0 &&
+                                 now - st.steady_ns < 150'000'000;
+            if (reading) V::RequestWatchTip(now);
+            V::WatchTip tip{};
+            if (reading && V::LatestWatchTip(tip) && tip.space == rec.space_serial &&
+                tip.ns > 0 && now >= tip.ns && now - tip.ns < V::WatchTipMaxAgeNs &&
+                VR::IsImmersive() && !VR::CinematicActive() && !VR::IsGameMenuOpen() &&
+                !VR::MenuPanelActive()) {
+                const auto p = (view.Point({tip.x, tip.y, tip.z}) - face) * 1000.0f;
+                lid.Sample(watch->cover, tip.ns,
+                           {VR::Body::Dot(p, dir(watch->x)), VR::Body::Dot(p, dir(watch->t)),
+                            VR::Body::Dot(p, normal)}, now, tip.since);
+            } else {
+                lid.tap = {};
+            }
+        }
+        state.lid_event_ns = lid.event_ns;
+    }
+    const float pulse = WatchPulse(st, settings.vitals_low_hp, now);
+    const V::GaugeLook look = r.anim.Step(st, changes, dt, glanced, st.hp > 0, pulse);
+    const float tan_half = std::tan(0.5f * std::max(rec.proj_vfov, 0.1f));
+    const float aspect = rec.proj_aspect > 0.0f ? rec.proj_aspect : 4.0f / 3.0f;
+    const bool on_frame = face.z > 0.05f &&
+                          std::abs(face.x) < 1.15f * tan_half * aspect * face.z &&
+                          std::abs(face.y) < 1.15f * tan_half * face.z;
+    if (look.alpha <= 0.004f || !on_frame) {
+        r.skipped += on_frame ? 0 : 1;
+        V::PublishGauge(state);
+        return;
+    }
+    F::WatchList list{};
+    list.record = record_id;
+    list.steady_ns = now;
+    list.producer = F::Producer::Vitals;
+    list.exposure = 1.0f;
+    // Just enough to win against the cloth it lies on; what is behind the arm stays hidden.
+    const float pull = VR::Tune::Get("vitals.watch_pull_m", 0.003f);
+    F::Item body = MakeItem(F::MeshId::Model, wrist, ax, ay, az);
+    body.tex_key = static_cast<u32>(watch->model);
+    body.shade = F::Shade::Gauge;
+    body.color = {look.hp, look.rally, look.stamina, V::WatchFacePulse(look.hp, look.pulse)};
+    // (No glow of a glance or a change: it lit up like a screen when looked at.)
+    const Liquids liquids = StepLiquids(r, arm, watch->tube, look, dt);
+    body.emissive = {liquids.blood, look.pulse, look.fog, watch->linen.z};
+    body.uv = {liquids.spirit + 0.499f * std::clamp(look.alpha, 0.0f, 1.0f), watch->linen.x,
+               watch->gauge_part, watch->linen.y};
+    body.depth_pull = pull;
+    const float closing = watch->lid_indices ? r.lid.amount : 0.0f;
+    if (closing > 0) {
+        // Same buffers, material and hand carry for both ranges. Splitting only
+        // changes the cover's transform, including the engraved surface normals.
+        const auto m = watch->cover.Close(closing, watch->face, watch->x, watch->n);
+        const auto rotate = [&](WristWatch::V3 v) { return dir(m.Rotate(v, watch->x, watch->n)); };
+        F::Item cover = body;
+        cover.mv = MakeItem(F::MeshId::Model, point(m.translation), rotate({1, 0, 0}),
+                            rotate({0, 1, 0}), rotate({0, 0, 1})).mv;
+        body.watch_lid = -watch->lid_indices;
+        cover.watch_lid = watch->lid_indices;
+        list.Add(body);
+        list.Add(cover);
+    } else {
+        list.Add(body);
+    }
+
+    // The numbers stand toward the back of the hand. (In left-handed play the renderer turns each
+    // about its own middle.)
+    const float mm = 1e-3f * watch->scale;
+    const Vec3 right = dir(watch->x), up = dir(watch->t);
+    // Use the spare height inside the brass windows. Keep the original width and
+    // roll distance so two digits still fit, even during the low-ammo flash.
+    constexpr float DigitMm = 6.6f;
+    constexpr float OriginalMm = 5.4f;
+    const float row = DigitMm / 0.53f * mm * watch->number_scale / watch->scale; // digits ~53% of it
+    const float blink = V::ShortBlink(V::BulletsShortNs(), now); // refused for want of bullets
+    const auto number = [&](Vec3 at, s32 value, V::Tone tone, bool is_ammo, float shift,
+                            float alpha, float flash) {
+        alpha = std::max(alpha * look.alpha, flash);
+        if (alpha <= 0.01f) {
+            return;
+        }
+        char text[3]{};
+        std::to_chars(text, text + 2, std::clamp(value, 0, 99));
+        const int label = list.AddLabel(text, 48);
+        if (label < 0) {
+            return;
+        }
+        const float h = row * (1.0f + 0.06f * flash);
+        F::Item digits = MakeItem(F::MeshId::Quad, at + up * (shift * OriginalMm * mm) + normal * (0.15f * mm),
+                                  right * (OriginalMm / DigitMm * h), up * h, normal);
+        digits.shade = F::Shade::Text;
+        digits.tex = F::Tex::Label;
+        digits.tex_key = static_cast<u32>(label);
+        digits.fit_label = static_cast<s8>(label);
+        digits.color = LinearOf(V::WatchToneColor(tone, is_ammo), alpha);
+        digits.emissive = LinearOf(V::ColorSoot, 2.0f); // painted: the street's light on them
+        if (flash > 0.0f) {
+            const auto red = LinearOf(V::ColorShortBullets, 1.0f);
+            const auto glow = LinearOf(V::ColorBlood, 0.85f);
+            for (std::size_t ch = 0; ch < 3; ++ch) {
+                digits.color[ch] += (red[ch] - digits.color[ch]) * flash;
+                digits.emissive[ch] += (glow[ch] - digits.emissive[ch]) * flash;
+            }
+        }
+        digits.depth_pull = pull;
+        list.Add(digits);
+    };
+    if (closing < 0.98f) {
+        const Vec3 vials = point(watch->number[0]), bullets = point(watch->number[1]);
+        if (st.vials >= 0 && st.vials <= 99) {
+            number(vials, st.vials,
+                   st.vials == 0   ? V::Tone::DarkRed
+                   : st.vials <= 3 ? V::Tone::Amber
+                                   : V::Tone::Bone,
+                   false, 0.0f, 1.0f, 0.0f);
+        }
+        if (look.roll < 1.0f) {
+            number(bullets, look.digits_old, look.tone, true, 0.22f * look.roll, 1.0f - look.roll, 0.0f);
+            number(bullets, look.digits, look.tone, true, -0.22f * (1.0f - look.roll), look.roll, blink);
+        } else {
+            number(bullets, look.digits, look.tone, true, 0.0f, 1.0f, blink);
+        }
+    }
+    for (u32 i = 0; i < list.count; ++i) {
+        list.items[i].watch_part = true;
+    }
+    F::SubmitWatch(list);
+    ++r.drawn;
+    r.drawn_ns = now;
+    state.drawn_ns = now;
+    V::PublishGauge(state);
+    if (!r.placed_logged) {
+        r.placed_logged = true;
+        LOG_INFO(Core, "VR watch: on the wrist, {:.2f} m from the eye, {:.1f} mm out from the bone",
+                 VR::Body::Length(face), state.radius_m * 1e3f);
+    }
+}
+
 } // Anonymous namespace
 
 void VitalsRenderTick(u64 record_id, const float* rows, const float* position) {
     auto& g = g_site;
     auto& r = g_r;
     const auto& settings = VR::GetSettings();
-    if (!g.checked || g.dmy == nullptr || g.base == nullptr || rows == nullptr ||
-        position == nullptr || settings.hud_vitals != static_cast<s32>(V::Mode::Wrist)) {
+    if (!g.checked || g.base == nullptr || rows == nullptr || position == nullptr ||
+        settings.hud_vitals != static_cast<s32>(V::Mode::Wrist)) {
         return;
     }
     VR::CameraRecord rec{};
@@ -574,6 +793,8 @@ void VitalsRenderTick(u64 record_id, const float* rows, const float* position) {
     V::GaugeState state{};
     V::LatestGauge(state);
     state.tick_ns = now;
+    state.lid_event_ns = 0;
+    state.ear_level = 0; // also on hidden, missing and legacy gauges
     if (VR::MessengerGift::Hidden(now)) {
         state.drawn_ns = state.anchor_ns = 0;
         V::PublishGauge(state);
@@ -590,35 +811,13 @@ void VitalsRenderTick(u64 record_id, const float* rows, const float* position) {
         V::PublishGauge(state);
         return;
     }
-    // The wrist dummy's frame on L_Hand comes from the hunter's skeleton, read at runtime: no
-    // gauge until it is (or when it is unavailable: core/vr/bloodborne_skeleton.cpp logs why).
-    const VR::Body::C0000::Skeleton* const sk = VR::Body::C0000::Active();
-    if (sk == nullptr) {
-        V::PublishGauge(state);
-        return;
-    }
-    alignas(16) std::array<float, 8 * 12> buf{};
-    std::array<std::array<float, 12>, 3> m{};
-    const std::array<s32, 3> ids{PalmDummy, WristDummy, ElbowDummy};
-    for (size_t i = 0; i < ids.size(); ++i) {
-        if (g.dmy(chr, buf.data(), &ids[i], 1) < 1) {
-            if (!r.anchor_logged) {
-                r.anchor_logged = true;
-                LOG_WARNING(Core, "VR vitals: no dummy {} on the hunter: no wrist gauge", ids[i]);
-            }
-            V::PublishGauge(state);
-            return;
-        }
-        std::memcpy(m[i].data(), buf.data(), sizeof(m[i]));
-    }
+    VR::Body::Forearm drawn{};
     ArmFrame arm{};
-    if (!FrameOf(m[0], m[1], m[2], sk->left_hand, arm)) {
+    if (!DrawnLeftForearm(chr, NearElbow, WatchSide, drawn) || !FrameOf(drawn, arm)) {
         if (!r.anchor_logged) {
             r.anchor_logged = true;
-            LOG_WARNING(Core,
-                        "VR vitals: the forearm's dummies make no frame (wrist -> elbow {:.3f} m, "
-                        "palm {:.3f} m): no wrist gauge",
-                        arm.forearm_m, arm.palm_m);
+            LOG_WARNING(Core, "VR vitals: no left forearm in the pose ({:.3f} m): no wrist gauge",
+                        arm.forearm_m);
         }
         V::PublishGauge(state);
         return;
@@ -629,6 +828,13 @@ void VitalsRenderTick(u64 record_id, const float* rows, const float* position) {
     std::memcpy(view.rows.data(), rows, sizeof(view.rows));
     view.position = {position[0], position[1], position[2]};
 
+    // VR_WATCH_OFF=1 (tests): the old gauge, to compare.
+    static const bool watch_off = std::getenv("VR_WATCH_OFF") != nullptr;
+    if (!watch_off && !F::watch_unavailable.load(std::memory_order_relaxed) &&
+        !WatchModel::Failed()) {
+        DrawWatch(record_id, rec, view, arm, st, state, now, dt);
+        return;
+    }
     const Vec3 wrist_view = view.Point(arm.wrist);
     const Vec3 axis_view = view.Dir(arm.axis);
     const Vec3 dorsal_view = view.Dir(arm.dorsal);
@@ -733,11 +939,7 @@ void VitalsRenderTick(u64 record_id, const float* rows, const float* position) {
     const bool glanced = V::StepGlance(r.glance, {c_view.x, c_view.y, c_view.z},
                                        {n_view.x, n_view.y, n_view.z}, {0.0f, 0.0f, 0.0f},
                                        {0.0f, 0.0f, 1.0f}, dt);
-    float pulse = 0.0f;
-    V::Beat beat{};
-    if (V::LatestBeat(beat) && beat.beat_ns != 0) {
-        pulse = V::BeatEnvelope(static_cast<float>(now - beat.beat_ns) * 1e-9f);
-    }
+    const float pulse = WatchPulse(st, settings.vitals_low_hp, now);
     const V::GaugeLook look = r.anim.Step(st, changes, dt, glanced, st.hp > 0, pulse);
     if (look.alpha <= 0.004f) {
         V::PublishGauge(state);
@@ -795,8 +997,7 @@ void VitalsRenderTick(u64 record_id, const float* rows, const float* position) {
                              vv_view * plate_v);
     plate.shade = F::Shade::Gauge;
     plate.color = {look.hp, look.rally, look.stamina, look.bullets};
-    plate.emissive = {look.glow, look.pulse * (st.hp < st.max_hp * settings.vitals_low_hp ? 1.0f : 0.0f),
-                      look.fog, look.bubbles};
+    plate.emissive = {look.glow, look.pulse, look.fog, look.bubbles};
     plate.uv = {look.alpha, 5.0f / static_cast<float>(std::max(st.bullet_cap, 5)), 0.0f,
                 look.shake_mm};
     plate.depth_pull = pull;
@@ -905,10 +1106,6 @@ void VitalsRenderTick(u64 record_id, const float* rows, const float* position) {
             list.probe.points[static_cast<size_t>(line * V::FitSteps + i)] = {p.x, p.y, p.z};
         }
     }
-    // All of it sits on his forearm (inframe_hand_sync carries it, F::Carry).
-    for (u32 i = 0; i < list.count; ++i) {
-        list.items[i].hand = true;
-    }
     F::Submit(list);
     ++r.drawn;
     r.drawn_ns = now;
@@ -918,10 +1115,10 @@ void VitalsRenderTick(u64 record_id, const float* rows, const float* position) {
     if (!r.placed_logged) {
         r.placed_logged = true;
         LOG_INFO(Core,
-                 "VR vitals: wrist gauge on the hunter's left forearm: wrist -> elbow dummy {:.3f} "
-                 "m, palm {:.3f} m from the wrist; plate {:.1f} x {:.1f} mm, {:.2f} m from the "
-                 "eye, radius {:.1f} mm ({}), digits {:.1f} mm",
-                 arm.forearm_m, arm.palm_m, V::GaugeLengthMm * scale, V::GaugeWidthMm * scale,
+                 "VR vitals: wrist gauge on the hunter's left forearm: wrist -> elbow {:.3f} m; "
+                 "plate {:.1f} x {:.1f} mm, {:.2f} m from the eye, radius {:.1f} mm ({}), digits "
+                 "{:.1f} mm",
+                 arm.forearm_m, V::GaugeLengthMm * scale, V::GaugeWidthMm * scale,
                  VR::Body::Length(c_view), radius * 1e3f,
                  r.fit.valid ? "fitted" : "default, not measured yet", V::GaugeDigitMm * scale);
     }

@@ -48,9 +48,14 @@ struct Icon {
 // The icon's BC7 data (nullptr until decoded or when it failed; the first call requests it).
 [[nodiscard]] std::shared_ptr<const Icon> GetIcon(s32 icon_id);
 
+// The loader publishes a terminal state once, even when the game font is missing.
+enum class LabelFontState : u8 { Loading, Fallback, Ready };
+[[nodiscard]] LabelFontState GetLabelFontState();
+
 struct LabelBitmap {
     u32 width{0};
     u32 height{0};
+    bool game_font{}; // only retain counters rendered with the permanent font
     std::vector<u8> rg; // two bytes per texel: fill coverage, halo coverage (soft, for the shadow)
 };
 // Rasterises `utf8` at `px` (glyph em size) into `out`: in the game's own HUD and menu font when
@@ -117,6 +122,9 @@ struct Model {
     std::vector<std::array<u8, 8>> skin;
     float min[3]{};
     float max[3]{};
+    // An immutable mesh can supply its original validated u16 triangles instead
+    // of expanding them into indices. The alias keeps their owner alive through upload.
+    std::shared_ptr<const std::vector<u16>> packed_indices;
 };
 // The model (nullptr until loaded, or when the game files have no such model; the first call
 // requests it, and with it every model of the held-item table, from one read of the archive).

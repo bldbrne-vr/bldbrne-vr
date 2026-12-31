@@ -343,8 +343,11 @@ bool Pipeline::BindCompactSet(DescriptorWrites& set_writes, const BufferBarriers
         return false;
     }
     thread_local StereoSetCodec::Rights rights;
-    if (!NativeStereo::CompactRights(*this, set_writes, *native_handles, rights) ||
-        StereoSetCodec::EncodedBytes(set_writes, rights) == 0) {
+    if (!NativeStereo::CompactRights(*this, set_writes, *native_handles, rights)) {
+        return false;
+    }
+    const StereoSetCodec::PreparedWrite compact{set_writes, rights};
+    if (!compact.bytes) {
         return false;
     }
     if (Shader::EyeSpec::Enabled()) {
@@ -365,20 +368,23 @@ bool Pipeline::BindCompactSet(DescriptorWrites& set_writes, const BufferBarriers
         check |= check == 0 ? 1 : 0; // a check is never 0
     }
     // The barriers as PairInto pairs them (bit 25: one registry lock, entries carried).
-    BufferBarriers paired_barriers = buffer_barriers;
+    BufferBarriers paired_barriers;
     if (!buffer_barriers.empty()) {
         boost::container::small_vector<vk::Buffer, 16> right(buffer_barriers.size());
         NativeStereo::PairBarriers({buffer_barriers.data(), buffer_barriers.size()},
                                    *native_handles, {right.data(), right.size()});
         for (size_t i = 0; i < right.size(); ++i) {
             if (right[i]) {
+                if (paired_barriers.empty())
+                    paired_barriers = buffer_barriers;
                 auto b = buffer_barriers[i];
                 b.buffer = right[i];
                 paired_barriers.push_back(b);
             }
         }
     }
-    EncodeBound(set_writes, paired_barriers, {}, {}, false, push_data, vr_push, &rights, check);
+    EncodeBound(set_writes, paired_barriers.empty() ? buffer_barriers : paired_barriers,
+                {}, {}, false, push_data, vr_push, &compact, check);
     return true;
 }
 
@@ -432,7 +438,7 @@ void Pipeline::EncodeBound(DescriptorWrites& set_writes, const BufferBarriers& e
                            std::span<const vk::DescriptorImageInfo> bulk_images, bool bulk,
                            const Shader::PushData& push_data,
                            const Shader::VrPushData& vr_push,
-                           const StereoSetCodec::Rights* compact, u64 compact_check) const {
+                           const StereoSetCodec::PreparedWrite* compact, u64 compact_check) const {
     const BufferBarriers* barriers = &encode_barriers;
     const auto cmdbuf = scheduler.Commands();
     const auto bind_point =
@@ -563,8 +569,7 @@ void Pipeline::EncodeBound(DescriptorWrites& set_writes, const BufferBarriers& e
             // VR_COMPACT_SETS: BindCompactSet found the recorder encoding and the writes
             // encodable, and nothing since borrows it raw.
             const bool encoded = cmdbuf.writeDescriptorSetCompact(
-                desc_heap, *desc_layout, bind_point, *pipeline_layout, 0, set_writes, *compact,
-                compact_check);
+                desc_heap, *desc_layout, bind_point, *pipeline_layout, 0, *compact, compact_check);
             ASSERT_MSG(encoded, "VR_COMPACT_SETS: a checked set write was refused");
             return;
         }

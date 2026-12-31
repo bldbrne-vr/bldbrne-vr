@@ -142,6 +142,7 @@
         // The applied box's Re-run, pressed this frame: the scan starts after this report is drawn
         // (StartScan frees the report that `report`, `winner` and `c` refer to).
         bool rerun=false;
+        bool retry_reduced=false;
         const bool complete=!report.cancelled && report.error.empty();
         const char* changed=complete ? Benchmark::ScanMismatch(report,profile,ini) : nullptr;
         if(!report.error.empty())ImGui::TextWrapped("%s",report.error.c_str());
@@ -197,9 +198,11 @@
                     rerun=ScanRateHint(winner,!in_use);
                     if(winner.suggested_hz && !in_use)
                         ImGui::TextWrapped("Apply keeps the tested %d FPS target.",report.target_hz);
-                } else if(!provisional) {
+                } else if(!provisional && !c.reduced_effects) {
                     Hint("Confirmed with your picture settings. Busy areas and headset streaming can be slower.");
                 }
+                if(c.reduced_effects && !in_use)
+                    ImGui::TextWrapped("Applying these settings also turns off enhanced shadows, fog and ambient lighting.");
                 ScanWarning(winner);
             }
             if(in_use) {
@@ -245,14 +248,28 @@
         }
         if(!suggestion && complete && !changed) {
             ImGui::TextColored(gold,"NO CONFIRMED RECOMMENDATION");
+            const bool reduced=!report.results.empty() && report.results.front().candidate.reduced_effects;
+            if(reduced)
+                Hint("Tested with fewer effects. Your settings haven't changed.");
             const Benchmark::Result* alternative=nullptr;
             for(const auto& r:report.results)
                 if(r.reliable && r.suggested_hz>0 && (!alternative || r.suggested_hz>alternative->suggested_hz))
                     alternative=&r;
-            if(alternative) {
+            if(Benchmark::OfferReducedEffects(report)) {
+                ImGui::TextWrapped("Missed the %d FPS target. Try turning off enhanced shadows, fog and ambient lighting.",report.target_hz);
+                const auto* blocked=ScanBlocked();
+                ImGui::BeginDisabled(blocked!=nullptr);
+                HunterTheme::PushAccent();
+                retry_reduced=Button("Rescan with fewer effects",{S(280),S(44)});
+                ImGui::PopStyleColor(4);
+                ImGui::EndDisabled();
+                Hint(blocked ? blocked : "Your settings stay the same until you click Apply.");
+                if(alternative) ImGui::TextWrapped("You can also try %d Hz on your headset.",alternative->suggested_hz);
+            } else if(alternative) {
                 ImGui::TextWrapped("Best lower-rate option   %s",alternative->candidate.label.c_str());
                 rerun=ScanRateHint(*alternative,true);
-            } else Hint("Nothing applied. Check the results below before scanning again.");
+            } else if(!reduced)
+                Hint("Nothing applied. Check the results below before scanning again.");
         }
         if(apply && !rerun && suggestion && !changed) ApplyScanReport(report,report.results[*suggestion].candidate);
         const bool show_table=!suggestion || changed || Header("All tested settings");
@@ -303,5 +320,5 @@
         }
         if(report.time_limited) Hint("Time limit reached. Single-run results are unconfirmed.");
         if(!report.folder.empty() && Button("Open benchmark report"))OpenReportFolder(report.folder);
-        if(rerun) StartScan(); // last: nothing of the old report is read after this
+        if(rerun || retry_reduced) StartScan(retry_reduced); // last: nothing of the old report is read after this
     }

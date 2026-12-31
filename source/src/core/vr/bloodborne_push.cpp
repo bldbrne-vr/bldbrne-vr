@@ -131,19 +131,11 @@ std::atomic<u64> g_steer_chr{0};
 // When PushUpdate last armed it: a slot left over (the hunter unloaded, his memory reused by an
 // NPC hunter, who plays the same quicksteps) is never followed.
 std::atomic<s64> g_steer_arm_ns{0};
+// Publish with the steering slot. The movement hook never reads the pose tick's state.
+std::atomic<float> g_claw_stride{1.0f};
 // Only the exact pull verified by the player update may replace a stride.
 std::atomic<s64> g_burial_arm_ns{0};
-// The Saif's haste (StartSaifHaste): its end (steady clock ns; 0 none). While it runs PushUpdate
-// arms the steer's slot for the hunter, so the stub hands his steps to OnMoveDelta.
-std::atomic<s64> g_haste_until{0};
-// (Logs) this haste's steps: how many were stretched, the metres walked and the metres added.
-struct HasteTally {
-    u32 steps{0};
-    float walked{0.0f}, added{0.0f};
-};
-// (Written by the stub's slow path and PushUpdate, which may run on different threads; only while
-// a haste runs and after it ends: a log, nothing reads it to decide.)
-HasteTally g_haste_tally{};
+VR::SaifHaste::Haste g_saif_haste;
 struct SteerInput {
     float x{0.0f}, y{0.0f};
     float max_deg{0.0f}, rate_deg_s{0.0f};
@@ -316,11 +308,16 @@ void AdjustHunterStep(const u8* chr, u8* ctrl, s64 now) {
         st = {};
     }
     if (!steerable) {
-        // Finish the preceding dodge above, even if the next step is a claw stride.
-        if (!VR::BeastClaw::WalkingOrRunning(anim) || !TransformedBeastClaw(chr)) return;
+        // A weapon swap can leave Saif haste running in beast form. Apply only
+        // the stronger bonus, never two multipliers to the same stride.
+        if (!VR::BeastClaw::WalkingOrRunning(anim)) return;
         float x = Read<float>(ctrl + OffsetCtrlDelta);
         float z = Read<float>(ctrl + OffsetCtrlDelta + 2 * sizeof(float));
-        if (VR::BeastClaw::BoostStride(anim, x, z)) {
+        const float scale = g_saif_haste.Scale(now);
+        const float claw = g_claw_stride.load(std::memory_order_relaxed);
+        if ((scale < claw && TransformedBeastClaw(chr) &&
+             VR::BeastClaw::BoostStride(anim, x, z, claw)) ||
+            VR::SaifHaste::Haste::ApplyStride(scale, anim, x, z)) {
             std::memcpy(ctrl + OffsetCtrlDelta, &x, sizeof(x));
             std::memcpy(ctrl + OffsetCtrlDelta + 2 * sizeof(float), &z, sizeof(z));
         }
@@ -383,32 +380,6 @@ void AdjustHunterStep(const u8* chr, u8* ctrl, s64 now) {
     }
 }
 
-// The Saif's haste on the hunter's own step of the frame (core/vr/saif_haste.h): his walk and run
-// go Scale times as far while it runs. Game thread, from the stub for the armed character only.
-void HasteOwnStep(const u8* chr, u8* ctrl) {
-    const s64 until = g_haste_until.load(std::memory_order_relaxed);
-    if (until == 0) {
-        return;
-    }
-    const float scale = VR::SaifHaste::StepScale(until, NowNs(), AnimOf(chr, true));
-    if (scale == 1.0f) {
-        return;
-    }
-    float dx = Read<float>(ctrl + OffsetCtrlDelta);
-    float dz = Read<float>(ctrl + OffsetCtrlDelta + 2 * sizeof(float));
-    if (!std::isfinite(dx) || !std::isfinite(dz)) {
-        return;
-    }
-    const float step = std::hypot(dx, dz);
-    ++g_haste_tally.steps;
-    g_haste_tally.walked += step * scale;
-    g_haste_tally.added += step * (scale - 1.0f);
-    dx *= scale;
-    dz *= scale;
-    std::memcpy(ctrl + OffsetCtrlDelta, &dx, sizeof(dx));
-    std::memcpy(ctrl + OffsetCtrlDelta + 2 * sizeof(float), &dz, sizeof(dz));
-}
-
 // Pre-collision, like a stride. No Circle input, native roll, stamina or combat state.
 bool BurialStep(const u8* chr, u8* ctrl, s64 now) {
     namespace BD = VR::BurialDash;
@@ -442,7 +413,6 @@ void PS4_SYSV_ABI OnMoveDelta(u8* ctrl) {
         if (now - g_steer_arm_ns.load(std::memory_order_relaxed) <= SteerFreshNs) {
             if (!BurialStep(chr, ctrl, now)) {
                 AdjustHunterStep(chr, ctrl, now);
-                HasteOwnStep(chr, ctrl);
             }
         } else {
             g_steer_chr.store(0, std::memory_order_release);
@@ -960,7 +930,7 @@ void PushUpdate(u8* player) {
     }
     // Reuse the dodge steer's main-player slot. In beast form the same hook scales
     // walking/running steps only, before collision and before any external push; and while the
-    // Saif's haste runs (HasteOwnStep: his walk and run only).
+    // Saif's haste runs (walk, run and sprint only).
     {
         namespace BC = VR::BeastClaw;
         const bool steer = g_steer_on.load(std::memory_order_relaxed);
@@ -1011,20 +981,11 @@ void PushUpdate(u8* player) {
             return AddPlayerEffect(player, BC::JumpWindow);
         });
         float clip = 0.0f;
-        s64 haste = g_haste_until.load(std::memory_order_relaxed);
-        if (haste != 0 && !VR::SaifHaste::Active(haste, NowNs()) &&
-            g_haste_until.compare_exchange_strong(haste, 0)) {
-            LOG_INFO(Core, "VR saif: the haste is over: {} walk / run steps went further, {:.2f} m "
-                           "walked, {:.2f} m of it the haste's",
-                     g_haste_tally.steps, g_haste_tally.walked, g_haste_tally.added);
-            g_haste_tally = {};
-        }
-        const bool hasted =
-            Plausible(player) &&
-            VR::SaifHaste::Active(g_haste_until.load(std::memory_order_relaxed), NowNs());
+        const bool hasted = Plausible(player) && g_saif_haste.Active(now);
         const bool arm = (steer && VR::DodgeSteer::ClipAngle(anim, clip)) ||
                          (beast && BC::WalkingOrRunning(anim)) || hasted || scythe;
         if (arm) {
+            g_claw_stride.store(beast ? BeastClawStride(player) : 1.0f, std::memory_order_relaxed);
             g_steer_arm_ns.store(NowNs(), std::memory_order_relaxed);
         }
         g_steer_chr.store(arm ? reinterpret_cast<u64>(player) : 0, std::memory_order_release);
@@ -1202,17 +1163,11 @@ void InstallPush(VAddr base, u64 size) {
              SiteRva);
 }
 
-void StartSaifHaste() {
-    if (!g_installed) {
-        return; // no hook to make him faster: no haste
+void StartSaifHaste(s64 swing_ns, s32 hp, float damage) {
+    if (g_installed && VR::CurrentPlayStyle() == VR::PlayStyle::Style::Motion &&
+        VR::IsFirstPerson()) {
+        g_saif_haste.Record(NowNs(), swing_ns, hp, damage);
     }
-    const s64 now = NowNs();
-    const s64 before = g_haste_until.load(std::memory_order_relaxed);
-    g_haste_until.store(VR::SaifHaste::Until(VR::SaifHaste::Active(before, now) ? before : 0, now),
-                        std::memory_order_relaxed);
-    LOG_INFO(Core, "VR saif: a kill: walking and running x{:.2f} for {:.0f} s{}",
-             VR::SaifHaste::Scale, VR::SaifHaste::DurationNs * 1e-9,
-             VR::SaifHaste::Active(before, now) ? " (again)" : "");
 }
 
 } // namespace VR::Bloodborne

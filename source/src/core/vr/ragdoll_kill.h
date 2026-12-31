@@ -415,18 +415,28 @@ inline constexpr float ChargedCap = 1.35f;
 inline constexpr float ChargedLift = 0.15f;
 inline constexpr float ChargedDownMax = 0.3f;
 
-// The stake's blast: its momentum and caps x these (StakeBlast). The spear's shot: SpearShotShare
-// of them (the user, 2026-12-03: 75% of the stake's).
+// The spear retains its original share of the base blast. Only the Stake Driver
+// gets the extra blast impulse below.
 inline constexpr float StakeBlastMomentumFactor = 2.5f;
 inline constexpr float StakeBlastCap = 2.25f;
 inline constexpr float StakeBlastFallbackLift = 0.4f;
 inline constexpr float SpearShotShare = 0.75f;
 
+// Only the push changes. A boost to momentum alone is lost on lighter bodies
+// that already hit the speed caps. Keep lift and the hunter guard unchanged.
+inline constexpr float ImpactBoost = 1.08f;
+inline constexpr float BlastBoost = 1.03f;
+
+constexpr bool ExtraImpact(int variation, bool form_b, bool transform, bool ludwig_scrape) {
+    return !transform && ((variation == 800 && form_b) || variation == 1100 ||
+                          (variation == 810 && ludwig_scrape));
+}
+
 // These exceptions raise the momentum and the added-velocity caps (the stake's blast a little more
 // lift too: the tester, 2026-11-02, "bump the kickback the stakedriver has when we kill an enemy",
 // 1.75x / 1.5x / lift 0.25 -> 2.5x / 2.25x / 0.4). The direction's limits, inherited motion limits
 // and the post-push player guard retain the normal rules.
-inline PushConfig AttackPushConfig(float scale, PushAttack attack) {
+inline PushConfig AttackPushConfig(float scale, PushAttack attack, bool extra_impact = false) {
     PushConfig cfg{};
     cfg.scale = scale;
     float cap = 1.0f;
@@ -450,8 +460,13 @@ inline PushConfig AttackPushConfig(float scale, PushAttack attack) {
         cap = StakeBlastCap;
         cfg.fallback_lift = StakeBlastFallbackLift;
     }
-    cfg.dv_all_max *= cap;
-    cfg.dv_local_max *= cap;
+    // The powered stake can also carry a melee swing. Apply only one bonus.
+    const float boost = attack == PushAttack::StakeBlast ? BlastBoost
+                        : extra_impact && attack != PushAttack::SpearShot ? ImpactBoost
+                                                                         : 1.0f;
+    cfg.momentum_kg *= boost;
+    cfg.dv_all_max *= cap * boost;
+    cfg.dv_local_max *= cap * boost;
     return cfg;
 }
 

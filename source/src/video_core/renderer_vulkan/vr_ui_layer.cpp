@@ -1046,49 +1046,61 @@ bool VrUiLayer::Resolve(vk::CommandBuffer cmdbuf, const Atlas* atlas, const Scen
         if (target.layout == vk::ImageLayout::eColorAttachmentOptimal && target.cleared) {
             continue;
         }
-        // Only the lock-on marker drew this frame (its own pair): K and W are this frame's empty
-        // UI, not the last frame's.
+        // Only the marker drew. A skipped resolve can leave K/W with outstanding attachment
+        // stores. Discarding their contents still has to order those writes before the clear.
+        const auto prior = target.layout == vk::ImageLayout::eColorAttachmentOptimal
+                               ? vk::AccessFlagBits2::eColorAttachmentWrite
+                               : vk::AccessFlagBits2::eNone;
         ImageBarrier(cmdbuf, target.image, vk::ImageLayout::eUndefined,
                      vk::ImageLayout::eTransferDstOptimal,
                      vk::PipelineStageFlagBits2::eComputeShader |
                          vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                     vk::AccessFlagBits2::eNone, vk::PipelineStageFlagBits2::eTransfer,
+                     prior, vk::PipelineStageFlagBits2::eTransfer,
                      vk::AccessFlagBits2::eTransferWrite);
         auto clear_range = ColorRange;
         clear_range.layerCount = target_layers;
         cmdbuf.clearColorImage(target.image, vk::ImageLayout::eTransferDstOptimal,
                                ClearColor(which), clear_range);
-        ImageBarrier(cmdbuf, target.image, vk::ImageLayout::eTransferDstOptimal,
-                     vk::ImageLayout::eColorAttachmentOptimal, vk::PipelineStageFlagBits2::eTransfer,
-                     vk::AccessFlagBits2::eTransferWrite,
-                     vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                     vk::AccessFlagBits2::eColorAttachmentWrite);
-        target.layout = vk::ImageLayout::eColorAttachmentOptimal;
+        // Go straight from the clear to sampling in the batch below.
+        target.layout = vk::ImageLayout::eTransferDstOptimal;
         target.cleared = true;
     }
-    // K and W (and the marker's pair): the frame's passes are done; the resolve reads them.
-    for (const auto which : {Black, Grey, MarkBlack, MarkGrey}) {
-        auto& target = targets[which];
-        if ((which == MarkBlack || which == MarkGrey) && !marker) {
-            continue;
-        }
-        ImageBarrier(cmdbuf, target.image, target.layout, vk::ImageLayout::eShaderReadOnlyOptimal,
-                     vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                     vk::AccessFlagBits2::eColorAttachmentWrite,
-                     vk::PipelineStageFlagBits2::eComputeShader,
-                     vk::AccessFlagBits2::eShaderSampledRead);
-        target.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    // Independent inputs to the same resolve. Batch the two or four layout transitions and
+    // the stats dependency, keeping each one's scopes. The marker pair is lazily allocated.
+    using Stage = vk::PipelineStageFlagBits2;
+    using Access = vk::AccessFlagBits2;
+    const u32 count = marker ? 4u : 2u;
+    std::array<vk::ImageMemoryBarrier2, 4> inputs;
+    auto range = ColorRange;
+    range.layerCount = VK_REMAINING_ARRAY_LAYERS;
+    for (u32 i = 0; i < count; ++i) {
+        auto& target = targets[i];
+        const bool transfer = target.layout == vk::ImageLayout::eTransferDstOptimal;
+        inputs[i] = vk::ImageMemoryBarrier2{
+            .srcStageMask = transfer ? Stage::eTransfer : Stage::eColorAttachmentOutput,
+            .srcAccessMask = transfer ? Access::eTransferWrite : Access::eColorAttachmentWrite,
+            .dstStageMask = Stage::eComputeShader,
+            .dstAccessMask = Access::eShaderSampledRead,
+            .oldLayout = target.layout,
+            .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+            .image = target.image,
+            .subresourceRange = range,
+        };
+        target.layout = inputs[i].newLayout;
     }
-    // The stats words: the previous frame's passes, scene veil dispatch and copy-out are done with
-    // them.
-    MemoryBarrier(
-        cmdbuf,
-        vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eTransfer |
-            vk::PipelineStageFlagBits2::eDrawIndirect,
-        vk::AccessFlagBits2::eShaderStorageWrite | vk::AccessFlagBits2::eShaderStorageRead |
-            vk::AccessFlagBits2::eTransferRead,
-        vk::PipelineStageFlagBits2::eComputeShader,
-        vk::AccessFlagBits2::eShaderStorageWrite | vk::AccessFlagBits2::eShaderStorageRead);
+    constexpr vk::MemoryBarrier2 stats_ready{
+        .srcStageMask = Stage::eComputeShader | Stage::eTransfer | Stage::eDrawIndirect,
+        .srcAccessMask =
+            Access::eShaderStorageWrite | Access::eShaderStorageRead | Access::eTransferRead,
+        .dstStageMask = Stage::eComputeShader,
+        .dstAccessMask = Access::eShaderStorageWrite | Access::eShaderStorageRead,
+    };
+    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+        .memoryBarrierCount = 1,
+        .pMemoryBarriers = &stats_ready,
+        .imageMemoryBarrierCount = count,
+        .pImageMemoryBarriers = inputs.data(),
+    });
 
     ResolvePush push{};
     push.band[0] = params.band.offset.x;

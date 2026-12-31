@@ -67,6 +67,7 @@
 #include "video_core/renderer_vulkan/openxr_presenter.h"
 #include "video_core/renderer_vulkan/vr_dlss_runtime.h"
 #include "video_core/renderer_vulkan/vr_overlay_guard.h"
+#include "video_core/renderer_vulkan/vr_source_stats.h"
 #include "core/libraries/np/friends/friends_coop.h"
 
 #ifdef _WIN32
@@ -155,26 +156,26 @@ constexpr int HeadsetSettleS = 3;
 void WaitForHeadset(const std::string& title, int width, int height) {
     using Presenter = Vulkan::OpenXRPresenter;
     using Status = Presenter::BootHeadset;
-    const Status initial = Presenter::PollBootHeadset();
-    if (initial == Status::Ready) {
+    const auto initial = Presenter::PollBootHeadset();
+    if (initial.state == Status::Ready) {
         return;
     }
-    if (initial == Status::Waiting) {
-        LOG_INFO(Loader, "VR: no headset found; the game boots once one is connected");
-    }
+    auto shown = initial;
+    auto message = Presenter::DescribeHeadset(shown);
+    LOG_INFO(Loader, "VR: {} {}", message.title, message.detail);
     std::atomic status{initial};
     std::jthread probe([&status, initial](std::stop_token stop) {
         auto next = initial;
-        while (next == Status::Waiting || next == Status::SettleMeta) {
-            const bool settling = next == Status::SettleMeta;
+        while (next.state == Status::Waiting || next.state == Status::SettleMeta) {
+            const bool settling = next.state == Status::SettleMeta;
             if (!Common::StoppableTimedWait(stop, std::chrono::seconds(settling ? HeadsetSettleS : 1))) {
                 return;
             }
             next = Presenter::PollBootHeadset(!settling);
-            if (next == Status::SettleMeta) {
+            if (next.state == Status::SettleMeta) {
                 LOG_INFO(Loader, "VR: headset found; giving Meta's runtime {} s to finish starting",
                          HeadsetSettleS);
-            } else if (settling && next == Status::Waiting) {
+            } else if (settling && next.state == Status::Waiting) {
                 LOG_INFO(Loader, "VR: Meta Link became unavailable during startup; still waiting");
             }
             status.store(next);
@@ -198,31 +199,40 @@ void WaitForHeadset(const std::string& title, int width, int height) {
         int w = 0, h = 0;
         SDL_GetCurrentRenderOutputSize(renderer, &w, &h);
         constexpr float glyph = SDL_DEBUG_TEXT_FONT_CHARACTER_SIZE;
+        if (w <= 0 || h <= 0 || !*text) return;
+        const float length = SDL_strlen(text) * glyph;
+        scale = std::min(scale, 0.95f * w / length);
         SDL_SetRenderScale(renderer, scale, scale);
-        SDL_RenderDebugText(renderer, (w / scale - SDL_strlen(text) * glyph) * 0.5f,
+        SDL_RenderDebugText(renderer, (w / scale - length) * 0.5f,
                             (h * 0.5f + dy) / scale - glyph * 0.5f, text);
     };
-    while (status.load() != Status::Ready) {
+    while (status.load().state != Status::Ready) {
         SDL_Event event;
         if (SDL_WaitEventTimeout(&event, 100) &&
             (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)) {
             LOG_INFO(Loader, "VR: closed while waiting for a headset");
             std::quick_exit(0);
         }
-        if (renderer != nullptr) {
-            SDL_SetRenderScale(renderer, 1.0f, 1.0f);
-            SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
-            SDL_RenderClear(renderer);
-            SDL_SetRenderDrawColor(renderer, 230, 220, 200, 255);
-            line("Please continue in VR", 4.0f, -32.0f);
-            SDL_SetRenderDrawColor(renderer, 140, 135, 125, 255);
-            const auto state = status.load();
-            const char* message = state == Status::Failed ? "OpenXR startup failed. See the game log."
-                : state == Status::SettleMeta ? "Headset found. Starting in a moment..."
-                                              : "Waiting for a headset...";
-            line(message, 2.0f, 36.0f);
-            SDL_RenderPresent(renderer);
+        const auto current = status.load();
+        if (current.state == Status::Ready) break;
+        if (current != shown) {
+            shown = current;
+            message = Presenter::DescribeHeadset(shown);
         }
+        SDL_SetRenderScale(renderer, 1.0f, 1.0f);
+        SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+        SDL_RenderClear(renderer);
+        SDL_SetRenderDrawColor(renderer, 230, 220, 200, 255);
+        line(message.title, 4.0f, -54.0f);
+        line(message.hint, 2.0f, -4.0f);
+        SDL_SetRenderDrawColor(renderer, 175, 166, 151, 255);
+        if (shown.state != Status::SettleMeta) {
+            line(shown.state == Status::Waiting ? "Retrying automatically. Close this window to quit."
+                                                : "Close this window and relaunch after fixing the issue.",
+                 2.0f, 30.0f);
+        }
+        line(message.detail.c_str(), 2.0f, 68.0f);
+        SDL_RenderPresent(renderer);
     }
     LOG_INFO(Loader, "VR: headset found; booting the game");
     SDL_DestroyRenderer(renderer);
@@ -615,12 +625,7 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
     Common::Log::Switch((!id.empty() && EmulatorSettings.IsLogSeparate()) ? id + ".log"
                                                                           : "shad_log.txt");
 #ifdef _WIN32
-    // Hybrid Intel CPUs: never on the efficiency cores because the window is in the background.
-    const int unthrottled = Common::DisableProcessPowerThrottling();
-    LOG_BENCHMARK_INFO(Core, "Power throttling (EcoQoS) opt-out: {}",
-                       unthrottled == 2   ? "execution speed and timer resolution"
-                       : unthrottled == 1 ? "execution speed (no timer control on this Windows)"
-                                          : "not accepted by this Windows");
+    const auto power_request = Common::DisableProcessPowerThrottling();
     // The runtime enforces this even when an existing profile contains Disabled.
     LOG_INFO(Core, "Windows guest red-zone protection: always enabled in this Bloodborne build "
                    "(existing Disabled settings are ignored)");
@@ -901,10 +906,14 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
             while (Common::StoppableTimedWait(stop, std::chrono::seconds(60))) {
                 UpdatePlayTime(id);
                 start_time = std::chrono::steady_clock::now();
+                Vulkan::FlushVrSourceReport(false);
             }
         });
     }
 
+#ifdef _WIN32
+    Common::ReportWindowsStartup(power_request);
+#endif
     linker->Execute(args);
 
     window->InitTimers();
@@ -986,7 +995,9 @@ void Emulator::EndAfterClose(const std::string& serial) {
     if (VR::Exit::HasTeardown()) {
         if (teardown_budget.count() <= 0) {
             LOG_INFO(Loader, "VR exit: OpenXR left as it is (xr_exit_teardown_ms=0)");
-        } else if (const auto r = VR::Exit::RunTeardown(teardown_budget); !r.done) {
+        } else if (const auto r = VR::Exit::RunTeardown(
+                       teardown_budget, VR::Exit::WorkerLifetime::UntilProcessExit);
+                   !r.done) {
             LOG_WARNING(Loader,
                         "VR exit: the OpenXR teardown still running after {:.0f} ms: ending "
                         "without it",
@@ -998,6 +1009,10 @@ void Emulator::EndAfterClose(const std::string& serial) {
         Libraries::SaveData::Backup::StopThread();
         Relaunch(VR::Graphics::RestartArguments(launch_arguments));
     }
+
+    // Normal close skips the presenter destructor. Read its last diagnostic
+    // snapshot even when OpenXR teardown is disabled or has timed out.
+    Vulkan::FlushVrSourceReport(true);
 
     // 3. quick_exit's handlers (the save backup thread, the ImGui ini, the log), then on Windows
     // TerminateProcess at the end of Shutdown; the watchdog ends the process if they hang.
@@ -1088,6 +1103,8 @@ void Emulator::Restart(std::filesystem::path eboot_path,
 }
 
 [[noreturn]] void Emulator::Relaunch(std::vector<std::string> args) {
+    // Includes graphics restarts, which never return to EndAfterClose.
+    Vulkan::FlushVrSourceReport(true);
     const auto guest_args = std::find(args.begin(), args.end(), "--");
     args.insert(guest_args, {"--wait-for-pid", std::to_string(Debugger::GetCurrentPid())});
 

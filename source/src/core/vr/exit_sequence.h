@@ -54,10 +54,13 @@ struct StepResult {
     double ms{0.0};   // how long it ran (or waited, when it did not finish)
 };
 
+enum class WorkerLifetime { UntilDone, UntilProcessExit };
+
 // Runs `step` on its own thread and waits for it at most `budget`. A step still running then is
 // left behind (its thread detached: the process ends without it), so it must only touch what
 // outlives the process's end. A step that throws counts as done. `budget` <= 0: not run.
-inline StepResult RunBounded(std::function<void()> step, std::chrono::milliseconds budget) {
+inline StepResult RunBounded(std::function<void()> step, std::chrono::milliseconds budget,
+                             WorkerLifetime lifetime = WorkerLifetime::UntilDone) {
     if (budget.count() <= 0 || !step) {
         return {};
     }
@@ -68,14 +71,20 @@ inline StepResult RunBounded(std::function<void()> step, std::chrono::millisecon
     };
     auto state = std::make_shared<State>();
     const auto start = Clock::now();
-    std::thread([state, step = std::move(step)] {
+    std::thread([state, step = std::move(step), lifetime] {
         try {
             step();
         } catch (...) {
         }
-        std::scoped_lock lk{state->m};
+        std::unique_lock lk{state->m};
         state->done = true;
         state->cv.notify_all();
+        if (lifetime == WorkerLifetime::UntilProcessExit) {
+            // Terminal OpenXR teardown keeps queue mutexes locked to prevent late submits.
+            // Their owner must stay alive through quick_exit. Sleep with the completion
+            // mutex released so the caller can continue immediately.
+            state->cv.wait(lk, [] { return false; });
+        }
     }).detach();
     std::unique_lock lk{state->m};
     const bool done = state->cv.wait_for(lk, budget, [&] { return state->done; });
@@ -163,7 +172,8 @@ inline bool HasTeardown() {
     return static_cast<bool>(Hook().fn);
 }
 // Runs the registered teardown (once: it is taken) within `budget`. done=false, ms=0: none.
-inline StepResult RunTeardown(std::chrono::milliseconds budget) {
+inline StepResult RunTeardown(std::chrono::milliseconds budget,
+                              WorkerLifetime lifetime = WorkerLifetime::UntilDone) {
     if (!HasTeardown()) {
         return {};
     }
@@ -174,7 +184,7 @@ inline StepResult RunTeardown(std::chrono::milliseconds budget) {
                 fn();
             }
         },
-        budget);
+        budget, lifetime);
 }
 
 // When the headset's exit asked the window to close (OpenXR CheckSessionExit pushes the quit),

@@ -10,6 +10,15 @@
 #include <cstdint>
 
 namespace VR::Melee::LeftAttack {
+// A hit can arrive during the grace period after an equipment change. Keep
+// its source with the attack handle, independent of the currently held item.
+struct Source {
+    std::int32_t variation{-1};
+    bool part{}, gun{}, shield{};
+
+    constexpr bool IsWeaponPart() const { return part && !gun && variation >= 0; }
+};
+
 // Only native torch/Gratia attacks need the weapon-relative dummy mapping. Gun/shield
 // punches use the proven body-fist row; dual weapons use their right weapon's part IDs.
 constexpr bool NativeWeapon(std::int32_t variation, bool punch) {

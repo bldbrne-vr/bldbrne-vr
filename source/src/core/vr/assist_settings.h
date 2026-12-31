@@ -22,7 +22,8 @@ inline constexpr int DefaultDodgeFrames = 0;
 // to be more fun in VR. On top of the player's own settings, never written to vr.ini:
 inline constexpr int ArcadeHpBonus = 10;       // +10% max HP on top of player_hp_bonus_pct
 inline constexpr int ArcadeDodgeFrames = 1;    // +1 dodge i-frame on top of dodge_iframes_extra
-inline constexpr float ArcadeRegenRate = 2.0f; // stamina regen pauses run out twice as fast (half)
+// Advance the pause timer faster so it lasts 60% of the usual time.
+inline constexpr float ArcadeRegenRate = 1.0f / 0.60f;
 inline constexpr int ArcadeBudgetCharges = 1;  // one more swing in every weapon's attack budget
 inline constexpr float ArcadePushScale = 1.10f; // pushes and ragdoll launches 10% stronger
 // (and an attack never cuts a lean's, a duck's or a dodge's protection short: dodge_attack_iframes)

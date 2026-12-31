@@ -68,6 +68,19 @@ inline bool FriendsCoopOn(std::string_view value) {
     return value == "1" || matches("true") || matches("on") || matches("yes");
 }
 
+// The co-op partners' name and health bar over them (vr.ini ui_partner_tags, the launcher's Online
+// tab only): shown unless the line says off ("0", "false", "off" or "no", any case). The game
+// (vr_session.cpp) and the launcher read it the same.
+inline bool PartnerTagsShown(std::string_view value) {
+    value = Trim(value);
+    const auto matches = [&](std::string_view word) {
+        return std::ranges::equal(value, word, [](char a, char b) {
+            return (a >= 'A' && a <= 'Z' ? a + ('a' - 'A') : a) == b;
+        });
+    };
+    return !(value == "0" || matches("false") || matches("off") || matches("no"));
+}
+
 // A setting line's trimmed key and value; nullopt for comments, blank lines and lines without
 // '=' (the loader skips those too).
 struct KeyValue {

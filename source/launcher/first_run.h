@@ -9,11 +9,12 @@
 #include "core/vr/vr_ini.h"
 #include <filesystem>
 #include <system_error>
+#include <vector>
 
 namespace Launcher {
 // Both launchers create user/ before checking first-run defaults. A missing
 // launcher.json alone can also mean a reset. Any prior data or read error
-// keeps the player's gameplay settings, even if vr.ini has no dodge key.
+// keeps the player's gameplay settings, even if vr.ini lacks newer keys.
 inline bool FreshPlayerData(const std::filesystem::path &root) {
     namespace fs = std::filesystem;
     std::error_code error;
@@ -33,7 +34,10 @@ inline bool FreshPlayerData(const std::filesystem::path &root) {
     return !error;
 }
 
-inline VR::Ini::Edit NewPlayerDodge() {
-    return {"dodge_iframes_extra", "1"};
+// Keep the runtime's missing-key defaults for older profiles. In particular,
+// existing players may already have calibrated Gun angle for the original grip.
+inline std::vector<VR::Ini::Edit> NewPlayerAssists() {
+    // Leave dodge timing at the runtime default. Arcade adds its own frame.
+    return {{"gun_controller_aligned", "1"}};
 }
 } // namespace Launcher

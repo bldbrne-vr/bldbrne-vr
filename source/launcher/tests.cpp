@@ -249,8 +249,12 @@ int main() {
                 Write(old.Profile(), "{\"refresh_hz\":90,\"follow_headset\":false}");
                 Check(!Profile::Load(old).follow_headset, "an explicit fixed choice stays");
             }
-            Check(VR::Ini::ValueOf(VR::Ini::ApplyEdits("", {NewPlayerDodge()}),
-                                  "dodge_iframes_extra") == "1", "one extra dodge frame");
+            const auto assists = VR::Ini::ApplyEdits("", NewPlayerAssists());
+            Check(!VR::Ini::ValueOf(assists, "dodge_iframes_extra"),
+                  "a new profile leaves the extra dodge frame to Arcade");
+            Check(VR::Ini::ValueOf(LaunchIni(assists), "gun_controller_aligned") == "1" &&
+                      !VR::Ini::ValueOf(assists, "gun_angle_deg"),
+                  "new players start controller-aligned with no gun angle correction");
             Profile::Load(fresh); // Creates user/home. Check before this in the launcher.
             Check(!FreshPlayerData(fresh.root), "save home alone survives a profile reset");
             for (const auto &file : {"launcher.json", "user/vr.ini", "user/config.json",
@@ -258,7 +262,7 @@ int main() {
                 const auto data = root / "returning" / fs::path(file).filename();
                 fs::create_directories(data / "user");
                 Write(data / file, "");
-                Check(!FreshPlayerData(data), "prior data keeps the player's dodge setting");
+                Check(!FreshPlayerData(data), "prior data keeps the player's dodge and aim settings");
             }
         }
         {
@@ -555,6 +559,29 @@ int main() {
                   "Classic health bonuses above 150 percent survive launch");
         }
         {
+            // The partners' name and health bar (Online tab, launcher only, vr.ini
+            // ui_partner_tags): shown with no line, hidden by the line the row writes, and that
+            // line survives launches as it is.
+            Check(VR::Ini::PartnerTagsShown(VR::Ini::ValueOf(user_ini, "ui_partner_tags").value_or("1")),
+                  "partner tags shown by default");
+            const auto hidden = VR::Ini::ApplyEdits(user_ini, {{"ui_partner_tags", "0"}});
+            const auto session = LaunchIni(hidden);
+            Check(VR::Ini::ValueOf(session, "ui_partner_tags") == "0" &&
+                      !VR::Ini::PartnerTagsShown(*VR::Ini::ValueOf(session, "ui_partner_tags")) &&
+                      LaunchIni(session) == session,
+                  "hidden partner tags stay hidden across launches");
+            const auto shown = VR::Ini::ApplyEdits(session, {{"ui_partner_tags", std::nullopt}});
+            Check(!VR::Ini::ValueOf(shown, "ui_partner_tags") &&
+                      VR::Ini::PartnerTagsShown(VR::Ini::ValueOf(shown, "ui_partner_tags").value_or("1")),
+                  "shown again takes the line out");
+            Check(VR::Page::RowIndex("ui_partner_tags") < 0 && VR::Page::RowIndex("partner_tags") < 0,
+                  "partner tags are launcher only");
+            for (const char *off : {"0", "false", "OFF", " no "})
+                Check(!VR::Ini::PartnerTagsShown(off), "the launcher reads an off as the game does");
+            for (const char *on : {"1", "true", "on", "", "2"})
+                Check(VR::Ini::PartnerTagsShown(on), "anything else shows the tags");
+        }
+        {
             // The streaming mirror (Profile::stream_mirror): on writes every frame + the wide
             // view; off takes back only those values (a hand-set view stays).
             const auto on = LaunchIni(user_ini, StereoPreset::Native, 90, false, true);
@@ -571,6 +598,19 @@ int main() {
             Check(VR::Ini::ValueOf(mine, "desktop_mirror_view") == "left" &&
                       VR::Ini::ValueOf(mine, "desktop_mirror") == "1",
                   "streaming mirror off keeps a hand-set mirror");
+            // No desktop mirror (desktop_mirror=0) survives a launch, and one after the wide mirror.
+            const auto none = LaunchIni(VR::Ini::ApplyEdits(on, {{"desktop_mirror", "0"}}),
+                                        StereoPreset::Native, 90, false, false);
+            Check(VR::Ini::ValueOf(none, "desktop_mirror") == "0" &&
+                      !VR::Ini::ValueOf(none, "desktop_mirror_view") &&
+                      LaunchIni(none) == none,
+                  "no desktop mirror stays off across launches");
+            Check(VR::Ini::ValueOf(LaunchIni(none, StereoPreset::Native, 90, false, true),
+                                   "desktop_mirror") == "1",
+                  "the wide mirror takes the place of no mirror");
+            Check(MirrorOff("0") && MirrorOff("0.0") && MirrorOff("-1") && !MirrorOff("1") &&
+                      !MirrorOff("2") && !MirrorOff("60") && !MirrorOff("") && !MirrorOff("off"),
+                  "the launcher reads desktop_mirror as the game does");
         }
         for (const auto preset : {StereoPreset::Native, StereoPreset::Dibr}) {
             for (const float detected : {72.f, 90.f, 120.f, 0.f}) {
@@ -825,6 +865,17 @@ int main() {
                       nv("NVIDIA GeForce RTX 2080 Ti", 11) == off &&
                       nv("NVIDIA GeForce GTX 1080 Ti", 11) == off && nv("NVIDIA TITAN RTX", 24) == off,
                   "smaller cards, RTX 20-series and older start without an upscaler");
+            const auto base_lighting = [](const char* name, bool nvidia = true) {
+                SystemInfo gpu;
+                gpu.gpu = name;
+                gpu.nvidia = nvidia;
+                return BaseVrLighting(gpu);
+            };
+            Check(base_lighting("NVIDIA GeForce GTX 1080") && base_lighting("GTX 1080 Ti") &&
+                      base_lighting("GeForce GTX1080 Max-Q") && !base_lighting("GTX 10800") &&
+                      !base_lighting("GTX 1080", false) && !base_lighting("GTX 1070 Ti") &&
+                      !base_lighting("NVIDIA GeForce RTX 2080 Ti"),
+                  "base VR lighting is specific to the GTX 1080 and 1080 Ti");
             Check(nv("NVIDIA GeForce RTX 5090 Laptop GPU", 24) == dlss_b &&
                       nv("NVIDIA GeForce RTX 4080 Laptop GPU", 12) == dlss_b &&
                       nv("NVIDIA GeForce RTX 4060 Laptop GPU", 8) == off,
@@ -1032,7 +1083,8 @@ int main() {
                       "music box", "bell", "shoulder", "lever", "throw", "vial", "dual",
                       "amygdalan arm", "boom hammer", "logarius wheel", "doll respec", "ladder",
                       "wheelchair", "skip cutscene", "impale", "vault", "scrape", "blood wave",
-                      "knockdown", "unroll", "whirligig"})
+                      "knockdown", "unroll", "whirligig", "critical hit", "two handed visceral",
+                      "wrist vial", "moonlight burst", "moonlight wave", "gun angle"})
                     Check(count(guide, needle) > 0, (std::string("the guide finds ") + needle).c_str());
                 // Kos Lights is a secret: never in the guide.
                 Check(count(guide, "kos lights") == 0 && count(guide, "cigarette") == 0,
@@ -1125,6 +1177,50 @@ int main() {
                               help("Grip guide").find("no right-grip hold") != std::string::npos &&
                               help("Whirligig Saw").find("right trigger to spin") != std::string::npos,
                           "optimized guide does not teach inactive grip transforms or left-trigger spin");
+                    Check(help("Two-hand a weapon").find("left grip instead") != std::string::npos &&
+                              help("Burial Blade").find("left trigger") != std::string::npos &&
+                              help("Holy Moonlight Sword").find("left trigger") != std::string::npos &&
+                              help("Moonlight wave").find("right trigger") != std::string::npos,
+                          "the grip keeps the trigger free for moonlight and the dash");
+                    ini["left_handed"] = "1";
+                    Check(help("Visceral attack").find("left hand") != std::string::npos &&
+                              help("Hunter's Watch").find("right wrist") != std::string::npos &&
+                              help("Holy Moonlight Sword").find("right trigger") != std::string::npos &&
+                              help("Moonlight wave").find("left trigger") != std::string::npos,
+                          "left-handed guide mirrors the watch, visceral cue and moonlight triggers");
+                    ini.erase("left_handed");
+                    ini["melee_haptics"] = "0";
+                    ini["visceral_pull"] = "0";
+                    ini["bow_quiver"] = "0";
+                    Check(help("Visceral attack").find("heartbeat") == std::string::npos &&
+                              help("Visceral attack").find("pull back") == std::string::npos &&
+                              help("Bowblade draw and shoot").find("shoulder") == std::string::npos,
+                          "the guide omits disabled cues, pull gestures and quiver reloads");
+                    ini.erase("melee_haptics");
+                    ini.erase("visceral_pull");
+                    ini.erase("bow_quiver");
+                    for (const char *classic : {"classic", "0"}) {
+                        ini["hud_vitals"] = classic;
+                        Check(help("Hunter's Watch").find("Wrist gauge") != std::string::npos &&
+                                  help("Low-health warning").find("Wrist gauge") != std::string::npos,
+                              "Classic HUD explains how to turn on the watch");
+                    }
+                    ini.erase("hud_vitals");
+                    ini["holster_mode"] = "0";
+                    Check(help("Pockets").find("Grip + Body") != std::string::npos &&
+                              help("Pockets").find("thigh") == std::string::npos &&
+                              help("Blood Vial").find("left hip") != std::string::npos &&
+                              help("Blood Vial").find("shoulder") == std::string::npos,
+                          "No Body hides pocket and shoulder grabs but keeps the belt shortcut");
+                    ini["belt_vial"] = "0";
+                    Check(help("Blood Vial").find("button to Vial") != std::string::npos,
+                          "a player without a vial shortcut can bind the button");
+                    ini.erase("belt_vial");
+                    ini["holster_mode"] = "1";
+                    Check(help("Pockets").find("left thigh") != std::string::npos &&
+                              help("Quick item fan").find("Hold the left grip") == std::string::npos,
+                          "No Grip still allows pocket grabs");
+                    ini.erase("holster_mode");
                     Check(help("Two-hand a weapon").find("release it to let go") != std::string::npos,
                           "optimized Hold guide explains trigger release");
                     ini["two_hand_trigger_hold"] = "0";
@@ -1141,10 +1237,18 @@ int main() {
                         if (std::string_view(key) == "two_hand_optimized_controls")
                             Check(help("Whirligig Saw").find("left trigger to spin") != std::string::npos,
                                   "the original saw uses the support-hand trigger to grind");
-                        if (std::string_view(key) != "two_hand_optimized_controls")
+                        if (std::string_view(key) != "two_hand_optimized_controls") {
                             Check(help("Dual blades").find("squeeze the left grip to split") !=
                                       std::string::npos && help("Transform by hand").empty(),
                                   "Classic and Draw guides use the left grip for paired blades");
+                            const char *hint = std::string_view(key) == "controls" ? "Motion" : "Transform";
+                            for (const char *title : {"Holy Moonlight Sword", "Whirligig Saw",
+                                                      "Church Pick", "Pockets"})
+                                Check(help(title).find(hint) != std::string::npos,
+                                      "unavailable grips explain the required control setting");
+                            Check(help("Visceral attack").find("shove both hands") == std::string::npos,
+                                  "unused two-hand grabs do not advertise a visceral shove");
+                        }
                         ini.erase(key);
                         ini["two_hand_optimized_controls"] = "1";
                     }
@@ -1544,6 +1648,16 @@ int main() {
             {
                 auto flat = profile;
                 flat.flat_screen = true;
+                SystemInfo gtx1080;
+                gtx1080.nvidia = true;
+                gtx1080.gpu = "NVIDIA GeForce GTX 1080 Ti";
+                for (auto preset : {StereoPreset::Native, StereoPreset::Dibr}) {
+                    Check(environment(Prepare(profile, paths, preset, false, &gtx1080))
+                              .contains(L"VR_BASE_LIGHTING=1") &&
+                          !environment(Prepare(flat, paths, preset, false, &gtx1080))
+                               .contains(L"VR_BASE_LIGHTING=1"),
+                          "GTX 1080 Ti lighting defaults only apply in VR");
+                }
                 const auto flat_plan = Prepare(flat, paths);
                 int n{};
                 auto args = CommandLineToArgvW(flat_plan.command.c_str(), &n);
@@ -1974,7 +2088,8 @@ int main() {
         // Physical summon bell and the boss bar were missing).
         for (const char *key :
              {"height_base", "height_adjust_cm", "swap_sticks", "snap_turn_deg", "haptic_gain",
-              "controls", "inject", "x_button", "laser", "grip_adjust", "seated", "body_cutaway",
+              "controls", "inject", "x_button", "laser", "gun_angle_deg", "grip_adjust", "seated",
+              "body_cutaway",
               "body_mode",
               "ipd_mm", "hud_vitals", "vitals_heartbeat", "vitals_edge", "ui_counters",
               "hit_vignette", "dodge_glow", "ui_hud_scale_deg", "player_hp_bonus_pct", "empty_vial_refill",
@@ -2007,10 +2122,60 @@ int main() {
                   CodeDefault("native_turn_warp") == "0" &&
                   VR::Page::RowIndex("native_turn_warp") >= 0,
               "live stick turning shares its setting with Graphics > Headset");
+        // The launcher shares the in-headset slider and preserves existing INI values.
+        {
+            const auto aim = row_of("gun_controller_aligned");
+            Check(std::string_view(aim.category) == "Controls" && aim.group &&
+                      std::string_view(aim.group) == LauncherOnlyGroup && !aim.id &&
+                      aim.options.size() == 2 && aim.options[0].values[0] == "0" &&
+                      aim.options[1].values[0] == "1" && CodeDefault("gun_controller_aligned") == "0",
+                  "gun alignment stays launcher-only and missing keys keep the original grip");
+            for (const auto *before : {"gun_angle_deg=-20\n", "gun_controller_aligned=0\n"}) {
+                const auto after = LaunchIni(before);
+                for (const auto *key : {"gun_controller_aligned", "gun_angle_deg"})
+                    Check(VR::Ini::ValueOf(after, key) == VR::Ini::ValueOf(before, key),
+                          "launch preserves legacy calibration and explicit Original");
+            }
+            for (const auto &row : VR::Page::Rows())
+                for (const char *key : row.keys)
+                    Check(!key || std::string_view(key) != "gun_controller_aligned",
+                          "the controller alignment toggle stays out of the headset");
+            const auto gun = row_of("gun_angle_deg");
+            Check(std::string_view(gun.category) == "Controls" && gun.id &&
+                      std::string_view(gun.id) == "gun_angle" && gun.keys.size() == 1 &&
+                      gun.Number() && gun.min == -45 && gun.max == 45 && gun.step == 1 &&
+                      gun.sign && !gun.zero && gun.fallback == 0 && gun.scale == 1 &&
+                      CodeDefault("gun_angle_deg") == "0" && VR::Page::RowIndex("gun_angle") >= 0,
+                  "gun angle is a signed Controls slider centred on zero");
+            for (int angle = -45; angle <= 45; ++angle) {
+                const auto value = NumberValue(gun, angle);
+                Check(value == std::to_string(angle) && NumberShown(gun, value) == angle,
+                      "gun angle slider round trip");
+            }
+            Check(NumberShown(gun, "+10") == 10, "explicit positive gun angle");
+            Check(!NumberShown(gun, "+") && !NumberShown(gun, "+-10") && !NumberShown(gun, "++10"),
+                  "reject malformed gun angle signs");
+            for (const char *degrees : {"-45", "-12.5", "-1", "0", "10", "+10", "12.5", "20", "30", "45"}) {
+                const auto written =
+                    VR::Ini::ApplyEdits("laser=1\r\ngun_controller_aligned=1\r\n",
+                                        {{"gun_angle_deg", degrees}});
+                const auto launched = LaunchIni(written);
+                Check(VR::Ini::ValueOf(launched, "gun_angle_deg") == degrees &&
+                          VR::Ini::ValueOf(launched, "gun_controller_aligned") == "1" &&
+                          VR::Ini::ValueOf(launched, "laser") == "1" &&
+                          LaunchIni(launched) == launched,
+                      "a gun angle survives launches as written");
+            }
+        }
         const auto drs = row_of("dynamic_resolution");
         Check(std::string_view(drs.category) == "Graphics" && drs.options.size() == 2 &&
                   CodeDefault("dynamic_resolution") == "1" && VR::Page::RowIndex("dynamic_resolution") < 0,
               "Dynamic Resolution is an on-by-default launcher-only Graphics switch");
+        const auto batching = row_of("gpu_batching");
+        Check(std::string_view(batching.category) == "Graphics" && batching.group &&
+                  std::string_view(batching.group) == "Performance" && batching.options.size() == 2 &&
+                  CodeDefault("gpu_batching") == "1" && VR::Page::RowIndex("gpu_batching") < 0,
+              "GPU Batching is an on-by-default launcher-only Graphics switch");
         // Number rows write what the page writes.
         Check(!keys.contains("two_hand_hold_b_reposition"), "legacy B toggle is not offered");
         const auto two_handed = row_of("two_hand_optimized_controls");
@@ -2194,6 +2359,7 @@ int main() {
                  {"player_hp_bonus_pct", "+10 %"}, {"melee_stamina_pct", "80%"},
                  {"dodge_iframes_extra", "Off"}, {"first_person", "First person"},
                  {"cinematic", "On"}, {"frame_overlap", "On"}, {"ui_counters", "Look down"},
+                 {"ui_look_down_hud", "On"},
                  {"ui_hud_scale_deg", "Medium"}, {"hud_vitals", "Wrist gauge"},
                  {"hit_vignette", "On"}, {"dodge_glow", "On"}, {"doll_respec", "On"},
                  {"holster_mode", "Grip + Body"},
@@ -2341,6 +2507,18 @@ int main() {
                   row_of("ui_enemy_hp_bars").options[3].ini_only,
               "health bars keep the page's file-only Enemies only");
         Check(NumberValue(row_of("color_saturation"), -100) == "-100", "signed colour values");
+        {
+            const auto hud = row_of("ui_look_down_hud");
+            Check(std::string_view(hud.category) == "HUD & feedback" && hud.group &&
+                      std::string_view(hud.group) == LauncherOnlyGroup && !hud.id &&
+                      hud.keys.size() == 1 && hud.options.size() == 2 &&
+                      hud.options[0].values[0] == "1" && hud.options[1].values[0] == "0",
+                  "the launcher can disable the look-down gesture without rewriting the HUD modes");
+            for (const auto &row : VR::Page::Rows())
+                for (const char *key : row.keys)
+                    Check(!key || std::string_view(key) != "ui_look_down_hud",
+                          "the look-down HUD toggle stays out of the headset menu");
+        }
         // Left-handed (core/vr/mirror_world.h): the launcher's own Controls row, Off or On, and
         // a gamepad style locks it off.
         {

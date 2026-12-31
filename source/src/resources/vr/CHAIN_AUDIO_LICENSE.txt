@@ -11,8 +11,7 @@ beast_chain_clink.pcm:
   Excerpt 0.275-0.405 seconds; mono, filtered, DC removed, 2 ms attack/30 ms tail fades,
   RMS normalization with -3 dBFS sample peak ceiling; 24 kHz S16LE.
 
-Rebuild with scripts/prepare_whip_audio.py and the original download.
-The preparation script checks true peaks at 192 kHz. At runtime the clink loops back
+True peaks were checked at 192 kHz. At runtime the clink loops back
 to back while the chain reels in (0.48, scaled by recall speed; 5 ms on/12 ms off), and
 closes the reel until the game's own close sound has been decoded from the player's
 files (core/vr/game_sounds.h). Constant-power stereo pan, then the emulator/game output

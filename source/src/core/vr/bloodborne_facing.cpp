@@ -14,6 +14,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <xbyak/xbyak.h>
 
@@ -449,16 +450,18 @@ void PS4_SYSV_ABI OnLockUpdated() {
         s.blocked_since = 0;
         // Blocked() excludes third person, including a flat session switched with Tab.
         // On a monitor there is no independent head turn to absorb.
-        want = flat ? anchor.view_yaw
-                    : s.tracker.Step({anchor.base_yaw, anchor.view_yaw}, moving, dt, Params());
         active = FacingMode() != Mode::Probe;
+        u8* const flags = active ? OwnModule(chr, OffsetActionFlagModule) : nullptr;
+        const u8 actions = flags ? Read<u8>(flags + OffsetActionFlags) : 0;
+        const auto idle_yaw = (actions & FlagIdle) ? std::optional{chr_yaw} : std::nullopt;
+        want = flat ? anchor.view_yaw
+                    : s.tracker.Step({anchor.facing_turn_yaw, anchor.view_yaw, anchor.view_pitch},
+                                     moving, dt, Params(), idle_yaw);
         if (active) {
             const B::FacingPoint p =
                 B::FacingAim(frame.t.x, frame.t.y, frame.t.z, want,
                              PointDistance * anchor.world_scale, PointHeight * anchor.world_scale);
-            u8* const flags = OwnModule(chr, OffsetActionFlagModule);
-            const bool item_use =
-                flags != nullptr && (Read<u8>(flags + OffsetActionFlags) & FlagItemUse) != 0;
+            const bool item_use = (actions & FlagItemUse) != 0;
             s.item_frames += item_use ? 1 : 0;
             if (FacingMode() == Mode::Point && !item_use &&
                 VR::Tune::Get("facing.strafe_only", 0.0f) == 0.0f) {

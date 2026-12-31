@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include "common/types.h"
+#include "core/vr/live_value.h"
 #include "core/vr/play_style.h"
 #include "core/vr/aa_mode.h"
 #include "core/vr/assist_settings.h"
@@ -60,6 +61,7 @@ struct Fov {
 // Head state published by the OpenXR frame thread (tracking space = LOCAL).
 struct HeadState {
     bool valid{false};
+    bool reused_eye_geometry{}; // Either eye's FOV or relative pose came from an earlier sample.
     s64 time{};  // XrTime the pose was predicted for
     Pose head{}; // VIEW space pose in LOCAL space
     // Each eye's FOV as located by the runtime (asymmetric on most headsets). The eye images
@@ -87,6 +89,7 @@ struct CameraRecord {
     u8 s1_render_drop{};  // draw copy only: percentage removed from each input dimension
     u8 s1_previous_drop{}; // draw copy only: the last flip's s1_render_drop (what the game's
                            // histories were drawn with: the temporal SSAO's, wet streets')
+    bool reused_eye_geometry{}; // Foveation must wait for a complete stereo sample.
     float head_yaw{};     // radians, tracking space, + = turned left
     float head_pitch{};   // radians, tracking space, + = looking up
     float head_roll{};    // radians about the view axis, + = the head's right side up (camera_roll)
@@ -328,26 +331,6 @@ struct Settings {
     float late_warp_steady_mm{2.0f};   // 0 .. 10
     float pitch_limit_up_deg{80.0f};
     float pitch_limit_down_deg{80.0f};
-    // The in-headset pages can change these while the camera, draw and XR
-    // threads read them. Copy the value when taking a settings snapshot.
-    template <typename T>
-    struct LiveValue {
-        explicit LiveValue(T initial) : value(initial) {}
-        LiveValue(const LiveValue& other) : value(other.Load()) {}
-        LiveValue& operator=(const LiveValue& other) {
-            Store(other.Load());
-            return *this;
-        }
-        T Load() const {
-            return value.load(std::memory_order_relaxed);
-        }
-        void Store(T next) {
-            value.store(next, std::memory_order_relaxed);
-        }
-
-    private:
-        std::atomic<T> value;
-    };
     LiveValue<float> snap_turn_deg{30.0f}; // 0 = smooth turn
     LiveValue<float> smooth_turn_deg_per_s{120.0f};
     s32 pose_lag_frames{0}; // camera updates between camera tick and GPU frame boundary
@@ -422,7 +405,7 @@ struct Settings {
     // images of them (the launcher's sharper skies, AI upscales in <user folder>/sky_detail) as
     // BC7, made on the GPU once when the game first uploads each (texture_cache/sky_detail.h).
     // 1 = your images where you have them, the game's own textures elsewhere (never a filtered
-    // copy); 0 = always the game's own. Read at each upload.
+    // copy); 0 = original skies. Read at catalog startup. Weapon replacements are independent.
     s32 sky_detail{1};
     // aa_mode (core/vr/aa_mode.h; the VR page's Graphics > Anti-aliasing, live): SMAA 1x in place
     // of the game's FXAA (smaa, the default; renderer_vulkan/vr_smaa.h; a draw it refuses draws
@@ -557,6 +540,11 @@ struct Settings {
     // done p99 9.9 -> 3.7 ms after xrEndFrame; ~6 more submits per frame, +0.6 ms of the command
     // processor). 0 = all at the flip (before 2026-10-06).
     float gpu_submit_ms{1.5f};
+    // GPU batching (vr.ini gpu_batching, the launcher's Graphics > Performance, read once: applies
+    // at the next start; vk_rasterizer.cpp HoldGuestFlush): work the game hands over in small parts
+    // waits a moment for more and goes to the GPU in fewer submissions, each of which leaves it idle
+    // for a moment. Only with 12 or more CPUs to run on; false: never.
+    bool gpu_batching{true};
     // Per-draw CPU shortcuts of the command processor (video_core/renderer_vulkan/vk_perf_memo.h;
     // the image is the same, VR_PERF_CHECK=1 compares them with the full work). On by default
     // since 2026-10-09 (requested on): correct (0 mismatches in ~30 M
@@ -1047,6 +1035,8 @@ struct Settings {
     // hands, arms or body while it holds something to read (VR::IsHudTextUp; 1: no fade; 0: their
     // old 15%; the blade and the gun still fade it, ui_hud_blade_alpha; VR::Ui::HudFadeFloor).
     float ui_hud_lower_alpha{1.0f};
+    // Launcher only. Disable the gesture without changing either cluster's display mode.
+    bool ui_look_down_hud{true};
     // The echoes / insight counters (the HUD's right cluster) in gameplay: VR::Ui::CountersMode
     // (0 look_down: hidden, faded in while you physically look down more than
     // ui_counters_pitch_deg below the horizon; 1 always; 2 hidden). Menus, small dialogs and notes
@@ -1122,6 +1112,11 @@ struct Settings {
     // the tester: boss bars on, enemy bars off; hidden by default 2026-10-15 .. 10-18), 0 = hidden;
     // live (the VR page's Graphics > Display > Show boss health bar).
     bool ui_boss_hp_bar{true};
+    // The co-op partners' name and health bar over them (the HUD movie's 7 RemotePCTag clips,
+    // core/vr/bloodborne_enemy_bars.h; vr.ini ui_partner_tags, the launcher's Online tab only;
+    // the user, 2026-12-29): shown (the default, the game's own) unless 0; VR and flat alike.
+    // The hunter's own HUD always shows.
+    bool ui_partner_tags{true};
     // Far shadows (vr.ini shadows_far, the VR page's Picture > Performance > Far shadows, live):
     // reduced (the default, the tester 2026-10-24) skips the shadow atlas's farthest cascade, its
     // bottom-right quarter (Rasterizer::ShadowCellSkipped): ~100 fewer draws a frame where it is
@@ -1199,6 +1194,11 @@ struct Settings {
     // grey's 8-bit rounding leaves a black alpha of 2/255 over every pixel without UI (the rest
     // quad's whole area: the view 0.8% darker; the builds before 2026-10-09).
     bool ui_empty_snap{true};
+    // Every HUD draw goes into three images in turn (vk_pass_merge.h UiStores). On: the GPU
+    // finishes one before it is drawn into again, as Vulkan asks. That is 65 waits a frame, 0.15 ms
+    // at 2880x3120, and no card has been seen to get the HUD wrong without them (0.9.98 and every
+    // release before had none): off, for a player who does see it.
+    bool ui_order{false};
     float ui_fade_ms{120.0f};     // crossfade when a menu opens or closes
     // DIBR stereo (stereo_mode 2, renderer_vulkan/vr_stereo_warp.h).
     float dibr_knee_m{0.6f};         // near-field depth compression starts here (0 = off)
@@ -2033,6 +2033,7 @@ struct CameraOverride {
     bool throw_shared{};
     float throw_weight{}; // the hold/recovery blend shared by the whole hunter
     bool throw_holding{}; // lock the presented root through native paired positioning
+    float facing_turn_yaw{}; // wrapped total of applied free turns, shared by both eyes
     // The camera record of this update (SetRecordRenderPosition).
     u64 record_id{};
     // False on the second eye of a stereo pair: the head sample and the state that changes the

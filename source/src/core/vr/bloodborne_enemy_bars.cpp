@@ -80,6 +80,10 @@ alignas(8) u64 g_hidden = 0;
 // VR_ENEMY_BARS_LOG: every enemy tag update, and those the game shows.
 alignas(8) u64 g_calls = 0;
 alignas(8) u64 g_shown = 0;
+// RemotePCTag updates (a co-op partner's name and health bar) the game showed and the stub hid
+// (ui_partner_tags 0), and what was logged of them.
+alignas(8) u64 g_remote_hidden = 0;
+u64 g_remote_hidden_logged = 0;
 // The HUD the stub last saw (the caller's r15): its 8 EnemyTags, for the scale hook.
 alignas(8) u64 g_hud = 0;
 bool g_diag = false;
@@ -461,13 +465,17 @@ void InstallEnemyBars(VAddr base, u64 size) {
     // as long as the process; the VR page writes it on another thread).
     const bool* const shown = &VR::GetSettings().ui_enemy_hp_bars;
     const bool* const boss_shown = &VR::GetSettings().ui_boss_hp_bar;
+    const bool* const partners_shown = &VR::GetSettings().ui_partner_tags;
+    // The partners' tags get code only when they are to be hidden (the launcher's setting, read
+    // at the start): shown, the default, every tag update runs as before.
+    const bool partner_code = !*partners_shown;
     static_assert(sizeof(bool) == 1);
     void* entry = nullptr;
     try {
         using namespace Xbyak::util;
         g_code = std::make_unique<Xbyak::CodeGenerator>(1024);
         auto& c = *g_code;
-        Xbyak::Label keep, enemy, boss, boss_on, set_visible, guard_slot, back;
+        Xbyak::Label keep, enemy, boss, boss_on, remote, set_visible, guard_slot, back;
         entry = const_cast<u8*>(c.getCurr());
         // al: the game's visibility for this tag, rdi: its root, r14: the tag. rcx is free here
         // (the game's call below clobbers it anyway).
@@ -485,8 +493,27 @@ void InstallEnemyBars(VAddr base, u64 size) {
             c.cmp(r14, qword[rcx + HudBossTags + 8 * i]);
             c.je(boss_slot[i], Xbyak::CodeGenerator::T_NEAR);
         }
-        // A RemotePCTag: as the game shows it.
+        // A RemotePCTag (a co-op partner's name and health bar): hidden while ui_partner_tags is
+        // 0, else as the game shows it.
+        if (partner_code) {
+            for (int i = 0; i < RemoteTagCount; ++i) {
+                c.cmp(r14, qword[rcx + HudRemoteTags + 8 * i]);
+                c.je(remote, Xbyak::CodeGenerator::T_NEAR);
+            }
+        }
         c.jmp(keep, Xbyak::CodeGenerator::T_NEAR);
+        if (partner_code) {
+            c.L(remote);
+            c.mov(rcx, reinterpret_cast<u64>(partners_shown));
+            c.cmp(byte[rcx], 0);
+            c.jne(keep, Xbyak::CodeGenerator::T_NEAR); // shown: the game's own decision
+            c.test(al, al);
+            c.jz(keep, Xbyak::CodeGenerator::T_NEAR); // not shown anyway
+            c.xor_(eax, eax);                         // hidden: as a tag with no one to show
+            c.mov(rcx, reinterpret_cast<u64>(&g_remote_hidden));
+            c.inc(qword[rcx]);
+            c.jmp(keep, Xbyak::CodeGenerator::T_NEAR);
+        }
         // A boss bar the game shows (al): counted for its slot, whatever ui_boss_bar then does
         // with it (BossBarsShown; rcx and the flags are set again at `boss`).
         for (int i = 0; i < BossTagCount; ++i) {
@@ -584,11 +611,13 @@ void InstallEnemyBars(VAddr base, u64 size) {
     InstallTagScale(module, size);
     LOG_INFO(Core,
              "VR ui: enemy HP bars switch installed at {:#x} (the HUD's EnemyTag visibility, sig "
-             "ok): ui_enemy_hp_bars={} now ({}), live from the VR page{}",
+             "ok): ui_enemy_hp_bars={} now ({}), live from the VR page{}; ui_partner_tags={} ({})",
              SiteRva, *shown ? 1 : 0,
              *shown ? "the bars show as the game shows them"
                     : "every enemy's bar and damage number hidden",
-             g_diag ? ", VR_ENEMY_BARS_LOG" : "");
+             g_diag ? ", VR_ENEMY_BARS_LOG" : "", partner_code ? 0 : 1,
+             partner_code ? "the co-op partners' names and health bars hidden"
+                          : "the co-op partners' tags as the game shows them");
 }
 
 void EnemyBarsUpdate() {
@@ -606,6 +635,13 @@ void EnemyBarsUpdate() {
                      Load(g_calls), Load(g_shown), hidden,
                      VR::GetSettings().ui_enemy_hp_bars ? 1 : 0);
         }
+    }
+    const u64 remote_hidden = Load(g_remote_hidden);
+    if (remote_hidden != g_remote_hidden_logged) {
+        if (g_remote_hidden_logged == 0) {
+            LOG_INFO(Core, "VR ui: a co-op partner's name and health bar hidden (ui_partner_tags=0)");
+        }
+        g_remote_hidden_logged = remote_hidden;
     }
     const u64 boss_hidden = Load(g_boss_hidden);
     if (boss_hidden != g_boss_hidden_logged) {

@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 
 // VR body: the hunter's facing (vr.ini body_facing), pure (no emulator state) so the unit tests
 // (tests/test_body_facing.cpp) can drive it. The VR rule: the hunter's heading changes only with
@@ -21,10 +22,9 @@
 // The heading follows the view's yaw lazily: glancing sideways leaves him as he is until the view
 // is more than `deadzone` from him (`moving_deadzone` while the left stick moves him, so he walks
 // where you look), then he turns toward the view (time constant `tau`) until he is within `settle`
-// of it. An artificial turn (snap or smooth: the game heading of tracking forward and the view yaw
-// change together) turns him by exactly as much at once; a recenter (the heading of tracking
-// forward changes, the view does not) leaves him. Angles are game yaw (radians, + = turned right),
-// times seconds.
+// of it. Snap and smooth turns use the camera's actual applied turn, independently of head
+// movement or tracking-space changes. Angles are game yaw (radians, + = turned right),
+// times seconds. At rest a downward glance gives the head more room to turn independently.
 namespace VR::Body {
 
 struct FacingParams {
@@ -57,12 +57,27 @@ struct FlatIdleTurn {
     }
 };
 
-// The view of one camera tick: the game heading of tracking forward (`base`, the snap / smooth
-// turns and recenters) and the view's yaw (base - the head's yaw).
+// A running total lets us read the same camera tick twice or skip one without
+// duplicating or losing a turn. A recenter changes tracking space but not this total.
 struct FacingView {
-    float base{0.0f};
+    float turn_yaw{0.0f}; // accumulated artificial turns, wrapped to +/- pi
     float view{0.0f};
+    float pitch{0.0f}; // radians, positive down
 };
+
+// Looking into the hip pouch should not turn it away from the reaching hand.
+inline float IdleYawFollow(float pitch) {
+    constexpr float Deg = 3.14159265358979f / 180.0f;
+    constexpr float Start = 35.0f * Deg, Hold = 54.0f * Deg;
+    if (!(pitch > Start)) {
+        return 1.0f;
+    }
+    if (pitch >= Hold) {
+        return 0.0f;
+    }
+    const float t = (Hold - pitch) / (Hold - Start);
+    return t * t * (3.0f - 2.0f * t);
+}
 
 class FacingTracker {
 public:
@@ -71,6 +86,9 @@ public:
         have_ = true;
         have_view_ = false;
         facing_ = FacingWrap(chr_yaw);
+        held_gap_ = 0.0f;
+        hip_captured_ = false;
+        stick_pending_ = false;
         catching_ = false;
     }
 
@@ -89,41 +107,88 @@ public:
     }
 
     // One update with this tick's view; returns the heading he should have now.
-    float Step(const FacingView& v, bool moving, float dt, const FacingParams& p) {
+    float Step(const FacingView& v, bool moving, float dt, const FacingParams& p,
+               std::optional<float> idle_yaw = std::nullopt) {
         if (!have_) {
             Reset(v.view);
         }
-        if (have_view_) {
-            const float d_base = FacingWrap(v.base - last_.base);
-            const float d_view = FacingWrap(v.view - last_.view);
-            // A turn moves the view with the heading of tracking forward; a recenter moves only the
-            // heading (the view keeps its direction), a head turn only the view.
-            if (std::abs(d_base) > 1e-4f && std::abs(d_view - d_base) <= 0.25f * std::abs(d_base)) {
-                facing_ = FacingWrap(facing_ + d_base);
-                turned_ += d_base;
-            }
+        const float follow = moving ? 1.0f : IdleYawFollow(v.pitch);
+        // IdleTurn eases the actual hips toward our target. On entering a deep glance,
+        // discard any remaining automatic turn at the hips, before adding this tick's
+        // stick input. An unfinished deliberate turn must still reach its target.
+        if (stick_pending_ &&
+            (moving || (idle_yaw && std::abs(FacingWrap(facing_ - *idle_yaw)) <= p.settle))) {
+            stick_pending_ = false;
         }
-        last_ = v;
+        if (follow == 0.0f && !hip_captured_ && !stick_pending_ && idle_yaw) {
+            facing_ = *idle_yaw;
+        }
+        hip_captured_ = follow == 0.0f && idle_yaw.has_value();
+        if (have_view_ && v.turn_yaw != last_turn_yaw_) {
+            // Both headings are wrapped. Avoid adding and subtracting pi on every
+            // small smooth turn, which otherwise rounds away part of the change.
+            const auto wrap = [](float yaw) {
+                constexpr float Pi = 3.14159265358979f;
+                return yaw >= -Pi && yaw < Pi ? yaw : FacingWrap(yaw);
+            };
+            const float turn = wrap(v.turn_yaw - last_turn_yaw_);
+            facing_ = wrap(facing_ + turn);
+            turned_ += turn;
+            stick_pending_ = !moving;
+        }
+        last_turn_yaw_ = v.turn_yaw;
         have_view_ = true;
         const float error = FacingWrap(v.view - facing_);
         const float dead = moving ? std::min(p.moving_deadzone, p.deadzone) : p.deadzone;
-        if (std::abs(error) > dead) {
-            catching_ = true;
-        } else if (std::abs(error) <= p.settle) {
-            catching_ = false;
-        }
-        if (catching_) {
-            const float k = p.tau > 0.0f ? 1.0f - std::exp(-std::max(dt, 0.0f) / p.tau) : 1.0f;
-            float step = error * k;
-            // Never left further behind than the deadzone (a fast head turn drags him along).
-            if (std::abs(error - step) > dead) {
-                step = error - std::copysign(dead, error);
-            }
-            facing_ = FacingWrap(facing_ + step);
-            if (std::abs(FacingWrap(v.view - facing_)) <= p.settle) {
+        float gap = std::abs(error);
+        const bool releasing = !moving && held_gap_ > dead;
+        const auto turn = [&](float allowed, float settle, float limit) {
+            if (gap > allowed) {
+                catching_ = true;
+            } else if (gap <= settle || (releasing && gap <= dead)) {
                 catching_ = false;
             }
+            if (catching_) {
+                // Scale elapsed time so a held glance behaves alike at different refresh rates.
+                const float k = p.tau > 0.0f ? 1.0f - std::exp(-std::max(dt, 0.0f) * follow / p.tau)
+                                             : follow;
+                float step = error * k;
+                if (std::abs(error - step) > limit) {
+                    step = error - std::copysign(limit, error);
+                }
+                facing_ = FacingWrap(facing_ + step);
+                gap = std::abs(FacingWrap(v.view - facing_));
+                if (gap <= settle) {
+                    catching_ = false;
+                }
+            }
+        };
+        if (follow == 1.0f && !releasing) {
+            // Normal turning and walking need no extra gap or pitch-dependent limits.
+            held_gap_ = 0.0f;
+            turn(dead, p.settle, dead);
+            return facing_;
         }
+        // A belt glance widens the idle deadzone up to 60 degrees. Larger physical
+        // turns still carry the hunter along, even looking straight down. Never
+        // narrow a wider user-configured deadzone.
+        constexpr float BeltLimit = 60.0f * (3.14159265358979f / 180.0f);
+        const float wide = std::max(dead, BeltLimit);
+        if (follow == 0.0f) {
+            catching_ = false;
+            if (gap > wide) {
+                facing_ = FacingWrap(v.view - std::copysign(wide, error));
+            }
+            held_gap_ = std::min(gap, wide);
+            return facing_;
+        }
+        const float allowed = dead + (wide - dead) * (1.0f - follow);
+        const float settle = p.settle + (wide - p.settle) * (1.0f - follow);
+        // Release the extra gap through normal easing as the head lifts. If the
+        // head itself returns inside the normal deadzone, cancel that catch-up.
+        const float limit = std::max(allowed, held_gap_);
+        turn(allowed, settle, limit);
+        held_gap_ = limit > dead ? gap : 0.0f;
         return facing_;
     }
 
@@ -131,9 +196,12 @@ private:
     bool have_{false};
     bool have_view_{false};
     bool catching_{false};
+    bool hip_captured_{false};
+    bool stick_pending_{false};
     float facing_{0.0f};
     float turned_{0.0f};
-    FacingView last_{};
+    float held_gap_{0.0f};
+    float last_turn_yaw_{};
 };
 
 // The game's lock point stand-in that turns him to `yaw`: `distance` ahead of his position along

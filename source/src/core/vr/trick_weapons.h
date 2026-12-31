@@ -20,6 +20,7 @@
 #include <string_view>
 
 #include "core/vr/arm_ik.h"
+#include "core/vr/beast_claw.h"
 #include "core/vr/pick_hook.h"
 
 // Trick weapons played by hand (2026-10-12, not yet tried in the game).
@@ -485,7 +486,7 @@ constexpr GripUse GripUseOf(std::int32_t family, bool form_b) {
     if (family == 280) {
         return GripUse::Pull;
     }
-    if (family == 90 || family == 320) {
+    if (BeastClaw::IsFamily(family) || family == 320) {
         return GripUse::Hold;
     }
     return GripUse::Transform;
@@ -494,7 +495,7 @@ constexpr GripUse GripUseOf(std::int32_t family, bool form_b) {
 // How long the grip is held (s): the Beast Claw's 2 s, the Boom Hammer's ignition, the Bowblade's
 // bow (0.5 s: only no accidental squeeze).
 constexpr float HoldSOf(std::int32_t family) {
-    return family == 90 ? 2.0f : family == 320 ? 0.5f : 1.5f;
+    return BeastClaw::IsFamily(family) ? 2.0f : family == 320 ? 0.5f : 1.5f;
 }
 
 // Whether a charge (Lift, Hold) has the cooldown after it: Tonitrus' and the Boom Hammer's.
@@ -921,11 +922,11 @@ inline constexpr std::int32_t ChargedJudgesB[] = {570, 930};
 
 // The right weapons whose transformed form puts a part of them in the left hand (its attacks are
 // the left hand's): the Blade of Mercy's (400) and Rakuyo's (2700) second blade, the Beast Claw's
-// (900) left claw, the Kos Parasite's (101) parasite, and with the Milkweed rune the tendril
-// weapon the game swaps in for it (3800; core/vr/kos_lash.h): its left hand's tendrils.
+// left claw (900, 3700 with Beast's Embrace), the Kos Parasite's (101) parasite and the
+// Milkweed rune's tendril weapon (3800; core/vr/kos_lash.h).
 constexpr bool LeftPartWeapon(std::int32_t variation) {
-    return variation == 400 || variation == 2700 || variation == 900 || variation == 101 ||
-           variation == 3800;
+    return variation == 400 || variation == 2700 || BeastClaw::IsVariation(variation) ||
+           variation == 101 || variation == 3800;
 }
 
 // The left-hand weapons that attack (their L2): the Torch and the Hunter's Torch (2000), the Fist
@@ -979,6 +980,8 @@ constexpr std::int32_t KnownLeftRow(std::int32_t key) {
     case 2000 * 10:
     case 3400 * 10:
         return 800;
+    case BeastClaw::EmbraceLeftKey:
+        return BeastClaw::EmbraceLeftJudge;
     case 3800 * 10 + 1:
         // The Kos Parasite's tendril weapon (the Milkweed rune), form B's left hand: the game's
         // own first form-B R1 (a156_040000, judge 400) lashes with the left tendrils alone.

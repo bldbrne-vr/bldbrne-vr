@@ -35,7 +35,7 @@ int main() try {
             // without a data path keep the runtime fallback.
             if (ini.empty() && request.contains("data_root") &&
                 FreshPlayerData(request.at("data_root").get<std::string>()))
-                edits.push_back(NewPlayerDodge());
+                edits = NewPlayerAssists();
             std::string upscaler;
             bool reduced_shadows = false;
             if (!hw.gpu.empty() && !VR::Ini::ValueOf(ini, "graphics_config") &&
@@ -62,6 +62,7 @@ int main() try {
         std::cout << Json{{"dlss",dlss}, {"fsr4",fsr4}, {"fsr31",fsr31}, {"auto_layers",hw.auto_layers}, {"amd",hw.amd}, {"nvidia",hw.nvidia}, {"gpu", hw.gpu}, {"driver", hw.driver}, {"vram", hw.vram},
             {"multiple_gpus", hw.multiple_gpus}, {"gpu_uuid", hw.gpu_uuid},
             {"ram", hw.ram}, {"multiview_limited", hw.multiview_limited},
+            {"base_vr_lighting", BaseVrLighting(hw)},
             {"auto_stereo", StartupStereo(hw) == StereoPreset::Native ? "Native stereo" : "DIBR"}}.dump();
         return 0;
     }
@@ -72,6 +73,7 @@ int main() try {
         choice.stereo = request.at("native").get<bool>() ? StereoPreset::Native : StereoPreset::Dibr;
         choice.upscale_focus = request.at("focus");
         choice.light_foveation = request.value("light_foveation", false);
+        choice.reduced_effects = request.value("reduced_effects", false);
         const int hz = request.at("hz");
         if (!ValidGameRefreshHz(hz) || GraphicsText(choice.graphics) != graphics ||
             choice.graphics[2] > 3 || choice.upscale_focus < 0 || choice.upscale_focus > 3)
@@ -96,6 +98,7 @@ int main() try {
         const auto preset = request.at("native").get<bool>() ? StereoPreset::Native : StereoPreset::Dibr;
         Benchmark::Candidate choice;
         choice.light_foveation = request.value("light_foveation", false);
+        choice.reduced_effects = request.value("reduced_effects", false);
         const auto picture = Benchmark::CandidatePicture(Benchmark::PictureSettings(ini), choice);
         const auto measured = Benchmark::ScanIni(LaunchIni("", preset, hz), picture,
                                                  Benchmark::ScanFrameHooks(ini), request.at("graphics").get<std::string>(),
@@ -128,6 +131,7 @@ int main() try {
             c.graphics = ParseGraphics(item.at("graphics").get<std::string>());
             c.upscale_focus = item.value("focus", 0);
             c.light_foveation = item.value("light_foveation", false);
+            c.reduced_effects = item.value("reduced_effects", false);
             c.model = item.value("model", std::string("builtin"));
             c.quality = item.value("quality", Rank(c.stereo, c.graphics[1]+100, c.graphics[2],
                                                  c.graphics[c.graphics[2]>=2?4:3], c.light_foveation));
@@ -173,6 +177,8 @@ int main() try {
         auto provisional = Recommend(results, true);
         Json reply{{"results", output}, {"recommended", best ? Json(results[*best].candidate.id) : Json(nullptr)}};
         if (request.contains("thorough")) {
+            reply["budget_seconds"] = request.at("thorough").get<bool>()
+                ? LongScanBudgetSeconds : QuickScanHardSeconds;
             const int hz = request.at("hz");
             const bool lighter = LighterFoveationPossible(request.value("ini", std::string{}));
             std::optional<Candidate> next;
@@ -188,13 +194,16 @@ int main() try {
                 }
             } else {
                 next = NextQuickCandidate(system, system.nvidia, hw.value("fsr4",false), results, hz,
-                                          request.value("screen",true), hw.value("fsr31",false), &headset, lighter);
+                                          CanTryBalanced(request.value("elapsed_seconds", 0.0),
+                                                         request.value("estimated_run", 65.0), results),
+                                          hw.value("fsr31",false), &headset, lighter);
             }
             reply["provisional"] = provisional ? Json(results[*provisional].candidate.id) : Json(nullptr);
             reply["next"] = nullptr;
             if (next) reply["next"] = {{"quality",next->quality}, {"model", next->model}, {"focus", FoveatedUpscaleAvailable(next->graphics,next->stereo)?ScanFoveatedUpscale:0}, {"id", next->id}, {"label", next->label}, {"graphics", GraphicsText(next->graphics)},
                                        {"native", next->stereo == StereoPreset::Native},
-                                       {"light_foveation", next->light_foveation}};
+                                       {"light_foveation", next->light_foveation},
+                                       {"reduced_effects", request.value("reduced_effects", false)}};
         }
         std::cout << reply.dump();
         return 0;
@@ -315,7 +324,8 @@ int main() try {
         using namespace Benchmark;
         std::cout << Json(SameScanPicture(request.at("measured").get<PictureLines>(),
                                          request.at("current").get<PictureLines>(),
-                                         request.value("light_foveation", false))).dump();
+                                         request.value("light_foveation", false),
+                                         request.value("reduced_effects", false))).dump();
         return 0;
     }
     if (action == "controls" || action == "diagram" || action == "guide") {

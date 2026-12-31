@@ -67,7 +67,7 @@ bool VrCameraMotion::Init() {
 }
 bool VrCameraMotion::Record(const VR::Graphics::Config& accepted, bool provider_ready,
                             const std::array<Eye, 2>& eyes, const Eye* twin, uint32_t views,
-                            unsigned render_drop) {
+                            unsigned render_drop, bool crop_writes_motion) {
     if (accepted.upscaler == VR::Graphics::Upscaler::Off || !provider_ready || failed)
         return false;
     if ((views != 1 && views != 2) || render_drop > 30) return false;
@@ -77,7 +77,7 @@ bool VrCameraMotion::Record(const VR::Graphics::Config& accepted, bool provider_
     for (uint32_t pass = 0; pass < count; ++pass) {
         const auto& eye = *passes[pass];
         if (!eye.depth || !eye.motion_view || !eye.motion ||
-            (eye.camera.mode == 1 && !eye.object) || eye.camera.mode > 1)
+            (eye.camera.mode >= 1 && !eye.object) || eye.camera.mode > 2)
             return false;
         for (float n : eye.camera.size)
             if (!std::isfinite(n) || n < 1 || n > 16384 || n != std::floor(n))
@@ -113,6 +113,8 @@ bool VrCameraMotion::Record(const VR::Graphics::Config& accepted, bool provider_
         return false;
     }
     scheduler.EndRendering();
+    if (crop_writes_motion)
+        return views == 2 && !twin && render_drop > 0;
     TemporalProfile::Scope motion_profile(scheduler, TemporalProfile::Motion,
                                           "Temporal camera/object motion composition");
     // Bit 37: recorded through the scheduler like bbport's motion pass; a raw borrow here

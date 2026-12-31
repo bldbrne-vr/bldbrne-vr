@@ -551,13 +551,18 @@ inline Words EntryWords(const Thumbs::Entry& e, const Config& c,
         if (id == "lock_on")
             return {"Transform", "tap and release", "Tap: transform. Weapons switch at the shoulders; held + up/down keeps item/bullet shortcuts."};
         if (id == "gun")
-            return {"Attach / detach", c.trigger_hold ? "hold near handle; release to let go" : "press to grab; again to let go", "Near a transformed handle: grab using Hold or Toggle. Otherwise gun / items. Bow string unchanged."};
+            return {"Attach / detach",
+                    c.trigger_hold ? "hold near handle; release to let go" : "press to grab; again to let go",
+                    "Grab near the handle. Tap to dash with the scythe or hold to light the "
+                    "Holy Moonlight Sword. Otherwise, fire your gun or use an item."};
         if (id == "heavy")
             return {"Heavy / special", "bow string unchanged", "Heavy attack; Bloodletter / Kos special or Whirligig spin. Bow: nock, draw, release."};
         if (id == "transform")
             return {Sided(c, "Slide right hand"), "hold grip; release to catch", Sided(c, "While two-handing, hold to slide the right hand. Stick tap transforms.")};
         if (id == "take")
-            return {Sided(c, "Slide left hand / items"), "hold grip; release to catch", Sided(c, "While two-handing, hold to slide the left hand. Detach with left trigger to use items.")};
+            return {Sided(c, "Slide left hand / items"), "hold grip; release to catch",
+                    Sided(c, "Grab the Burial Blade and Holy Moonlight Sword with the left grip. "
+                             "On other handles, hold to slide your left hand.")};
     }
     const auto name = [&](Control logical) {
         return NameOf(parts, Thumbs::Pressed(logical, c.layout.swap, c.layout.mirror));
@@ -988,18 +993,14 @@ inline Words MenuWords(Control physical, const Config& c, const std::vector<Draw
     case Control::StickL:
     case Control::StickR:
         return {"Select", {}, "Either stick steps through the menu; held, it repeats."};
-    // In a game menu a stick click tapped is L3 / R3 and held half a second L2 / R2 (the
-    // presenter's menu branch, 2026-11-12: the storage box's L2 / R2 could not be pressed before;
-    // the inventory's Help is R3). Its key guide: a round LS / RS for the tap, a long one for the
-    // hold.
+    // Menu stick clicks send L3 / R3 on a tap and L2 / R2 on a hold.
+    // The game's button guide marks the latter with HOLD above the stick name.
     case Control::ClickL:
         return {"L3 \xC2\xB7 hold: L2", {},
-                "Click: the game's L3. Hold the click half a second: the game's L2, as in the "
-                "storage box."};
+                "Tap for L3. Hold for 0.4 seconds for L2 (return to inventory at the storage box)."};
     case Control::ClickR:
         return {"R3 \xC2\xB7 hold: R2", {},
-                "Click: the game's R3 (the inventory's Help). Hold the click half a second: the "
-                "game's R2, as in the storage box."};
+                "Tap for R3 (inventory Help). Hold for 0.4 seconds for R2 (open stored items)."};
     // The VR page differs: its grips switch tabs and its triggers change the highlighted value.
     case Control::TriggerL:
         return {"Previous tab", "VR page: previous value",

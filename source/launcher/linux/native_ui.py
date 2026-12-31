@@ -153,6 +153,7 @@ class NativePages:
             summary,hw,rows=perf_scan.report_data(self.files[index])
             choice=perf_scan.suggestion(summary,hw,rows)
             self.state["report_data"]=dict(folder=str(self.files[index]),rows=rows,
+                lighting_vram=0 if hw.get("base_vr_lighting") else hw.get("vram",0),
                 picture=hw.get("identity",{}).get("picture",[]),hz=summary["target_hz"],
                 frame_hooks=hw.get("identity",{}).get("frame_hooks",True),
                 views=hw.get("identity",{}).get("views","auto"),sfx=hw.get("identity",{}).get("sfx",True),
@@ -166,6 +167,7 @@ class NativePages:
         opt=self.values()
         return self.host.prepare(dict(action="scan-preview",ini=self.state["ini"],graphics=choice["graphics"],
             light_foveation=choice.get("light_foveation", False),
+            reduced_effects=choice.get("reduced_effects", False),
             native=choice["native"],focus=choice["focus"],hz=hz, before_hz=opt["hz"],before_stereo=opt["stereo"]))
 
     def sync(self):
@@ -374,7 +376,8 @@ class NativePages:
                 current=self.host.headset()
                 perf_scan.check_rescan(h, current)
                 result = perf_scan.run(self.host.PACKAGE,self.host.DATA,opts,current,self.host.prepare,
-                                       self.cancel.is_set,self.messages.put,config["thorough"])
+                                       self.cancel.is_set,self.messages.put,config["thorough"],
+                                       reduced_effects=config.get("reduced_effects", False))
                 return current, result[0]
         def done(result):
             self.state["detected"], folder = result
@@ -392,14 +395,15 @@ class NativePages:
         saved_profile=self.host.read(self.host.DATA/"launcher.json","")
         row=next(r for r in rows if r.get("id")==choice["id"])
         warning=("Only one usable run. " if row.get("provisional") else "")+("Limited headroom. " if row.get("near_target") else "")
-        if not messagebox.askyesno("Apply Perf Scan?",f"{warning}Use {choice['label']} at {hz} FPS?",parent=self.root): return
+        effects = "\nThis turns off enhanced shadows, fog and ambient lighting." if choice.get("reduced_effects") else ""
+        if not messagebox.askyesno("Apply Perf Scan?",f"{warning}Use {choice['label']} at {hz} FPS?{effects}",parent=self.root): return
         def work():
             h=self.host.headset()
             identity = perf_scan.identity(self.host.PACKAGE, self.host.DATA, values, h,
                                           self.host.hardware(dict(action="hardware"), h), original,
                                           self.host.prepare)
             return perf_scan.same_setup(identity, hw["identity"], self.host.prepare,
-                                        choice.get("light_foveation", False))
+                                        choice.get("light_foveation", False), choice.get("reduced_effects", False))
         def done(matches):
             if not matches: raise ValueError("GPU, headset, game or graphics settings changed. Run a new scan.")
             with stopped(self.host.DATA):

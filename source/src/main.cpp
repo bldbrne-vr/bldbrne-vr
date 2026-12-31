@@ -164,7 +164,16 @@ int main(int argc, char* argv[]) {
 
     if (!benchmark_headset.empty()) {
         Vulkan::OpenXRPresenter::HeadsetInfo info;
-        if (!Vulkan::OpenXRPresenter::ProbeHeadset(info)) return 2;
+        Vulkan::OpenXRPresenter::HeadsetStatus failure{};
+        if (!Vulkan::OpenXRPresenter::ProbeHeadset(info, failure)) {
+            const auto message = Vulkan::OpenXRPresenter::DescribeHeadset(failure);
+            std::string error = std::string(message.title) + ". " + message.hint;
+            if (!message.detail.empty()) error += "\n" + message.detail;
+            // Keep exit code 2 for older launchers. This is the probe's temporary report.
+            std::ofstream out(std::filesystem::u8path(benchmark_headset), std::ios::binary);
+            out << nlohmann::json{{"error", error}}.dump();
+            return 2;
+        }
         nlohmann::json report{{"schema", 1}, {"benchmark_telemetry", 1}, {"name", info.name},
             {"width", info.width}, {"height", info.height},
             {"max_width", info.max_width}, {"max_height", info.max_height}, {"refresh_hz",info.refresh_hz}};

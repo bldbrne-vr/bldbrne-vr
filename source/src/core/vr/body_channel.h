@@ -13,6 +13,7 @@
 
 #include "common/types.h"
 #include "core/vr/body_frame.h"
+#include "core/vr/gun_settings.h"
 #include "core/vr/grab_camera.h"
 #include "core/vr/body_mounts.h"
 #include "core/vr/vial_contact.h"
@@ -51,8 +52,10 @@ struct BodyStatus {
     bool driven{false}; // the body is written into the hunter's pose (first-person VR view)
     // The Chikage's blade in its scabbard (core/vr/chikage.h): no swing is an attack meanwhile.
     bool scabbard_form_b{};
-    s64 scabbard_pose_ns{}; // last evaluated pose, unchanged on a skipped copy
     bool scabbard_in{false};
+    std::int16_t gun_mount{-1}; // attachment used for gun_angles
+    s64 scabbard_pose_ns{}; // last evaluated pose, unchanged on a skipped copy
+    Gun::GunAngles gun_angles{}; // applied grip for shots using the latest hand
     std::int64_t scabbard_clip_release_ns{}; // a cutting draw can exit with its tip still at the rim
     bool scabbard_loaded{false}; // ... seated: ready for the quick draw
     float scabbard_build{0.0f};  // 0 .. 1 on the way to seated

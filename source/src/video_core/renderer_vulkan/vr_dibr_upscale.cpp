@@ -410,7 +410,7 @@ VrDibrUpscale::Output VrDibrUpscale::Record(VideoCore::Image& color, VideoCore::
                   color.backing->image.image_ci.format, depth.backing->image.image_ci.format, 0};
     // Bit 46: plain DLSS reads X and the depth in place (no canonical copies).
     const bool direct = dlss && FastRender::On(DlssDirect) && DlssDirectEligible(dlss, false);
-    if (!s.images.Prepare(config, true, plan, sources, direct, 0)) {
+    if (s.images.Prepare(config, true, plan, sources, direct, 0) != VrTemporalPair::Result::Ready) {
         s.ready = false;
         s.previous_facts.valid = false;
         VR::Graphics::PublishStatus(config, VR::Graphics::RunState::Retrying);

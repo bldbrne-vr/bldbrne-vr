@@ -17,6 +17,7 @@
 #include "common/logging/log.h"
 #include "core/vr/bb_weapons.h"
 #include "core/vr/body_settings.h"
+#include "core/vr/gun_settings.h"
 #include "core/vr/live_tune.h"
 #include "core/vr/vr_session.h"
 
@@ -377,6 +378,13 @@ GripTrim DefaultWeaponGrip() {
     t.pitch_deg = s.weapon_grip_pitch_deg;
     t.yaw_deg = s.weapon_grip_yaw_deg;
     t.roll_deg = s.weapon_grip_roll_deg;
+    return t;
+}
+
+GripTrim GunWeaponGrip(Gun::GunAngles angles) {
+    GripTrim t = DefaultWeaponGrip();
+    t.pitch_deg = Gun::GunPitchDeg(t.pitch_deg, angles.pitch);
+    t.yaw_deg += angles.yaw;
     return t;
 }
 

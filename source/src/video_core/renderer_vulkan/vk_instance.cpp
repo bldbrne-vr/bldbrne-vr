@@ -12,6 +12,7 @@
 #include "common/assert.h"
 #include "common/debug.h"
 #include "common/types.h"
+#include "core/vr/card_memory.h"
 #include "core/vr/desktop_mirror.h"
 #include "core/vr/vulkan_device_uuid.h"
 #include "core/vr/vr_session.h"
@@ -222,12 +223,29 @@ Instance::Instance(Frontend::WindowSDL& window, s32 physical_device_index,
                VK_VERSION_MAJOR(properties.apiVersion), VK_VERSION_MINOR(properties.apiVersion));
 
     CreateDevice();
+#ifdef _WIN32
+    // (After CreateDevice, which reads the card's LUID.)
+    try {
+        const auto desktop = VR::DesktopOutputInfo(
+            window.GetWindowInfo().render_surface,
+            vk11_props.deviceLUIDValid ? vk11_props.deviceLUID.data() : nullptr);
+        cross_gpu_desktop = desktop.different_adapter;
+        RENDER_DIAGNOSTIC_ONCE("Desktop display at startup: {}", desktop.description);
+    } catch (...) {
+        // Optional monitor detection must never prevent the regular mirror from starting.
+        RENDER_DIAGNOSTIC_ONCE("Desktop display at startup: GPU=unknown same_as_renderer=unknown");
+    }
+#endif
     CollectPhysicalMemoryInfo();
     CollectImageFormatInfo();
     CollectToolingInfo();
 }
 
 Instance::~Instance() {
+    // No queue locks held. The worker only builds pipelines, never submits.
+    if (item_prewarm.valid()) {
+        item_prewarm.wait();
+    }
     auto& dlss = VrDlssRuntime::Get();
     if (device && dlss.NeedsShutdown()) {
         // Teardown only. Never a wait in the off path or a per-frame DLSS evaluation.
